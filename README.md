@@ -7,7 +7,7 @@
 在要使用技能的工程工作目录运行。此命令使用 [Vercel Skills CLI](https://github.com/vercel-labs/skills)，需要 Node.js 22.20 或更高版本。
 
 ```bash
-npx skills add guwncn/tnhmi --skill hmi-skill -a codex -a claude-code -a opencode --copy
+npx skills add zjtouchnet/tnhmi --skill hmi-skill -a codex -a claude-code -a opencode --copy
 ```
 
 | 客户端 | 工程内的技能目录 | 使用方式 |
@@ -17,7 +17,7 @@ npx skills add guwncn/tnhmi --skill hmi-skill -a codex -a claude-code -a opencod
 | OpenCode | `.agents/skills/hmi-skill/` | 让 AI 加载 `hmi-skill` 后提出需求 |
 | 独立 DeepSeek Harness（DSH） | `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/` | 上述命令会安装到 DSH 可发现的共享目录。从同一工程目录启动 DSH，要求加载 `hmi-skill` |
 
-只安装到一个客户端时保留对应的 `-a` 选项。独立 DSH 可单独执行 `npx skills add guwncn/tnhmi --skill hmi-skill -a codex --copy`，把文件放入共享的 `.agents/skills` 目录。Codex、Claude Code、OpenCode 和独立 DSH 已用干净工作区验证技能正文加载。
+只安装到一个客户端时保留对应的 `-a` 选项。独立 DSH 可单独执行 `npx skills add zjtouchnet/tnhmi --skill hmi-skill -a codex --copy`，把文件放入共享的 `.agents/skills` 目录。Codex、Claude Code、OpenCode 和独立 DSH 已用干净工作区验证技能正文加载。
 
 ### 其他客户端
 
@@ -36,7 +36,7 @@ npx skills add guwncn/tnhmi --skill hmi-skill -a codex -a claude-code -a opencod
 例如只导入 Cursor：
 
 ```bash
-npx skills add guwncn/tnhmi --skill hmi-skill -a cursor --copy
+npx skills add zjtouchnet/tnhmi --skill hmi-skill -a cursor --copy
 ```
 
 同时使用多个客户端时，可以重复传 `-a`。也可以省略 `-a` 按安装器提示选择，或把 [整个技能目录](skills/hmi-skill/) 复制到客户端的技能搜索路径。安装后打开新会话加载 `hmi-skill`。
