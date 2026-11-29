@@ -17,7 +17,29 @@ npx skills add guwncn/tnhmi --skill hmi-skill -a codex -a claude-code -a opencod
 | OpenCode | `.agents/skills/hmi-skill/` | 让 AI 加载 `hmi-skill` 后提出需求 |
 | 独立 DeepSeek Harness（DSH） | `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/` | 上述命令会安装到 DSH 可发现的共享目录。从同一工程目录启动 DSH，要求加载 `hmi-skill` |
 
-只安装到一个客户端时保留对应的 `-a` 选项。独立 DSH 可单独执行 `npx skills add guwncn/tnhmi --skill hmi-skill -a codex --copy`，把文件放入共享的 `.agents/skills` 目录。其他支持 Agent Skills 的客户端，可省略 `-a` 按提示选择，或把 [整个技能目录](skills/hmi-skill/) 复制到客户端的技能搜索路径。打开新会话后即可尝试加载。
+只安装到一个客户端时保留对应的 `-a` 选项。独立 DSH 可单独执行 `npx skills add guwncn/tnhmi --skill hmi-skill -a codex --copy`，把文件放入共享的 `.agents/skills` 目录。Codex、Claude Code、OpenCode 和独立 DSH 已用干净工作区验证技能正文加载。
+
+### 其他客户端
+
+在工程目录使用同一条安装命令，把 `-a` 换成所用客户端。以下客户端已核对安装器参数并验证技能文件落盘。
+
+| 客户端 | 安装参数 | 技能文档 |
+|---|---|---|
+| Cursor | `-a cursor` | [Cursor Skills](https://cursor.com/help/customization/skills) |
+| VS Code + GitHub Copilot | `-a github-copilot` | [VS Code Agent Skills](https://code.visualstudio.com/docs/agent-customization/agent-skills) |
+| TRAE | `-a trae`，国内版用 `-a trae-cn` | [TRAE 技能](https://docs.trae.cn/ide_skills) |
+| Cline | `-a cline` | [Cline Skills](https://docs.cline.bot/customization/skills) |
+| Gemini CLI | `-a gemini-cli` | [Gemini CLI Agent Skills](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/using-agent-skills.md) |
+| Qwen Code | `-a qwen-code` | [Qwen Code Agent Skills](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/) |
+| Kimi Code CLI | `-a kimi-code-cli` | [Kimi Code CLI Agent Skills](https://moonshotai.github.io/kimi-code/en/customization/skills) |
+
+例如只导入 Cursor：
+
+```bash
+npx skills add guwncn/tnhmi --skill hmi-skill -a cursor --copy
+```
+
+同时使用多个客户端时，可以重复传 `-a`。也可以省略 `-a` 按安装器提示选择，或把 [整个技能目录](skills/hmi-skill/) 复制到客户端的技能搜索路径。安装后打开新会话加载 `hmi-skill`。
 
 客户端的技能发现规则见 [Claude Code](https://code.claude.com/docs/en/skills)、[OpenCode](https://opencode.ai/docs/skills)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/skills.md) 和 [Skills CLI 客户端列表](https://github.com/vercel-labs/skills/blob/main/docs/agents.md)。
 
