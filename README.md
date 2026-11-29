@@ -4,44 +4,30 @@
 
 ## 从 GitHub 导入技能
 
-在要使用技能的工程工作目录运行。此命令使用 [Vercel Skills CLI](https://github.com/vercel-labs/skills)，需要 Node.js 22.20 或更高版本。
+在工程目录中执行以下命令。需要 Node.js 22.20 或更高版本。
 
 ```bash
-npx skills add zjtouchnet/tnhmi --skill hmi-skill -a codex -a claude-code -a opencode --copy
+npx skills add zjtouchnet/tnhmi --skill hmi-skill --copy
 ```
 
-| 客户端 | 工程内的技能目录 | 使用方式 |
+按提示选择客户端。也可以在命令末尾添加表里的 `-a` 参数来指定客户端，同时导入多个时重复传 `-a`。
+
+| 客户端 | 安装参数 | 工程内的技能目录 |
 |---|---|---|
-| Codex | `.agents/skills/hmi-skill/` | 用 `$hmi-skill` 指定技能 |
-| Claude Code | `.claude/skills/hmi-skill/` | 用 `/hmi-skill` 指定技能 |
-| OpenCode | `.agents/skills/hmi-skill/` | 让 AI 加载 `hmi-skill` 后提出需求 |
-| 独立 DeepSeek Harness（DSH） | `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/` | 上述命令会安装到 DSH 可发现的共享目录。从同一工程目录启动 DSH，要求加载 `hmi-skill` |
+| Codex | `-a codex` | `.agents/skills/hmi-skill/` |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `-a claude-code` | `.claude/skills/hmi-skill/` |
+| 独立 DeepSeek Harness（DSH） | `-a codex` | `.agents/skills/hmi-skill/` |
+| [OpenCode](https://opencode.ai/docs/skills) | `-a opencode` | `.agents/skills/hmi-skill/` |
+| [Cursor](https://cursor.com/help/customization/skills) | `-a cursor` | `.agents/skills/hmi-skill/` |
+| [VS Code + GitHub Copilot](https://code.visualstudio.com/docs/agent-customization/agent-skills) | `-a github-copilot` | `.agents/skills/hmi-skill/` |
+| [TRAE](https://docs.trae.cn/ide_skills) | `-a trae` | `.trae/skills/hmi-skill/` |
+| [TRAE 国内版](https://docs.trae.cn/ide_skills) | `-a trae-cn` | `.trae/skills/hmi-skill/` |
+| [Cline](https://docs.cline.bot/customization/skills) | `-a cline` | `.agents/skills/hmi-skill/` |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/using-agent-skills.md) | `-a gemini-cli` | `.agents/skills/hmi-skill/` |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/) | `-a qwen-code` | `.qwen/skills/hmi-skill/` |
+| [Kimi Code CLI](https://moonshotai.github.io/kimi-code/en/customization/skills) | `-a kimi-code-cli` | `.agents/skills/hmi-skill/` |
 
-只安装到一个客户端时保留对应的 `-a` 选项。独立 DSH 可单独执行 `npx skills add zjtouchnet/tnhmi --skill hmi-skill -a codex --copy`，把文件放入共享的 `.agents/skills` 目录。Codex、Claude Code、OpenCode 和独立 DSH 已用干净工作区验证技能正文加载。
-
-### 其他客户端
-
-在工程目录使用同一条安装命令，把 `-a` 换成所用客户端。以下客户端已核对安装器参数并验证技能文件落盘。
-
-| 客户端 | 安装参数 | 技能文档 |
-|---|---|---|
-| Cursor | `-a cursor` | [Cursor Skills](https://cursor.com/help/customization/skills) |
-| VS Code + GitHub Copilot | `-a github-copilot` | [VS Code Agent Skills](https://code.visualstudio.com/docs/agent-customization/agent-skills) |
-| TRAE | `-a trae`，国内版用 `-a trae-cn` | [TRAE 技能](https://docs.trae.cn/ide_skills) |
-| Cline | `-a cline` | [Cline Skills](https://docs.cline.bot/customization/skills) |
-| Gemini CLI | `-a gemini-cli` | [Gemini CLI Agent Skills](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/using-agent-skills.md) |
-| Qwen Code | `-a qwen-code` | [Qwen Code Agent Skills](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/) |
-| Kimi Code CLI | `-a kimi-code-cli` | [Kimi Code CLI Agent Skills](https://moonshotai.github.io/kimi-code/en/customization/skills) |
-
-例如只导入 Cursor：
-
-```bash
-npx skills add zjtouchnet/tnhmi --skill hmi-skill -a cursor --copy
-```
-
-同时使用多个客户端时，可以重复传 `-a`。也可以省略 `-a` 按安装器提示选择，或把 [整个技能目录](skills/hmi-skill/) 复制到客户端的技能搜索路径。安装后打开新会话加载 `hmi-skill`。
-
-客户端的技能发现规则见 [Claude Code](https://code.claude.com/docs/en/skills)、[OpenCode](https://opencode.ai/docs/skills)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/skills.md) 和 [Skills CLI 客户端列表](https://github.com/vercel-labs/skills/blob/main/docs/agents.md)。
+安装后，从同一工程目录启动客户端并加载 `hmi-skill`。Codex 可用 `$hmi-skill`，Claude Code 可用 `/hmi-skill`。
 
 ## 接入 TouchNet 组态软件
 
