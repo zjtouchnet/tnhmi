@@ -23,7 +23,7 @@ npx skills add guwncn/tnhmi --skill hmi-skill -a codex -a claude-code -a opencod
 
 ## 接入 TouchNet 组态软件
 
-1. 安装带 AI 助手的 TouchNet HMI Designer，在设计器中打开实际工程的 `.tnp`。
+1. [下载 TouchNet HMI Designer 安装程序（Windows）](http://app.zjtouchnet.com:9999/chfs/shared/%E5%AE%89%E8%A3%85%E7%A8%8B%E5%BA%8F/tn-hmi-design.exe)，安装后在设计器中打开实际工程的 `.tnp`。
 2. 从该工程打开 **AI 助手**，进入设计器绑定的项目会话。设计器会加载内置 `hmi-skill` 并提供工程工具。
 3. 从下方示例选一条需求试用。让 AI 在项目会话完成修改和保存，再按需要运行仿真。读写权限和当前工程绑定由 TouchNet 宿主提供。
 
