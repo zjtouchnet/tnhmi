@@ -1,9 +1,40 @@
 # TouchNet HMI AI 技术库
 
-用于 TouchNet 组态软件的 AI 编写技能与技术示例。通过自然语言描述组态需求，辅助完成 PLC 点位配置、Lua 脚本编写和工程保存。
+用于 TouchNet 组态软件的 AI 编写技能。通过自然语言描述需求，辅助配置画面、PLC 点位、Lua 脚本、报警和历史记录。公开版从 TouchNet 实际使用的 `hmi-skill` 222 整理，包含可直接加载的技能、参考资料和原生示例工程。
 
-## 技术文档
+## 从 GitHub 导入技能
 
-- [Local HMI 批量建点与 Lua 保存](docs/ai-local-plc-lua-workflow.md) — 一次提交点位与仿真参数，使用回执中的实际点位 ID 编写页面 Lua，并通过回执确认保存。
+在要使用技能的工程工作目录运行。此命令使用 [Vercel Skills CLI](https://github.com/vercel-labs/skills)，需要 Node.js 22.20 或更高版本。
 
-例如，可以让 AI 在本机仿真工程中创建一个流量点，再复用页面上的按钮，读取流量并显示倍率换算结果。
+```bash
+npx skills add guwncn/tnhmi --skill hmi-skill -a codex -a claude-code -a opencode --copy
+```
+
+| 客户端 | 工程内的技能目录 | 使用方式 |
+|---|---|---|
+| Codex | `.agents/skills/hmi-skill/` | 用 `$hmi-skill` 指定技能 |
+| Claude Code | `.claude/skills/hmi-skill/` | 用 `/hmi-skill` 指定技能 |
+| OpenCode | `.agents/skills/hmi-skill/` | 让 AI 加载 `hmi-skill` 后提出需求 |
+| 独立 DeepSeek Harness（DSH） | `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/` | 上述命令会安装到 DSH 可发现的共享目录。从同一工程目录启动 DSH，要求加载 `hmi-skill` |
+
+只安装到一个客户端时保留对应的 `-a` 选项。独立 DSH 可单独执行 `npx skills add guwncn/tnhmi --skill hmi-skill -a codex --copy`，把文件放入共享的 `.agents/skills` 目录。其他支持 Agent Skills 的客户端，可省略 `-a` 按提示选择，或把 [整个技能目录](skills/hmi-skill/) 复制到客户端的技能搜索路径。打开新会话后即可尝试加载。
+
+客户端的技能发现规则见 [Claude Code](https://code.claude.com/docs/en/skills)、[OpenCode](https://opencode.ai/docs/skills)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/skills.md) 和 [Skills CLI 客户端列表](https://github.com/vercel-labs/skills/blob/main/docs/agents.md)。
+
+## 接入 TouchNet 组态软件
+
+1. 安装带 AI 助手的 TouchNet HMI Designer，在设计器中打开实际工程的 `.tnp`。
+2. 从该工程打开 **AI 助手**，进入设计器绑定的项目会话。设计器会加载内置 `hmi-skill` 并提供工程工具。
+3. 从下方示例选一条需求试用。让 AI 在项目会话完成修改和保存，再按需要运行仿真。读写权限和当前工程绑定由 TouchNet 宿主提供。
+
+导入 GitHub 技能是外部 AI 客户端的技能加载方式。需要执行工程写入时，使用设计器 AI 会话，或使用已经接入 TouchNet 宿主、确实提供相应工程工具的客户端。独立客户端可以先生成审核方案和 Lua 片段，再将明确的需求交给设计器 AI 助手执行。详情见 [TouchNet 接入指南](skills/hmi-skill/references/connection.md)。
+
+## 示例与资料
+
+- [SKILL.md](skills/hmi-skill/SKILL.md) — 可导入的技能入口。
+- [试用请求](skills/hmi-skill/assets/examples/prompts.md) — 可直接用来体验点表、按钮和本地监控工作流。
+- [Lua 按钮示例工程](skills/hmi-skill/assets/examples/validated-lua-click/project.tnp) — 验证按钮回调更新状态标签。
+- [本地压力监控示例工程](skills/hmi-skill/assets/examples/local-monitoring/project.tnp) — 演示仿真、报警和历史配置。
+- [Local HMI 批量建点与 Lua 保存实测](docs/ai-local-plc-lua-workflow.md) — 建点参数、回执和 Qwen27B 耗时对比。
+
+试用原生示例时复制完整示例目录，再用 TouchNet 打开其中的 `project.tnp`，使设计器同时获得配对页面、Lua 和设备文件。

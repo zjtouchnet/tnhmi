@@ -1,0 +1,4 @@
+-- Local monitoring teaching project.
+-- Data reads, button writes, alarm and history are declared in project JSON.
+-- No Lua handler is necessary for these Interaction V2 actions.
+-- Keep this paired script when copying or editing the page.
