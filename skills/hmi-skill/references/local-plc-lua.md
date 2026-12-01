@@ -28,7 +28,8 @@
 - `ui:readByID(pointId)` 使用实际保存的字符串点位 ID。根据当前方法契约对读回值作业务转换和错误处理。
 - `ui:get(widgetId)` 读取当前页面控件值，`ui:set(widgetId, value)` 更新控件。预留无效值与目标控件不可用的分支。
 - 对已存在的 Lua，使用 `hmi_lua_apply` 的局部 `edits`，让 `oldText` 唯一定位当前代码。空页面脚本可提交 `initialSource`。
-- 这是最终步骤时设置 `finishAfterSave:true`。收到 `saveReadback:"passed"` 后，可用该回执确认保存，再继续用户要求的本机行为验证。
+- 普通局部编辑收到 `saveReadback:"passed"` 后，即可确认保存，再继续用户要求的步骤。
+- 保存是最后一步时，可为树联动 `treeSelection`、整数校验 `integerValidation` 或表格回填 `gridToForm` 模板设置 `finishAfterSave:true`。回执同时满足 `ok:true`、`saveReadback:"passed"` 和 `taskCompleted:true` 时，宿主结束本轮。还要运行、验收或继续编辑时，省略该选项。
 
 ## 已有控件的常见模板
 

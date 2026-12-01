@@ -6,6 +6,24 @@
 
 设计新画面时可批量查询 `hmi_picture_query`，使用返回的可放置项和登记的资源名。新图由资源导入流程返回标识，多态图使用完整状态组。布局和内容以设计器打开工程后的实际结果为准。
 
+## 参数化 SVG 图片
+
+用 `hmi_picture_query` 查找图库中的 SVG，再放入 `picture` 控件。在图片属性中设置适配和旋转。主色、辅色等选项由资源声明，支持图例的饼图可在属性中切换图例。
+
+对支持表格数据的 SVG，点击图片属性中「值」旁的按钮打开「图示数据」。在表格或 JSON 中编辑并保存，作为工程的默认数据。列名以资源的声明为准，SmartArt 的 `id` 要匹配资源中实际声明的节点。
+
+运行时用 `ui:setJsonValue(widgetId, json)` 更新当前图片实例。已有 `CSelectHelp` 表格时可用 `ui:setHelpValue(widgetId, data)`。两个接口均返回布尔值，数据无效时保留当前显示。
+
+下例分别更新饼图和 SmartArt 节点。把 `pie_svg`、`smart_svg` 换成实际控件 ID，把 `assembly` 换成实际节点 ID。
+
+```lua
+local pie = [=[{"columns":["label","value"],"rows":[["运行",8],["待机",2]]}]=]
+assert(ui:setJsonValue("pie_svg", pie))
+
+local smart = [=[{"columns":["id","text","state"],"rows":[["assembly","装配工位",2]]}]=]
+assert(ui:setJsonValue("smart_svg", smart))
+```
+
 ## 工程数据与保存
 
 外部设备配置从相应的厂家、接口、型号筛选，使用安装版本提供的实际设备元数据。已有点位通过绑定工程读取，报警和历史通过实际点位 ID 引用。流程逻辑优先写页面 Lua，复用控件回调。报警阈值、采样和仿真量程放在对应的原生项目配置中。
