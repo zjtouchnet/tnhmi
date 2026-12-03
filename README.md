@@ -1,6 +1,6 @@
 # TouchNet HMI AI 技术库
 
-用于 TouchNet 组态软件的 AI 编写技能。通过自然语言描述需求，辅助配置画面、PLC 点位、Lua 脚本、报警和历史记录。公开版从 TouchNet 实际使用的 `hmi-skill` 222 整理，包含可直接加载的技能、参考资料和原生示例工程。
+用于 TouchNet 组态软件的 AI 编写技能。通过自然语言描述需求，辅助配置画面、PLC 点位、Lua 脚本、报警和历史记录。公开版从 TouchNet 的 `hmi-skill` v242 整理，包含可直接加载的技能、参考资料和原生示例工程。也可以从 [GitHub Releases](https://github.com/zjtouchnet/tnhmi/releases) 下载技能 ZIP。
 
 ## 从 GitHub 导入技能
 
@@ -40,6 +40,7 @@ npx skills add zjtouchnet/tnhmi --skill hmi-skill --copy
 ## 示例与资料
 
 - [SKILL.md](skills/hmi-skill/SKILL.md) — 可导入的技能入口。
+- [外部设备与点位](skills/hmi-skill/references/external-plc.md) — 设备选型、地址换算、控件绑定和改址核对。
 - [试用请求](skills/hmi-skill/assets/examples/prompts.md) — 可直接用来体验点表、按钮和本地监控工作流。
 - [Lua 按钮示例工程](skills/hmi-skill/assets/examples/validated-lua-click/project.tnp) — 验证按钮回调更新状态标签。
 - [本地压力监控示例工程](skills/hmi-skill/assets/examples/local-monitoring/project.tnp) — 演示仿真、报警和历史配置。

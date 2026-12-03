@@ -9,6 +9,12 @@
 
 公开技能与产品一起使用时，原生工作流继续由产品内置技能和工具驱动。产品升级会随正式安装更新内置技能包。
 
+## 新建工程
+
+在设计器中选择新的工程目标。宿主已经报告待创建时，在默认工具范围调用一次 `hmi_project_create`，传稳定的 `operationId`、名称和所需初始画面尺寸。状态不明确时通过 `hmi_context.pendingProjectCreate` 确认。
+
+创建回执的状态为 `created` 后，用 `initialPage.pageId` 继续配置。用户要求只看方案时传 `prepareOnly:true`。提交结果待确认时，通过 `hmi_operation_get` 查询同一个 `operationId`。按当前任务使用工具范围，设备和点位可在默认范围处理，整页修改使用 `ui`，构建和运行验收使用 `runtime`。
+
 ## 外部 AI 客户端
 
 安装 [完整的技能目录](../) 后，在目标工程的工作目录打开新会话，让客户端加载 `hmi-skill`。各客户端的安装参数见 [仓库首页](https://github.com/zjtouchnet/tnhmi#从-github-导入技能)。客户端能加载技能即可使用里面的工作方法和案例。

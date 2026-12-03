@@ -1,11 +1,11 @@
 ---
 name: hmi-skill
-description: 为 TouchNet HMI 组态工程制作或调整画面、控件、PLC 点位与绑定、Lua 事件、仿真、报警、历史和报表。适用于设计器 AI 工程会话，也用于外部 AI 客户端准备可交给设计器执行的修改方案。
+description: 为 TouchNet HMI 组态工程制作或调整画面、图库控件、PLC 设备与点位、Lua 事件、仿真、报警和报表。适用于设计器 AI 工程会话，也用于外部 AI 客户端准备可交给设计器执行的修改方案。
 ---
 
 # TouchNet HMI 工程技能
 
-本公开入口从 TouchNet 实际使用的 `hmi-skill` 222 整理。按当前任务选用工作流和参考，工具参数以当前安装版实际发布的 schema 为准。
+本公开入口从 TouchNet 的 `hmi-skill` v242 整理。按当前任务选用工作流和参考，工具参数以当前安装版实际发布的 schema 为准。
 
 ## 连接方式
 
@@ -17,11 +17,13 @@ description: 为 TouchNet HMI 组态工程制作或调整画面、控件、PLC �
 | 任务 | 操作 |
 |---|---|
 | 修改已有行为 | 复用现有控件与挂接。通过 `hmi_lua_edit_context` 一次获取脚本、控件、必要点位和签名，再用 `hmi_lua_apply` 保存局部修改。常见场景按需传 `query` 查表格追加、回填、树联动或整数校验模板。 |
-| 新增明确的 Local HMI 点位 | 首个工程操作用 `hmi_local_plc_apply`，一次提交点位和原始单位仿真量程。有页面 Lua 任务时一并传 `pageLua:{ }`，使用回执中的实际点位 ID 和当前页源码。 |
+| 创建空工程 | 设计器提供待创建目标后，用一次 `hmi_project_create` 保存，在回执的 `initialPage.pageId` 继续。仅预览时用 `prepareOnly:true`。详见 [接入指南](references/connection.md#新建工程)。 |
+| 新增明确的 Local HMI 点位 | 用 `hmi_local_plc_apply` 一次提交点位和原始单位仿真量程。续写页面 Lua 时，用返回的点位 ID 和实际事件定向读取。 |
+| 增加外部设备或点位 | 用 `hmi_device_add` 按已知条件选设备，用 `hmi_external_plc_apply` 批量保存点表，再用保存的 ID 绑定。详见 [外部设备与点位](references/external-plc.md)。 |
 | 设计器脚本或单控件事件 | 通过 `hmi_context` 读取当前草稿，以 `hmi_code_propose` 提交候选，确认用户应用和保存的实际结果。 |
-| 页面与控件 | 小修改用 `hmi_widget_edit` 提交属性差量。新页面或重复布局先用 `hmi_ui_context` 获取所需契约，按当前能力成组更新。复制已有页面时沿用真实 `sourcePageId`。 |
-| 图库 | 批量查实时图库，按返回项放置 Picture。导入新资源后使用返回的资源标识，保留多态组和 GIF。旋转、图例与数据更新见 [参数化 SVG 图片](references/project-authoring.md#参数化-svg-图片)。 |
-| 设备、报警、历史、配方、翻译 | 按需求读取绑定工程数据与对应工具，保留真实设备和点位身份。查询、原生趋势和 CSV 可复用 `hmi_history_csv_install` 返回的契约。 |
+| 页面与控件 | 小修改用 `hmi_widget_edit` 提交属性差量。新页面或重复布局用 `hmi_ui_context` 查所需字段，再成组保存。连续数值优先用绑定点位的原生 LCD。复制页面时沿用真实 `sourcePageId`。 |
+| 图库 | 先按设备、实体按钮和仪表的用途批量查系统图库，再从候选的预览和放置回执复用已登记的原图与完整状态。纯选图可直接查。详见 [按用途查系统图库](references/project-authoring.md#按用途查系统图库)。 |
+| 报警、历史、配方、翻译 | 按需求读取绑定工程数据与对应工具，保留真实设备和点位身份。查询、原生趋势和 CSV 可复用 `hmi_history_csv_install` 返回的契约。 |
 
 Lua 与点位参数见 [Lua 和 PLC 工作流](references/local-plc-lua.md)。页面、资源和运行验证见 [工程编写与验收](references/project-authoring.md)。
 
