@@ -1,0 +1,3021 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "common/TranslationManager.h"
+#include "document/runtime_widget.h"
+#include "editor/bcg_chart_gauge/BCGChartGaugeCatalog.h"
+#include "app/runtime_performance_metrics.h"
+#include "widget_factory/widget_style_utils.h"
+
+#include "BCGPStdAfx.h"
+#include "BCGPChartAxis.h"
+#include "BCGPChartCtrl.h"
+#include "BCGPChartFormat.h"
+#include "BCGPChartLegend.h"
+#include "BCGPChartSeries.h"
+#include "editor/bcg_chart_gauge/BCGChartResponsiveLayout.h"
+
+#include <QApplication>
+#include <QColor>
+#include <QDebug>
+#include <QDateTime>
+#include <QDynamicPropertyChangeEvent>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFocusEvent>
+#include <QHash>
+#include <QHelpEvent>
+#include <QKeyEvent>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMouseEvent>
+#include <QMetaType>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QResizeEvent>
+#include <QScopedValueRollback>
+#include <QTextStream>
+#include <QThread>
+#include <QTimer>
+#include <QToolTip>
+#include <QVariantList>
+#include <QVariantMap>
+#include <QWheelEvent>
+#include <QWidget>
+#include <QtGlobal>
+
+#include <cmath>
+#include <limits>
+#ifdef TN_BCG_ALIGNMENT_CAPTURE_STATE
+void bcgCaptureChartState(CBCGPChartVisualObject* chart);
+#endif
+
+namespace {
+
+void logChartRender(const QString& message)
+{
+    if (!qEnvironmentVariableIsSet("TN_BCG_CHART_DIAGNOSTICS"))
+    {
+        return;
+    }
+
+    static QElapsedTimer elapsed;
+    static const bool elapsedStarted = []() {
+        elapsed.start();
+        return true;
+    }();
+    Q_UNUSED(elapsedStarted);
+    const QString timestampedMessage = QStringLiteral("[%1 ms] %2")
+        .arg(elapsed.elapsed())
+        .arg(message);
+    qInfo().noquote() << timestampedMessage;
+
+    // The runtime is normally a Windows GUI process, where qInfo() has no
+    // visible console. Keep this narrow diagnostic in the system temporary
+    // directory so real high-DPI page geometry can be inspected.
+    QFile file(QDir::temp().filePath(QStringLiteral("tn_bcg_chart_render.log")));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+    {
+        QTextStream stream(&file);
+        stream << timestampedMessage << QLatin1Char('\n');
+    }
+}
+
+QVariant propValue(const QVariantMap& props, const QString& path)
+{
+    if (props.contains(path))
+    {
+        return props.value(path);
+    }
+
+    QVariant current(props);
+    const QStringList segments = path.split(QStringLiteral("."));
+    for (int index = 0; index < segments.size(); ++index)
+    {
+        const QVariantMap currentMap = current.toMap();
+        if (!currentMap.contains(segments.at(index)))
+        {
+            return QVariant();
+        }
+
+        current = currentMap.value(segments.at(index));
+    }
+
+    return current;
+}
+
+QString stringProp(const QVariantMap& props, const QString& path, const QString& fallback = QString())
+{
+    const QString value = propValue(props, path).toString().trimmed();
+    return value.isEmpty() ? fallback : value;
+}
+
+QString lowerProp(const QVariantMap& props, const QString& path, const QString& fallback = QString())
+{
+    return stringProp(props, path, fallback).trimmed().toLower();
+}
+
+bool boolProp(const QVariantMap& props, const QString& path, bool fallback = false)
+{
+    const QVariant value = propValue(props, path);
+    return value.isValid() ? value.toBool() : fallback;
+}
+
+int intProp(const QVariantMap& props, const QString& path, int fallback = 0)
+{
+    const QVariant value = propValue(props, path);
+    return value.isValid() ? value.toInt() : fallback;
+}
+
+double doubleProp(const QVariantMap& props, const QString& path, double fallback = 0.0)
+{
+    const QVariant value = propValue(props, path);
+    return value.isValid() ? value.toDouble() : fallback;
+}
+
+QVariantList listProp(const QVariantMap& props, const QString& path)
+{
+    return propValue(props, path).toList();
+}
+
+CString toCString(const QString& value)
+{
+    return CString(value);
+}
+
+CString runtimeChartFontFamily()
+{
+    return toCString(QApplication::font().family());
+}
+
+void applyChartTextFont(CBCGPChartVisualObject* chart)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    const CString fontFamily = runtimeChartFontFamily();
+    chart->GetTitleLabelFormat().m_textFormat.SetFontFamily(fontFamily);
+    chart->GetDataTableFormat().m_labelFormat.m_textFormat.SetFontFamily(fontFamily);
+
+    for (int axisId = BCGP_CHART_Y_PRIMARY_AXIS; axisId <= BCGP_CHART_C_TERNARY_AXIS; ++axisId)
+    {
+        if (CBCGPChartAxis* axis = chart->GetChartAxis(axisId))
+        {
+            axis->m_axisNameFormat.m_textFormat.SetFontFamily(fontFamily);
+            axis->m_axisLabelsFormat.m_textFormat.SetFontFamily(fontFamily);
+        }
+    }
+}
+
+bool chartAxisTextSizeInLogicalPixels(const QVariantMap& props,
+                                      int logicalDpiY,
+                                      int* pixelSize)
+{
+    if (pixelSize == NULL)
+    {
+        return false;
+    }
+    const QVariant sizeValue = propValue(props, QStringLiteral("textStyle.size"));
+    bool sizeOk = false;
+    const double rawSize = sizeValue.toDouble(&sizeOk);
+    // The common textStyle editor publishes integer sizes in [1, 9999].
+    if (!sizeOk || sizeValue.metaType().id() == QMetaType::Bool
+        || !std::isfinite(rawSize) || rawSize < 1.0 || rawSize > 9999.0
+        || std::floor(rawSize) != rawSize)
+    {
+        return false;
+    }
+    const int size = static_cast<int>(rawSize);
+
+    const QString unit = propValue(props, QStringLiteral("textStyle.unit")).toString().trimmed();
+    double logicalPixels = static_cast<double>(size);
+    if (unit.compare(QStringLiteral("px"), Qt::CaseInsensitive) != 0)
+    {
+        if (logicalDpiY <= 0)
+        {
+            return false;
+        }
+        logicalPixels = logicalPixels * static_cast<double>(logicalDpiY) / 72.0;
+    }
+
+    // The active BCGP Qt stub rounds the raw size into QFont::setPixelSize.
+    // Leave ample headroom before qRound so malformed DPI values cannot overflow it.
+    const double maximumSafePixelSize =
+        static_cast<double>(std::numeric_limits<int>::max()) / 2.0;
+    if (!std::isfinite(logicalPixels) || logicalPixels <= 0.0
+        || logicalPixels >= maximumSafePixelSize)
+    {
+        return false;
+    }
+    *pixelSize = qMax(1, qRound(logicalPixels));
+    return true;
+}
+
+void applyChartAxisTextStyle(CBCGPChartVisualObject* chart,
+                             const QVariantMap& props,
+                             int logicalDpiY)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    const QVariant familyValue = propValue(props, QStringLiteral("textStyle.family"));
+    const QString family = familyValue.metaType().id() == QMetaType::QString
+        ? familyValue.toString().trimmed() : QString();
+    int pixelSize = 0;
+    const bool hasPixelSize = chartAxisTextSizeInLogicalPixels(props, logicalDpiY, &pixelSize);
+
+    // Apply one explicit style to both axis-name and tick-label formats.
+    for (int axisId = BCGP_CHART_Y_PRIMARY_AXIS;
+         axisId <= BCGP_CHART_C_TERNARY_AXIS; ++axisId)
+    {
+        CBCGPChartAxis* axis = chart->GetChartAxis(axisId);
+        if (axis == NULL)
+        {
+            continue;
+        }
+        if (!family.isEmpty())
+        {
+            axis->m_axisNameFormat.m_textFormat.SetFontFamily(toCString(family));
+            axis->m_axisLabelsFormat.m_textFormat.SetFontFamily(toCString(family));
+        }
+        if (hasPixelSize)
+        {
+            axis->m_axisNameFormat.m_textFormat.SetFontSize(static_cast<float>(pixelSize));
+            axis->m_axisLabelsFormat.m_textFormat.SetFontSize(static_cast<float>(pixelSize));
+        }
+    }
+}
+
+void applySeriesTextFont(CBCGPChartSeries* series)
+{
+    if (series == NULL)
+    {
+        return;
+    }
+
+    BCGPChartFormatSeries format = series->GetSeriesFormat();
+    const CString fontFamily = runtimeChartFontFamily();
+    format.m_legendLabelFormat.m_textFormat.SetFontFamily(fontFamily);
+    format.m_dataLabelFormat.m_textFormat.SetFontFamily(fontFamily);
+    series->SetSeriesFormat(format);
+}
+
+QColor toQColor(const QVariant& value, const QColor& fallback = QColor())
+{
+    return colorFromString(value.toString(), fallback);
+}
+
+CBCGPColor toBcgColor(const QColor& color)
+{
+    return CBCGPColor(color.redF(), color.greenF(), color.blueF(), color.alphaF());
+}
+
+QString commandKeyForWidget(const CRuntimeWidget& widget)
+{
+    const QString commandKey = stringProp(widget.props(), QStringLiteral("bcg.commandKey"));
+    return commandKey.isEmpty() ? QStringLiteral("line-chart") : commandKey;
+}
+
+bool supportsAxisOptions(const QString& commandKey)
+{
+    return BCGChartGaugeCatalog::supportsAxisOptions(commandKey);
+}
+
+bool defaultLegendVisible(const QString& commandKey)
+{
+    return BCGChartGaugeCatalog::defaultProps(commandKey)
+        .value(QStringLiteral("legend")).toMap()
+        .value(QStringLiteral("enabled"), true).toBool();
+}
+
+bool resolvedLegendVisible(const QVariantMap& props, const QString& commandKey)
+{
+    const QVariantMap legend = props.value(QStringLiteral("legend")).toMap();
+    if (legend.contains(QStringLiteral("enabled")))
+    {
+        return legend.value(QStringLiteral("enabled")).toBool();
+    }
+
+    // Preserve compatibility with early runtime-only documents, while giving
+    // the canonical nested designer contract precedence.
+    return boolProp(props, QStringLiteral("legend.enabled"), defaultLegendVisible(commandKey));
+}
+
+bool resolvedAxisVisible(const QVariantMap& props, const QString& commandKey)
+{
+    if (!supportsAxisOptions(commandKey))
+    {
+        return false;
+    }
+
+    const QVariantMap xAxis = props.value(QStringLiteral("xAxis")).toMap();
+    const QVariantMap yAxis = props.value(QStringLiteral("yAxis")).toMap();
+    if (xAxis.contains(QStringLiteral("visible")) || yAxis.contains(QStringLiteral("visible")))
+    {
+        return xAxis.value(QStringLiteral("visible"), yAxis.value(QStringLiteral("visible"), true)).toBool()
+            || yAxis.value(QStringLiteral("visible"), xAxis.value(QStringLiteral("visible"), true)).toBool();
+    }
+
+    return boolProp(props, QStringLiteral("xAxis.visible"), true)
+        || boolProp(props, QStringLiteral("yAxis.visible"), true);
+}
+
+bool resolvedGridVisible(const QVariantMap& props, const QString& commandKey)
+{
+    if (!supportsAxisOptions(commandKey))
+    {
+        return false;
+    }
+
+    const QVariantMap xAxis = props.value(QStringLiteral("xAxis")).toMap();
+    const QVariantMap yAxis = props.value(QStringLiteral("yAxis")).toMap();
+    if (xAxis.contains(QStringLiteral("gridVisible")) || yAxis.contains(QStringLiteral("gridVisible")))
+    {
+        return xAxis.value(QStringLiteral("gridVisible"), yAxis.value(QStringLiteral("gridVisible"), true)).toBool()
+            || yAxis.value(QStringLiteral("gridVisible"), xAxis.value(QStringLiteral("gridVisible"), true)).toBool();
+    }
+
+    return boolProp(props, QStringLiteral("xAxis.gridVisible"), true)
+        || boolProp(props, QStringLiteral("yAxis.gridVisible"), true);
+}
+
+bool defaultXAxisInterlacing(const QString& commandKey)
+{
+    return commandKey == QStringLiteral("line-chart")
+        || commandKey == QStringLiteral("area-chart")
+        || commandKey == QStringLiteral("column-chart")
+        || commandKey == QStringLiteral("bar-chart")
+        || commandKey == QStringLiteral("smart-bar-chart");
+}
+
+bool defaultYAxisInterlacing(const QString& commandKey)
+{
+    return commandKey == QStringLiteral("historical-line-chart")
+        || commandKey == QStringLiteral("line3d-chart")
+        || commandKey == QStringLiteral("area3d-chart")
+        || commandKey == QStringLiteral("column3d-chart")
+        || commandKey == QStringLiteral("bar3d-chart")
+        || commandKey == QStringLiteral("smart-bar3d-chart");
+}
+
+QVariantMap normalizedChartProps(const QString& commandKey, const QVariantMap& input)
+{
+    // Current chart schema and defaults are maintained by the designer.
+    // Runtime deliberately consumes that exact catalog to prevent drift.
+    return BCGChartGaugeCatalog::normalizedChartProps(commandKey, input);
+
+}
+
+QVariantList limitedChartRows(const QVariantList& rows, const QVariantMap& props, const QString& commandKey)
+{
+    int limit = 0;
+    if (commandKey == QStringLiteral("historical-line-chart")
+        || commandKey == QStringLiteral("long-data-chart"))
+    {
+        limit = (std::max)(0, intProp(props, QStringLiteral("maxPointCount"), 0));
+    }
+    if (commandKey == QStringLiteral("historical-line-chart"))
+    {
+        const int historyDepth = (std::max)(0, intProp(props, QStringLiteral("historyDepth"), 0));
+        if (historyDepth > 0)
+        {
+            limit = limit > 0 ? (std::min)(limit, historyDepth) : historyDepth;
+        }
+    }
+    if (limit <= 0 || rows.size() <= limit)
+    {
+        return rows;
+    }
+    return rows.mid(rows.size() - limit, limit);
+}
+
+QVariantList chartRows(const QVariantMap& props, const QString& commandKey)
+{
+    Q_UNUSED(commandKey);
+    return listProp(props, QStringLiteral("value"));
+}
+
+bool rowHasValue(const QVariantMap& row, const QString& key)
+{
+    if (!row.contains(key))
+    {
+        return false;
+    }
+
+    const QVariant value = row.value(key);
+    if (!value.isValid() || value.isNull())
+    {
+        return false;
+    }
+
+    if (value.type() == QVariant::String)
+    {
+        return !value.toString().trimmed().isEmpty();
+    }
+
+    return true;
+}
+
+double rowNumber(const QVariantMap& row, const QString& primaryKey, double fallback = 0.0, const QString& secondaryKey = QString())
+{
+    if (row.contains(primaryKey) && row.value(primaryKey).isValid())
+    {
+        return row.value(primaryKey).toDouble();
+    }
+
+    if (!secondaryKey.isEmpty() && row.contains(secondaryKey) && row.value(secondaryKey).isValid())
+    {
+        return row.value(secondaryKey).toDouble();
+    }
+
+    return fallback;
+}
+
+COleDateTime stockDateTime(const QVariantMap& row, int rowIndex)
+{
+    const QString text = row.value(QStringLiteral("x")).toString().trimmed();
+    QDateTime dateTime = QDateTime::fromString(text, Qt::ISODate);
+    if (!dateTime.isValid())
+    {
+        const QTime time = QTime::fromString(text, QStringLiteral("HH:mm:ss"));
+        const QTime shortTime = time.isValid() ? time : QTime::fromString(text, QStringLiteral("HH:mm"));
+        if (shortTime.isValid())
+        {
+            dateTime = QDateTime(QDate(2000, 1, 1), shortTime);
+        }
+    }
+    if (!dateTime.isValid())
+    {
+        dateTime = QDateTime(QDate(2000, 1, 1), QTime(0, 0)).addSecs(rowIndex * 60);
+    }
+    return COleDateTime(dateTime.date().year(), dateTime.date().month(), dateTime.date().day(),
+                        dateTime.time().hour(), dateTime.time().minute(), dateTime.time().second());
+}
+
+QStringList configuredSeriesNames(const QVariantMap& props)
+{
+    QStringList names;
+    const QVariantList values = listProp(props, QStringLiteral("chart.series"));
+    for (int index = 0; index < values.size(); ++index)
+    {
+        const QString name = values.at(index).toString().trimmed();
+        if (!name.isEmpty())
+        {
+            names.append(name);
+        }
+    }
+    return names;
+}
+
+QVariantList runtimeSeriesDefinitions(const QVariantMap& props)
+{
+    const QVariant value = propValue(props, QStringLiteral("runtime.chart.series"));
+    const QVariantList definitions = value.toList();
+    QVariantList result;
+    for (const QVariant& definitionValue : definitions)
+    {
+        const QVariantMap definition = definitionValue.toMap();
+        if (!definition.value(QStringLiteral("name")).toString().trimmed().isEmpty()
+            && !definition.value(QStringLiteral("key")).toString().trimmed().isEmpty())
+        {
+            result.append(definition);
+        }
+    }
+    return result;
+}
+
+void applyRuntimeSeriesColor(CBCGPChartSeries* series, const QVariantMap& definition)
+{
+    const QColor color(definition.value(QStringLiteral("color")).toString());
+    if (series == NULL || !color.isValid())
+    {
+        return;
+    }
+    const CBCGPBrush brush(toBcgColor(color));
+    series->SetSeriesFill(brush);
+    series->SetSeriesLineColor(brush);
+    series->SetMarkerFill(brush);
+    series->SetMarkerLineColor(brush);
+}
+
+void applyAutomaticPointColors(CBCGPChartSeries* series,
+                               const QVariantMap& props,
+                               const QString& commandKey)
+{
+    if (series == NULL
+        || !BCGChartGaugeCatalog::supportsAutomaticPointColors(commandKey))
+    {
+        return;
+    }
+
+    // Use BCG's native point-color indexes so runtime colors, gradients,
+    // outlines, and markers exactly follow the selected BCG chart theme.
+    series->EnableAutoColorDataPoints(
+        boolProp(props, QStringLiteral("autoColor"), true) ? TRUE : FALSE,
+        FALSE);
+}
+
+QString seriesValueKey(int index)
+{
+    if (index <= 0)
+    {
+        return QStringLiteral("y");
+    }
+
+    return QStringLiteral("y%1").arg(index + 1);
+}
+
+QString chartDisplayName(const QString& commandKey)
+{
+    if (commandKey == QStringLiteral("line-chart")) return trs("Line Chart");
+    if (commandKey == QStringLiteral("line3d-chart")) return trs("Line 3D Chart");
+    if (commandKey == QStringLiteral("historical-line-chart")) return trs("Historical Line Chart");
+    if (commandKey == QStringLiteral("long-data-chart")) return trs("Long Data Chart");
+    if (commandKey == QStringLiteral("area-chart")) return trs("Area Chart");
+    if (commandKey == QStringLiteral("area3d-chart")) return trs("Area 3D Chart");
+    if (commandKey == QStringLiteral("column-chart")) return trs("Column Chart");
+    if (commandKey == QStringLiteral("column3d-chart")) return trs("Column 3D Chart");
+    if (commandKey == QStringLiteral("bar-chart")) return trs("Bar Chart");
+    if (commandKey == QStringLiteral("bar3d-chart")) return trs("Bar 3D Chart");
+    if (commandKey == QStringLiteral("smart-bar-chart")) return trs("Smart Bar Chart");
+    if (commandKey == QStringLiteral("smart-bar3d-chart")) return trs("Smart Bar 3D Chart");
+    if (commandKey == QStringLiteral("histogram-chart")) return trs("Histogram Chart");
+    if (commandKey == QStringLiteral("pie-chart")) return trs("Pie Chart");
+    if (commandKey == QStringLiteral("pie3d-chart")) return trs("Pie 3D Chart");
+    if (commandKey == QStringLiteral("doughnut-chart")) return trs("Doughnut Chart");
+    if (commandKey == QStringLiteral("nested-doughnut-chart")) return trs("Nested Doughnut Chart");
+    if (commandKey == QStringLiteral("doughnut3d-chart")) return trs("Doughnut 3D Chart");
+    if (commandKey == QStringLiteral("torus3d-chart")) return trs("Torus 3D Chart");
+    if (commandKey == QStringLiteral("pyramid-chart")) return trs("Pyramid Chart");
+    if (commandKey == QStringLiteral("pyramid3d-chart")) return trs("Pyramid 3D Chart");
+    if (commandKey == QStringLiteral("funnel-chart")) return trs("Funnel Chart");
+    if (commandKey == QStringLiteral("funnel3d-chart")) return trs("Funnel 3D Chart");
+    if (commandKey == QStringLiteral("bubble-chart")) return trs("Bubble Chart");
+    if (commandKey == QStringLiteral("stock-chart")) return trs("Stock Chart");
+    if (commandKey == QStringLiteral("polar-chart")) return trs("Polar Chart");
+    if (commandKey == QStringLiteral("ternary-chart")) return trs("Ternary Chart");
+    if (commandKey == QStringLiteral("boxplot-chart")) return trs("Box Plot Chart");
+    return QString();
+}
+
+QString line3dSeriesName(int index)
+{
+    switch (index)
+    {
+    case 0: return trs("Series 1");
+    case 1: return trs("Series 2");
+    case 2: return trs("Series 3");
+    default: return trs("Series %1").arg(index + 1);
+    }
+}
+
+QString defaultSeriesName(int index, const QString& commandKey = QString())
+{
+    if (index == 0)
+    {
+        const QString displayName = chartDisplayName(commandKey);
+        if (!displayName.isEmpty())
+        {
+            return displayName;
+        }
+    }
+    return trs("Series %1").arg(index + 1);
+}
+
+bool hasSecondarySeriesValues(const QVariantList& rows)
+{
+    for (int rowIndex = 0; rowIndex < rows.size(); ++rowIndex)
+    {
+        const QVariantMap row = rows.at(rowIndex).toMap();
+        if (rowHasValue(row, QStringLiteral("y2")) || rowHasValue(row, QStringLiteral("y3")) || rowHasValue(row, QStringLiteral("y4")))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+BCGPChartCategory chartCategoryForCommand(const QString& commandKey)
+{
+    if (commandKey == QStringLiteral("line-chart")) return BCGPChartLine;
+    if (commandKey == QStringLiteral("line3d-chart")) return BCGPChartLine3D;
+    if (commandKey == QStringLiteral("historical-line-chart")) return BCGPChartHistoricalLine;
+    if (commandKey == QStringLiteral("long-data-chart")) return BCGPChartLongData;
+    if (commandKey == QStringLiteral("area-chart")) return BCGPChartArea;
+    if (commandKey == QStringLiteral("area3d-chart")) return BCGPChartArea3D;
+    if (commandKey == QStringLiteral("column-chart")) return BCGPChartColumn;
+    if (commandKey == QStringLiteral("column3d-chart")) return BCGPChartColumn3D;
+    if (commandKey == QStringLiteral("bar-chart")) return BCGPChartBar;
+    if (commandKey == QStringLiteral("bar3d-chart")) return BCGPChartBar3D;
+    if (commandKey == QStringLiteral("smart-bar-chart")) return BCGPChartBarSmart;
+    if (commandKey == QStringLiteral("smart-bar3d-chart")) return BCGPChartBar3DSmart;
+    if (commandKey == QStringLiteral("histogram-chart")) return BCGPChartHistogram;
+    if (commandKey == QStringLiteral("pie-chart")) return BCGPChartPie;
+    if (commandKey == QStringLiteral("pie3d-chart")) return BCGPChartPie3D;
+    if (commandKey == QStringLiteral("doughnut-chart")) return BCGPChartDoughnut;
+    if (commandKey == QStringLiteral("nested-doughnut-chart")) return BCGPChartDoughnutNested;
+    if (commandKey == QStringLiteral("doughnut3d-chart")) return BCGPChartDoughnut3D;
+    if (commandKey == QStringLiteral("torus3d-chart")) return BCGPChartTorus3D;
+    if (commandKey == QStringLiteral("pyramid-chart")) return BCGPChartPyramid;
+    if (commandKey == QStringLiteral("pyramid3d-chart")) return BCGPChartPyramid3D;
+    if (commandKey == QStringLiteral("funnel-chart")) return BCGPChartFunnel;
+    if (commandKey == QStringLiteral("funnel3d-chart")) return BCGPChartFunnel3D;
+    if (commandKey == QStringLiteral("bubble-chart")) return BCGPChartBubble;
+    if (commandKey == QStringLiteral("stock-chart")) return BCGPChartStock;
+    if (commandKey == QStringLiteral("polar-chart")) return BCGPChartPolar;
+    if (commandKey == QStringLiteral("ternary-chart")) return BCGPChartTernary;
+    if (commandKey == QStringLiteral("boxplot-chart")) return BCGPChartBoxPlot;
+    return BCGPChartLine;
+}
+
+BCGPChartType chartTypeForProps(const QVariantMap& props)
+{
+    const QString subType = lowerProp(props, QStringLiteral("chart.sub_type"), QStringLiteral("simple"));
+    if (subType == QStringLiteral("stacked"))
+    {
+        return BCGP_CT_STACKED;
+    }
+    if (subType == QStringLiteral("100stacked"))
+    {
+        return BCGP_CT_100STACKED;
+    }
+    if (subType == QStringLiteral("range"))
+    {
+        return BCGP_CT_RANGE;
+    }
+    return BCGP_CT_SIMPLE;
+}
+
+BCGPChartFormatSeries::ChartCurveType curveTypeForProps(const QVariantMap& props)
+{
+    const QString curveType = lowerProp(props, QStringLiteral("curveType"), QStringLiteral("line"));
+    if (curveType == QStringLiteral("spline")) return BCGPChartFormatSeries::CCT_SPLINE;
+    if (curveType == QStringLiteral("splinehermite")) return BCGPChartFormatSeries::CCT_SPLINE_HERMITE;
+    if (curveType == QStringLiteral("step")) return BCGPChartFormatSeries::CCT_STEP;
+    if (curveType == QStringLiteral("reversedstep")) return BCGPChartFormatSeries::CCT_REVERSED_STEP;
+    if (curveType == QStringLiteral("noline")) return BCGPChartFormatSeries::CCT_NO_LINE;
+    return BCGPChartFormatSeries::CCT_LINE;
+}
+
+BCGPChartFormatSeries::ChartCurveType effectiveCurveTypeForCommand(const QString& commandKey, const QVariantMap& props)
+{
+    if (commandKey == QStringLiteral("line3d-chart"))
+    {
+        return lowerProp(props, QStringLiteral("curveType"), QStringLiteral("line")) == QStringLiteral("noline")
+            ? BCGPChartFormatSeries::CCT_NO_LINE
+            : BCGPChartFormatSeries::CCT_LINE;
+    }
+    return curveTypeForProps(props);
+}
+
+CBCGPStrokeStyle::BCGP_DASH_STYLE dashStyleForProps(const QVariantMap& props)
+{
+    const QString style = lowerProp(props, QStringLiteral("lineDashStyle"), QStringLiteral("solid"));
+    if (style == QStringLiteral("dash")) return CBCGPStrokeStyle::BCGP_DASH_STYLE_DASH;
+    if (style == QStringLiteral("dot")) return CBCGPStrokeStyle::BCGP_DASH_STYLE_DOT;
+    if (style == QStringLiteral("dashdot")) return CBCGPStrokeStyle::BCGP_DASH_STYLE_DASH_DOT;
+    if (style == QStringLiteral("dashdotdot")) return CBCGPStrokeStyle::BCGP_DASH_STYLE_DASH_DOT_DOT;
+    if (style == QStringLiteral("custom")) return CBCGPStrokeStyle::BCGP_DASH_STYLE_CUSTOM;
+    return CBCGPStrokeStyle::BCGP_DASH_STYLE_SOLID;
+}
+
+CBCGPChartSeries::TreatNulls treatNullsForProps(const QVariantMap& props)
+{
+    const QString treatNulls = lowerProp(props, QStringLiteral("treatNulls"), QStringLiteral("value"));
+    if (treatNulls == QStringLiteral("skip")) return CBCGPChartSeries::TN_SKIP;
+    if (treatNulls == QStringLiteral("nopaint")) return CBCGPChartSeries::TN_NO_PAINT;
+    return CBCGPChartSeries::TN_VALUE;
+}
+
+BCGPChartLayout::LegendPosition legendPositionForProps(const QVariantMap& props)
+{
+    QString position = props.value(QStringLiteral("legend")).toMap()
+        .value(QStringLiteral("position")).toString().trimmed().toLower();
+    if (position.isEmpty())
+    {
+        position = lowerProp(props, QStringLiteral("legend.position"), QStringLiteral("right"));
+    }
+    if (position == QStringLiteral("top")) return BCGPChartLayout::LP_TOP;
+    if (position == QStringLiteral("left")) return BCGPChartLayout::LP_LEFT;
+    if (position == QStringLiteral("bottom")) return BCGPChartLayout::LP_BOTTOM;
+    if (position == QStringLiteral("right")) return BCGPChartLayout::LP_RIGHT;
+    return BCGPChartLayout::LP_RIGHT;
+}
+
+BCGPChartDataLabelOptions::LabelPosition dataLabelPositionForProps(const QVariantMap& props)
+{
+    const QString position = lowerProp(props, QStringLiteral("label.position"));
+    if (position == QStringLiteral("center")) return BCGPChartDataLabelOptions::LP_CENTER;
+    if (position == QStringLiteral("insideend")) return BCGPChartDataLabelOptions::LP_INSIDE_END;
+    if (position == QStringLiteral("insidebase")) return BCGPChartDataLabelOptions::LP_INSIDE_BASE;
+    if (position == QStringLiteral("outsideend")) return BCGPChartDataLabelOptions::LP_OUTSIDE_END;
+    return BCGPChartDataLabelOptions::LP_DEFAULT_POS;
+}
+
+BCGPChartMarkerOptions::MarkerShape markerShapeForProps(const QVariantMap& props)
+{
+    const QString shape = lowerProp(props, QStringLiteral("markerShape"), QStringLiteral("circle"));
+    if (shape == QStringLiteral("triangle")) return BCGPChartMarkerOptions::MS_TRIANGLE;
+    if (shape == QStringLiteral("rectangle")) return BCGPChartMarkerOptions::MS_RECTANGLE;
+    if (shape == QStringLiteral("diamond")) return BCGPChartMarkerOptions::MS_RHOMBUS;
+    if (shape == QStringLiteral("star")) return BCGPChartMarkerOptions::MS_STAR;
+    if (shape == QStringLiteral("triangleleft")) return BCGPChartMarkerOptions::MS_TRIANGLE_LEFT;
+    if (shape == QStringLiteral("triangledown")) return BCGPChartMarkerOptions::MS_TRIANGLE_DOWN;
+    if (shape == QStringLiteral("triangleright")) return BCGPChartMarkerOptions::MS_TRIANGLE_RIGHT;
+    return BCGPChartMarkerOptions::MS_CIRCLE;
+}
+
+CBCGPBrush::BCGP_GRADIENT_TYPE gradientTypeForProps(const QVariantMap& props)
+{
+    const QString type = lowerProp(props, QStringLiteral("fillGradientType"), QStringLiteral("default"));
+    if (type == QStringLiteral("solidcolor") || type == QStringLiteral("none")) return CBCGPBrush::BCGP_NO_GRADIENT;
+    if (type == QStringLiteral("horizontal")) return CBCGPBrush::BCGP_GRADIENT_HORIZONTAL;
+    if (type == QStringLiteral("vertical")) return CBCGPBrush::BCGP_GRADIENT_VERTICAL;
+    if (type == QStringLiteral("diagonalleft")) return CBCGPBrush::BCGP_GRADIENT_DIAGONAL_LEFT;
+    if (type == QStringLiteral("diagonalright")) return CBCGPBrush::BCGP_GRADIENT_DIAGONAL_RIGHT;
+    if (type == QStringLiteral("radialcenter")) return CBCGPBrush::BCGP_GRADIENT_RADIAL_CENTER;
+    if (type == QStringLiteral("radialtopleft")) return CBCGPBrush::BCGP_GRADIENT_RADIAL_TOP_LEFT;
+    if (type == QStringLiteral("bevel")) return CBCGPBrush::BCGP_GRADIENT_BEVEL;
+    if (type == QStringLiteral("pipehorizontal")) return CBCGPBrush::BCGP_GRADIENT_PIPE_HORIZONTAL;
+    if (type == QStringLiteral("pipevertical")) return CBCGPBrush::BCGP_GRADIENT_PIPE_VERTICAL;
+    return static_cast<CBCGPBrush::BCGP_GRADIENT_TYPE>(-1);
+}
+
+BCGPChartDataLabelOptions::LabelContent dataLabelContentForProps(const QVariantMap& props, const QString& commandKey)
+{
+    const QString content = lowerProp(props, QStringLiteral("label.content"));
+    if (content == QStringLiteral("categoryname")) return BCGPChartDataLabelOptions::LC_CATEGORY_NAME;
+    if (content == QStringLiteral("value")) return BCGPChartDataLabelOptions::LC_VALUE;
+    if (content == QStringLiteral("percentage")) return BCGPChartDataLabelOptions::LC_PERCENTAGE;
+    if (content == QStringLiteral("valuepercentage")) return BCGPChartDataLabelOptions::LC_VALUE_PERCENTAGE;
+    if (content == QStringLiteral("pienamepercentage")) return BCGPChartDataLabelOptions::LC_PIE_NAME_PERCENTAGE;
+    if (content == QStringLiteral("categoryname+percentage"))
+    {
+        return static_cast<BCGPChartDataLabelOptions::LabelContent>(
+            BCGPChartDataLabelOptions::LC_CATEGORY_NAME | BCGPChartDataLabelOptions::LC_PERCENTAGE);
+    }
+    if (commandKey == QStringLiteral("pie-chart") || commandKey == QStringLiteral("pie3d-chart"))
+    {
+        return BCGPChartDataLabelOptions::LC_PIE_NAME_PERCENTAGE;
+    }
+    if (commandKey == QStringLiteral("doughnut-chart")
+        || commandKey == QStringLiteral("nested-doughnut-chart")
+        || commandKey == QStringLiteral("doughnut3d-chart")
+        || commandKey == QStringLiteral("torus3d-chart"))
+    {
+        return static_cast<BCGPChartDataLabelOptions::LabelContent>(
+            BCGPChartDataLabelOptions::LC_CATEGORY_NAME | BCGPChartDataLabelOptions::LC_PERCENTAGE);
+    }
+    return BCGPChartDataLabelOptions::LC_DEFAULT_CONTENT;
+}
+
+CBCGPBaseChartStockSeries::StockSeriesType stockSeriesTypeForProps(const QVariantMap& props)
+{
+    const QString subType = lowerProp(props, QStringLiteral("chart.sub_type"), QStringLiteral("bar"));
+    if (subType == QStringLiteral("candlestick")) return CBCGPBaseChartStockSeries::SST_CANDLE;
+    if (subType == QStringLiteral("lineopen")) return CBCGPBaseChartStockSeries::SST_LINE_OPEN;
+    if (subType == QStringLiteral("linehigh")) return CBCGPBaseChartStockSeries::SST_LINE_HIGH;
+    if (subType == QStringLiteral("linelow")) return CBCGPBaseChartStockSeries::SST_LINE_LOW;
+    if (subType == QStringLiteral("lineclose")) return CBCGPBaseChartStockSeries::SST_LINE_CLOSE;
+    if (subType == QStringLiteral("linecustom")) return CBCGPBaseChartStockSeries::SST_LINE_CUSTOM;
+    if (subType == QStringLiteral("barhlc")) return CBCGPBaseChartStockSeries::SST_BAR_HLC;
+    return CBCGPBaseChartStockSeries::SST_BAR;
+}
+
+CBCGPChartAxisPolarX::AxisStartingAngle polarStartingAngleForProps(const QVariantMap& props)
+{
+    const int angle = intProp(props, QStringLiteral("startAngle"), 90);
+    switch (angle)
+    {
+    case 0: return CBCGPChartAxisPolarX::ASA_0;
+    case 180: return CBCGPChartAxisPolarX::ASA_180;
+    case 270:
+    case -90: return CBCGPChartAxisPolarX::ASA_270;
+    case 90:
+    case -270:
+    default: return CBCGPChartAxisPolarX::ASA_90;
+    }
+}
+
+CBCGPChartTernaryAxis::LabelMode ternaryLabelModeForProps(const QVariantMap& props)
+{
+    const QString mode = lowerProp(props, QStringLiteral("labelMode"), QStringLiteral("normal"));
+    if (mode == QStringLiteral("2080")) return CBCGPChartTernaryAxis::LM_2080;
+    if (mode == QStringLiteral("base1")) return CBCGPChartTernaryAxis::LM_BASE_1;
+    return CBCGPChartTernaryAxis::LM_NORMAL;
+}
+
+CBCGPChartTernaryAxis::TitleMode ternaryTitleModeForProps(const QVariantMap& props)
+{
+    return lowerProp(props, QStringLiteral("titleMode"), QStringLiteral("normal")) == QStringLiteral("center")
+        ? CBCGPChartTernaryAxis::TM_CENTER
+        : CBCGPChartTernaryAxis::TM_NORMAL;
+}
+
+CBCGPChartSeries::BCGPChartAnimationStyle chartAnimationStyleForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("animationStyle"), QStringLiteral("default"));
+    if (value == QStringLiteral("none")) return CBCGPChartSeries::BCGPChartAnimationStyle_None;
+    if (value == QStringLiteral("grow")) return CBCGPChartSeries::BCGPChartAnimationStyle_Grow;
+    if (value == QStringLiteral("fade")) return CBCGPChartSeries::BCGPChartAnimationStyle_Fade;
+    if (value == QStringLiteral("slide")) return CBCGPChartSeries::BCGPChartAnimationStyle_Slide;
+    if (value == QStringLiteral("slidereversed")) return CBCGPChartSeries::BCGPChartAnimationStyle_SlideReversed;
+    return CBCGPChartSeries::BCGPChartAnimationStyle_Default;
+}
+
+void applyChartAnimationProps(CBCGPChartVisualObject* chart, const QVariantMap& props)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    const int animationTimeMs = (std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0));
+    if (animationTimeMs <= 0)
+    {
+        return;
+    }
+
+    chart->StartAnimation(
+        0.001 * animationTimeMs,
+        CBCGPAnimationManager::BCGPANIMATION_SmoothStop,
+        chartAnimationStyleForProps(props),
+        NULL,
+        CBCGPChartData::CI_DEFAULT);
+}
+
+void applyDataLabelProps(CBCGPChartSeries* series, const QVariantMap& props, const QString& commandKey)
+{
+    if (series == NULL)
+    {
+        return;
+    }
+
+    const bool visible = boolProp(props, QStringLiteral("label.visible"), false);
+    series->ShowDataLabel(visible);
+    if (!visible)
+    {
+        return;
+    }
+
+    BCGPChartDataLabelOptions options;
+    options.m_bShowDataLabel = TRUE;
+    options.m_position = dataLabelPositionForProps(props);
+    options.m_content = dataLabelContentForProps(props, commandKey);
+    options.m_bDropLineToMarker = boolProp(props, QStringLiteral("label.leaderLine"), true);
+    options.m_bDrawDataLabelBorder = boolProp(props, QStringLiteral("label.drawBorder"), false);
+    options.m_bUnderlineDataLabel = boolProp(props, QStringLiteral("label.underline"), false);
+    series->SetDataLabelOptions(options);
+    if (propValue(props, QStringLiteral("label.angle")).isValid())
+    {
+        series->SetDataLabelAngle(doubleProp(props, QStringLiteral("label.angle"), 0.0));
+    }
+}
+
+void applyLineLikeProps(CBCGPChartSeries* series, const QVariantMap& props, const QString& commandKey)
+{
+    if (series == NULL)
+    {
+        return;
+    }
+
+    const bool isLine3D = commandKey == QStringLiteral("line3d-chart");
+    if (propValue(props, QStringLiteral("treatNulls")).isValid())
+    {
+        series->SetTreatNulls(treatNullsForProps(props));
+    }
+    if (propValue(props, QStringLiteral("lineWidth")).isValid())
+    {
+        series->SetSeriesLineWidth(doubleProp(props, QStringLiteral("lineWidth"), 1.0));
+    }
+    if (!isLine3D && propValue(props, QStringLiteral("lineDashStyle")).isValid())
+    {
+        series->SetSeriesLineDashStyle(dashStyleForProps(props));
+    }
+    if (!isLine3D && propValue(props, QStringLiteral("markerVisible")).isValid())
+    {
+        series->ShowMarker(boolProp(props, QStringLiteral("markerVisible"), false));
+    }
+    if (!isLine3D && propValue(props, QStringLiteral("markerShape")).isValid())
+    {
+        series->SetMarkerShape(markerShapeForProps(props));
+    }
+    if (!isLine3D && propValue(props, QStringLiteral("markerSize")).isValid())
+    {
+        series->SetMarkerSize(intProp(props, QStringLiteral("markerSize"), 8));
+    }
+    const CBCGPBrush::BCGP_GRADIENT_TYPE fillGradientType = gradientTypeForProps(props);
+    if (fillGradientType != static_cast<CBCGPBrush::BCGP_GRADIENT_TYPE>(-1))
+    {
+        series->SetDefaultFillGradientType(fillGradientType);
+    }
+    if (commandKey == QStringLiteral("line3d-chart") && propValue(props, QStringLiteral("lineWidth")).isValid())
+    {
+        series->SetDataPoint3DLineThickness(doubleProp(props, QStringLiteral("lineWidth"), 1.0));
+    }
+
+    if (CBCGPChartLineSeries* lineSeries = DYNAMIC_DOWNCAST(CBCGPChartLineSeries, series))
+    {
+        if (propValue(props, QStringLiteral("colorEachLine")).isValid())
+        {
+            lineSeries->EnableColorEachLine(boolProp(props, QStringLiteral("colorEachLine"), false));
+        }
+        if (propValue(props, QStringLiteral("connectFirstLast")).isValid()
+            || propValue(props, QStringLiteral("closeShape")).isValid()
+            || propValue(props, QStringLiteral("fillClosedShape")).isValid())
+        {
+            const bool closeShape = boolProp(props, QStringLiteral("connectFirstLast"), false)
+                || boolProp(props, QStringLiteral("closeShape"), false);
+            lineSeries->CloseShape(closeShape, boolProp(props, QStringLiteral("fillClosedShape"), false));
+        }
+    }
+
+    if (CBCGPChartAreaSeries* areaSeries = DYNAMIC_DOWNCAST(CBCGPChartAreaSeries, series))
+    {
+        if (propValue(props, QStringLiteral("areaOrigin")).isValid())
+        {
+            areaSeries->SetAreaOrigin(doubleProp(props, QStringLiteral("areaOrigin"), 0.0));
+        }
+    }
+}
+
+void applyBarLikeProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartBarSeries* barSeries = DYNAMIC_DOWNCAST(CBCGPChartBarSeries, series))
+    {
+        if (propValue(props, QStringLiteral("columnDistancePercent")).isValid())
+        {
+            barSeries->SetColumnDistancePercent(intProp(props, QStringLiteral("columnDistancePercent"), 150));
+        }
+        if (propValue(props, QStringLiteral("columnOverlapPercent")).isValid())
+        {
+            barSeries->SetColumnOverlapPercent(intProp(props, QStringLiteral("columnOverlapPercent"), 0));
+        }
+        if (propValue(props, QStringLiteral("customSizePercent")).isValid())
+        {
+            const int customSizePercent = intProp(props, QStringLiteral("customSizePercent"), 100);
+            // 100% is the designer's normal-width value, not an instruction
+            // to force every series to occupy the entire category slot.
+            // Keep BCG automatic grouping for that default so multiple series
+            // render side by side; custom widths remain available below 100%.
+            barSeries->SetCustomSizePercent(customSizePercent, customSizePercent != 100 ? TRUE : FALSE);
+        }
+        if (propValue(props, QStringLiteral("customOffsetPercent")).isValid())
+        {
+            const int customOffsetPercent = intProp(props, QStringLiteral("customOffsetPercent"), 0);
+            // A zero offset is the normal grouped-column mode.  Enabling BCG's
+            // custom offset with a zero value pins every series to the same
+            // X position, so a two-series column chart becomes one covered
+            // column with only the top edge of the other series visible.
+            barSeries->SetCustomOffsetPercent(customOffsetPercent, customOffsetPercent != 0 ? TRUE : FALSE);
+        }
+        const QString barShape = lowerProp(props, QStringLiteral("barShape"), QStringLiteral("box"));
+        if (barShape == QStringLiteral("pyramid")) barSeries->SetBarShape(CBCGPChartBarSeries::BS_PYRAMID);
+        else if (barShape == QStringLiteral("pyramidpartial")) barSeries->SetBarShape(CBCGPChartBarSeries::BS_PYRAMID_PARTIAL);
+        else barSeries->SetBarShape(CBCGPChartBarSeries::BS_BOX);
+    }
+}
+
+void applyPercentSeriesProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartPercentSeries* percentSeries = DYNAMIC_DOWNCAST(CBCGPChartPercentSeries, series))
+    {
+        percentSeries->EnableDataPointsSorting(boolProp(props, QStringLiteral("dataPointsSorting"), false));
+        percentSeries->SetDataPointsOrder(
+            lowerProp(props, QStringLiteral("dataPointsOrder")) == QStringLiteral("invert")
+                ? CBCGPChartPercentSeries::DPO_INVERT
+                : CBCGPChartPercentSeries::DPO_NORMAL);
+        percentSeries->SetGroupSmallerSlices(
+            boolProp(props, QStringLiteral("groupSmallerSlices"), false),
+            doubleProp(props, QStringLiteral("groupSmallerSlicesMinPercent"), 5.0));
+    }
+}
+
+void applyPieLikeProps(CBCGPChartSeries* series, const QVariantMap& props, const QString& commandKey)
+{
+    if (CBCGPChartPieSeries* pieSeries = DYNAMIC_DOWNCAST(CBCGPChartPieSeries, series))
+    {
+        pieSeries->SetPieRotation(intProp(props, QStringLiteral("pieRotation"), 0));
+        pieSeries->SetPieAngle(doubleProp(props, QStringLiteral("pieAngle"), 45.0));
+        pieSeries->SetPieExplosion(doubleProp(props, QStringLiteral("pieExplosion"), 0.0));
+        pieSeries->EnableFitDiagramArea(boolProp(props, QStringLiteral("fitDiagramArea"), false));
+        if (commandKey == QStringLiteral("pie3d-chart")
+            || commandKey == QStringLiteral("doughnut3d-chart")
+            || commandKey == QStringLiteral("torus3d-chart"))
+        {
+            pieSeries->SetHeightPercent(intProp(props, QStringLiteral("heightPercent"), 100));
+        }
+        if (boolProp(props, QStringLiteral("exploded"), false) && pieSeries->GetDataPointCount() > 0)
+        {
+            const double pointExplosion = pieSeries->GetPieExplosion() > 0.0
+                ? pieSeries->GetPieExplosion() + 5.0
+                : 15.0;
+            if (pieSeries->GetPieExplosion() <= 0.0)
+            {
+                pieSeries->SetPieExplosion(10.0);
+            }
+            pieSeries->SetDataPointPieExplosion(pointExplosion, 0);
+        }
+        else if (pieSeries->GetDataPointCount() > 0)
+        {
+            pieSeries->SetDataPointPieExplosion(0.0, 0);
+        }
+    }
+
+    if (CBCGPChartDoughnutSeries* doughnutSeries = DYNAMIC_DOWNCAST(CBCGPChartDoughnutSeries, series))
+    {
+        doughnutSeries->SetDoughnutPercent(intProp(props, QStringLiteral("doughnutPercent"), 50));
+    }
+
+}
+
+void applyBubbleProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartBubbleSeries* bubbleSeries = DYNAMIC_DOWNCAST(CBCGPChartBubbleSeries, series))
+    {
+        if (propValue(props, QStringLiteral("bubbleScale")).isValid())
+        {
+            bubbleSeries->SetBubbleScale(doubleProp(props, QStringLiteral("bubbleScale"), 1.0));
+        }
+        if (propValue(props, QStringLiteral("markerShape")).isValid())
+        {
+            bubbleSeries->SetMarkerShape(markerShapeForProps(props));
+        }
+    }
+}
+
+void applyHistogramProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartHistogramSeries* histogramSeries = DYNAMIC_DOWNCAST(CBCGPChartHistogramSeries, series))
+    {
+        if (propValue(props, QStringLiteral("origin")).isValid())
+        {
+            histogramSeries->SetOrigin(doubleProp(props, QStringLiteral("origin"), 0.0));
+        }
+        if (propValue(props, QStringLiteral("sizePercent")).isValid())
+        {
+            histogramSeries->SetSizePercent(intProp(props, QStringLiteral("sizePercent"), 0));
+        }
+    }
+}
+
+void applyPolarProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartPolarSeries* polarSeries = DYNAMIC_DOWNCAST(CBCGPChartPolarSeries, series))
+    {
+        polarSeries->SetPolarType(
+            lowerProp(props, QStringLiteral("polarType"), QStringLiteral("normal")) == QStringLiteral("bar")
+                ? CBCGPChartPolarSeries::PST_BAR
+                : CBCGPChartPolarSeries::PST_NORMAL,
+            FALSE);
+        polarSeries->SetClipExternalArea(boolProp(props, QStringLiteral("clipExternalArea"), false));
+        if (boolProp(props, QStringLiteral("roseMode"), false))
+        {
+            polarSeries->MakeRose(intProp(props, QStringLiteral("rosePointCount"), 1), boolProp(props, QStringLiteral("roseFillArea"), false));
+        }
+    }
+}
+
+void applyStockProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartStockSeries* stockSeries = DYNAMIC_DOWNCAST(CBCGPChartStockSeries, series))
+    {
+        stockSeries->SetStockSeriesType(stockSeriesTypeForProps(props), FALSE);
+        if (propValue(props, QStringLiteral("openCloseBarSizePercent")).isValid())
+        {
+            stockSeries->m_nOpenCloseBarSizePercent = intProp(props, QStringLiteral("openCloseBarSizePercent"), 50);
+        }
+    }
+}
+
+void applyPyramidFunnelProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartPyramidSeries* pyramidSeries = DYNAMIC_DOWNCAST(CBCGPChartPyramidSeries, series))
+    {
+        if (propValue(props, QStringLiteral("segmentGap")).isValid())
+        {
+            pyramidSeries->SetGap(intProp(props, QStringLiteral("segmentGap"), 0));
+        }
+        if (propValue(props, QStringLiteral("depthPercent")).isValid())
+        {
+            pyramidSeries->SetDepthPercent(intProp(props, QStringLiteral("depthPercent"), 20));
+        }
+        if (propValue(props, QStringLiteral("rotation")).isValid())
+        {
+            pyramidSeries->SetRotation(doubleProp(props, QStringLiteral("rotation"), 0.0));
+        }
+        if (propValue(props, QStringLiteral("circularBase")).isValid())
+        {
+            pyramidSeries->SetCircularBase(boolProp(props, QStringLiteral("circularBase"), false));
+        }
+        if (propValue(props, QStringLiteral("dataLabelsInColumns")).isValid())
+        {
+            pyramidSeries->m_bDataLabelsInColumns = boolProp(props, QStringLiteral("dataLabelsInColumns"), false);
+        }
+    }
+
+    if (CBCGPChartFunnelSeries* funnelSeries = DYNAMIC_DOWNCAST(CBCGPChartFunnelSeries, series))
+    {
+        if (propValue(props, QStringLiteral("neckWidth")).isValid())
+        {
+            funnelSeries->SetNeckWidth(intProp(props, QStringLiteral("neckWidth"), 50));
+        }
+        if (propValue(props, QStringLiteral("neckHeight")).isValid())
+        {
+            if (lowerProp(props, QStringLiteral("neckHeightMode"), QStringLiteral("percent")) == QStringLiteral("value"))
+            {
+                funnelSeries->SetNeckHeightInChartValues(doubleProp(props, QStringLiteral("neckHeight"), 0.0));
+            }
+            else
+            {
+                funnelSeries->SetNeckHeightInPercents(doubleProp(props, QStringLiteral("neckHeight"), 30.0));
+            }
+        }
+        if (propValue(props, QStringLiteral("dataLabelsInColumns")).isValid())
+        {
+            funnelSeries->m_bDataLabelsInColumns = boolProp(props, QStringLiteral("dataLabelsInColumns"), false);
+        }
+    }
+}
+
+void applyBoxPlotProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartBoxPlotSeries* boxSeries = DYNAMIC_DOWNCAST(CBCGPChartBoxPlotSeries, series))
+    {
+        if (propValue(props, QStringLiteral("customSizePercent")).isValid())
+        {
+            boxSeries->SetCustomSizePercent(intProp(props, QStringLiteral("customSizePercent"), 50), TRUE);
+        }
+        if (propValue(props, QStringLiteral("customOffsetPercent")).isValid())
+        {
+            boxSeries->SetCustomOffsetPercent(intProp(props, QStringLiteral("customOffsetPercent"), 0), TRUE);
+        }
+        if (propValue(props, QStringLiteral("whiskersSizePercent")).isValid())
+        {
+            boxSeries->SetWhiskersSizePercent(intProp(props, QStringLiteral("whiskersSizePercent"), 50));
+        }
+        const bool notchEnabled = boolProp(props, QStringLiteral("notchEnabled"), false);
+        boxSeries->SetNotchSizePercent(notchEnabled ? intProp(props, QStringLiteral("notchSizePercent"), 25) : 0);
+    }
+}
+
+void applyTernaryProps(CBCGPChartSeries* series, const QVariantMap& props)
+{
+    if (CBCGPChartTernarySeries* ternarySeries = DYNAMIC_DOWNCAST(CBCGPChartTernarySeries, series))
+    {
+        if (propValue(props, QStringLiteral("displayComponentPercentInTooltip")).isValid())
+        {
+            ternarySeries->SetDisplayComponentPercentInTooltip(
+                boolProp(props, QStringLiteral("displayComponentPercentInTooltip"), true));
+        }
+        if (propValue(props, QStringLiteral("minPercentage")).isValid())
+        {
+            const double value = doubleProp(props, QStringLiteral("minPercentage"), 0.0);
+            ternarySeries->SetMinMaxPercentage(value, CBCGPChartData::CI_Y);
+            ternarySeries->SetMinMaxPercentage(value, CBCGPChartData::CI_Y1);
+            ternarySeries->SetMinMaxPercentage(value, CBCGPChartData::CI_Y2);
+        }
+        if (propValue(props, QStringLiteral("maxPercentage")).isValid())
+        {
+            const double value = doubleProp(props, QStringLiteral("maxPercentage"), 100.0);
+            ternarySeries->SetMinMaxPercentage(value, CBCGPChartData::CI_Y);
+            ternarySeries->SetMinMaxPercentage(value, CBCGPChartData::CI_Y1);
+            ternarySeries->SetMinMaxPercentage(value, CBCGPChartData::CI_Y2);
+        }
+    }
+}
+
+void applySeriesProps(CBCGPChartSeries* series, const QVariantMap& props, const QString& commandKey)
+{
+    if (series == NULL)
+    {
+        return;
+    }
+    applyDataLabelProps(series, props, commandKey);
+    applyLineLikeProps(series, props, commandKey);
+    applyBarLikeProps(series, props);
+    applyPercentSeriesProps(series, props);
+    applyPieLikeProps(series, props, commandKey);
+    applyBubbleProps(series, props);
+    applyHistogramProps(series, props);
+    applyPolarProps(series, props);
+    applyStockProps(series, props);
+    applyPyramidFunnelProps(series, props);
+    applyBoxPlotProps(series, props);
+    applyTernaryProps(series, props);
+}
+
+void applyTernaryMarkerOpacity(CBCGPChartVisualObject* chart)
+{
+    const double opacity = chart->GetColors().GetOpacity();
+    if (chart->GetChartCategory() != BCGPChartTernary || opacity >= 1.0) return;
+    // Match the designer: BCG theme opacity does not update marker brushes.
+    // Resolve individual points first so the series fallback cannot mask
+    // their existing theme/per-point colors.
+    for (int s = 0; s < chart->GetSeriesCount(); ++s)
+    {
+        CBCGPChartSeries* series = chart->GetSeries(s, FALSE);
+        if (series == nullptr) continue;
+        for (int p = series->GetDataPointCount() - 1; p >= -1; --p)
+        {
+            BCGPSeriesColorsPtr colors;
+            series->GetColors(colors, p);
+            if (colors.m_pBrMarkerFillColor != nullptr)
+            {
+                CBCGPBrush fill(*colors.m_pBrMarkerFillColor);
+                fill.SetOpacity(fill.GetOpacity() * opacity);
+                series->SetMarkerFill(fill, p);
+            }
+            if (colors.m_pBrMarkerLineColor != nullptr)
+            {
+                CBCGPBrush line(*colors.m_pBrMarkerLineColor);
+                line.SetOpacity(line.GetOpacity() * opacity);
+                series->SetMarkerLineColor(line, p);
+            }
+        }
+    }
+}
+
+void applyCommonChartProps(CBCGPChartVisualObject* chart, const QVariantMap& props, const QString& commandKey)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    chart->SetThumbnailMode(FALSE);
+    const QString title = props.value(QStringLiteral("chart.title")).toString();
+    chart->SetChartTitle(toCString(title));
+    chart->ShowChartTitle(!title.trimmed().isEmpty(), FALSE, FALSE);
+    // Keep the effective chart area identical to the designer preview.  The
+    // widget rectangle is the configured chart bounds; BCG's default outer
+    // padding would otherwise shrink only the runtime diagram.
+    chart->SetPlotAreaPadding(CBCGPRect(0.0, 0.0, 0.0, 0.0));
+    chart->SetTitleAreaPadding(CBCGPSize(0.0, 0.0));
+    chart->SetLegendAreaPadding(CBCGPSize(0.0, 0.0));
+    chart->GetLegendFormat().SetContentPadding(CBCGPSize(0.0, 0.0));
+
+    int themeStyle = intProp(props, QStringLiteral("themeStyle"), 0);
+    if (themeStyle < int(CBCGPChartTheme::CT_DEFAULT) || themeStyle > int(CBCGPChartTheme::CT_ICE))
+    {
+        themeStyle = int(CBCGPChartTheme::CT_DEFAULT);
+    }
+    chart->SetColors(static_cast<CBCGPChartTheme::ChartTheme>(themeStyle), FALSE);
+    chart->SetThemeOpacity(qRound(qBound(0.0, doubleProp(props, QStringLiteral("themeOpacity"), 1.0), 1.0) * 100.0));
+    chart->SetLegendInsideChartBounds(boolProp(props, QStringLiteral("legend.insideChartBounds"), false));
+    chart->EnableSmartLabels(boolProp(props, QStringLiteral("smartLabels"), false));
+    chart->EnableAntialiasing(boolProp(props, QStringLiteral("antialiasing"), true));
+    chart->SetAlwaysDrawPlotArea(boolProp(props, QStringLiteral("alwaysDrawPlotArea"), false));
+
+    const bool showDataTable = boolProp(props, QStringLiteral("showDataTable"), false);
+    const bool showLegend = resolvedLegendVisible(props, commandKey);
+    const bool showAxis = resolvedAxisVisible(props, commandKey);
+    const bool showGrid = resolvedGridVisible(props, commandKey);
+
+    chart->SetLegendPosition(showLegend ? legendPositionForProps(props) : BCGPChartLayout::LP_NONE, FALSE);
+    chart->ShowAxis(BCGP_CHART_X_PRIMARY_AXIS, showAxis || showDataTable, TRUE);
+    chart->ShowAxis(BCGP_CHART_Y_PRIMARY_AXIS, showAxis || showDataTable, TRUE);
+    const bool showXMinorGrid = boolProp(props, QStringLiteral("axis.x.minorGrid"), false);
+    const bool showYMinorGrid = boolProp(props, QStringLiteral("axis.y.minorGrid"), false);
+    chart->ShowAxisGridLines(BCGP_CHART_X_PRIMARY_AXIS, showGrid, showXMinorGrid ? TRUE : FALSE);
+    chart->ShowAxisGridLines(BCGP_CHART_Y_PRIMARY_AXIS, showGrid, showYMinorGrid ? TRUE : FALSE);
+    auto applyAxisOptions = [&props](CBCGPChartAxis* axis, const QString& prefix)
+    {
+        if (axis == NULL) return;
+        axis->SetLogScale(boolProp(props, prefix + QStringLiteral(".logarithmic"), false),
+                          doubleProp(props, prefix + QStringLiteral(".logBase"), 10.0));
+        axis->SetDisplayUnits(doubleProp(props, prefix + QStringLiteral(".displayUnits"), 0.0));
+        axis->ShowMinorGridLines(boolProp(props, prefix + QStringLiteral(".minorGrid"), false));
+        const double majorUnit = doubleProp(props, prefix + QStringLiteral(".majorUnit"), 0.0);
+        axis->SetFixedMajorUnit(majorUnit, majorUnit > 0.0);
+        axis->EnableAutoMajorUnit(majorUnit <= 0.0);
+    };
+    applyAxisOptions(chart->GetChartAxis(BCGP_CHART_X_PRIMARY_AXIS), QStringLiteral("axis.x"));
+    applyAxisOptions(chart->GetChartAxis(BCGP_CHART_Y_PRIMARY_AXIS), QStringLiteral("axis.y"));
+    chart->EnableZoom(boolProp(props, QStringLiteral("interaction.zoom"), false));
+    chart->EnableMagnifier(boolProp(props, QStringLiteral("interaction.magnifier"), false));
+    chart->EnableScroll(boolProp(props, QStringLiteral("interaction.scroll"), false));
+    chart->EnablePan(boolProp(props, QStringLiteral("interaction.pan"), false));
+    chart->EnableSelection(boolProp(props, QStringLiteral("interaction.selection"), false));
+    chart->EnableClipDiagramToAxes(boolProp(props, QStringLiteral("interaction.clipDiagramToAxes"), true));
+
+    const QString axisXName = stringProp(props, QStringLiteral("axis.x.name"));
+    const QString axisYName = stringProp(props, QStringLiteral("axis.y.name"));
+    chart->SetAxisName(BCGP_CHART_X_PRIMARY_AXIS, toCString(axisXName));
+    chart->SetAxisName(BCGP_CHART_Y_PRIMARY_AXIS, toCString(axisYName));
+    chart->ShowAxisName(BCGP_CHART_X_PRIMARY_AXIS, showAxis && !showDataTable && !axisXName.isEmpty());
+    chart->ShowAxisName(BCGP_CHART_Y_PRIMARY_AXIS, showAxis && !axisYName.isEmpty());
+    chart->ShowAxisIntervalInterlacing(
+        BCGP_CHART_X_PRIMARY_AXIS,
+        boolProp(props, QStringLiteral("xAxisIntervalInterlacing"), defaultXAxisInterlacing(commandKey)) ? TRUE : FALSE);
+    chart->ShowAxisIntervalInterlacing(
+        BCGP_CHART_Y_PRIMARY_AXIS,
+        boolProp(props, QStringLiteral("yAxisIntervalInterlacing"), defaultYAxisInterlacing(commandKey)) ? TRUE : FALSE);
+
+    if (CBCGPChartAxis* axisX = chart->GetChartAxis(BCGP_CHART_X_PRIMARY_AXIS))
+    {
+        bool minOk = false;
+        const double minimum = propValue(props, QStringLiteral("axis.x.min")).toString().toDouble(&minOk);
+        bool maxOk = false;
+        const double maximum = propValue(props, QStringLiteral("axis.x.max")).toString().toDouble(&maxOk);
+        if (minOk && maxOk && maximum > minimum)
+        {
+            axisX->SetFixedDisplayRange(minimum, maximum);
+        }
+        else
+        {
+            axisX->SetAutoDisplayRange();
+        }
+    }
+    if (CBCGPChartAxis* axisY = chart->GetChartAxis(BCGP_CHART_Y_PRIMARY_AXIS))
+    {
+        bool minOk = false;
+        const double minimum = propValue(props, QStringLiteral("axis.y.min")).toString().toDouble(&minOk);
+        bool maxOk = false;
+        const double maximum = propValue(props, QStringLiteral("axis.y.max")).toString().toDouble(&maxOk);
+        if (minOk && maxOk && maximum > minimum)
+        {
+            axisY->SetFixedDisplayRange(minimum, maximum);
+        }
+        else
+        {
+            axisY->SetAutoDisplayRange();
+        }
+    }
+
+    if (showDataTable)
+    {
+        BCGPChartFormatDataTable dataTableFormat;
+        dataTableFormat.m_labelFormat.m_textFormat.SetFontFamily(runtimeChartFontFamily());
+        dataTableFormat.m_bShowLegendKeys = boolProp(props, QStringLiteral("dataTable.legendKeys"), false);
+        dataTableFormat.m_bInterlaceRows = boolProp(props, QStringLiteral("dataTable.interlaceRows"), false);
+        dataTableFormat.m_bDrawHorizontalGridLines = boolProp(props, QStringLiteral("dataTable.horizontalLines"), true);
+        dataTableFormat.m_bDrawVerticalGridLines = boolProp(props, QStringLiteral("dataTable.verticalLines"), true);
+        dataTableFormat.m_bDrawOutline = boolProp(props, QStringLiteral("dataTable.outline"), true);
+        dataTableFormat.m_bRoundValues = boolProp(props, QStringLiteral("dataTable.roundValues"), true);
+        dataTableFormat.SetContentPadding(CBCGPSize(
+            doubleProp(props, QStringLiteral("dataTable.paddingX"), 3.0),
+            doubleProp(props, QStringLiteral("dataTable.paddingY"), 2.0)));
+        if (boolProp(props, QStringLiteral("dataTable.customColors"), false))
+        {
+            const QColor fillColor = toQColor(propValue(props, QStringLiteral("dataTable.fillColor")), QColor(QStringLiteral("#FFE4C4")));
+            const QColor interlaceColor = toQColor(propValue(props, QStringLiteral("dataTable.interlaceFillColor")), QColor(QStringLiteral("#E6E6FA")));
+            const QColor textColor = toQColor(propValue(props, QStringLiteral("dataTable.textColor")), QColor(QStringLiteral("#1E90FF")));
+            const QColor horizontalLineColor = toQColor(propValue(props, QStringLiteral("dataTable.horizontalLineColor")), QColor(QStringLiteral("#1E90FF")));
+            const QColor verticalLineColor = toQColor(propValue(props, QStringLiteral("dataTable.verticalLineColor")), QColor(QStringLiteral("#FFA07A")));
+            const QColor outlineColor = toQColor(propValue(props, QStringLiteral("dataTable.outlineColor")), QColor(QStringLiteral("#1E90FF")));
+            dataTableFormat.m_labelFormat.m_brTextColor.SetColor(toBcgColor(textColor));
+            dataTableFormat.m_brFill.SetColor(toBcgColor(fillColor));
+            dataTableFormat.m_brInterlaceFill.SetColor(toBcgColor(interlaceColor));
+            dataTableFormat.m_horizontalGridLinesFormat.m_brLineColor.SetColor(toBcgColor(horizontalLineColor));
+            dataTableFormat.m_verticalGridLinesFormat.m_brLineColor.SetColor(toBcgColor(verticalLineColor));
+            dataTableFormat.m_outlineFormat.m_brLineColor.SetColor(toBcgColor(outlineColor));
+            dataTableFormat.m_bCustomInterlaceColor = TRUE;
+        }
+        chart->ShowDataTable(TRUE, &dataTableFormat);
+    }
+    else
+    {
+        chart->ShowDataTable(FALSE, NULL);
+    }
+
+    if (CBCGPChartDiagram3D* diagram3D = chart->GetDiagram3D())
+    {
+        if (propValue(props, QStringLiteral("chart.depth")).isValid())
+        {
+            diagram3D->SetDepthScalePercent(doubleProp(props, QStringLiteral("chart.depth"), 100.0) / 100.0);
+        }
+        const double xRotation = doubleProp(props, QStringLiteral("chart.xRotation"), diagram3D->GetXRotation());
+        const double yRotation = doubleProp(props, QStringLiteral("chart.yRotation"), diagram3D->GetYRotation());
+        const double perspective = doubleProp(props, QStringLiteral("chart.perspective"), diagram3D->GetPerspectivePercent() * 100.0) / 100.0;
+        diagram3D->SetPosition(xRotation, yRotation, perspective);
+        if (propValue(props, QStringLiteral("chart.rotateByMouse")).isValid())
+        {
+            const UINT rotateFlags = boolProp(props, QStringLiteral("chart.rotateByMouse"), false)
+                ? (BCGPCHART_MOUSE_ROTATE_X | BCGPCHART_MOUSE_ROTATE_Y | BCGPCHART_MOUSE_ROTATE_CHANGE_CURSOR)
+                : 0U;
+            diagram3D->EnableRotationByMouse(rotateFlags);
+        }
+        if (propValue(props, QStringLiteral("chart.drawWalls")).isValid()
+            || propValue(props, QStringLiteral("chart.drawFloor")).isValid())
+        {
+            CBCGPChartDiagram3D::DrawWallOptions drawOptions = diagram3D->GetDrawWallOptions();
+            if (propValue(props, QStringLiteral("chart.drawWalls")).isValid())
+            {
+                if (boolProp(props, QStringLiteral("chart.drawWalls"), true))
+                {
+                    drawOptions = static_cast<CBCGPChartDiagram3D::DrawWallOptions>(
+                        drawOptions | CBCGPChartDiagram3D::DWO_DRAW_ALL_WALLS | CBCGPChartDiagram3D::DWO_OUTLINE_ALL_WALLS);
+                }
+                else
+                {
+                    drawOptions = static_cast<CBCGPChartDiagram3D::DrawWallOptions>(
+                        drawOptions & ~(CBCGPChartDiagram3D::DWO_DRAW_ALL_WALLS | CBCGPChartDiagram3D::DWO_OUTLINE_ALL_WALLS));
+                }
+            }
+            if (propValue(props, QStringLiteral("chart.drawFloor")).isValid())
+            {
+                if (boolProp(props, QStringLiteral("chart.drawFloor"), true))
+                {
+                    drawOptions = static_cast<CBCGPChartDiagram3D::DrawWallOptions>(
+                        drawOptions | CBCGPChartDiagram3D::DWO_DRAW_FLOOR | CBCGPChartDiagram3D::DWO_OUTLINE_FLOOR);
+                }
+                else
+                {
+                    drawOptions = static_cast<CBCGPChartDiagram3D::DrawWallOptions>(
+                        drawOptions & ~(CBCGPChartDiagram3D::DWO_DRAW_FLOOR | CBCGPChartDiagram3D::DWO_OUTLINE_FLOOR));
+                }
+            }
+            diagram3D->SetDrawWallOptions(drawOptions, FALSE);
+        }
+    }
+
+    if (commandKey == QStringLiteral("polar-chart"))
+    {
+        if (CBCGPChartAxisPolarX* polarAxisX = DYNAMIC_DOWNCAST(CBCGPChartAxisPolarX, chart->GetChartAxis(BCGP_CHART_X_POLAR_AXIS)))
+        {
+            polarAxisX->m_bReverseOrder = boolProp(props, QStringLiteral("clockwise"), false);
+            polarAxisX->m_axisStartingAngle = polarStartingAngleForProps(props);
+        }
+    }
+    if (commandKey == QStringLiteral("ternary-chart"))
+    {
+        // CleanUpChartData resets the axis base class, including the fixed
+        // 25-percent unit installed by CBCGPChartTernaryAxis::CommonInit.
+        for (const int axisId : {BCGP_CHART_A_TERNARY_AXIS, BCGP_CHART_B_TERNARY_AXIS, BCGP_CHART_C_TERNARY_AXIS})
+            if (CBCGPChartAxis* axis = chart->GetChartAxis(axisId)) axis->SetFixedMajorUnit(25.0, TRUE);
+        chart->SetTernaryAxesLabelMode(ternaryLabelModeForProps(props), FALSE);
+        chart->SetTernaryAxesTitleMode(ternaryTitleModeForProps(props), FALSE);
+        const bool vertexTitleVisible = boolProp(props, QStringLiteral("vertexTitleVisible"), true);
+        chart->ShowAxisName(BCGP_CHART_A_TERNARY_AXIS, vertexTitleVisible);
+        chart->ShowAxisName(BCGP_CHART_B_TERNARY_AXIS, vertexTitleVisible);
+        chart->ShowAxisName(BCGP_CHART_C_TERNARY_AXIS, vertexTitleVisible);
+    }
+
+    applyChartTextFont(chart);
+}
+
+void applyChartAxisDisplayRanges(CBCGPChartVisualObject* chart,
+                                 const QVariantMap& props,
+                                 const QVariantList& rows)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    const auto applyRange = [&](int axisId, const QString& minimumKey, const QString& maximumKey) {
+        CBCGPChartAxis* axis = chart->GetChartAxis(axisId);
+        if (axis == NULL)
+        {
+            return;
+        }
+
+        bool minimumOk = false;
+        const double minimum = propValue(props, minimumKey).toString().toDouble(&minimumOk);
+        bool maximumOk = false;
+        const double maximum = propValue(props, maximumKey).toString().toDouble(&maximumOk);
+        if (minimumOk && maximumOk && maximum > minimum)
+        {
+            axis->SetFixedDisplayRange(minimum, maximum);
+        }
+        else
+        {
+            axis->SetAutoDisplayRange();
+        }
+    };
+
+    applyRange(BCGP_CHART_X_PRIMARY_AXIS, QStringLiteral("axis.x.min"), QStringLiteral("axis.x.max"));
+    applyRange(BCGP_CHART_Y_PRIMARY_AXIS, QStringLiteral("axis.y.min"), QStringLiteral("axis.y.max"));
+
+    bool minimumConfigured = false;
+    propValue(props, QStringLiteral("axis.y.min")).toString().toDouble(&minimumConfigured);
+    if (minimumConfigured)
+    {
+        return;
+    }
+
+    bool hasNumericValue = false;
+    bool allNonNegative = true;
+    for (int rowIndex = 0; rowIndex < rows.size(); ++rowIndex)
+    {
+        const QVariantMap row = rows.at(rowIndex).toMap();
+        for (int valueIndex = 1; valueIndex <= 5; ++valueIndex)
+        {
+            const QString key = valueIndex == 1 ? QStringLiteral("y") : QStringLiteral("y%1").arg(valueIndex);
+            const QVariant value = row.value(key);
+            bool numeric = false;
+            const double number = value.toString().toDouble(&numeric);
+            if (!numeric)
+            {
+                continue;
+            }
+            hasNumericValue = true;
+            allNonNegative = allNonNegative && number >= 0.0;
+        }
+    }
+    if (hasNumericValue && allNonNegative)
+    {
+        if (CBCGPChartAxis* axisY = chart->GetChartAxis(BCGP_CHART_Y_PRIMARY_AXIS))
+        {
+            axisY->SetFixedMinimumDisplayValue(0.0, FALSE);
+        }
+    }
+}
+
+// BCG finalizes several layout-dependent chart objects only after data and
+// automatic axis ranges exist.  Keep this final pass in the same phase as the
+// designer preview, even though common defaults are also installed before the
+// series are created.
+void applyChartFinalPresentation(CBCGPChartVisualObject* chart,
+                                 const QVariantMap& props,
+                                 const QString& commandKey)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    const bool showDataTable = boolProp(props, QStringLiteral("showDataTable"), false);
+    if (showDataTable)
+    {
+        BCGPChartFormatDataTable dataTableFormat;
+        dataTableFormat.m_labelFormat.m_textFormat.SetFontFamily(runtimeChartFontFamily());
+        dataTableFormat.m_bShowLegendKeys = boolProp(props, QStringLiteral("dataTable.legendKeys"), false);
+        dataTableFormat.m_bInterlaceRows = boolProp(props, QStringLiteral("dataTable.interlaceRows"), false);
+        dataTableFormat.m_bDrawHorizontalGridLines = boolProp(props, QStringLiteral("dataTable.horizontalLines"), true);
+        dataTableFormat.m_bDrawVerticalGridLines = boolProp(props, QStringLiteral("dataTable.verticalLines"), true);
+        dataTableFormat.m_bDrawOutline = boolProp(props, QStringLiteral("dataTable.outline"), true);
+        dataTableFormat.m_bRoundValues = boolProp(props, QStringLiteral("dataTable.roundValues"), true);
+        dataTableFormat.SetContentPadding(CBCGPSize(
+            doubleProp(props, QStringLiteral("dataTable.paddingX"), 3.0),
+            doubleProp(props, QStringLiteral("dataTable.paddingY"), 2.0)));
+        if (boolProp(props, QStringLiteral("dataTable.customColors"), false))
+        {
+            const QColor fillColor = toQColor(propValue(props, QStringLiteral("dataTable.fillColor")), QColor(QStringLiteral("#FFE4C4")));
+            const QColor interlaceColor = toQColor(propValue(props, QStringLiteral("dataTable.interlaceFillColor")), QColor(QStringLiteral("#E6E6FA")));
+            const QColor textColor = toQColor(propValue(props, QStringLiteral("dataTable.textColor")), QColor(QStringLiteral("#1E90FF")));
+            const QColor horizontalLineColor = toQColor(propValue(props, QStringLiteral("dataTable.horizontalLineColor")), QColor(QStringLiteral("#1E90FF")));
+            const QColor verticalLineColor = toQColor(propValue(props, QStringLiteral("dataTable.verticalLineColor")), QColor(QStringLiteral("#FFA07A")));
+            const QColor outlineColor = toQColor(propValue(props, QStringLiteral("dataTable.outlineColor")), QColor(QStringLiteral("#1E90FF")));
+            dataTableFormat.m_labelFormat.m_brTextColor.SetColor(toBcgColor(textColor));
+            dataTableFormat.m_brFill.SetColor(toBcgColor(fillColor));
+            dataTableFormat.m_brInterlaceFill.SetColor(toBcgColor(interlaceColor));
+            dataTableFormat.m_horizontalGridLinesFormat.m_brLineColor.SetColor(toBcgColor(horizontalLineColor));
+            dataTableFormat.m_verticalGridLinesFormat.m_brLineColor.SetColor(toBcgColor(verticalLineColor));
+            dataTableFormat.m_outlineFormat.m_brLineColor.SetColor(toBcgColor(outlineColor));
+            dataTableFormat.m_bCustomInterlaceColor = TRUE;
+        }
+        chart->ShowDataTable(TRUE, &dataTableFormat);
+    }
+    else
+    {
+        chart->ShowDataTable(FALSE, NULL);
+    }
+
+    const bool showLegend = resolvedLegendVisible(props, commandKey);
+    const bool showAxis = resolvedAxisVisible(props, commandKey);
+    const bool showGrid = resolvedGridVisible(props, commandKey);
+    const QString axisXName = stringProp(props, QStringLiteral("axis.x.name"));
+    const QString axisYName = stringProp(props, QStringLiteral("axis.y.name"));
+    chart->SetLegendPosition(showLegend ? legendPositionForProps(props) : BCGPChartLayout::LP_NONE, FALSE);
+    chart->SetAxisName(BCGP_CHART_X_PRIMARY_AXIS, toCString(axisXName));
+    chart->SetAxisName(BCGP_CHART_Y_PRIMARY_AXIS, toCString(axisYName));
+    chart->ShowAxis(BCGP_CHART_X_PRIMARY_AXIS, showAxis || showDataTable, TRUE);
+    chart->ShowAxis(BCGP_CHART_Y_PRIMARY_AXIS, showAxis || showDataTable, TRUE);
+    chart->ShowAxisName(BCGP_CHART_X_PRIMARY_AXIS, showAxis && !showDataTable && !axisXName.trimmed().isEmpty());
+    chart->ShowAxisName(BCGP_CHART_Y_PRIMARY_AXIS, showAxis && !showDataTable && !axisYName.trimmed().isEmpty());
+    chart->ShowAxisGridLines(BCGP_CHART_X_PRIMARY_AXIS, showGrid,
+                             boolProp(props, QStringLiteral("axis.x.minorGrid"), false) ? TRUE : FALSE);
+    chart->ShowAxisGridLines(BCGP_CHART_Y_PRIMARY_AXIS, showGrid,
+                             boolProp(props, QStringLiteral("axis.y.minorGrid"), false) ? TRUE : FALSE);
+    chart->ShowAxisIntervalInterlacing(BCGP_CHART_X_PRIMARY_AXIS,
+                                       boolProp(props, QStringLiteral("xAxisIntervalInterlacing"), defaultXAxisInterlacing(commandKey)) ? TRUE : FALSE);
+    chart->ShowAxisIntervalInterlacing(BCGP_CHART_Y_PRIMARY_AXIS,
+                                       boolProp(props, QStringLiteral("yAxisIntervalInterlacing"), defaultYAxisInterlacing(commandKey)) ? TRUE : FALSE);
+
+    // Match the final designer/MFC presentation phase. The preliminary
+    // nonnegative-value pass may fix the primary Y minimum at zero; leaving
+    // that transient setting here compresses stock data. Explicit configured
+    // ranges still take precedence.
+    for (const int axisId : {BCGP_CHART_X_PRIMARY_AXIS, BCGP_CHART_Y_PRIMARY_AXIS})
+    {
+        if (CBCGPChartAxis* axis = chart->GetChartAxis(axisId))
+        {
+            const QString prefix = axisId == BCGP_CHART_X_PRIMARY_AXIS
+                ? QStringLiteral("axis.x.") : QStringLiteral("axis.y.");
+            bool minOk = false, maxOk = false;
+            const double minimum = propValue(props, prefix + QStringLiteral("min")).toString().toDouble(&minOk);
+            const double maximum = propValue(props, prefix + QStringLiteral("max")).toString().toDouble(&maxOk);
+            if (minOk && maxOk && maximum > minimum)
+                axis->SetFixedDisplayRange(minimum, maximum);
+            else
+                axis->SetAutoDisplayRange();
+        }
+    }
+
+    // Realtime samples use OLE Automation timestamps on the X axis.  Format
+    // them as clock time so an operator sees an actual time axis rather than
+    // an implementation sample counter.
+    if (boolProp(props, QStringLiteral("runtime.chart.xDateTime"), false))
+    {
+        if (CBCGPChartAxis* axisX = chart->GetChartAxis(BCGP_CHART_X_PRIMARY_AXIS))
+        {
+            axisX->m_bFormatAsDate = TRUE;
+            axisX->m_strDataFormat = _T("%H:%M:%S");
+        }
+    }
+}
+
+bool supportsMultiSeries(const QString& commandKey, BCGPChartCategory category, BCGPChartType chartType, const QVariantMap& props, const QVariantList& rows)
+{
+    if (chartType == BCGP_CT_RANGE)
+    {
+        return false;
+    }
+
+    if (!runtimeSeriesDefinitions(props).isEmpty())
+    {
+        return category == BCGPChartLine
+            || category == BCGPChartLine3D
+            || category == BCGPChartHistoricalLine
+            || category == BCGPChartLongData
+            || category == BCGPChartArea
+            || category == BCGPChartArea3D
+            || category == BCGPChartColumn
+            || category == BCGPChartColumn3D
+            || category == BCGPChartBar
+            || category == BCGPChartBar3D
+            || category == BCGPChartBarSmart
+            || category == BCGPChartBar3DSmart;
+    }
+
+    if (commandKey == QStringLiteral("historical-line-chart") || commandKey == QStringLiteral("long-data-chart"))
+    {
+        return false;
+    }
+
+    if (!hasSecondarySeriesValues(rows))
+    {
+        return false;
+    }
+
+    return category == BCGPChartLine
+        || category == BCGPChartLine3D
+        || category == BCGPChartArea
+        || category == BCGPChartArea3D
+        || category == BCGPChartColumn
+        || category == BCGPChartColumn3D
+        || category == BCGPChartBar
+        || category == BCGPChartBar3D
+        || category == BCGPChartBarSmart
+        || category == BCGPChartBar3DSmart;
+}
+
+void populateMultiSeries(CBCGPChartVisualObject* chart, const QVariantMap& props, const QString& commandKey, const QVariantList& rows)
+{
+    QStringList seriesNames = configuredSeriesNames(props);
+    QVector<QPair<QString, CBCGPChartSeries*> > seriesEntries;
+    const QVariantList runtimeSeries = runtimeSeriesDefinitions(props);
+
+    if (!runtimeSeries.isEmpty())
+    {
+        for (const QVariant& runtimeSeriesValue : runtimeSeries)
+        {
+            const QVariantMap definition = runtimeSeriesValue.toMap();
+            const QString valueKey = definition.value(QStringLiteral("key")).toString();
+            bool hasValues = false;
+            for (const QVariant& rowValue : rows)
+            {
+                if (rowHasValue(rowValue.toMap(), valueKey))
+                {
+                    hasValues = true;
+                    break;
+                }
+            }
+            if (!hasValues)
+            {
+                continue;
+            }
+            const QString seriesName = definition.value(QStringLiteral("name")).toString();
+            CBCGPChartSeries* series = chart->CreateSeries(toCString(resolvedLegendVisible(props, commandKey) ? seriesName : QString()));
+            if (series != NULL)
+            {
+                applyRuntimeSeriesColor(series, definition);
+                seriesEntries.append(qMakePair(valueKey, series));
+            }
+        }
+    }
+
+    for (int index = 0; runtimeSeries.isEmpty() && index < 5; ++index)
+    {
+        const QString valueKey = seriesValueKey(index);
+        bool hasValues = false;
+        for (int rowIndex = 0; rowIndex < rows.size(); ++rowIndex)
+        {
+            if (rowHasValue(rows.at(rowIndex).toMap(), valueKey))
+            {
+                hasValues = true;
+                break;
+            }
+        }
+
+        if (!hasValues)
+        {
+            continue;
+        }
+
+        const QString seriesName = index < seriesNames.size()
+            ? seriesNames.at(index)
+            : (commandKey == QStringLiteral("line3d-chart") ? line3dSeriesName(index) : defaultSeriesName(index, commandKey));
+        CBCGPChartSeries* series = chart->CreateSeries(toCString(resolvedLegendVisible(props, commandKey) ? seriesName : QString()));
+        if (series != NULL)
+        {
+            seriesEntries.append(qMakePair(valueKey, series));
+        }
+    }
+
+    if (commandKey == QStringLiteral("historical-line-chart"))
+    {
+        const int configuredDepth = (std::max)(0, intProp(props, QStringLiteral("historyDepth"), 0));
+        const int rowDepth = (std::max)(2, int(rows.size()));
+        const int effectiveDepth = configuredDepth > 0
+            ? (std::max)(2, (std::min)(configuredDepth, rowDepth))
+            : rowDepth;
+        for (const QPair<QString, CBCGPChartSeries*>& entry : seriesEntries)
+        {
+            if (CBCGPChartHistoricalLineSeries* historicalSeries =
+                    DYNAMIC_DOWNCAST(CBCGPChartHistoricalLineSeries, entry.second))
+            {
+                // Historical series pre-allocate and initialise their ring
+                // buffer.  Configure the depth before appending samples;
+                // doing it afterwards clears every value back to the default.
+                historicalSeries->SetHistoryDepth(effectiveDepth, TRUE, 0.0);
+            }
+        }
+    }
+
+    RuntimePerformanceTimer pointAddTimer(RuntimePerformanceMetric::ChartPointAdd,
+                                          "chart.full_multi_series");
+    for (int rowIndex = 0; rowIndex < rows.size(); ++rowIndex)
+    {
+        const QVariantMap row = rows.at(rowIndex).toMap();
+        const QString categoryName = row.value(QStringLiteral("x"), QString::number(rowIndex + 1)).toString();
+        const bool hasXValue = rowHasValue(row, QStringLiteral("xValue"));
+        const double xValue = rowNumber(row, QStringLiteral("xValue"), rowIndex + 1.0);
+
+        for (int seriesIndex = 0; seriesIndex < seriesEntries.size(); ++seriesIndex)
+        {
+            CBCGPChartSeries* series = seriesEntries.at(seriesIndex).second;
+            const QString valueKey = seriesEntries.at(seriesIndex).first;
+            if (series == NULL || !rowHasValue(row, valueKey))
+            {
+                continue;
+            }
+
+            const double value = row.value(valueKey).toDouble();
+            if (hasXValue)
+            {
+                series->AddDataPoint(value, xValue);
+                pointAddTimer.addUnits(1);
+            }
+            else if (seriesIndex == 0)
+            {
+                series->AddDataPoint(toCString(categoryName), value);
+                pointAddTimer.addUnits(1);
+            }
+            else
+            {
+                series->AddDataPoint(value);
+                pointAddTimer.addUnits(1);
+            }
+        }
+    }
+
+    for (int index = 0; index < seriesEntries.size(); ++index)
+    {
+        CBCGPChartSeries* series = seriesEntries.at(index).second;
+        if (series != NULL)
+        {
+            series->SetCurveType(effectiveCurveTypeForCommand(commandKey, props));
+            applySeriesProps(series, props, commandKey);
+            applySeriesTextFont(series);
+            for (const QVariant& definitionValue : runtimeSeries)
+            {
+                const QVariantMap definition = definitionValue.toMap();
+                if (definition.value(QStringLiteral("key")).toString() == seriesEntries.at(index).first)
+                {
+                    applyRuntimeSeriesColor(series, definition);
+                    break;
+                }
+            }
+            applyAutomaticPointColors(series, props, commandKey);
+        }
+    }
+}
+
+void populateSingleSeries(CBCGPChartVisualObject* chart, const QVariantMap& props, const QString& commandKey, BCGPChartCategory category, BCGPChartType chartType, const QVariantList& rows)
+{
+    const QStringList seriesNames = configuredSeriesNames(props);
+    const QVariantList runtimeSeries = runtimeSeriesDefinitions(props);
+    const QVariantMap runtimeSeriesDefinition = runtimeSeries.isEmpty() ? QVariantMap() : runtimeSeries.first().toMap();
+    const QString runtimeValueKey = runtimeSeriesDefinition.value(QStringLiteral("key")).toString();
+    const QString seriesName = !runtimeSeriesDefinition.isEmpty()
+        ? runtimeSeriesDefinition.value(QStringLiteral("name")).toString()
+        : (seriesNames.isEmpty() ? defaultSeriesName(0, commandKey) : seriesNames.first());
+    CBCGPChartSeries* series = chart->CreateSeries(toCString(resolvedLegendVisible(props, commandKey) ? seriesName : QString()));
+    if (series == NULL)
+    {
+        series = chart->CreateSeries(_T(""));
+    }
+    if (series == NULL)
+    {
+        return;
+    }
+
+    // A ternary series defaults to CCT_NO_LINE in BCG. Its editor has no
+    // curve interpolation option; the generic line fallback must not turn
+    // the default scatter into a connected polygon only in the runtime.
+    if (category != BCGPChartTernary)
+        series->SetCurveType(effectiveCurveTypeForCommand(commandKey, props));
+
+    if (category == BCGPChartBubble)
+    {
+        for (int index = 0; index < rows.size(); ++index)
+        {
+            const QVariantMap row = rows.at(index).toMap();
+            series->AddDataPoint(
+                rowNumber(row, runtimeValueKey.isEmpty() ? QStringLiteral("y") : runtimeValueKey, 0.0),
+                rowNumber(row, QStringLiteral("x"), index + 1.0),
+                rowNumber(row, runtimeValueKey.isEmpty() ? QStringLiteral("y2") : runtimeValueKey + QStringLiteral(".size"), rowNumber(row, QStringLiteral("size"), rowNumber(row, QStringLiteral("z"), 12.0))));
+        }
+    }
+    else if (category == BCGPChartStock)
+    {
+        CBCGPChartStockSeries* stockSeries = DYNAMIC_DOWNCAST(CBCGPChartStockSeries, series);
+        if (stockSeries != NULL)
+        {
+            QVector<QPair<double, COleDateTime> > volumes;
+            for (int index = 0; index < rows.size(); ++index)
+            {
+                const QVariantMap row = rows.at(index).toMap();
+                const COleDateTime dateTime = stockDateTime(row, index);
+                stockSeries->AddData(CBCGPChartStockData(
+                    rowNumber(row, QStringLiteral("y"), 0.0),
+                    rowNumber(row, QStringLiteral("y2"), rowNumber(row, QStringLiteral("y"), 0.0)),
+                    rowNumber(row, QStringLiteral("y3"), rowNumber(row, QStringLiteral("y"), 0.0)),
+                    rowNumber(row, QStringLiteral("y4"), rowNumber(row, QStringLiteral("y"), 0.0)),
+                    dateTime));
+                if (rowHasValue(row, QStringLiteral("y5")))
+                {
+                    volumes.append(qMakePair(rowNumber(row, QStringLiteral("y5"), 0.0), dateTime));
+                }
+            }
+            if (CBCGPChartAxis* axisX = chart->GetChartAxis(BCGP_CHART_X_PRIMARY_AXIS))
+            {
+                axisX->m_bFormatAsDate = TRUE;
+                axisX->m_strDataFormat = _T("%H:%M");
+            }
+            if (!volumes.isEmpty())
+            {
+                CBCGPChartHistogramSeries* volumeSeries = new CBCGPChartHistogramSeries(chart, toCString(trs("Volume")));
+                for (const QPair<double, COleDateTime>& volume : volumes)
+                {
+                    volumeSeries->AddDataPoint(volume.first, volume.second);
+                }
+                chart->AddSeries(volumeSeries);
+                volumeSeries->m_bIncludeSeriesToLegend = FALSE;
+                if (CBCGPChartAxis* axisY = chart->GetChartAxis(BCGP_CHART_Y_PRIMARY_AXIS))
+                {
+                    if (CBCGPChartAxis* volumeAxis = axisY->Split(70, 4, NULL, FALSE))
+                    {
+                        volumeAxis->m_strDataFormat = _T("%.0f");
+                        volumeSeries->SetRelatedAxis(volumeAxis, CBCGPChartSeries::AI_Y);
+                    }
+                }
+            }
+        }
+    }
+    else if (category == BCGPChartTernary)
+    {
+        const int seriesIndex = chart->FindSeriesIndex(series);
+        for (int index = 0; index < rows.size(); ++index)
+        {
+            const QVariantMap row = rows.at(index).toMap();
+            chart->AddChartDataYY1Y2(
+                rowNumber(row, QStringLiteral("a"), rowNumber(row, QStringLiteral("x"), 30.0)),
+                rowNumber(row, QStringLiteral("b"), rowNumber(row, QStringLiteral("y"), 30.0)),
+                rowNumber(row, QStringLiteral("c"), rowNumber(row, QStringLiteral("y2"), 40.0)),
+                seriesIndex);
+        }
+    }
+    else if (category == BCGPChartBoxPlot)
+    {
+        CBCGPChartBoxPlotSeries* boxSeries = DYNAMIC_DOWNCAST(CBCGPChartBoxPlotSeries, series);
+        if (boxSeries != NULL)
+        {
+            for (int index = 0; index < rows.size(); ++index)
+            {
+                const QVariantMap row = rows.at(index).toMap();
+                boxSeries->AddData(
+                    toCString(row.value(QStringLiteral("x"), QString::number(index + 1)).toString()),
+                    CBCGPChartBoxPlotData(
+                        rowNumber(row, QStringLiteral("y"), 0.0),
+                        rowNumber(row, QStringLiteral("y2"), 0.0),
+                        rowNumber(row, QStringLiteral("y3"), 0.0),
+                        rowNumber(row, QStringLiteral("y4"), 0.0),
+                        rowNumber(row, QStringLiteral("y5"), 0.0)));
+            }
+        }
+    }
+    else
+    {
+        RuntimePerformanceTimer pointAddTimer(RuntimePerformanceMetric::ChartPointAdd,
+                                              "chart.full_single_series");
+        if (category == BCGPChartHistoricalLine)
+        {
+            if (CBCGPChartHistoricalLineSeries* historicalSeries = DYNAMIC_DOWNCAST(CBCGPChartHistoricalLineSeries, series))
+            {
+                const int historyDepth = (std::max)(0, intProp(props, QStringLiteral("historyDepth"), 0));
+                // Match the existing multi-series path: automatic depth is the
+                // current row count, not a prefilled 1000-point empty buffer.
+                const int rowDepth = (std::max)(1, int(rows.size()));
+                historicalSeries->SetHistoryDepth(historyDepth > 0
+                    ? (std::max)(1, (std::min)(historyDepth, rowDepth)) : rowDepth, TRUE, 0.0);
+            }
+        }
+        for (int index = 0; index < rows.size(); ++index)
+        {
+            const QVariantMap row = rows.at(index).toMap();
+            const QString categoryName = row.value(QStringLiteral("x"), QString::number(index + 1)).toString();
+            if (category == BCGPChartPolar)
+            {
+                series->AddDataPoint(rowNumber(row, QStringLiteral("y"), 0.0), rowNumber(row, QStringLiteral("x"), index + 1.0));
+                pointAddTimer.addUnits(1);
+            }
+            else if (chartType == BCGP_CT_RANGE)
+            {
+                series->AddDataPoint(
+                    rowNumber(row, runtimeValueKey.isEmpty() ? QStringLiteral("y") : runtimeValueKey, 0.0),
+                    rowNumber(row, QStringLiteral("xValue"), index + 1.0),
+                    rowNumber(row, runtimeValueKey.isEmpty() ? QStringLiteral("y2") : runtimeValueKey + QStringLiteral(".upper"), 0.0));
+                pointAddTimer.addUnits(1);
+            }
+            else if (category == BCGPChartHistoricalLine || category == BCGPChartLongData || row.contains(QStringLiteral("xValue")))
+            {
+                series->AddDataPoint(
+                    rowNumber(row, runtimeValueKey.isEmpty() ? QStringLiteral("y") : runtimeValueKey, 0.0),
+                    rowNumber(row, QStringLiteral("xValue"), index + 1.0));
+                pointAddTimer.addUnits(1);
+            }
+            else
+            {
+                series->AddDataPoint(toCString(categoryName), rowNumber(row, runtimeValueKey.isEmpty() ? QStringLiteral("y") : runtimeValueKey, 0.0));
+                pointAddTimer.addUnits(1);
+            }
+        }
+    }
+
+    applySeriesProps(series, props, commandKey);
+    applySeriesTextFont(series);
+    applyRuntimeSeriesColor(series, runtimeSeriesDefinition);
+    applyAutomaticPointColors(series, props, commandKey);
+}
+
+void configureChartObject(CBCGPChartVisualObject* chart,
+                          const QVariantMap& props,
+                          const QString& commandKey,
+                          const QVariantList& rows,
+                          bool resetAxes,
+                          int logicalDpiY)
+{
+    if (chart == NULL)
+    {
+        return;
+    }
+
+    RuntimePerformanceTimer configureTimer(RuntimePerformanceMetric::ChartConfigure,
+                                           "chart.full_rebuild");
+    configureTimer.setUnits(static_cast<quint64>(rows.size()));
+
+    const BCGPChartCategory category = chartCategoryForCommand(commandKey);
+    const BCGPChartType chartType = chartTypeForProps(props);
+    chart->EnableRedraw(FALSE);
+    // Rebuilt formats start at their unscaled font sizes. SetScaleRatio skips
+    // equal ratios, so retaining the previous responsive ratio would prevent
+    // the next paint from propagating it to the new axis/series formats.
+    if (category == BCGPChartPolar || category == BCGPChartTernary)
+        chart->SetScaleRatio(CBCGPSize(1.0, 1.0));
+    const bool rebuildingStockAxes = category == BCGPChartStock || chart->GetChartCategory() == BCGPChartStock;
+    chart->CleanUpChartData(-1, TRUE);
+    // As in the official Stock view, data cleanup alone does not remove the
+    // split axes. Reusing them and splitting again shrinks the price/volume
+    // panels on every value refresh. Other chart categories keep custom axes.
+    if (rebuildingStockAxes)
+        for (int id = chart->GetAxisCount() - 1; id >= BCGP_CHART_FIRST_CUSTOM_ID; --id)
+            if (CBCGPChartAxis* axis = chart->GetChartAxis(id)) chart->RemoveCustomAxis(axis, FALSE);
+    chart->SetChartType(category, chartType, FALSE, resetAxes ? TRUE : FALSE);
+    applyCommonChartProps(chart, props, commandKey);
+    if (!rows.isEmpty())
+    {
+        if (supportsMultiSeries(commandKey, category, chartType, props, rows))
+        {
+            populateMultiSeries(chart, props, commandKey, rows);
+        }
+        else
+        {
+            populateSingleSeries(chart, props, commandKey, category, chartType, rows);
+        }
+    }
+    chart->SetSeriesShadow(boolProp(props, QStringLiteral("seriesShadow"), false));
+    applyTernaryMarkerOpacity(chart);
+    applyChartAxisDisplayRanges(chart, props, rows);
+    applyChartFinalPresentation(chart, props, commandKey);
+    applyChartAxisTextStyle(chart, props, logicalDpiY);
+    chart->EnableRedraw(TRUE);
+    chart->SetDirty(TRUE, FALSE);
+}
+
+void paintRuntimeAnnotations(QPainter* painter, CBCGPChartVisualObject* chart, const QVariantMap& props)
+{
+    if (painter == NULL || chart == NULL)
+    {
+        return;
+    }
+    const QVariantList annotations = listProp(props, QStringLiteral("runtime.chart.annotations"));
+    if (annotations.isEmpty())
+    {
+        return;
+    }
+    const CBCGPRect diagram = chart->GetDiagramArea();
+    const QRect plot(qRound(diagram.left), qRound(diagram.top),
+                     qRound(diagram.Width()), qRound(diagram.Height()));
+    if (plot.width() <= 1 || plot.height() <= 1)
+    {
+        return;
+    }
+    for (const QVariant& annotationValue : annotations)
+    {
+        const QVariantMap annotation = annotationValue.toMap();
+        QColor color = QColor::fromRgba(static_cast<QRgb>(annotation.value(QStringLiteral("color")).toULongLong()));
+        if (!color.isValid() || color.alpha() == 0) color = QColor(QStringLiteral("#D14343"));
+        const QString axis = annotation.value(QStringLiteral("axis"), QStringLiteral("y")).toString().toLower();
+        CBCGPChartAxis* chartAxis = chart->GetChartAxis(axis == QStringLiteral("x")
+            ? BCGP_CHART_X_PRIMARY_AXIS : BCGP_CHART_Y_PRIMARY_AXIS);
+        if (chartAxis == NULL) continue;
+        const auto positionFor = [chartAxis](double value) { return qRound(chartAxis->PointFromValue(value, FALSE)); };
+        if (annotation.value(QStringLiteral("kind")).toString() == QStringLiteral("range"))
+        {
+            const int first = positionFor(annotation.value(QStringLiteral("min")).toDouble());
+            const int second = positionFor(annotation.value(QStringLiteral("max")).toDouble());
+            QColor fill = color; fill.setAlphaF(qBound(0.0, annotation.value(QStringLiteral("opacity"), 0.20).toDouble(), 1.0));
+            if (axis == QStringLiteral("x")) painter->fillRect(QRect(qMin(first, second), plot.top(), qAbs(first - second), plot.height()), fill);
+            else painter->fillRect(QRect(plot.left(), qMin(first, second), plot.width(), qAbs(first - second)), fill);
+            continue;
+        }
+        painter->setPen(QPen(color, 1.5, Qt::DashLine));
+        const int position = positionFor(annotation.value(QStringLiteral("value")).toDouble());
+        if (axis == QStringLiteral("x")) painter->drawLine(position, plot.top(), position, plot.bottom());
+        else painter->drawLine(plot.left(), position, plot.right(), position);
+        const QString label = annotation.value(QStringLiteral("label")).toString();
+        if (!label.isEmpty())
+        {
+            const QRect labelRect = axis == QStringLiteral("x")
+                ? QRect(position + 3, plot.top() + 3, plot.right() - position - 3, 16)
+                : QRect(plot.left() + 3, position - 16, plot.width() - 6, 16);
+            painter->drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, label);
+        }
+    }
+}
+
+class CChartControlWidget : public QWidget, public CWnd
+{
+public:
+    explicit CChartControlWidget(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_widget(widget)
+        , m_refreshTimer(this)
+        , m_realtimeSampleTimer(this)
+    {
+        setAttribute(Qt::WA_OpaquePaintEvent, false);
+        setAttribute(Qt::WA_Hover, true);
+        setAutoFillBackground(false);
+        setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
+
+        SetQtWidget(this);
+        CreateCompatWindow(CRect(0, 0, qMax(1, width()), qMax(1, height())), NULL, 0, WS_VISIBLE);
+        m_chartCtrl.SetQtWidget(this);
+        m_chartCtrl.Create(CRect(0, 0, qMax(1, width()), qMax(1, height())), static_cast<CWnd*>(this), 100);
+        m_chartCaptureHandle = m_chartCtrl.GetSafeHwnd();
+
+
+        m_refreshTimer.setSingleShot(true);
+        connect(&m_refreshTimer, &QTimer::timeout, this, [this]() {
+            refreshChart(m_pendingViewportReset, m_pendingAnimation);
+            m_pendingViewportReset = false;
+            m_pendingAnimation = false;
+        });
+        connect(&m_realtimeSampleTimer, &QTimer::timeout, this, [this]() {
+            if (isVisible()) appendRealtimeSample();
+        });
+
+        syncChartSize();
+        refreshChart(true, true);
+    }
+
+    ~CChartControlWidget() override
+    {
+        m_refreshTimer.stop();
+        m_realtimeSampleTimer.stop();
+        invalidateRealtimeSeriesCache();
+        if (GetCapture() == m_chartCaptureHandle)
+        {
+            ReleaseCapture();
+        }
+        if (QWidget::mouseGrabber() == this)
+        {
+            releaseMouse();
+        }
+        BCGPResetAsyncKeyStates();
+        m_chartCtrl.SetQtWidget(NULL);
+        m_chartCtrl.DestroyWindow();
+        SetQtWidget(NULL);
+        DestroyWindow();
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            const QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (m_synchronizingRealtimeProperties
+                && (propertyName == QByteArrayLiteral("value")
+                    || propertyName == QByteArrayLiteral("runtime.chart.series")
+                    || propertyName == QByteArrayLiteral("runtime.chart.xDateTime")))
+            {
+                return QWidget::event(event);
+            }
+            if (propertyName.startsWith("tn.chart."))
+            {
+                return QWidget::event(event);
+            }
+            static const QByteArray kRealtimeBindingPrefix("chart.binding.");
+            if (propertyName.startsWith(kRealtimeBindingPrefix))
+            {
+                const QString bindingId = QString::fromUtf8(propertyName.mid(kRealtimeBindingPrefix.size()));
+                if (!bindingId.isEmpty())
+                {
+                    m_realtimeValues.insert(bindingId, property(propertyName.constData()));
+                    configureRealtimeSampling();
+                    if (!m_realtimeSampleTimer.isActive())
+                    {
+                        appendRealtimeSample();
+                        m_realtimeSampleTimer.start();
+                    }
+                }
+                return QWidget::event(event);
+            }
+
+            QVariantMap props = m_widget.props();
+            const QString changedProperty = QString::fromUtf8(propertyName);
+            props.insert(changedProperty, property(propertyName.constData()));
+            m_widget.setProps(props);
+
+            if (changedProperty == QStringLiteral("realtimeSampleIntervalMs")
+                || changedProperty == QStringLiteral("realtimeMaxPoints"))
+            {
+                configureRealtimeSampling();
+            }
+
+            if (changedProperty.startsWith(QStringLiteral("interaction.")))
+            {
+                applyInteractionProps();
+                update();
+            }
+            else if (changedProperty == QStringLiteral("runtime.chart.annotations"))
+            {
+                update();
+            }
+            else
+            {
+                const bool animate = changedProperty == QStringLiteral("value")
+                    && property("tn.chart.animateNextUpdate").toBool();
+                if (animate) setProperty("tn.chart.animateNextUpdate", false);
+                scheduleRefresh(resetsViewport(changedProperty), animate);
+            }
+        }
+        else if (event != NULL && event->type() == QEvent::Show)
+        {
+            configureRealtimeSampling();
+            if (!m_realtimeValues.isEmpty() && !m_realtimeSampleTimer.isActive())
+                m_realtimeSampleTimer.start();
+        }
+        else if (event != NULL && event->type() == QEvent::Hide)
+        {
+            m_realtimeSampleTimer.stop();
+            releaseChartMouseCapture();
+        }
+        else if (event != NULL && event->type() == QEvent::ToolTip)
+        {
+            QHelpEvent* helpEvent = static_cast<QHelpEvent*>(event);
+            if (showChartToolTip(helpEvent))
+            {
+                event->accept();
+                return true;
+            }
+            QToolTip::hideText();
+        }
+        return QWidget::event(event);
+    }
+
+    void paintEvent(QPaintEvent* event) override
+    {
+        Q_UNUSED(event);
+        if (m_inPaint)
+        {
+            return;
+        }
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+        painter.fillRect(rect(), palette().window());
+
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart != NULL)
+        {
+            m_inPaint = true;
+            CPaintDC dc(&painter, &m_chartCtrl);
+            RuntimePerformanceTimer paintTimer(RuntimePerformanceMetric::ChartDoPaint,
+                                               "chart.bcg_do_paint");
+            traceResponsiveLayout("before-responsive", chart);
+            bcgApplyResponsiveChartLayout(chart);
+            traceResponsiveLayout("after-responsive", chart);
+            m_chartCtrl.DoPaint(&dc, CRect(0, 0, width(), height()));
+            traceResponsiveLayout("after-paint", chart);
+#ifdef TN_BCG_ALIGNMENT_CAPTURE_STATE
+            bcgCaptureChartState(chart);
+#endif
+            m_inPaint = false;
+            paintRuntimeAnnotations(&painter, chart, m_widget.props());
+            return;
+        }
+
+        painter.setPen(QColor(QStringLiteral("#6B7280")));
+        painter.setBrush(QColor(QStringLiteral("#F3F4F6")));
+        painter.drawRect(rect().adjusted(0, 0, -1, -1));
+        painter.drawText(rect(), Qt::AlignCenter, QStringLiteral("[BCG] %1").arg(commandKeyForWidget(m_widget)));
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QWidget::resizeEvent(event);
+        syncChartSize();
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        syncModifierStates(event->modifiers());
+        syncMouseButtonStates(event->buttons() | event->button());
+        if (!hasFocus()) setFocus(Qt::MouseFocusReason);
+
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart != NULL && chart->OnMouseDown(toChartButton(event->button()), toChartPoint(event->position())))
+        {
+            SetCapture(m_chartCtrl.GetSafeHwnd());
+            syncMouseCapture();
+            applyCompatCursor();
+            event->accept();
+            return;
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        syncModifierStates(event->modifiers());
+        if (CBCGPChartVisualObject* chart = m_chartCtrl.GetChart())
+        {
+            chart->OnMouseUp(toChartButton(event->button()), toChartPoint(event->position()));
+        }
+        if (GetCapture() == m_chartCtrl.GetSafeHwnd()) ReleaseCapture();
+        syncMouseCapture();
+        syncMouseButtonStates(event->buttons());
+        applyCompatCursor();
+        updateViewportLock();
+        QWidget::mouseReleaseEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        syncModifierStates(event->modifiers());
+        syncMouseButtonStates(event->buttons());
+        if (CBCGPChartVisualObject* chart = m_chartCtrl.GetChart())
+        {
+            const CBCGPPoint point = toChartPoint(event->position());
+            chart->OnMouseMove(point);
+            chart->OnSetMouseCursor(point);
+            applyCompatCursor();
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void leaveEvent(QEvent* event) override
+    {
+        if (CBCGPChartVisualObject* chart = m_chartCtrl.GetChart()) chart->OnMouseLeave();
+        syncMouseButtonStates(Qt::NoButton);
+        BCGPCurrentCursorStorage() = BCGPMakeCursorHandle(IDC_ARROW);
+        unsetCursor();
+        QToolTip::hideText();
+        QWidget::leaveEvent(event);
+    }
+
+    void wheelEvent(QWheelEvent* event) override
+    {
+        syncModifierStates(event->modifiers());
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        const QPoint delta = event->angleDelta();
+        if (chart != NULL && !delta.isNull()
+            && chart->OnMouseWheel(toChartPoint(event->position()), static_cast<short>(delta.y())))
+        {
+            updateViewportLock();
+            event->accept();
+            return;
+        }
+        QWidget::wheelEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        syncModifierStates(event->modifiers());
+        QWidget::keyPressEvent(event);
+    }
+
+    void keyReleaseEvent(QKeyEvent* event) override
+    {
+        syncModifierStates(event->modifiers());
+        QWidget::keyReleaseEvent(event);
+    }
+
+    void focusOutEvent(QFocusEvent* event) override
+    {
+        releaseChartMouseCapture();
+        BCGPResetAsyncKeyStates();
+        QWidget::focusOutEvent(event);
+    }
+
+private:
+    struct AxisViewport
+    {
+        int id = -1;
+        double minimum = 0.0;
+        double maximum = 0.0;
+    };
+
+    struct RealtimeSeriesCacheEntry
+    {
+        QString key;
+        CBCGPChartSeries* series = NULL;
+    };
+
+    static void syncModifierStates(Qt::KeyboardModifiers modifiers)
+    {
+        BCGPSetAsyncKeyState(VK_SHIFT, modifiers.testFlag(Qt::ShiftModifier));
+        BCGPSetAsyncKeyState(VK_CONTROL, modifiers.testFlag(Qt::ControlModifier));
+        BCGPSetAsyncKeyState(VK_MENU, modifiers.testFlag(Qt::AltModifier));
+    }
+
+    static void syncMouseButtonStates(Qt::MouseButtons buttons)
+    {
+        BCGPSetAsyncKeyState(VK_LBUTTON, buttons.testFlag(Qt::LeftButton));
+        BCGPSetAsyncKeyState(VK_RBUTTON, buttons.testFlag(Qt::RightButton));
+        BCGPSetAsyncKeyState(VK_MBUTTON, buttons.testFlag(Qt::MiddleButton));
+    }
+
+    static int toChartButton(Qt::MouseButton button)
+    {
+        if (button == Qt::LeftButton) return 0;
+        if (button == Qt::RightButton) return 1;
+        if (button == Qt::MiddleButton) return 2;
+        return -1;
+    }
+
+    static CBCGPPoint toChartPoint(const QPointF& point)
+    {
+        return CBCGPPoint(point.x(), point.y());
+    }
+
+    void traceResponsiveLayout(const char* phase, CBCGPChartVisualObject* chart)
+    {
+        if (!qEnvironmentVariableIsSet("TN_BCG_CHART_DIAGNOSTICS") || chart == NULL
+            || (chart->GetChartCategory() != BCGPChartPolar
+                && chart->GetChartCategory() != BCGPChartTernary)
+            || m_layoutDiagnosticCount >= 64)
+            return;
+        ++m_layoutDiagnosticCount;
+        const auto textState = [](const CBCGPTextFormat& text) {
+            return QJsonArray{double(text.GetFontSize()), double(text.GetOriginalFontSize())};
+        };
+        const auto rectState = [](const CBCGPRect& value) {
+            return QJsonArray{value.left, value.top, value.right, value.bottom};
+        };
+        QJsonArray axes;
+        for (int id = BCGP_CHART_Y_PRIMARY_AXIS; id <= BCGP_CHART_C_TERNARY_AXIS; ++id)
+            if (const CBCGPChartAxis* axis = chart->GetChartAxis(id))
+                axes.append(QJsonObject{{"id", id},
+                    {"labels", textState(axis->m_axisLabelsFormat.m_textFormat)},
+                    {"name", textState(axis->m_axisNameFormat.m_textFormat)}});
+        QJsonArray series;
+        for (int i = 0; i < qMin(chart->GetSeriesCount(), 8); ++i)
+            if (CBCGPChartSeries* item = chart->GetSeries(i, FALSE))
+                series.append(QJsonObject{{"index", i},
+                    {"legend", textState(item->GetSeriesFormat().m_legendLabelFormat.m_textFormat)},
+                    {"labels", textState(item->GetSeriesFormat().m_dataLabelFormat.m_textFormat)}});
+        const CBCGPSize ratio = chart->GetScaleRatio();
+        const QJsonObject state{{"id", QString::fromStdString(m_widget.widgetId())},
+            {"phase", QString::fromLatin1(phase)}, {"generation", m_chartRefreshGeneration},
+            {"scale", QJsonArray{ratio.cx, ratio.cy}}, {"rect", rectState(chart->GetRect())},
+            {"diagram", rectState(chart->GetDiagramArea())},
+            {"legendRect", rectState(chart->GetLegendArea())}, {"axes", axes}, {"series", series}};
+        logChartRender(QStringLiteral("[ChartLayoutState] ")
+            + QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact)));
+    }
+
+    void syncChartSize()
+    {
+        const int chartWidth = qMax(1, width());
+        const int chartHeight = qMax(1, height());
+        m_chartCtrl.SetRect(CBCGPRect(0.0, 0.0, chartWidth, chartHeight), FALSE);
+        if (CBCGPChartVisualObject* chart = m_chartCtrl.GetChart()) chart->SetDirty(TRUE, FALSE);
+        update();
+    }
+
+    void syncMouseCapture()
+    {
+        const bool shouldCapture = GetCapture() == m_chartCtrl.GetSafeHwnd();
+        if (shouldCapture && QWidget::mouseGrabber() != this) grabMouse();
+        else if (!shouldCapture && QWidget::mouseGrabber() == this) releaseMouse();
+    }
+
+    void releaseChartMouseCapture()
+    {
+        if (GetCapture() == m_chartCtrl.GetSafeHwnd()) ReleaseCapture();
+        syncMouseCapture();
+    }
+
+    void applyCompatCursor()
+    {
+        switch (BCGPGetCursorId(BCGPCurrentCursorStorage()))
+        {
+        case IDC_HAND: setCursor(Qt::PointingHandCursor); break;
+        case IDC_SIZENS:
+        case AFX_IDC_TRACKNS: setCursor(Qt::SizeVerCursor); break;
+        case IDC_SIZEWE:
+        case AFX_IDC_TRACKWE: setCursor(Qt::SizeHorCursor); break;
+        case IDC_SIZENWSE: setCursor(Qt::SizeFDiagCursor); break;
+        case IDC_SIZENESW: setCursor(Qt::SizeBDiagCursor); break;
+        case IDC_SIZEALL: setCursor(Qt::SizeAllCursor); break;
+        default: unsetCursor(); break;
+        }
+    }
+
+    bool showChartToolTip(QHelpEvent* helpEvent)
+    {
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart == NULL) return false;
+        CString title;
+        CString description;
+        if (!chart->OnGetToolTip(toChartPoint(helpEvent->pos()), title, description)) return false;
+        QString text = title.toQString();
+        if (!description.IsEmpty())
+        {
+            if (!text.isEmpty()) text += QLatin1Char('\n');
+            text += description.toQString();
+        }
+        if (text.isEmpty()) return false;
+        QToolTip::showText(helpEvent->globalPos(), text, this);
+        return true;
+    }
+
+    static bool resetsViewport(const QString& propertyName)
+    {
+        return propertyName == QStringLiteral("bcg.commandKey")
+            || propertyName == QStringLiteral("chartType")
+            || propertyName == QStringLiteral("chart.sub_type")
+            || propertyName.startsWith(QStringLiteral("axis.x.min"))
+            || propertyName.startsWith(QStringLiteral("axis.x.max"))
+            || propertyName.startsWith(QStringLiteral("axis.y.min"))
+            || propertyName.startsWith(QStringLiteral("axis.y.max"))
+            || propertyName.endsWith(QStringLiteral(".logarithmic"));
+    }
+
+    void scheduleRefresh(bool resetViewport, bool animate)
+    {
+        m_pendingViewportReset = m_pendingViewportReset || resetViewport;
+        m_pendingAnimation = m_pendingAnimation || animate;
+        if (!m_refreshTimer.isActive())
+            m_refreshTimer.start(m_realtimeSampleTimer.isActive() && !resetViewport ? 250 : 0);
+    }
+
+    QVector<AxisViewport> captureViewport() const
+    {
+        QVector<AxisViewport> result;
+        CBCGPChartVisualObject* chart = const_cast<CBCGPChartCtrl&>(m_chartCtrl).GetChart();
+        if (chart == NULL) return result;
+        for (int id = BCGP_CHART_Y_PRIMARY_AXIS; id <= BCGP_CHART_C_TERNARY_AXIS; ++id)
+        {
+            CBCGPChartAxis* axis = chart->GetChartAxis(id);
+            if (axis == NULL) continue;
+            const double minimum = axis->GetMinDisplayedValue();
+            const double maximum = axis->GetMaxDisplayedValue();
+            if (std::isfinite(minimum) && std::isfinite(maximum) && maximum > minimum)
+                result.append(AxisViewport{id, minimum, maximum});
+        }
+        return result;
+    }
+
+    void restoreViewport(const QVector<AxisViewport>& viewport)
+    {
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart == NULL) return;
+        for (const AxisViewport& item : viewport)
+        {
+            if (CBCGPChartAxis* axis = chart->GetChartAxis(item.id))
+                axis->SetFixedDisplayRange(item.minimum, item.maximum);
+        }
+        chart->SetDirty(TRUE, FALSE);
+    }
+
+    void updateViewportLock()
+    {
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart == NULL) return;
+        const QVariantMap props = normalizedChartProps(commandKeyForWidget(m_widget), m_widget.props());
+        const auto restoreConfiguredRange = [&props, chart](int axisId,
+                                                            const QString& minimumKey,
+                                                            const QString& maximumKey) {
+            bool minimumOk = false;
+            const double minimum = propValue(props, minimumKey).toString().toDouble(&minimumOk);
+            bool maximumOk = false;
+            const double maximum = propValue(props, maximumKey).toString().toDouble(&maximumOk);
+            const bool configured = minimumOk && maximumOk && maximum > minimum;
+            if (configured)
+            {
+                if (CBCGPChartAxis* axis = chart->GetChartAxis(axisId))
+                    axis->SetFixedDisplayRange(minimum, maximum);
+            }
+            return configured;
+        };
+        const bool fixedX = restoreConfiguredRange(BCGP_CHART_X_PRIMARY_AXIS,
+                                                    QStringLiteral("axis.x.min"),
+                                                    QStringLiteral("axis.x.max"));
+        const bool fixedY = restoreConfiguredRange(BCGP_CHART_Y_PRIMARY_AXIS,
+                                                    QStringLiteral("axis.y.min"),
+                                                    QStringLiteral("axis.y.max"));
+        bool zoomed = false;
+        for (int id = BCGP_CHART_Y_PRIMARY_AXIS; id <= BCGP_CHART_C_TERNARY_AXIS; ++id)
+        {
+            CBCGPChartAxis* axis = chart->GetChartAxis(id);
+            const bool configuredPrimaryAxis = (id == BCGP_CHART_X_PRIMARY_AXIS && fixedX)
+                || (id == BCGP_CHART_Y_PRIMARY_AXIS && fixedY);
+            if (!configuredPrimaryAxis && axis != NULL && axis->IsZoomed())
+            {
+                zoomed = true;
+                break;
+            }
+        }
+        m_viewportLocked = zoomed;
+        setProperty("tn.chart.viewportLocked", m_viewportLocked);
+        chart->SetDirty(TRUE, FALSE);
+        update();
+    }
+
+    void applyInteractionProps()
+    {
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart == NULL) return;
+
+        const QVariantMap props = normalizedChartProps(commandKeyForWidget(m_widget), m_widget.props());
+        const bool zoom = boolProp(props, QStringLiteral("interaction.zoom"), false);
+        const bool magnifier = boolProp(props, QStringLiteral("interaction.magnifier"), false);
+        const bool scroll = boolProp(props, QStringLiteral("interaction.scroll"), false);
+        const bool pan = boolProp(props, QStringLiteral("interaction.pan"), false);
+        const bool selection = boolProp(props, QStringLiteral("interaction.selection"), false);
+
+        chart->SetZoomScrollConfig(BCGPChartMouseConfig::ZSO_NONE);
+        BCGPChartMouseConfig& mouse = chart->GetMouseConfig();
+        mouse.Clear();
+        chart->EnableZoom(zoom);
+        chart->EnableMagnifier(magnifier && !selection);
+        chart->EnablePan(pan && !selection && !magnifier);
+        chart->EnableSelection(selection);
+        // BCG only advances an active pan from OnMouseMove while scrolling is
+        // enabled.  Pan therefore needs the same internal gate even when the
+        // designer's explicit wheel-scroll option is off.
+        chart->EnableScroll(zoom || scroll || pan);
+        chart->EnableClipDiagramToAxes(boolProp(props, QStringLiteral("interaction.clipDiagramToAxes"), true));
+
+        if (selection)
+        {
+            mouse.m_nSelectionButton = 0;
+            mouse.m_nSelectionModifier = 0;
+            mouse.m_nZoomButton = 0;
+            mouse.m_nZoomInModifier = 0;
+            mouse.m_nZoomOutModifier = VK_MENU;
+        }
+        else if (magnifier)
+        {
+            mouse.m_nMagnifierInButton = 0;
+            mouse.m_nMagnifierInModifier = 0;
+            mouse.m_nMagnifierOutButton = 1;
+            mouse.m_nMagnifierOutModifier = 0;
+        }
+        else if (pan)
+        {
+            mouse.m_nPanButton = 0;
+            mouse.m_nPanModifier = 0;
+        }
+
+        if (zoom)
+        {
+            mouse.m_wheelOptions = BCGPChartMouseConfig::MWO_ZOOM;
+        }
+        else if (scroll)
+        {
+            mouse.m_wheelOptions = BCGPChartMouseConfig::MWO_SCROLL;
+            mouse.m_nScrollByWheelModifier = VK_CONTROL;
+        }
+    }
+
+    static QVariantMap realtimeChartConfiguration(const QVariantMap& props,
+                                                  const QString& commandKey)
+    {
+        QVariantMap configuration = normalizedChartProps(commandKey, props);
+        configuration.remove(QStringLiteral("value"));
+        configuration.remove(QStringLiteral("runtime.chart.series"));
+        return configuration;
+    }
+
+    void invalidateRealtimeSeriesCache()
+    {
+        m_realtimeSeriesCache.clear();
+        m_realtimeCacheValid = false;
+        m_realtimeCachedDefinitions.clear();
+        m_realtimeCachedConfiguration.clear();
+        m_realtimeCachedRows = 0;
+    }
+
+    void cacheRealtimeSeries(CBCGPChartVisualObject* chart,
+                             const QVariantMap& props,
+                             const QString& commandKey,
+                             const QVariantList& rows)
+    {
+        invalidateRealtimeSeriesCache();
+        if (chart == NULL
+            || !m_realtimeSampleTimer.isActive()
+            || commandKey != QStringLiteral("line-chart")
+            || chartTypeForProps(props) != BCGP_CT_SIMPLE)
+        {
+            return;
+        }
+
+        const QVariantList definitions = runtimeSeriesDefinitions(props);
+        if (definitions.size() != 3 || chart->GetSeriesCount(FALSE) != 3 || rows.isEmpty())
+        {
+            return;
+        }
+
+        QStringList seriesKeys;
+        for (const QVariant& definitionValue : definitions)
+        {
+            const QString key = definitionValue.toMap().value(QStringLiteral("key")).toString().trimmed();
+            if (key.isEmpty() || seriesKeys.contains(key))
+            {
+                return;
+            }
+            seriesKeys.append(key);
+        }
+
+        for (const QVariant& rowValue : rows)
+        {
+            const QVariantMap row = rowValue.toMap();
+            bool xValueOk = false;
+            const double xValue = row.value(QStringLiteral("xValue")).toDouble(&xValueOk);
+            if (!xValueOk || !std::isfinite(xValue))
+            {
+                return;
+            }
+            for (const QString& key : seriesKeys)
+            {
+                if (!rowHasValue(row, key))
+                {
+                    return;
+                }
+            }
+        }
+
+        for (int index = 0; index < definitions.size(); ++index)
+        {
+            CBCGPChartSeries* series = chart->GetSeries(index, FALSE);
+            if (series == NULL
+                || series->GetChartCtrl() != chart
+                || series->IsVirtualMode()
+                || series->GetChartCategory() != BCGPChartLine
+                || series->GetChartType() != BCGP_CT_SIMPLE
+                || series->GetDataPointCount() != rows.size())
+            {
+                invalidateRealtimeSeriesCache();
+                return;
+            }
+            m_realtimeSeriesCache.append(RealtimeSeriesCacheEntry{
+                seriesKeys.at(index), series});
+        }
+
+        m_realtimeCachedDefinitions = definitions;
+        m_realtimeCachedConfiguration = realtimeChartConfiguration(props, commandKey);
+        m_realtimeCachedRows = rows.size();
+        m_realtimeCachedMaxPoints = m_realtimeMaxPoints;
+        m_realtimeCacheValid = true;
+    }
+
+    bool appendRealtimeSampleIncrementally(const QVariantMap& row,
+                                           const QVariantList& definitions,
+                                           bool trimmedOldest)
+    {
+        if (!m_realtimeCacheValid
+            || QThread::currentThread() != thread()
+            || !isVisible()
+            || m_refreshTimer.isActive())
+        {
+            return false;
+        }
+
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        const QString commandKey = commandKeyForWidget(m_widget);
+        const QVariantMap props = normalizedChartProps(commandKey, m_widget.props());
+        const int previousRows = m_realtimeRows.size() - (trimmedOldest ? 0 : 1);
+        if (chart == NULL
+            || commandKey != QStringLiteral("line-chart")
+            || chartTypeForProps(props) != BCGP_CT_SIMPLE
+            || definitions != m_realtimeCachedDefinitions
+            || realtimeChartConfiguration(props, commandKey) != m_realtimeCachedConfiguration
+            || m_realtimeMaxPoints != m_realtimeCachedMaxPoints
+            || previousRows != m_realtimeCachedRows
+            || chart->GetSeriesCount(FALSE) != m_realtimeSeriesCache.size())
+        {
+            return false;
+        }
+
+        bool xValueOk = false;
+        const double xValue = row.value(QStringLiteral("xValue")).toDouble(&xValueOk);
+        if (!xValueOk || !std::isfinite(xValue))
+        {
+            return false;
+        }
+        for (int index = 0; index < m_realtimeSeriesCache.size(); ++index)
+        {
+            const RealtimeSeriesCacheEntry& entry = m_realtimeSeriesCache.at(index);
+            if (entry.series == NULL
+                || entry.series != chart->GetSeries(index, FALSE)
+                || entry.series->GetChartCtrl() != chart
+                || entry.series->IsVirtualMode()
+                || entry.series->GetDataPointCount() != m_realtimeCachedRows
+                || !rowHasValue(row, entry.key))
+            {
+                return false;
+            }
+        }
+
+        const QVector<AxisViewport> viewport = m_viewportLocked
+            ? captureViewport() : QVector<AxisViewport>();
+        chart->EnableRedraw(FALSE);
+        {
+            RuntimePerformanceTimer pointAddTimer(RuntimePerformanceMetric::ChartPointAdd,
+                                                  "chart.realtime_incremental");
+            for (const RealtimeSeriesCacheEntry& entry : m_realtimeSeriesCache)
+            {
+                entry.series->AddDataPoint(rowNumber(row, entry.key, 0.0), xValue);
+                pointAddTimer.addUnits(1);
+            }
+        }
+        if (trimmedOldest)
+        {
+            RuntimePerformanceTimer pointRemoveTimer(RuntimePerformanceMetric::ChartPointRemove,
+                                                     "chart.realtime_window_trim");
+            for (const RealtimeSeriesCacheEntry& entry : m_realtimeSeriesCache)
+            {
+                entry.series->RemoveDataPoints(0, 1);
+                pointRemoveTimer.addUnits(1);
+            }
+        }
+        {
+            RuntimePerformanceTimer minMaxTimer(RuntimePerformanceMetric::ChartMinMaxRecalc,
+                                                "chart.realtime_incremental");
+            chart->RecalcMinMaxValues();
+            quint64 pointCount = 0;
+            for (const RealtimeSeriesCacheEntry& entry : m_realtimeSeriesCache)
+            {
+                pointCount += static_cast<quint64>(entry.series->GetDataPointCount());
+            }
+            minMaxTimer.setUnits(pointCount);
+        }
+        for (const AxisViewport& item : viewport)
+        {
+            if (CBCGPChartAxis* axis = chart->GetChartAxis(item.id))
+            {
+                axis->SetFixedDisplayRange(item.minimum, item.maximum);
+            }
+        }
+        chart->EnableRedraw(TRUE);
+        chart->SetDirty(TRUE, FALSE);
+        m_realtimeCachedRows = m_realtimeRows.size();
+        ++m_realtimeIncrementalUpdateCount;
+        setProperty("tn.chart.incrementalUpdateCount",
+                    QVariant::fromValue<qulonglong>(m_realtimeIncrementalUpdateCount));
+        update();
+        return true;
+    }
+
+    void refreshChart(bool resetViewport, bool animate)
+    {
+        CBCGPChartVisualObject* chart = m_chartCtrl.GetChart();
+        if (chart == NULL)
+        {
+            invalidateRealtimeSeriesCache();
+            return;
+        }
+        const QVector<AxisViewport> viewport = !resetViewport && m_viewportLocked
+            ? captureViewport() : QVector<AxisViewport>();
+        if (resetViewport) m_viewportLocked = false;
+
+        const QString commandKey = commandKeyForWidget(m_widget);
+        const QVariantMap props = normalizedChartProps(commandKey, m_widget.props());
+        QVariantList rows = limitedChartRows(chartRows(props, commandKey), props, commandKey);
+        if (m_realtimeSampleTimer.isActive())
+        {
+            const int visiblePointLimit = qMax(200, qMax(1, width()) * 2);
+            if (rows.size() > visiblePointLimit)
+                rows = rows.mid(rows.size() - visiblePointLimit, visiblePointLimit);
+        }
+        logChartRender(QStringLiteral("[BCGChartRender] persistent-refresh id=%1 command=%2 size=%3x%4 rows=%5 locked=%6")
+            .arg(QString::fromStdString(m_widget.widgetId()))
+            .arg(commandKey)
+            .arg(width()).arg(height()).arg(rows.size()).arg(m_viewportLocked));
+        // configureChartObject() calls CleanUpChartData(), which destroys the
+        // native series objects.  Never retain series addresses across it.
+        invalidateRealtimeSeriesCache();
+        ++m_chartRefreshGeneration;
+        traceResponsiveLayout("before-configure", chart);
+        configureChartObject(chart, props, commandKey, rows, resetViewport, logicalDpiY());
+        traceResponsiveLayout("after-configure", chart);
+        applyInteractionProps();
+        if (!viewport.isEmpty()) restoreViewport(viewport);
+        if (animate) applyChartAnimationProps(chart, props);
+        m_chartCtrl.SetRect(CBCGPRect(0.0, 0.0, qMax(1, width()), qMax(1, height())), FALSE);
+        chart->SetDirty(TRUE, FALSE);
+        cacheRealtimeSeries(chart, props, commandKey, rows);
+        update();
+    }
+
+    void configureRealtimeSampling()
+    {
+        const QVariantMap props = m_widget.props();
+        m_realtimeMaxPoints =
+            qBound(1, intProp(props, QStringLiteral("realtimeMaxPoints"), 100), 10000);
+        const int intervalMs =
+            qBound(100, intProp(props, QStringLiteral("realtimeSampleIntervalMs"), 1000), 3600000);
+        if (m_realtimeSampleTimer.interval() != intervalMs)
+        {
+            m_realtimeSampleTimer.setInterval(intervalMs);
+        }
+    }
+
+    void appendRealtimeSample()
+    {
+        const QVariantMap currentProps = m_widget.props();
+        const QVariantList bindings = currentProps.value(QStringLiteral("chartBindings")).toList();
+        if (bindings.isEmpty() || m_realtimeValues.isEmpty()) return;
+
+        QVariantMap row;
+        const QDateTime sampleTime = QDateTime::currentDateTime();
+        const QDateTime oleEpoch(QDate(1899, 12, 30), QTime(0, 0));
+        const double oleDateTime = static_cast<double>(oleEpoch.msecsTo(sampleTime))
+            / 86400000.0;
+        row.insert(QStringLiteral("xValue"), oleDateTime);
+        ++m_realtimeSampleIndex;
+        QVariantList series;
+        for (const QVariant& bindingValue : bindings)
+        {
+            const QVariantMap binding = bindingValue.toMap();
+            const QString id = binding.value(QStringLiteral("id")).toString().trimmed();
+            if (id.isEmpty()) continue;
+            const QString displayName = binding.value(QStringLiteral("displayName")).toString().trimmed();
+            const QString description = binding.value(QStringLiteral("description")).toString().trimmed();
+            const QString name = displayName.isEmpty() ? description : displayName;
+            const QVariantMap readDevice = binding.value(QStringLiteral("binding")).toMap()
+                .value(QStringLiteral("readDevice")).toMap();
+            if (m_realtimeValues.contains(id))
+            {
+                row.insert(id, m_realtimeValues.value(id));
+            }
+            series.append(QVariantMap{{QStringLiteral("key"), id},
+                                      {QStringLiteral("name"), name.isEmpty()
+                                          ? QStringLiteral("%1:%2").arg(readDevice.value(QStringLiteral("segment")).toString(),
+                                                                          readDevice.value(QStringLiteral("address")).toString())
+                                          : name},
+                                      {QStringLiteral("color"), binding.value(QStringLiteral("color")).toString()}});
+        }
+        if (row.size() <= 1) return;
+        if (qEnvironmentVariableIsSet("TN_BCG_CHART_DIAGNOSTICS"))
+        {
+            QStringList sampleValues;
+            for (QVariantMap::const_iterator it = row.constBegin(); it != row.constEnd(); ++it)
+            {
+                sampleValues.append(QStringLiteral("%1=%2").arg(it.key(), it.value().toString()));
+            }
+            logChartRender(QStringLiteral("[BCGChartRender] realtime-sample id=%1 %2")
+                               .arg(QString::fromStdString(m_widget.widgetId()),
+                                    sampleValues.join(QLatin1Char(' '))));
+        }
+        const bool trimmedOldest = m_realtimeRows.size() >= m_realtimeMaxPoints;
+        m_realtimeRows.append(row);
+        while (m_realtimeRows.size() > m_realtimeMaxPoints)
+        {
+            m_realtimeRows.removeFirst();
+        }
+
+        QVariantMap props = currentProps;
+        props.insert(QStringLiteral("value"), m_realtimeRows);
+        props.insert(QStringLiteral("runtime.chart.series"), series);
+        props.insert(QStringLiteral("runtime.chart.xDateTime"), true);
+        m_widget.setProps(props);
+        // Keep the QWidget contract in sync with the internal renderer state.
+        // Runtime actions and CLuaChartUtil intentionally read these dynamic
+        // properties, so storing samples only in m_widget makes a visibly
+        // updating chart export as an empty CSV.
+        {
+            QScopedValueRollback<bool> synchronizeProperties(m_synchronizingRealtimeProperties, true);
+            setProperty("value", m_realtimeRows);
+            setProperty("runtime.chart.series", series);
+            setProperty("runtime.chart.xDateTime", true);
+        }
+        if (!appendRealtimeSampleIncrementally(row, series, trimmedOldest))
+        {
+            scheduleRefresh(false, false);
+        }
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    CBCGPChartCtrl m_chartCtrl;
+    QTimer m_refreshTimer;
+    QTimer m_realtimeSampleTimer;
+    QHash<QString, QVariant> m_realtimeValues;
+    QVariantList m_realtimeRows;
+    QVector<RealtimeSeriesCacheEntry> m_realtimeSeriesCache;
+    QVariantList m_realtimeCachedDefinitions;
+    QVariantMap m_realtimeCachedConfiguration;
+    int m_realtimeMaxPoints = 100;
+    int m_realtimeCachedRows = 0;
+    int m_realtimeCachedMaxPoints = 0;
+    qint64 m_realtimeSampleIndex = 0;
+    qulonglong m_realtimeIncrementalUpdateCount = 0;
+    bool m_realtimeCacheValid = false;
+    bool m_synchronizingRealtimeProperties = false;
+    bool m_pendingViewportReset = false;
+    bool m_pendingAnimation = false;
+    bool m_viewportLocked = false;
+    bool m_inPaint = false;
+    int m_chartRefreshGeneration = 0;
+    int m_layoutDiagnosticCount = 0;
+    HANDLE m_chartCaptureHandle = NULL;
+};
+
+} // namespace
+
+QWidget* createChartControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    if (!BCGChartGaugeCatalog::isChartCommand(commandKeyForWidget(widget)))
+    {
+        return NULL;
+    }
+    CChartControlWidget* control = new CChartControlWidget(widget, parent);
+    // The Lua chart utility resolves controls only through this marker.  It
+    // avoids a cross-page registry and keeps the chart lifetime owned by its
+    // CRuntimePageHost.
+    control->setProperty("tn.chart.control", true);
+    control->setProperty("tn.chart.designerProps", widget.props());
+    applyCommonState(widget, control);
+    return control;
+}
+

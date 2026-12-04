@@ -1,0 +1,332 @@
+#include "document/SourceProjectTransaction.h"
+
+#include "document/CanonicalJson.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QSet>
+#include <QUuid>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) {
+        *errorMessage = message;
+    }
+    return false;
+}
+
+bool safeRelativePath(const QString &path)
+{
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(path.trimmed()));
+    return !clean.isEmpty()
+        && clean != QStringLiteral(".")
+        && !QDir::isAbsolutePath(clean)
+        && clean != QStringLiteral("..")
+        && !clean.startsWith(QStringLiteral("../"));
+}
+
+bool writeFile(const QString &filePath, const QByteArray &bytes, QString *errorMessage)
+{
+    if (!QDir().mkpath(QFileInfo(filePath).absolutePath())) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create directory: %1")
+                        .arg(QFileInfo(filePath).absolutePath()));
+    }
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot write %1: %2").arg(filePath, file.errorString()));
+    }
+    if (file.write(bytes) != bytes.size()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot publish %1: %2").arg(filePath, file.errorString()));
+    }
+    if (file.commit()) {
+        return true;
+    }
+
+    // The transaction journal already provides rollback. On Windows an open
+    // reader may permit writes but reject QSaveFile's atomic file replacement.
+    QFile directFile(filePath);
+    if (!directFile.open(QIODevice::WriteOnly | QIODevice::Truncate)
+        || directFile.write(bytes) != bytes.size()
+        || !directFile.flush()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot publish %1: %2")
+                        .arg(filePath, directFile.errorString()));
+    }
+    directFile.close();
+    return true;
+}
+
+bool readFile(const QString &filePath, QByteArray *bytes, QString *errorMessage)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot read %1: %2").arg(filePath, file.errorString()));
+    }
+    *bytes = file.readAll();
+    return true;
+}
+
+QString transactionRoot(const QString &projectDirectory)
+{
+    return SourceProjectTransaction::transactionStoragePath(projectDirectory);
+}
+
+bool writeJournal(const QString &transactionDirectory,
+                  const QString &state,
+                  const QJsonArray &operations,
+                  QString *errorMessage)
+{
+    const QJsonObject journal{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("state"), state},
+        {QStringLiteral("operations"), operations},
+    };
+    return writeFile(QDir(transactionDirectory).filePath(QStringLiteral("journal.json")),
+                     CanonicalJson::serialize(journal),
+                     errorMessage);
+}
+
+bool rollbackTransaction(const QString &projectDirectory,
+                         const QString &transactionDirectory,
+                         const QJsonArray &operations,
+                         QString *errorMessage)
+{
+    for (int index = operations.size() - 1; index >= 0; --index) {
+        const QJsonObject operation = operations.at(index).toObject();
+        const QString relativePath = operation.value(QStringLiteral("path")).toString();
+        if (!safeRelativePath(relativePath)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid transaction path: %1").arg(relativePath));
+        }
+        const QString targetPath = QDir(projectDirectory).filePath(relativePath);
+        if (operation.value(QStringLiteral("existed")).toBool()) {
+            QByteArray backup;
+            const QString backupPath =
+                QDir(transactionDirectory).filePath(QStringLiteral("backup/%1").arg(relativePath));
+            if (!readFile(backupPath, &backup, errorMessage)
+                || !writeFile(targetPath, backup, errorMessage)) {
+                return false;
+            }
+        } else if (QFileInfo::exists(targetPath) && !QFile::remove(targetPath)) {
+            return fail(errorMessage,
+                        QStringLiteral("Cannot remove incomplete file: %1").arg(targetPath));
+        }
+    }
+    return true;
+}
+}
+
+QString SourceProjectTransaction::transactionStoragePath(
+    const QString &projectDirectory)
+{
+    const QByteArray projectKey =
+        QDir::cleanPath(QFileInfo(projectDirectory).absoluteFilePath())
+            .toCaseFolded()
+            .toUtf8();
+    const QString directoryId = QString::fromLatin1(
+        QCryptographicHash::hash(projectKey, QCryptographicHash::Sha256).toHex());
+    return QDir::home().absoluteFilePath(
+        QStringLiteral(".touchnet/transactions/%1").arg(directoryId));
+}
+
+bool SourceProjectTransaction::commit(const QString &projectDirectory,
+                                      const QVector<SourceProjectFileWrite> &writes,
+                                      const QStringList &deletes,
+                                      QString *errorMessage)
+{
+    if (!recover(projectDirectory, errorMessage)) {
+        return false;
+    }
+
+    QSet<QString> targetPaths;
+    for (const SourceProjectFileWrite &write : writes) {
+        if (!safeRelativePath(write.relativePath)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid transaction path: %1").arg(write.relativePath));
+        }
+        const QString key = QDir::cleanPath(write.relativePath).toCaseFolded();
+        if (targetPaths.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Duplicate transaction target: %1").arg(write.relativePath));
+        }
+        targetPaths.insert(key);
+    }
+    for (const QString &relativePath : deletes) {
+        if (!safeRelativePath(relativePath)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid transaction path: %1").arg(relativePath));
+        }
+        const QString key = QDir::cleanPath(relativePath).toCaseFolded();
+        if (targetPaths.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Conflicting transaction target: %1").arg(relativePath));
+        }
+        targetPaths.insert(key);
+    }
+
+    QVector<SourceProjectFileWrite> effectiveWrites;
+    effectiveWrites.reserve(writes.size());
+    for (const SourceProjectFileWrite &write : writes) {
+        const QString targetPath =
+            QDir(projectDirectory).filePath(write.relativePath);
+        if (QFileInfo::exists(targetPath)) {
+            QByteArray existingBytes;
+            if (!readFile(targetPath, &existingBytes, errorMessage)) {
+                return false;
+            }
+            if (existingBytes == write.bytes) {
+                continue;
+            }
+        }
+        effectiveWrites.push_back(write);
+    }
+    QStringList effectiveDeletes;
+    for (const QString &relativePath : deletes) {
+        if (QFileInfo::exists(QDir(projectDirectory).filePath(relativePath))) {
+            effectiveDeletes.push_back(relativePath);
+        }
+    }
+    if (effectiveWrites.isEmpty() && effectiveDeletes.isEmpty()) {
+        return true;
+    }
+
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString directory = QDir(transactionRoot(projectDirectory)).filePath(id);
+    if (!QDir().mkpath(directory)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create transaction directory: %1").arg(directory));
+    }
+
+    QJsonArray operations;
+    auto prepare = [&](const QString &relativePath,
+                       const QString &kind,
+                       const QByteArray *bytes) -> bool {
+        const QString cleanPath = QDir::cleanPath(QDir::fromNativeSeparators(relativePath));
+        const QString targetPath = QDir(projectDirectory).filePath(cleanPath);
+        const bool existed = QFileInfo::exists(targetPath);
+        if (existed) {
+            QByteArray previous;
+            if (!readFile(targetPath, &previous, errorMessage)
+                || !writeFile(QDir(directory).filePath(
+                                  QStringLiteral("backup/%1").arg(cleanPath)),
+                              previous,
+                              errorMessage)) {
+                return false;
+            }
+        }
+        if (bytes != nullptr
+            && !writeFile(QDir(directory).filePath(
+                              QStringLiteral("payload/%1").arg(cleanPath)),
+                          *bytes,
+                          errorMessage)) {
+            return false;
+        }
+        operations.append(QJsonObject{
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("path"), cleanPath},
+            {QStringLiteral("existed"), existed},
+        });
+        return true;
+    };
+
+    for (const SourceProjectFileWrite &write : effectiveWrites) {
+        if (!prepare(write.relativePath, QStringLiteral("write"), &write.bytes)) {
+            QDir(directory).removeRecursively();
+            return false;
+        }
+    }
+    for (const QString &relativePath : effectiveDeletes) {
+        if (!prepare(relativePath, QStringLiteral("delete"), nullptr)) {
+            QDir(directory).removeRecursively();
+            return false;
+        }
+    }
+
+    if (!writeJournal(directory, QStringLiteral("prepared"), operations, errorMessage)
+        || !writeJournal(directory, QStringLiteral("applying"), operations, errorMessage)) {
+        QDir(directory).removeRecursively();
+        return false;
+    }
+
+    for (const QJsonValue &value : operations) {
+        const QJsonObject operation = value.toObject();
+        const QString relativePath = operation.value(QStringLiteral("path")).toString();
+        const QString targetPath = QDir(projectDirectory).filePath(relativePath);
+        if (operation.value(QStringLiteral("kind")).toString() == QStringLiteral("write")) {
+            QByteArray bytes;
+            if (!readFile(QDir(directory).filePath(
+                              QStringLiteral("payload/%1").arg(relativePath)),
+                          &bytes,
+                          errorMessage)
+                || !writeFile(targetPath, bytes, errorMessage)) {
+                QString rollbackError;
+                rollbackTransaction(projectDirectory, directory, operations, &rollbackError);
+                return false;
+            }
+        } else if (QFileInfo::exists(targetPath) && !QFile::remove(targetPath)) {
+            QString rollbackError;
+            rollbackTransaction(projectDirectory, directory, operations, &rollbackError);
+            return fail(errorMessage,
+                        QStringLiteral("Cannot delete source file: %1").arg(targetPath));
+        }
+    }
+
+    if (!writeJournal(directory, QStringLiteral("committed"), operations, errorMessage)) {
+        QString rollbackError;
+        rollbackTransaction(projectDirectory, directory, operations, &rollbackError);
+        return false;
+    }
+    QDir(directory).removeRecursively();
+    return true;
+}
+
+bool SourceProjectTransaction::recover(const QString &projectDirectory,
+                                       QString *errorMessage)
+{
+    QDir root(transactionRoot(projectDirectory));
+    if (!root.exists()) {
+        return true;
+    }
+    const QFileInfoList transactions =
+        root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QFileInfo &transaction : transactions) {
+        const QString directory = transaction.absoluteFilePath();
+        QFile journalFile(QDir(directory).filePath(QStringLiteral("journal.json")));
+        if (!journalFile.open(QIODevice::ReadOnly)) {
+            QDir(directory).removeRecursively();
+            continue;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument document =
+            QJsonDocument::fromJson(journalFile.readAll(), &parseError);
+        journalFile.close();
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid source transaction journal: %1").arg(directory));
+        }
+        const QJsonObject journal = document.object();
+        const QString state = journal.value(QStringLiteral("state")).toString();
+        const QJsonArray operations = journal.value(QStringLiteral("operations")).toArray();
+        if (state != QStringLiteral("committed")
+            && !rollbackTransaction(projectDirectory, directory, operations, errorMessage)) {
+            return false;
+        }
+        if (!QDir(directory).removeRecursively()) {
+            return fail(errorMessage,
+                        QStringLiteral("Cannot clean transaction directory: %1").arg(directory));
+        }
+    }
+    return true;
+}

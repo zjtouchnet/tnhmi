@@ -1,0 +1,151 @@
+#pragma once
+
+#include <QElapsedTimer>
+#include <QNetworkProxy>
+#include <QTcpSocket>
+#include <QVariantMap>
+#include <atomic>
+
+// Read-only identity requests. All I/O runs on discovery workers, with one
+// deadline for connection, fragmented replies and pagination (never per read).
+namespace DiscoveryIdentity {
+inline int u16(const QByteArray &b, int p, bool little = false)
+{
+    return little ? quint8(b[p]) + (quint8(b[p + 1]) << 8)
+                  : (quint8(b[p]) << 8) + quint8(b[p + 1]);
+}
+inline QVariantMap failure(const QString &reason)
+{
+    return {{QStringLiteral("identity_query_error"), reason}};
+}
+inline bool parseModbus(const QByteArray &pdu, QVariantMap &values, int &next, QString &error)
+{
+    next = -1;
+    if (pdu.size() >= 2 && quint8(pdu[0]) == 0xab) {
+        error = QStringLiteral("Modbus identity exception %1").arg(quint8(pdu[1]));
+        return false;
+    }
+    if (pdu.size() < 7 || quint8(pdu[0]) != 0x2b || quint8(pdu[1]) != 0x0e
+        || (quint8(pdu[2]) != 1 && quint8(pdu[2]) != 2)
+        || (quint8(pdu[4]) != 0 && quint8(pdu[4]) != 0xff)) {
+        error = QStringLiteral("Invalid Modbus identity header"); return false;
+    }
+    QVariantMap page;
+    int offset = 7;
+    int previous = -1;
+    for (int i = 0; i < quint8(pdu[6]); ++i) {
+        if (offset + 2 > pdu.size()) { error = QStringLiteral("Truncated Modbus object"); return false; }
+        const int id = quint8(pdu[offset++]);
+        const int length = quint8(pdu[offset++]);
+        if (id <= previous || offset + length > pdu.size()) {
+            error = QStringLiteral("Invalid Modbus object length/order"); return false;
+        }
+        previous = id;
+        const QString key = id == 0 ? QStringLiteral("vendor_name")
+            : id == 1 ? QStringLiteral("product_code")
+            : id == 2 ? QStringLiteral("firmware_version")
+            : id == 3 ? QStringLiteral("vendor_url")
+            : id == 4 ? QStringLiteral("product_name")
+            : id == 6 ? QStringLiteral("user_application_name")
+            : id == 5 ? QStringLiteral("model_name") : QStringLiteral("modbus_object_%1").arg(id);
+        page.insert(key, QString::fromUtf8(pdu.mid(offset, length)).trimmed());
+        offset += length;
+    }
+    if (offset != pdu.size()) { error = QStringLiteral("Trailing Modbus identity bytes"); return false; }
+    if (quint8(pdu[4]) == 0xff) {
+        next = quint8(pdu[5]);
+        if (previous < 0 || next <= previous) { error = QStringLiteral("Invalid Modbus pagination"); return false; }
+    }
+    for (auto it = page.cbegin(); it != page.cend(); ++it) values.insert(it.key(), it.value());
+    values.insert(QStringLiteral("protocol_confirmed"), QStringLiteral("1"));
+    values.insert(QStringLiteral("identification_basis"), QStringLiteral("Modbus Read Device Identification 43/14"));
+    return true;
+}
+
+inline QVariantMap parseEip(const QByteArray &packet)
+{
+    if (packet.size() < 26 || u16(packet, 0, true) != 0x63
+        || u16(packet, 2, true) != packet.size() - 24
+        || packet.mid(8, 4) != QByteArray(4, '\0')) return failure(QStringLiteral("Invalid EtherNet/IP header"));
+    int offset = 26;
+    QVariantMap result;
+    for (int i = 0; i < u16(packet, 24, true); ++i) {
+        if (offset + 4 > packet.size()) return failure(QStringLiteral("Truncated EtherNet/IP item"));
+        const int type = u16(packet, offset, true), length = u16(packet, offset + 2, true);
+        offset += 4;
+        if (offset + length > packet.size()) return failure(QStringLiteral("Invalid EtherNet/IP item length"));
+        if (type == 0x0c) {
+            if (!result.isEmpty()) return failure(QStringLiteral("Multiple EtherNet/IP identities in one response"));
+            if (length < 34 || 34 + quint8(packet[offset + 32]) != length)
+                return failure(QStringLiteral("Invalid EtherNet/IP product name length"));
+            result.insert(QStringLiteral("vendor_id"), u16(packet, offset + 18, true));
+            result.insert(QStringLiteral("product_code"), u16(packet, offset + 22, true));
+            result.insert(QStringLiteral("product_name"), QString::fromLatin1(packet.mid(offset + 33, quint8(packet[offset + 32]))).trimmed());
+            result.insert(QStringLiteral("firmware_version"), QStringLiteral("%1.%2").arg(quint8(packet[offset + 24])).arg(quint8(packet[offset + 25])));
+            const quint32 serial = quint32(u16(packet, offset + 28, true)) | (quint32(u16(packet, offset + 30, true)) << 16);
+            result.insert(QStringLiteral("serial_number"), QString::number(serial, 16).toUpper());
+            result.insert(QStringLiteral("protocol_confirmed"), QStringLiteral("1"));
+            result.insert(QStringLiteral("identification_basis"), QStringLiteral("EtherNet/IP ListIdentity"));
+        }
+        offset += length;
+    }
+    if (offset != packet.size() || result.isEmpty()) return failure(QStringLiteral("Missing EtherNet/IP identity item"));
+    return result;
+}
+
+inline QVariantMap query(const QString &ip, int port, int station, bool modbus,
+                         int timeout, const QString &localAddress, const std::atomic_bool *cancel)
+{
+    QElapsedTimer timer; timer.start();
+    const auto remaining = [&]() { return qMax(0, timeout - int(timer.elapsed())); };
+    const auto active = [&]() { return remaining() > 0 && (!cancel || !cancel->load()); };
+    QTcpSocket socket;
+    socket.setProxy(QNetworkProxy::NoProxy);
+    if (!localAddress.isEmpty() && !socket.bind(QHostAddress(localAddress), 0))
+        return failure(socket.errorString());
+    socket.connectToHost(ip, quint16(port));
+    if (active() && socket.state() == QAbstractSocket::ConnectingState)
+        socket.waitForConnected(remaining());
+    if (socket.state() != QAbstractSocket::ConnectedState) return failure(QStringLiteral("Identity connection failed: ") + socket.errorString());
+    const auto receive = [&](int count, QByteArray &bytes) {
+        while (bytes.size() < count && active()) {
+            bytes += socket.read(count - bytes.size());
+            if (bytes.size() == count) return true;
+            if (socket.state() == QAbstractSocket::UnconnectedState) return false;
+            socket.waitForReadyRead(qMin(50, remaining()));
+        }
+        return bytes.size() == count;
+    };
+    QVariantMap result;
+    int object = 0;
+    int readCode = 2; // Regular identification includes ProductName/ModelName.
+    for (int page = 0; page < 128 && active(); ++page) {
+        QByteArray request = modbus ? QByteArray::fromHex("000100000005002b0e0100") : QByteArray(24, '\0');
+        if (modbus) { request[1] = char(page + 1); request[6] = char(station); request[9] = char(readCode); request[10] = char(object); }
+        else request[0] = char(0x63);
+        if (socket.write(request) != request.size()) return failure(QStringLiteral("Identity request write failed"));
+        while (socket.bytesToWrite() > 0 && active()) socket.waitForBytesWritten(qMin(50, remaining()));
+        QByteArray header;
+        if (!receive(modbus ? 7 : 24, header)) return failure(QStringLiteral("Identity response timeout, cancelled or disconnected"));
+        const int size = modbus ? u16(header, 4) - 1 : u16(header, 2, true);
+        if (size < 0 || size > (modbus ? 253 : 4096)) return failure(QStringLiteral("Invalid identity frame size"));
+        QByteArray payload;
+        if (!receive(size, payload)) return failure(QStringLiteral("Incomplete identity response"));
+        if (!modbus) return parseEip(header + payload);
+        if (u16(header, 0) != page + 1 || u16(header, 2) != 0 || quint8(header[6]) != station)
+            return failure(QStringLiteral("Modbus transaction or station mismatch"));
+        if (payload.size() == 2 && quint8(payload[0]) == 0xab && readCode == 2
+            && (quint8(payload[1]) == 2 || quint8(payload[1]) == 3)) {
+            readCode = 1; object = 0; result.clear(); continue;
+        }
+        if (payload.size() >= 3 && quint8(payload[0]) == 0x2b && quint8(payload[2]) != readCode)
+            return failure(QStringLiteral("Modbus identity read code mismatch"));
+        int next; QString error;
+        if (!parseModbus(payload, result, next, error)) return failure(error);
+        if (next < 0) return result;
+        if (next <= object) return failure(QStringLiteral("Modbus identity pagination did not advance"));
+        object = next;
+    }
+    return failure(QStringLiteral("Identity query deadline or page limit exceeded"));
+}
+} // namespace DiscoveryIdentity

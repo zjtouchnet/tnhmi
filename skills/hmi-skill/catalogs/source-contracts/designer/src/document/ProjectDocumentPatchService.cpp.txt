@@ -1,0 +1,1443 @@
+#include "document/ProjectDocumentPatchService.h"
+
+#include "document/AcquisitionDocument.h"
+#include "document/DocumentCommandStack.h"
+#include "document/LuaSubDocument.h"
+#include "document/PageDocument.h"
+#include "document/ProjectDocument.h"
+#include "document/ProjectStorage.h"
+#include "interaction/LegacyInteractionMigrator.h"
+#include "resource/HmiPictureRepository.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QRegularExpression>
+#include <QSet>
+
+namespace {
+
+struct StagedPagePatch
+{
+    QString mode;
+    QString uiCode;
+    QString displayName;
+    QString folderId;
+    QJsonObject document;
+    QJsonArray widgetUpdates;
+    QString lua;
+    PageDocument *target = nullptr;
+    quint64 expectedRevision = 0;
+    bool hasExpectedRevision = false;
+    int widgetCount = 0;
+};
+
+struct PageSnapshot
+{
+    QString uiCode;
+    QString displayName;
+    QJsonObject document;
+    QString lua;
+    bool pageDirty = false;
+    bool luaDirty = false;
+};
+
+bool isSafePageFolderPath(const QString &path)
+{
+    const QString normalized =
+        QDir::fromNativeSeparators(QDir::cleanPath(path.trimmed()));
+    return normalized.isEmpty()
+        || (normalized != QStringLiteral("..")
+            && !normalized.startsWith(QStringLiteral("../"))
+            && !QDir::isAbsolutePath(normalized));
+}
+
+QJsonValue resolveResourceReferences(
+    const QJsonValue &value,
+    const QHash<QString, QString> &fileNameByKey)
+{
+    if (value.isString()) {
+        const QString text = value.toString();
+        const QString prefix = QStringLiteral("resource://");
+        if (text.startsWith(prefix, Qt::CaseInsensitive)) {
+            const QString key = text.mid(prefix.size()).trimmed().toLower();
+            return fileNameByKey.value(key, text);
+        }
+        return value;
+    }
+    if (value.isArray()) {
+        QJsonArray resolved;
+        for (const QJsonValue &item : value.toArray()) {
+            resolved.append(resolveResourceReferences(item, fileNameByKey));
+        }
+        return resolved;
+    }
+    if (value.isObject()) {
+        QJsonObject resolved;
+        const QJsonObject object = value.toObject();
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            resolved.insert(
+                it.key(),
+                resolveResourceReferences(it.value(), fileNameByKey));
+        }
+        return resolved;
+    }
+    return value;
+}
+
+bool validateGeneratedBindingTypes(const QJsonObject &page,
+                                   QString *errorMessage)
+{
+    QJsonArray widgets = page.value(QStringLiteral("widgets")).toArray();
+    if (widgets.isEmpty())
+        widgets = page.value(QStringLiteral("controls")).toArray();
+    for (int index = 0; index < widgets.size(); ++index) {
+        const QJsonObject widget = widgets.at(index).toObject();
+        const QJsonObject props = widget.value(QStringLiteral("props")).isObject()
+            ? widget.value(QStringLiteral("props")).toObject()
+            : widget.value(QStringLiteral("properties")).toObject();
+        for (const QString &key : {QStringLiteral("readDevice"), QStringLiteral("writeDevice")}) {
+            const QJsonObject binding = props.value(key).toObject();
+            if (!binding.value(QStringLiteral("enabled")).toBool(false)) continue;
+            const QString type = binding.value(QStringLiteral("type")).toString().trimmed();
+            const QString dataType = binding.value(QStringLiteral("dataType")).toString().trimmed();
+            if (!type.isEmpty() || !dataType.isEmpty()) continue;
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral(
+                    "Control %1 has an enabled %2 binding without an explicit data type.")
+                    .arg(widget.value(QStringLiteral("widgetId")).toString(
+                             QString::number(index + 1)), key);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+QJsonObject normalizeGeneratedPageDocument(const QJsonObject &input)
+{
+    QJsonObject page = input;
+    if (!page.contains(QStringLiteral("widgets"))
+        && page.value(QStringLiteral("controls")).isArray()) {
+        page.insert(QStringLiteral("widgets"),
+                    page.value(QStringLiteral("controls")));
+    }
+    const QJsonObject pageSettings =
+        page.value(QStringLiteral("pageSettings")).toObject();
+    if (!page.contains(QStringLiteral("ui_code"))
+        && page.contains(QStringLiteral("uiCode"))) {
+        page.insert(QStringLiteral("ui_code"),
+                    page.value(QStringLiteral("uiCode")));
+    }
+    if (!page.contains(QStringLiteral("pageWidth"))
+        && pageSettings.contains(QStringLiteral("width"))) {
+        page.insert(QStringLiteral("pageWidth"),
+                    pageSettings.value(QStringLiteral("width")));
+    }
+    if (!page.contains(QStringLiteral("pageWidth"))
+        && page.contains(QStringLiteral("width"))) {
+        page.insert(QStringLiteral("pageWidth"),
+                    page.value(QStringLiteral("width")));
+    }
+    if (!page.contains(QStringLiteral("pageHeight"))
+        && pageSettings.contains(QStringLiteral("height"))) {
+        page.insert(QStringLiteral("pageHeight"),
+                    pageSettings.value(QStringLiteral("height")));
+    }
+    if (!page.contains(QStringLiteral("pageHeight"))
+        && page.contains(QStringLiteral("height"))) {
+        page.insert(QStringLiteral("pageHeight"),
+                    page.value(QStringLiteral("height")));
+    }
+    if (!page.contains(QStringLiteral("backgroundColor"))
+        && pageSettings.contains(QStringLiteral("backgroundColor"))) {
+        page.insert(QStringLiteral("backgroundColor"),
+                    pageSettings.value(QStringLiteral("backgroundColor")));
+    }
+    if (!page.contains(QStringLiteral("backgroundColor"))
+        && page.value(QStringLiteral("background")).isString()) {
+        page.insert(QStringLiteral("backgroundColor"),
+                    page.value(QStringLiteral("background")));
+    }
+    QHash<QString, QJsonArray> generatedEventsByWidget;
+    for (const QJsonValue &eventValue :
+         page.value(QStringLiteral("events")).toArray()) {
+        QJsonObject event = eventValue.toObject();
+        const QString widgetId =
+            event.take(QStringLiteral("widgetId")).toString().trimmed();
+        if (!widgetId.isEmpty()) {
+            generatedEventsByWidget[widgetId].append(event);
+        }
+    }
+    QJsonArray widgets;
+    for (const QJsonValue &value :
+         page.value(QStringLiteral("widgets")).toArray()) {
+        QJsonObject widget = value.toObject();
+        if (!widget.contains(QStringLiteral("widgetId"))
+            && widget.contains(QStringLiteral("id"))) {
+            widget.insert(QStringLiteral("widgetId"),
+                          widget.value(QStringLiteral("id")));
+        }
+        if (!widget.contains(QStringLiteral("widgetType"))
+            && widget.contains(QStringLiteral("type"))) {
+            widget.insert(QStringLiteral("widgetType"),
+                          widget.value(QStringLiteral("type")));
+        }
+        if (!widget.contains(QStringLiteral("props"))
+            && widget.contains(QStringLiteral("properties"))) {
+            widget.insert(QStringLiteral("props"),
+                          widget.value(QStringLiteral("properties")));
+        }
+        if (!widget.contains(QStringLiteral("x"))
+            && widget.contains(QStringLiteral("left"))) {
+            widget.insert(QStringLiteral("x"),
+                          widget.value(QStringLiteral("left")));
+        }
+        if (!widget.contains(QStringLiteral("y"))
+            && widget.contains(QStringLiteral("top"))) {
+            widget.insert(QStringLiteral("y"),
+                          widget.value(QStringLiteral("top")));
+        }
+        QJsonObject props =
+            widget.value(QStringLiteral("props")).toObject();
+        for (const QString &propertyKey :
+             {QStringLiteral("text"),
+              QStringLiteral("placeholder"),
+              QStringLiteral("value"),
+              QStringLiteral("items"),
+              QStringLiteral("imageSource"),
+              QStringLiteral("resourceId"),
+              QStringLiteral("events"),
+              QStringLiteral("interactions")}) {
+            if (widget.contains(propertyKey)) {
+                props.insert(propertyKey, widget.value(propertyKey));
+            }
+        }
+        QJsonObject textStyle =
+            props.value(QStringLiteral("textStyle")).toObject();
+        if (!textStyle.contains(QStringLiteral("color"))
+            && (props.contains(QStringLiteral("fontColor"))
+                || widget.contains(QStringLiteral("fontColor")))) {
+            textStyle.insert(
+                QStringLiteral("color"),
+                props.contains(QStringLiteral("fontColor"))
+                    ? props.value(QStringLiteral("fontColor"))
+                    : widget.value(QStringLiteral("fontColor")));
+        }
+        if (!textStyle.contains(QStringLiteral("size"))
+            && (props.contains(QStringLiteral("fontSize"))
+                || widget.contains(QStringLiteral("fontSize")))) {
+            textStyle.insert(
+                QStringLiteral("size"),
+                props.contains(QStringLiteral("fontSize"))
+                    ? props.value(QStringLiteral("fontSize"))
+                    : widget.value(QStringLiteral("fontSize")));
+        }
+        if (!textStyle.isEmpty())
+            props.insert(QStringLiteral("textStyle"), textStyle);
+        const QString generatedWidgetId =
+            widget.value(QStringLiteral("widgetId")).toString().trimmed();
+        if (!generatedWidgetId.isEmpty()
+            && generatedEventsByWidget.contains(generatedWidgetId)) {
+            QJsonArray events =
+                props.value(QStringLiteral("events")).toArray();
+            for (const QJsonValue &event :
+                 generatedEventsByWidget.value(generatedWidgetId)) {
+                events.append(event);
+            }
+            props.insert(QStringLiteral("events"), events);
+        }
+        for (const QString &bindingKey :
+             {QStringLiteral("readDevice"), QStringLiteral("writeDevice")}) {
+            QJsonObject binding = props.value(bindingKey).toObject();
+            if (!binding.isEmpty()
+                 && binding.value(QStringLiteral("enabled")).toBool()) {
+                if (!binding.contains(QStringLiteral("length"))) {
+                    binding.insert(QStringLiteral("length"), 1);
+                }
+                if (!binding.contains(QStringLiteral("type"))) {
+                    const QString dataType = binding.value(
+                        QStringLiteral("dataType")).toString().trimmed();
+                    if (!dataType.isEmpty())
+                        binding.insert(QStringLiteral("type"), dataType);
+                }
+                props.insert(bindingKey, binding);
+            }
+        }
+        QJsonArray events;
+        for (const QJsonValue &eventValue :
+             props.value(QStringLiteral("events")).toArray()) {
+            QJsonObject event = eventValue.toObject();
+            QJsonArray actions;
+            for (const QJsonValue &actionValue :
+                 event.value(QStringLiteral("actions")).toArray()) {
+                QJsonObject action = actionValue.toObject();
+                QJsonObject params =
+                    action.value(QStringLiteral("params")).toObject();
+                for (const QString &key :
+                     {QStringLiteral("ref"),
+                      QStringLiteral("openMode")}) {
+                    if (!action.contains(key) && params.contains(key)) {
+                        action.insert(key, params.value(key));
+                    }
+                }
+                const QString actionType =
+                    action.value(QStringLiteral("type"))
+                        .toString().trimmed();
+                if (actionType == QStringLiteral("pageJump")) {
+                    if (!params.contains(QStringLiteral("ref"))) {
+                        if (params.contains(QStringLiteral("target"))) {
+                            params.insert(
+                                QStringLiteral("ref"),
+                                params.value(QStringLiteral("target")));
+                        } else if (action.contains(
+                                       QStringLiteral("targetPage"))) {
+                            params.insert(
+                                QStringLiteral("ref"),
+                                action.value(QStringLiteral("targetPage")));
+                        } else if (action.contains(
+                                       QStringLiteral("target"))) {
+                            params.insert(
+                                QStringLiteral("ref"),
+                                action.value(QStringLiteral("target")));
+                        }
+                    }
+                    if (!params.contains(QStringLiteral("openMode"))) {
+                        params.insert(QStringLiteral("openMode"),
+                                      QStringLiteral("replace"));
+                    }
+                    action.insert(QStringLiteral("params"), params);
+                }
+                if (actionType == QStringLiteral("writeBit")
+                    || actionType == QStringLiteral("writeWord")) {
+                    for (const QString &key :
+                         {QStringLiteral("address"),
+                          QStringLiteral("value")}) {
+                        if (!params.contains(key)
+                            && action.contains(key)) {
+                            params.insert(key, action.value(key));
+                        }
+                    }
+                    QString address =
+                        params.value(QStringLiteral("address"))
+                            .toVariant().toString().trimmed();
+                    if (!address.isEmpty()
+                        && address.front().isDigit()) {
+                        address.prepend(
+                            actionType == QStringLiteral("writeBit")
+                                ? QStringLiteral("LB")
+                                : QStringLiteral("LW"));
+                    }
+                    params.insert(QStringLiteral("address"), address);
+                    action.insert(QStringLiteral("params"), params);
+                }
+                actions.append(action);
+            }
+            event.insert(QStringLiteral("actions"), actions);
+            events.append(event);
+        }
+        if (!events.isEmpty())
+            props.insert(QStringLiteral("events"), events);
+        if (props.value(QStringLiteral("interactions")).toObject()
+                .value(QStringLiteral("schemaVersion")).toInt() == 2) {
+            props.remove(QStringLiteral("events"));
+        } else if (!props.value(QStringLiteral("events")).toArray().isEmpty()) {
+            WidgetRenderState migrationState;
+            migrationState.widgetId = generatedWidgetId;
+            migrationState.widgetType =
+                widget.value(QStringLiteral("widgetType")).toString();
+            migrationState.props = props.toVariantMap();
+            const LegacyInteractionMigrationResult migration =
+                LegacyInteractionMigrator::migrate(migrationState);
+            if (migration.hasSourceData()) {
+                props.insert(
+                    QStringLiteral("interactions"),
+                    QJsonObject::fromVariantMap(migration.interactions));
+                props.remove(QStringLiteral("events"));
+            }
+        }
+        widget.insert(QStringLiteral("props"), props);
+        QString widgetType =
+            widget.value(QStringLiteral("widgetType"))
+                .toString().trimmed().toLower();
+        static const QHash<QString, QString> canonicalTypes{
+            {QStringLiteral("text"), QStringLiteral("label")},
+            {QStringLiteral("text-input"), QStringLiteral("edit")},
+            {QStringLiteral("input"), QStringLiteral("edit")},
+            {QStringLiteral("code-editor"), QStringLiteral("sci_edit")},
+            {QStringLiteral("color-button"), QStringLiteral("color_button")},
+            {QStringLiteral("color-brush"), QStringLiteral("color_brush")},
+            {QStringLiteral("radio-button"), QStringLiteral("radiobutton")},
+            {QStringLiteral("combo-box"), QStringLiteral("combobox")},
+            {QStringLiteral("list-box"), QStringLiteral("listbox")},
+            {QStringLiteral("group-box"), QStringLiteral("group")},
+            {QStringLiteral("image"), QStringLiteral("picture")},
+            {QStringLiteral("table"), QStringLiteral("grid")},
+            {QStringLiteral("data-grid"), QStringLiteral("grid")},
+            {QStringLiteral("datagrid"), QStringLiteral("grid")},
+            {QStringLiteral("gantt"), QStringLiteral("gant")},
+            {QStringLiteral("tab-view"), QStringLiteral("tab")},
+            {QStringLiteral("date-time-input"), QStringLiteral("date")},
+            {QStringLiteral("lcd-display"), QStringLiteral("lcd")},
+            {QStringLiteral("pdf-viewer"), QStringLiteral("pdf")},
+            {QStringLiteral("cad-viewer"), QStringLiteral("cad")},
+            {QStringLiteral("web-browser"), QStringLiteral("web")},
+            {QStringLiteral("waiting-line"), QStringLiteral("line_wait")},
+            {QStringLiteral("rectangle"), QStringLiteral("rect")},
+            {QStringLiteral("dock-panel"), QStringLiteral("dock")},
+            {QStringLiteral("splitter"), QStringLiteral("spliter")},
+            {QStringLiteral("vertical-progress"), QStringLiteral("pro_v")},
+            {QStringLiteral("horizontal-progress"), QStringLiteral("pro_h")},
+            {QStringLiteral("progress-indicator"), QStringLiteral("prograss")},
+            {QStringLiteral("thermometer"), QStringLiteral("thermo")},
+            {QStringLiteral("toggle-switch"), QStringLiteral("bit_lamp")},
+            {QStringLiteral("multi-state-switch"), QStringLiteral("word_lamp")},
+            {QStringLiteral("combo-button"), QStringLiteral("combo_button")},
+            {QStringLiteral("function-key"), QStringLiteral("function_key")},
+            {QStringLiteral("line-gauge"), QStringLiteral("linear-gauge")},
+            {QStringLiteral("gauge"), QStringLiteral("circular-gauge")},
+            {QStringLiteral("line-chart"), QStringLiteral("chart")},
+            {QStringLiteral("historical-line-chart"), QStringLiteral("chart")},
+            {QStringLiteral("long-data-chart"), QStringLiteral("chart")},
+            {QStringLiteral("area-chart"), QStringLiteral("chart")},
+            {QStringLiteral("column-chart"), QStringLiteral("chart")},
+            {QStringLiteral("bar-chart"), QStringLiteral("chart")},
+            {QStringLiteral("pie-chart"), QStringLiteral("chart")}};
+        widgetType = canonicalTypes.value(widgetType, widgetType);
+        if (!widgetType.isEmpty()) {
+            widget.insert(QStringLiteral("widgetType"), widgetType);
+        }
+        if (!widget.contains(QStringLiteral("displayName"))) {
+            widget.insert(
+                QStringLiteral("displayName"),
+                props.value(QStringLiteral("text"))
+                    .toString(widget.value(QStringLiteral("widgetId"))
+                                  .toString()));
+        }
+        widgets.append(widget);
+    }
+    page.remove(QStringLiteral("events"));
+    page.insert(QStringLiteral("widgets"), widgets);
+    return page;
+}
+
+ProjectDocumentPatchResult failure(const QString &code, const QString &message)
+{
+    ProjectDocumentPatchResult result;
+    result.errorCode = code;
+    result.message = message;
+    return result;
+}
+
+QString normalizedPath(const QString &path)
+{
+    const QString trimmed = path.trimmed();
+    return trimmed.isEmpty()
+        ? QString()
+        : QDir::cleanPath(QFileInfo(trimmed).absoluteFilePath());
+}
+
+bool readRevision(const QJsonValue &value, quint64 *revision)
+{
+    if (revision == nullptr || value.isUndefined() || value.isNull()) {
+        return false;
+    }
+    bool ok = false;
+    const quint64 parsed = value.isString()
+        ? value.toString().trimmed().toULongLong(&ok)
+        : value.toVariant().toULongLong(&ok);
+    if (!ok) {
+        return false;
+    }
+    *revision = parsed;
+    return true;
+}
+
+void restoreSnapshots(ProjectDocument *projectDocument,
+                      const QVector<PageDocument *> &createdPages,
+                      const QVector<PageSnapshot> &snapshots,
+                      const QVector<PageSnapshot> &deletedSnapshots,
+                      const QVector<PageFolderRecord> &pageFolders,
+                      const QString &homePageCode)
+{
+    if (projectDocument == nullptr) {
+        return;
+    }
+
+    for (PageDocument *createdPage : createdPages) {
+        projectDocument->removePageDocument(createdPage);
+    }
+    for (const PageSnapshot &snapshot : snapshots) {
+        PageDocument *page =
+            projectDocument->findPageDocumentByUiCode(snapshot.uiCode);
+        if (page == nullptr) {
+            continue;
+        }
+        QString ignoredError;
+        ProjectStorage::replacePageDocumentContent(
+            page, snapshot.document, snapshot.lua, &ignoredError);
+        page->setDirty(snapshot.pageDirty);
+        if (page->luaDocument() != nullptr) {
+            page->luaDocument()->setDirty(snapshot.luaDirty);
+        }
+    }
+    for (const PageSnapshot &snapshot : deletedSnapshots) {
+        PageDocument *page = projectDocument->createPageDocument(
+            snapshot.displayName, snapshot.uiCode);
+        if (page == nullptr) {
+            continue;
+        }
+        QString ignoredError;
+        ProjectStorage::replacePageDocumentContent(
+            page, snapshot.document, snapshot.lua, &ignoredError);
+        page->setDirty(snapshot.pageDirty);
+        if (page->luaDocument() != nullptr) {
+            page->luaDocument()->setDirty(snapshot.luaDirty);
+        }
+    }
+    projectDocument->setPageFolders(pageFolders);
+    projectDocument->setDefaultHomePageCode(homePageCode);
+    projectDocument->rebuildAddressUsageIndex();
+}
+
+PageSnapshot snapshotPage(PageDocument *page)
+{
+    PageSnapshot snapshot;
+    if (page == nullptr) {
+        return snapshot;
+    }
+    snapshot.uiCode = page->uiCode();
+    snapshot.displayName = page->displayName();
+    snapshot.document = ProjectStorage::serializePageDocument(page);
+    snapshot.lua = page->luaDocument() != nullptr
+        ? page->luaDocument()->scriptText() : QString();
+    snapshot.pageDirty = page->isDirty();
+    snapshot.luaDirty = page->luaDocument() != nullptr
+        && page->luaDocument()->isDirty();
+    return snapshot;
+}
+
+bool readPageFolders(const QJsonValue &value,
+                     QVector<PageFolderRecord> *folders,
+                     QString *errorMessage)
+{
+    if (folders == nullptr || !value.isArray()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("pageFolders must be an array.");
+        }
+        return false;
+    }
+    const QJsonArray array = value.toArray();
+    if (array.size() > 500) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("pageFolders exceeds the 500-folder safety limit.");
+        }
+        return false;
+    }
+    QVector<PageFolderRecord> parsed;
+    QHash<QString, int> indexById;
+    QSet<QString> siblingNames;
+    parsed.reserve(array.size());
+    for (int index = 0; index < array.size(); ++index) {
+        const QJsonObject object = array.at(index).toObject();
+        PageFolderRecord folder;
+        folder.folderId = object.value(QStringLiteral("folderId")).toString().trimmed();
+        folder.folderName = object.value(QStringLiteral("folderName")).toString().trimmed();
+        folder.parentFolderId =
+            object.value(QStringLiteral("parentFolderId")).toString().trimmed();
+        folder.sortIndex = object.value(QStringLiteral("sortIndex")).toInt(index + 1);
+        const QString normalizedId = folder.folderId.toLower();
+        const QString siblingKey = folder.parentFolderId.toLower()
+            + QLatin1Char('\n') + folder.folderName.toLower();
+        if (folder.folderId.isEmpty() || folder.folderName.isEmpty()
+            || indexById.contains(normalizedId)
+            || siblingNames.contains(siblingKey)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral(
+                    "Folder %1 has an empty/duplicate id, empty name, or duplicate sibling name.")
+                    .arg(index + 1);
+            }
+            return false;
+        }
+        indexById.insert(normalizedId, index);
+        siblingNames.insert(siblingKey);
+        parsed.push_back(folder);
+    }
+    for (const PageFolderRecord &folder : parsed) {
+        if (!folder.parentFolderId.isEmpty()
+            && !indexById.contains(folder.parentFolderId.toLower())) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Folder parent does not exist: %1")
+                    .arg(folder.parentFolderId);
+            }
+            return false;
+        }
+        QSet<QString> ancestors;
+        QString cursor = folder.folderId.toLower();
+        while (!cursor.isEmpty()) {
+            if (ancestors.contains(cursor)) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = QStringLiteral("Folder hierarchy contains a cycle.");
+                }
+                return false;
+            }
+            ancestors.insert(cursor);
+            const int parentIndex = indexById.value(cursor, -1);
+            cursor = parentIndex >= 0
+                ? parsed.at(parentIndex).parentFolderId.toLower() : QString();
+        }
+    }
+    *folders = parsed;
+    if (errorMessage != nullptr) {
+        errorMessage->clear();
+    }
+    return true;
+}
+
+void markSaved(PageDocument *page, bool resetUndoHistory)
+{
+    if (page == nullptr) {
+        return;
+    }
+    if (page->commandStack() != nullptr) {
+        if (resetUndoHistory) {
+            page->commandStack()->clear();
+        }
+        page->commandStack()->setClean();
+    }
+    page->setDirty(false);
+    if (page->luaDocument() != nullptr) {
+        if (page->luaDocument()->commandStack() != nullptr) {
+            if (resetUndoHistory) {
+                page->luaDocument()->commandStack()->clear();
+            }
+            page->luaDocument()->commandStack()->setClean();
+        }
+        page->luaDocument()->setDirty(false);
+    }
+}
+
+void resetExternalMutationUndoBoundary(PageDocument *page)
+{
+    if (page == nullptr) {
+        return;
+    }
+    if (page->commandStack() != nullptr) {
+        page->commandStack()->clear();
+    }
+    page->setDirty(true);
+    if (page->luaDocument() != nullptr) {
+        if (page->luaDocument()->commandStack() != nullptr) {
+            page->luaDocument()->commandStack()->clear();
+        }
+        page->luaDocument()->setDirty(true);
+    }
+}
+
+} // namespace
+
+ProjectDocumentPatchResult ProjectDocumentPatchService::apply(
+    ProjectDocument *projectDocument,
+    const QJsonObject &patch,
+    bool dryRun,
+    const QString &pictureDatabasePath)
+{
+    if (projectDocument == nullptr) {
+        return failure(QStringLiteral("project_document_missing"),
+                       QStringLiteral("Project document is not available."));
+    }
+
+    const QString schemaVersion =
+        patch.value(QStringLiteral("schemaVersion"))
+            .toString(QStringLiteral("tn-designer-document-v1"))
+            .trimmed();
+    if (schemaVersion != QStringLiteral("tn-designer-document-v1")) {
+        return failure(QStringLiteral("document_patch_schema_unsupported"),
+                       QStringLiteral("Unsupported document patch schemaVersion."));
+    }
+    static const QSet<QString> allowedTopLevelFields{
+        QStringLiteral("schemaVersion"), QStringLiteral("operationId"),
+        QStringLiteral("expectedProjectPath"), QStringLiteral("createIfMissing"),
+        QStringLiteral("pages"), QStringLiteral("pageFolders"),
+        QStringLiteral("resources"), QStringLiteral("acceptance"),
+        QStringLiteral("defaultHomePageCode"), QStringLiteral("save"),
+        QStringLiteral("validateArtifacts")};
+    for (auto iterator = patch.constBegin(); iterator != patch.constEnd();
+         ++iterator) {
+        if (!allowedTopLevelFields.contains(iterator.key())) {
+            return failure(
+                QStringLiteral("document_patch_field_unsupported"),
+                QStringLiteral("Unsupported document patch field: %1")
+                    .arg(iterator.key()));
+        }
+    }
+    if (patch.value(QStringLiteral("save")).toBool(false)) {
+        return failure(
+            QStringLiteral("document_patch_direct_save_unsupported"),
+            QStringLiteral(
+                "Document patches may only change the in-memory source project; "
+                "SourceProjectStorage must persist the result."));
+    }
+
+    const QString operationId =
+        patch.value(QStringLiteral("operationId")).toString().trimmed();
+    if (operationId.isEmpty()) {
+        return failure(QStringLiteral("document_patch_operation_id_missing"),
+                       QStringLiteral("Document patch operationId is required."));
+    }
+    const QString expectedProjectPath = normalizedPath(
+        patch.value(QStringLiteral("expectedProjectPath")).toString());
+    const QString actualProjectPath =
+        normalizedPath(projectDocument->projectFilePath());
+    if (!expectedProjectPath.isEmpty()
+        && expectedProjectPath.compare(actualProjectPath, Qt::CaseInsensitive) != 0) {
+        return failure(QStringLiteral("project_identity_conflict"),
+                       QStringLiteral("The document patch targets a different project."));
+    }
+    if (patch.contains(QStringLiteral("pages"))
+        && !patch.value(QStringLiteral("pages")).isArray()) {
+        return failure(QStringLiteral("document_patch_pages_invalid"),
+                       QStringLiteral("Document patch pages must be an array."));
+    }
+
+    QVector<HmiPictureImportRequest> pictureImports;
+    QSet<QString> resourceKeys;
+    const QJsonArray resourceOperations =
+        patch.value(QStringLiteral("resources")).toArray();
+    if (resourceOperations.size() > 100) {
+        return failure(QStringLiteral("document_patch_resource_count_invalid"),
+                       QStringLiteral("A document patch supports at most 100 picture resources."));
+    }
+    for (int index = 0; index < resourceOperations.size(); ++index) {
+        const QJsonObject object = resourceOperations.at(index).toObject();
+        HmiPictureImportRequest request;
+        request.resourceKey =
+            object.value(QStringLiteral("resourceKey")).toString().trimmed();
+        request.sourceFilePath =
+            object.value(QStringLiteral("sourceFilePath")).toString().trimmed();
+        request.dirId =
+            object.value(QStringLiteral("folderId")).toString().trimmed();
+        request.reuseExisting =
+            object.value(QStringLiteral("reuseExisting")).toBool(true);
+        const QString normalizedKey = request.resourceKey.toLower();
+        if (request.resourceKey.isEmpty() || request.sourceFilePath.isEmpty()
+            || request.dirId.isEmpty() || resourceKeys.contains(normalizedKey)
+            || !QFileInfo(request.sourceFilePath).isFile()) {
+            return failure(QStringLiteral("document_patch_resource_invalid"),
+                           QStringLiteral(
+                               "Resource %1 needs a unique resourceKey, an existing source file, and folderId.")
+                               .arg(index + 1));
+        }
+        resourceKeys.insert(normalizedKey);
+        pictureImports.push_back(request);
+    }
+
+    const QJsonArray pageOperations =
+        patch.value(QStringLiteral("pages")).toArray();
+    const bool hasNonPageMutation =
+        !resourceOperations.isEmpty()
+        || patch.contains(QStringLiteral("pageFolders"))
+        || !patch.value(QStringLiteral("defaultHomePageCode"))
+                .toString().trimmed().isEmpty();
+    if (pageOperations.size() > 200
+        || (pageOperations.isEmpty() && !hasNonPageMutation)) {
+        return failure(QStringLiteral("document_patch_page_count_invalid"),
+                       QStringLiteral(
+                           "A document patch must contain pages, resources, page folders, or a home-page change."));
+    }
+
+    QVector<StagedPagePatch> stagedPages;
+    stagedPages.reserve(pageOperations.size());
+    QSet<QString> requestedPageCodes;
+    int totalWidgets = 0;
+    int totalBindings = 0;
+    int totalEvents = 0;
+    int totalCommonPictures = 0;
+    int scriptedPages = 0;
+    int declaredContentWidgets = 0;
+    int declaredScriptedPages = 0;
+    qint64 totalLuaBytes = 0;
+    for (int index = 0; index < pageOperations.size(); ++index) {
+        if (!pageOperations.at(index).isObject()) {
+            return failure(QStringLiteral("document_patch_page_invalid"),
+                           QStringLiteral("Page operation %1 must be an object.")
+                               .arg(index + 1));
+        }
+        const QJsonObject pageOperation = pageOperations.at(index).toObject();
+        QJsonObject generatedDocument =
+            pageOperation.value(QStringLiteral("document")).toObject();
+        for (const QString &key :
+             {QStringLiteral("width"), QStringLiteral("height"),
+              QStringLiteral("backgroundColor")}) {
+            if (!generatedDocument.contains(key)
+                && pageOperation.contains(key)) {
+                generatedDocument.insert(key, pageOperation.value(key));
+            }
+        }
+        StagedPagePatch staged;
+        staged.mode = pageOperation.value(QStringLiteral("mode"))
+                          .toString().trimmed().toLower();
+        staged.uiCode = pageOperation.value(QStringLiteral("uiCode"))
+                            .toString().trimmed();
+        staged.displayName =
+            pageOperation.value(QStringLiteral("displayName"))
+                .toString(
+                    generatedDocument.value(QStringLiteral("pageName"))
+                        .toString(staged.uiCode))
+                .trimmed();
+        staged.folderId =
+            pageOperation.value(QStringLiteral("folderId")).toString().trimmed();
+        QString bindingTypeError;
+        if (!validateGeneratedBindingTypes(generatedDocument, &bindingTypeError)) {
+            return failure(QStringLiteral("document_patch_binding_type_required"),
+                           bindingTypeError);
+        }
+        staged.document = normalizeGeneratedPageDocument(generatedDocument);
+        staged.widgetUpdates =
+            pageOperation.value(QStringLiteral("widgetUpdates")).toArray();
+        staged.lua = pageOperation.value(QStringLiteral("lua")).toString();
+        if (staged.lua.isEmpty()) {
+            staged.lua =
+                pageOperation.value(QStringLiteral("document")).toObject()
+                    .value(QStringLiteral("lua")).toString();
+        }
+        staged.hasExpectedRevision = pageOperation.contains(
+            QStringLiteral("expectedRevision"));
+        if (staged.hasExpectedRevision
+             && !readRevision(pageOperation.value(QStringLiteral("expectedRevision")),
+                              &staged.expectedRevision)) {
+            return failure(QStringLiteral("document_patch_revision_invalid"),
+                           QStringLiteral("Page %1 has an invalid expectedRevision.")
+                               .arg(index + 1));
+        }
+        if ((staged.mode != QStringLiteral("create")
+             && staged.mode != QStringLiteral("replace")
+             && staged.mode != QStringLiteral("update")
+             && staged.mode != QStringLiteral("delete"))
+            || staged.uiCode.isEmpty()
+            || ((staged.mode == QStringLiteral("create")
+                 || staged.mode == QStringLiteral("replace"))
+                && staged.document.isEmpty())) {
+            return failure(QStringLiteral("document_patch_page_invalid"),
+                           QStringLiteral(
+                               "Page %1 needs mode and uiCode; create/replace also need document.")
+                               .arg(index + 1));
+        }
+        if (staged.mode == QStringLiteral("update")
+            && (staged.widgetUpdates.isEmpty()
+                || staged.widgetUpdates.size() > 500)) {
+            return failure(QStringLiteral("document_patch_widget_update_invalid"),
+                           QStringLiteral(
+                               "Page %1 update needs 1 to 500 widgetUpdates.")
+                                .arg(index + 1));
+        }
+        if (staged.mode != QStringLiteral("create") && !staged.hasExpectedRevision) {
+            return failure(QStringLiteral("document_patch_revision_required"),
+                           QStringLiteral(
+                               "Page %1 requires expectedRevision for update, replace, or delete.")
+                               .arg(staged.uiCode));
+        }
+        if (staged.mode == QStringLiteral("create")
+            || staged.mode == QStringLiteral("replace")) {
+            const QJsonArray declaredWidgets =
+                generatedDocument.value(QStringLiteral("widgets")).isArray()
+                ? generatedDocument.value(QStringLiteral("widgets")).toArray()
+                : generatedDocument.value(QStringLiteral("controls")).toArray();
+            declaredContentWidgets += declaredWidgets.size();
+            if (!staged.lua.isEmpty()) {
+                ++declaredScriptedPages;
+            }
+        }
+        const QString normalizedCode = staged.uiCode.toLower();
+        if (requestedPageCodes.contains(normalizedCode)) {
+            return failure(QStringLiteral("document_patch_page_duplicate"),
+                           QStringLiteral("Duplicate page uiCode in patch: %1")
+                               .arg(staged.uiCode));
+        }
+        requestedPageCodes.insert(normalizedCode);
+
+        staged.target =
+            projectDocument->findPageDocumentByUiCode(staged.uiCode);
+        if (staged.mode == QStringLiteral("create") && staged.target != nullptr) {
+            return failure(QStringLiteral("document_patch_create_conflict"),
+                           QStringLiteral("Page already exists: %1").arg(staged.uiCode));
+        }
+        if (staged.mode == QStringLiteral("replace") && staged.target == nullptr) {
+            return failure(QStringLiteral("document_patch_replace_missing"),
+                           QStringLiteral("Page does not exist: %1").arg(staged.uiCode));
+        }
+        if (staged.mode == QStringLiteral("update") && staged.target == nullptr) {
+            return failure(QStringLiteral("document_patch_update_missing"),
+                           QStringLiteral("Page does not exist: %1").arg(staged.uiCode));
+        }
+        if (staged.mode == QStringLiteral("delete") && staged.target == nullptr) {
+            return failure(QStringLiteral("document_patch_delete_missing"),
+                           QStringLiteral("Page does not exist: %1").arg(staged.uiCode));
+        }
+        if (staged.target != nullptr && staged.hasExpectedRevision
+            && staged.target->revision() != staged.expectedRevision) {
+            QJsonObject details;
+            details.insert(QStringLiteral("uiCode"), staged.uiCode);
+            details.insert(QStringLiteral("expectedPageRevision"),
+                           QString::number(staged.expectedRevision));
+            details.insert(QStringLiteral("actualPageRevision"),
+                           QString::number(staged.target->revision()));
+            ProjectDocumentPatchResult result =
+                failure(QStringLiteral("document_patch_revision_conflict"),
+                        QStringLiteral("Page revision changed: %1").arg(staged.uiCode));
+            result.details = details;
+            return result;
+        }
+
+        if (staged.mode == QStringLiteral("update")) {
+            staged.document =
+                ProjectStorage::serializePageDocument(staged.target);
+            if (!pageOperation.contains(QStringLiteral("lua"))) {
+                staged.lua =
+                    staged.target->luaDocument()->scriptText();
+            }
+            if (!pageOperation.contains(QStringLiteral("displayName"))) {
+                staged.displayName = staged.target->displayName();
+            }
+            if (staged.folderId.isEmpty()) {
+                staged.folderId = staged.target->pageFolderId();
+            }
+            QJsonArray widgets =
+                staged.document.value(QStringLiteral("widgets")).toArray();
+            for (const QJsonValue &updateValue : staged.widgetUpdates) {
+                const QJsonObject update = updateValue.toObject();
+                const QString widgetId =
+                    update.value(QStringLiteral("widgetId"))
+                        .toString().trimmed();
+                QJsonObject changes =
+                    update.value(QStringLiteral("changes")).toObject();
+                QJsonObject generatedPropertyChanges =
+                    changes.value(QStringLiteral("props")).toObject();
+                for (const QString &propertyKey :
+                     {QStringLiteral("text"),
+                      QStringLiteral("placeholder"),
+                      QStringLiteral("value"),
+                      QStringLiteral("items"),
+                      QStringLiteral("imageSource"),
+                      QStringLiteral("resourceId"),
+                      QStringLiteral("events"),
+                      QStringLiteral("interactions")}) {
+                    if (changes.contains(propertyKey)) {
+                        generatedPropertyChanges.insert(
+                            propertyKey, changes.take(propertyKey));
+                    }
+                }
+                QJsonObject generatedTextStyle =
+                    generatedPropertyChanges
+                        .value(QStringLiteral("textStyle")).toObject();
+                if (changes.contains(QStringLiteral("fontColor"))) {
+                    generatedTextStyle.insert(
+                        QStringLiteral("color"),
+                        changes.take(QStringLiteral("fontColor")));
+                }
+                if (changes.contains(QStringLiteral("fontSize"))) {
+                    generatedTextStyle.insert(
+                        QStringLiteral("size"),
+                        changes.take(QStringLiteral("fontSize")));
+                }
+                if (!generatedTextStyle.isEmpty()) {
+                    generatedPropertyChanges.insert(
+                        QStringLiteral("textStyle"),
+                        generatedTextStyle);
+                }
+                if (!generatedPropertyChanges.isEmpty()) {
+                    changes.insert(QStringLiteral("props"),
+                                   generatedPropertyChanges);
+                }
+                bool found = false;
+                for (int widgetIndex = 0;
+                     widgetIndex < widgets.size(); ++widgetIndex) {
+                    QJsonObject widget = widgets.at(widgetIndex).toObject();
+                    if (widget.value(QStringLiteral("widgetId")).toString()
+                            != widgetId) {
+                        continue;
+                    }
+                    found = true;
+                    for (auto change = changes.constBegin();
+                         change != changes.constEnd(); ++change) {
+                        if (change.key() == QStringLiteral("props")
+                            && change.value().isObject()) {
+                            QJsonObject props =
+                                widget.value(QStringLiteral("props")).toObject();
+                            const QJsonObject propertyChanges =
+                                change.value().toObject();
+                            for (auto property =
+                                     propertyChanges.constBegin();
+                                 property != propertyChanges.constEnd();
+                                 ++property) {
+                                props.insert(property.key(),
+                                             property.value());
+                            }
+                            widget.insert(QStringLiteral("props"), props);
+                        } else {
+                            widget.insert(change.key(), change.value());
+                        }
+                    }
+                    widgets.replace(widgetIndex, widget);
+                    break;
+                }
+                if (widgetId.isEmpty() || changes.isEmpty() || !found) {
+                    return failure(
+                        QStringLiteral("document_patch_widget_update_invalid"),
+                        QStringLiteral(
+                            "Page %1 widget update needs an existing widgetId and non-empty changes.")
+                            .arg(staged.uiCode));
+                }
+            }
+            staged.document.insert(QStringLiteral("widgets"), widgets);
+        }
+
+        if (staged.mode != QStringLiteral("delete")) {
+            staged.document =
+                normalizeGeneratedPageDocument(staged.document);
+            staged.document.insert(QStringLiteral("ui_code"), staged.uiCode);
+            staged.document.insert(QStringLiteral("displayName"), staged.displayName);
+            if (!staged.folderId.isEmpty()) {
+                staged.document.insert(QStringLiteral("pageFolderId"),
+                                       staged.folderId);
+            }
+            PageDocument validationPage(staged.uiCode, staged.displayName);
+            QString validationError;
+            if (!ProjectStorage::replacePageDocumentContent(
+                    &validationPage, staged.document, staged.lua, &validationError)) {
+                return failure(QStringLiteral("document_patch_validation_failed"),
+                               QStringLiteral("Page %1 is invalid: %2")
+                                   .arg(staged.uiCode, validationError));
+            }
+            staged.widgetCount =
+                staged.document.value(QStringLiteral("widgets")).toArray().size();
+            totalWidgets += staged.widgetCount;
+            totalBindings +=
+                staged.document.value(QStringLiteral("bindings")).toArray().size();
+            for (const QJsonValue &widgetValue :
+                 staged.document.value(QStringLiteral("widgets")).toArray()) {
+                const QJsonObject props =
+                    widgetValue.toObject().value(QStringLiteral("props")).toObject();
+                if (props.value(QStringLiteral("readDevice")).isObject()
+                    && props.value(QStringLiteral("readDevice"))
+                           .toObject()
+                           .value(QStringLiteral("enabled"))
+                           .toBool(false)) {
+                    ++totalBindings;
+                }
+                if (props.value(QStringLiteral("writeDevice")).isObject()
+                    && props.value(QStringLiteral("writeDevice"))
+                           .toObject()
+                           .value(QStringLiteral("enabled"))
+                           .toBool(false)) {
+                    ++totalBindings;
+                }
+                totalEvents += props.value(QStringLiteral("interactions"))
+                                   .toObject()
+                                   .value(QStringLiteral("events"))
+                                   .toArray()
+                                   .size();
+                if (props.value(QStringLiteral("pic_lib")).toString()
+                        .compare(QStringLiteral("common_pic"),
+                                 Qt::CaseInsensitive) == 0) {
+                    ++totalCommonPictures;
+                } else {
+                    for (const QJsonValue &stateValue :
+                         props.value(QStringLiteral("imageStates")).toArray()) {
+                        if (stateValue.toObject()
+                                .value(QStringLiteral("pic_lib")).toString()
+                                .compare(QStringLiteral("common_pic"),
+                                         Qt::CaseInsensitive) == 0) {
+                            ++totalCommonPictures;
+                            break;
+                        }
+                    }
+                }
+            }
+            const qint64 luaBytes = staged.lua.toUtf8().size();
+            totalLuaBytes += luaBytes;
+            if (luaBytes > 0) {
+                ++scriptedPages;
+            }
+        }
+        if (totalWidgets > 20000 || totalLuaBytes > 16 * 1024 * 1024) {
+            return failure(QStringLiteral("document_patch_payload_too_large"),
+                           QStringLiteral("Document patch exceeds the control or Lua safety limit."));
+        }
+        stagedPages.push_back(staged);
+    }
+
+    const QJsonObject acceptance =
+        patch.value(QStringLiteral("acceptance")).toObject();
+    const int minimumWidgetCount =
+        qMax(declaredContentWidgets,
+             qMax(0, acceptance.value(QStringLiteral("minWidgetCount")).toInt()));
+    const int minimumBindingCount =
+        qMax(0, acceptance.value(QStringLiteral("minBindingCount")).toInt());
+    const int minimumEventCount =
+        qMax(0, acceptance.value(QStringLiteral("minEventCount")).toInt());
+    const int minimumCommonPictureCount =
+        qMax(0, acceptance
+                    .value(QStringLiteral("minCommonPictureCount")).toInt());
+    const int minimumScriptedPages =
+        qMax(declaredScriptedPages,
+             qMax(0, acceptance.value(QStringLiteral("minScriptedPages")).toInt()));
+    if (totalWidgets < minimumWidgetCount
+        || totalBindings < minimumBindingCount
+        || totalEvents < minimumEventCount
+        || totalCommonPictures < minimumCommonPictureCount
+        || scriptedPages < minimumScriptedPages) {
+        ProjectDocumentPatchResult result = failure(
+            QStringLiteral("document_patch_acceptance_failed"),
+            QStringLiteral(
+                "Document patch does not meet its declared acceptance counts."));
+        result.details = QJsonObject{
+            {QStringLiteral("widgetCount"), totalWidgets},
+            {QStringLiteral("requiredWidgetCount"), minimumWidgetCount},
+            {QStringLiteral("bindingCount"), totalBindings},
+            {QStringLiteral("requiredBindingCount"), minimumBindingCount},
+            {QStringLiteral("eventCount"), totalEvents},
+            {QStringLiteral("requiredEventCount"), minimumEventCount},
+            {QStringLiteral("commonPictureCount"), totalCommonPictures},
+            {QStringLiteral("requiredCommonPictureCount"),
+             minimumCommonPictureCount},
+            {QStringLiteral("scriptedPageCount"), scriptedPages},
+            {QStringLiteral("requiredScriptedPageCount"),
+             minimumScriptedPages}};
+        return result;
+    }
+
+    const bool replacesFolders = patch.contains(QStringLiteral("pageFolders"));
+    if (replacesFolders) {
+        return failure(
+            QStringLiteral("document_patch_folders_disk_managed"),
+            QStringLiteral(
+                "Page folders are managed by the pages directory. "
+                "Use a relative folderId on each page."));
+    }
+    QVector<PageFolderRecord> requestedFolders =
+        projectDocument->pageFolders();
+    QSet<QString> resultingPageCodes;
+    QHash<QString, QString> resultingPageFolders;
+    for (PageDocument *page : projectDocument->pageDocuments()) {
+        if (page == nullptr) {
+            continue;
+        }
+        resultingPageCodes.insert(page->uiCode().trimmed().toLower());
+        resultingPageFolders.insert(page->uiCode().trimmed().toLower(),
+                                    page->pageFolderId().trimmed());
+    }
+    for (const StagedPagePatch &staged : stagedPages) {
+        const QString code = staged.uiCode.toLower();
+        if (staged.mode == QStringLiteral("delete")) {
+            resultingPageCodes.remove(code);
+            resultingPageFolders.remove(code);
+        } else {
+            resultingPageCodes.insert(code);
+            resultingPageFolders.insert(
+                code,
+                staged.document.value(QStringLiteral("pageFolderId"))
+                    .toString(staged.target != nullptr
+                                  ? staged.target->pageFolderId() : QString())
+                    .trimmed());
+        }
+    }
+    if (resultingPageCodes.isEmpty()) {
+        return failure(QStringLiteral("document_patch_last_page_delete_forbidden"),
+                       QStringLiteral("A project must retain at least one page."));
+    }
+    for (auto it = resultingPageFolders.constBegin();
+         it != resultingPageFolders.constEnd(); ++it) {
+        if (!isSafePageFolderPath(it.value())) {
+            return failure(QStringLiteral("document_patch_page_folder_invalid"),
+                           QStringLiteral("Page %1 references an invalid folder path: %2")
+                               .arg(it.key(), it.value()));
+        }
+    }
+    QSet<QString> knownFolderIds;
+    for (const PageFolderRecord &folder : requestedFolders)
+        knownFolderIds.insert(folder.folderId.toCaseFolded());
+    for (const QString &folderPathValue : resultingPageFolders) {
+        const QString folderPath = QDir::cleanPath(
+            QDir::fromNativeSeparators(folderPathValue.trimmed()));
+        if (folderPath.isEmpty() || folderPath == QStringLiteral(".")
+            || knownFolderIds.contains(folderPath.toCaseFolded()))
+            continue;
+        QString parentId;
+        for (const QString &name : folderPath.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+            const QString folderId = parentId.isEmpty()
+                ? name : parentId + QLatin1Char('/') + name;
+            if (!knownFolderIds.contains(folderId.toCaseFolded())) {
+                requestedFolders.push_back(PageFolderRecord{
+                    folderId, name, parentId,
+                    static_cast<int>(requestedFolders.size()) + 1});
+                knownFolderIds.insert(folderId.toCaseFolded());
+            }
+            parentId = folderId;
+        }
+    }
+
+    const QString requestedHomePage =
+        patch.value(QStringLiteral("defaultHomePageCode")).toString().trimmed();
+    const QString effectiveHomePage = requestedHomePage.isEmpty()
+        ? projectDocument->defaultHomePageCode() : requestedHomePage;
+    if (!effectiveHomePage.isEmpty()
+        && !resultingPageCodes.contains(effectiveHomePage.toLower())) {
+        return failure(QStringLiteral("document_patch_home_page_missing"),
+                       QStringLiteral(
+                           "The effective home page is not present after the patch."));
+    }
+
+    QJsonObject details{
+        {QStringLiteral("operationId"), operationId},
+        {QStringLiteral("pageCount"), stagedPages.size()},
+        {QStringLiteral("widgetCount"), totalWidgets},
+        {QStringLiteral("bindingCount"), totalBindings},
+        {QStringLiteral("eventCount"), totalEvents},
+        {QStringLiteral("commonPictureCount"), totalCommonPictures},
+        {QStringLiteral("scriptedPageCount"), scriptedPages},
+        {QStringLiteral("folderCount"), requestedFolders.size()},
+        {QStringLiteral("foldersReplaced"), replacesFolders},
+        {QStringLiteral("resourceCount"), pictureImports.size()},
+        {QStringLiteral("luaBytes"), static_cast<double>(totalLuaBytes)},
+        {QStringLiteral("dryRun"), dryRun}};
+    QJsonArray changePreview;
+    for (const StagedPagePatch &staged : stagedPages) {
+        changePreview.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("page")},
+            {QStringLiteral("mode"), staged.mode},
+            {QStringLiteral("uiCode"), staged.uiCode},
+            {QStringLiteral("displayName"), staged.displayName},
+            {QStringLiteral("widgetCount"), staged.widgetCount},
+            {QStringLiteral("luaBytes"),
+             static_cast<double>(staged.lua.toUtf8().size())}
+        });
+    }
+    if (replacesFolders) {
+        changePreview.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("pageFolders")},
+            {QStringLiteral("mode"), QStringLiteral("replace")},
+            {QStringLiteral("count"), requestedFolders.size()}
+        });
+    }
+    if (!requestedHomePage.isEmpty()) {
+        changePreview.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("homePage")},
+            {QStringLiteral("mode"), QStringLiteral("set")},
+            {QStringLiteral("uiCode"), requestedHomePage}
+        });
+    }
+    details.insert(QStringLiteral("changePreview"), changePreview);
+    if (dryRun) {
+        ProjectDocumentPatchResult result;
+        result.success = true;
+        result.message = QStringLiteral("Document patch validation succeeded.");
+        result.details = details;
+        return result;
+    }
+
+    const QString previousHomePage = projectDocument->defaultHomePageCode();
+    const QVector<PageFolderRecord> previousFolders =
+        projectDocument->pageFolders();
+    QVector<PageSnapshot> snapshots;
+    QVector<PageSnapshot> deletedSnapshots;
+    QVector<PageDocument *> createdPages;
+    QVector<PageDocument *> affectedPages;
+    snapshots.reserve(stagedPages.size());
+    for (const StagedPagePatch &staged : stagedPages) {
+        if (staged.target == nullptr) {
+            continue;
+        }
+        if (staged.mode == QStringLiteral("delete")) {
+            deletedSnapshots.push_back(snapshotPage(staged.target));
+        } else {
+            snapshots.push_back(snapshotPage(staged.target));
+        }
+    }
+
+    HmiPictureRepository pictureRepository(pictureDatabasePath);
+    QVector<HmiPictureImportResult> pictureResults;
+    QString pictureImportError;
+    if (!pictureRepository.importPicturesAtomically(
+            pictureImports, &pictureResults, &pictureImportError)) {
+        return failure(QStringLiteral("document_patch_resource_import_failed"),
+                       pictureImportError);
+    }
+    QStringList newlyImportedPictureIds;
+    QHash<QString, QString> fileNameByResourceKey;
+    QJsonArray resourceResults;
+    for (const HmiPictureImportResult &pictureResult : pictureResults) {
+        fileNameByResourceKey.insert(
+            pictureResult.resourceKey.toLower(), pictureResult.fileName);
+        if (!pictureResult.reused) {
+            newlyImportedPictureIds.push_back(pictureResult.fileId);
+        }
+        resourceResults.append(QJsonObject{
+            {QStringLiteral("resourceKey"), pictureResult.resourceKey},
+            {QStringLiteral("fileId"), pictureResult.fileId},
+            {QStringLiteral("fileName"), pictureResult.fileName},
+            {QStringLiteral("folderId"), pictureResult.dirId},
+            {QStringLiteral("sha256"), pictureResult.sha256},
+            {QStringLiteral("reused"), pictureResult.reused}});
+    }
+    const auto rollbackImportedPictures =
+        [&pictureRepository, &newlyImportedPictureIds](QString *rollbackError) {
+            return pictureRepository.deletePicturesAtomically(
+                newlyImportedPictureIds, rollbackError);
+        };
+    for (StagedPagePatch &staged : stagedPages) {
+        if (staged.mode == QStringLiteral("delete")) {
+            continue;
+        }
+        staged.document = resolveResourceReferences(
+            staged.document, fileNameByResourceKey).toObject();
+        PageDocument validationPage(staged.uiCode, staged.displayName);
+        QString validationError;
+        if (!ProjectStorage::replacePageDocumentContent(
+                &validationPage, staged.document, staged.lua,
+                &validationError)) {
+            QString rollbackError;
+            rollbackImportedPictures(&rollbackError);
+            return failure(QStringLiteral("document_patch_resource_resolution_failed"),
+                           QStringLiteral("Resolved page %1 is invalid: %2")
+                               .arg(staged.uiCode, validationError));
+        }
+    }
+
+    for (const StagedPagePatch &staged : stagedPages) {
+        if (staged.mode == QStringLiteral("delete")) {
+            continue;
+        }
+        PageDocument *target = staged.target;
+        if (target == nullptr) {
+            target = projectDocument->createPageDocument(
+                staged.displayName, staged.uiCode);
+            if (target == nullptr) {
+                restoreSnapshots(projectDocument, createdPages, snapshots,
+                                 deletedSnapshots, previousFolders,
+                                 previousHomePage);
+                QString rollbackError;
+                rollbackImportedPictures(&rollbackError);
+                return failure(QStringLiteral("document_patch_create_failed"),
+                               QStringLiteral("Could not create page: %1").arg(staged.uiCode));
+            }
+            createdPages.push_back(target);
+        }
+        QString applyError;
+        if (!ProjectStorage::replacePageDocumentContent(
+                target, staged.document, staged.lua, &applyError)) {
+            restoreSnapshots(projectDocument, createdPages, snapshots,
+                             deletedSnapshots, previousFolders,
+                             previousHomePage);
+            QString rollbackError;
+            rollbackImportedPictures(&rollbackError);
+            return failure(QStringLiteral("document_patch_apply_failed"),
+                           QStringLiteral("Could not apply page %1: %2")
+                               .arg(staged.uiCode, applyError));
+        }
+        affectedPages.push_back(target);
+    }
+    projectDocument->setPageFolders(requestedFolders);
+    for (const StagedPagePatch &staged : stagedPages) {
+        if (staged.mode == QStringLiteral("delete")
+            && !projectDocument->removePageDocument(staged.target)) {
+            restoreSnapshots(projectDocument, createdPages, snapshots,
+                             deletedSnapshots, previousFolders,
+                             previousHomePage);
+            QString rollbackError;
+            rollbackImportedPictures(&rollbackError);
+            return failure(QStringLiteral("document_patch_delete_failed"),
+                           QStringLiteral("Could not delete page: %1")
+                               .arg(staged.uiCode));
+        }
+    }
+    if (!requestedHomePage.isEmpty()) {
+        projectDocument->setDefaultHomePageCode(requestedHomePage);
+    }
+    projectDocument->rebuildAddressUsageIndex();
+
+    const bool validateArtifacts =
+        patch.value(QStringLiteral("validateArtifacts")).toBool(true);
+    if (validateArtifacts) {
+        QString validationError;
+        if (!ProjectStorage::validateProjectArtifacts(
+                projectDocument, &validationError)) {
+            restoreSnapshots(projectDocument, createdPages, snapshots,
+                             deletedSnapshots, previousFolders,
+                             previousHomePage);
+            QString rollbackError;
+            rollbackImportedPictures(&rollbackError);
+            return failure(QStringLiteral("document_patch_preflight_failed"),
+                           validationError);
+        }
+    }
+
+    for (PageDocument *page : affectedPages) {
+        resetExternalMutationUndoBoundary(page);
+    }
+
+    int createdCount = 0;
+    int replacedCount = 0;
+    int updatedCount = 0;
+    int deletedCount = 0;
+    QJsonArray pageResults;
+    for (const StagedPagePatch &staged : stagedPages) {
+        PageDocument *page =
+            projectDocument->findPageDocumentByUiCode(staged.uiCode);
+        if (staged.mode == QStringLiteral("create")) {
+            ++createdCount;
+        } else if (staged.mode == QStringLiteral("replace")) {
+            ++replacedCount;
+        } else if (staged.mode == QStringLiteral("update")) {
+            ++updatedCount;
+        } else {
+            ++deletedCount;
+        }
+        pageResults.append(QJsonObject{
+            {QStringLiteral("uiCode"), staged.uiCode},
+            {QStringLiteral("mode"), staged.mode},
+            {QStringLiteral("widgetCount"), staged.widgetCount},
+            {QStringLiteral("folderId"),
+             page != nullptr ? page->pageFolderId() : staged.folderId},
+            {QStringLiteral("revision"),
+             page != nullptr ? QString::number(page->revision()) : QString()}});
+    }
+    details.insert(QStringLiteral("createdPageCount"), createdCount);
+    details.insert(QStringLiteral("replacedPageCount"), replacedCount);
+    details.insert(QStringLiteral("updatedPageCount"), updatedCount);
+    details.insert(QStringLiteral("deletedPageCount"), deletedCount);
+    details.insert(QStringLiteral("saved"), false);
+    details.insert(QStringLiteral("schemaVersion"),
+                   QStringLiteral("tn-designer-document-v1"));
+    details.insert(QStringLiteral("pages"), pageResults);
+    details.insert(QStringLiteral("resources"), resourceResults);
+    details.insert(QStringLiteral("importedResourceCount"),
+                   newlyImportedPictureIds.size());
+    details.insert(QStringLiteral("reusedResourceCount"),
+                   pictureResults.size() - newlyImportedPictureIds.size());
+
+    ProjectDocumentPatchResult result;
+    result.success = true;
+    result.message = QStringLiteral("Document patch applied successfully.");
+    result.details = details;
+    return result;
+}
+
+ProjectDocumentPatchResult ProjectDocumentPatchService::applyToFile(
+    const QString &projectFilePath,
+    const QJsonObject &patch,
+    bool dryRun,
+    const QString &pictureDatabasePath)
+{
+    Q_UNUSED(projectFilePath);
+    Q_UNUSED(patch);
+    Q_UNUSED(dryRun);
+    Q_UNUSED(pictureDatabasePath);
+    return failure(
+        QStringLiteral("document_patch_source_project_required"),
+        QStringLiteral(
+            "Direct file patches are disabled. Use SourceProjectPatchService "
+            "with a .tnp source project."));
+}

@@ -1,0 +1,584 @@
+#include "editor/SciLexerFactory.h"
+
+#include <Qsci/qscilexercpp.h>
+#include <Qsci/qscilexercustom.h>
+#include <Qsci/qscilexerjavascript.h>
+#include <Qsci/qscilexerjson.h>
+#include <Qsci/qscilexerlua.h>
+#include <Qsci/qscilexerpython.h>
+#include <Qsci/qscilexersql.h>
+#include <Qsci/qsciscintilla.h>
+
+#include <QByteArray>
+#include <QMultiHash>
+#include <QRegularExpression>
+#include <QSet>
+#include <QScopedPointer>
+#include <QStringList>
+#include <QVariantMap>
+#include <QVector>
+
+#include <algorithm>
+
+namespace {
+
+struct LuaApiKeywordEntry {
+    const char *owner;
+    const char *name;
+    const char *signature;
+    const char *returnType;
+    int kind;
+    const char *source;
+    const char *registration;
+};
+
+const LuaApiKeywordEntry kLuaApiKeywordEntries[] = {
+#include "editor/lua/LuaApiCatalogData.inc"
+};
+
+bool isLuaIdentifier(const QByteArray &name)
+{
+    if (name.isEmpty()) return false;
+    const auto isLetterOrUnderscore = [](char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+    };
+    const auto isIdentifierCharacter = [&](char ch) {
+        return isLetterOrUnderscore(ch) || (ch >= '0' && ch <= '9');
+    };
+    if (!isLetterOrUnderscore(name.front())) return false;
+    for (char ch : name) {
+        if (!isIdentifierCharacter(ch)) return false;
+    }
+    return !name.startsWith("__");
+}
+
+const QByteArray &publishedLuaFunctionKeywords()
+{
+    static const QByteArray keywords = [] {
+        QSet<QByteArray> names;
+        QMultiHash<QByteArray, QByteArray> aliasesByType;
+        for (const LuaApiKeywordEntry &entry : kLuaApiKeywordEntries) {
+            if (entry.kind != 4 && entry.kind != 5) continue;
+            const QByteArray alias(entry.name);
+            const QByteArray type(entry.returnType);
+            if (isLuaIdentifier(alias) && isLuaIdentifier(type)) {
+                aliasesByType.insert(type, alias);
+            }
+        }
+        for (const LuaApiKeywordEntry &entry : kLuaApiKeywordEntries) {
+            if (entry.kind != 0) continue;
+            const QByteArray name(entry.name);
+            if (isLuaIdentifier(name)) names.insert(name);
+            if (!isLuaIdentifier(name)) continue;
+
+            const QByteArray owner(entry.owner);
+            if (isLuaIdentifier(owner)) {
+                names.insert(owner + ':' + name);
+                names.insert(owner + '.' + name);
+            }
+            const QList<QByteArray> aliases = aliasesByType.values(owner);
+            for (const QByteArray &alias : aliases) {
+                names.insert(alias + ':' + name);
+                names.insert(alias + '.' + name);
+            }
+        }
+        QList<QByteArray> sortedNames = names.values();
+        std::sort(sortedNames.begin(), sortedNames.end());
+        QByteArray result;
+        for (const QByteArray &name : sortedNames) {
+            if (!result.isEmpty()) result.append(' ');
+            result.append(name);
+        }
+        return result;
+    }();
+    return keywords;
+}
+
+const QByteArray &publishedLuaGlobalKeywords()
+{
+    static const QByteArray keywords = [] {
+        QSet<QByteArray> names;
+        for (const LuaApiKeywordEntry &entry : kLuaApiKeywordEntries) {
+            if (QByteArray(entry.registration) != QByteArrayLiteral("runtime_global")) continue;
+            const QByteArray name(entry.name);
+            if (isLuaIdentifier(name)) names.insert(name);
+        }
+        QList<QByteArray> sortedNames = names.values();
+        std::sort(sortedNames.begin(), sortedNames.end());
+        QByteArray result;
+        for (const QByteArray &name : sortedNames) {
+            if (!result.isEmpty()) result.append(' ');
+            result.append(name);
+        }
+        return result;
+    }();
+    return keywords;
+}
+
+class PublishedApiLuaLexer final : public QsciLexerLua
+{
+public:
+    explicit PublishedApiLuaLexer(QObject *parent = nullptr)
+        : QsciLexerLua(parent)
+    {
+    }
+
+    const char *keywords(int set) const override
+    {
+        if (set == 5) return publishedLuaGlobalKeywords().constData();
+        if (set == 2 && m_basicFunctionKeywords.isEmpty()) {
+            m_basicFunctionKeywords = QByteArray(QsciLexerLua::keywords(2));
+            if (!m_basicFunctionKeywords.isEmpty()) m_basicFunctionKeywords.append(' ');
+            m_basicFunctionKeywords.append(publishedLuaFunctionKeywords());
+        }
+        return set == 2 ? m_basicFunctionKeywords.constData() : QsciLexerLua::keywords(set);
+    }
+
+private:
+    mutable QByteArray m_basicFunctionKeywords;
+};
+
+QString normalizedTheme(const QString &theme)
+{
+    return theme.trimmed().compare(QStringLiteral("light"), Qt::CaseInsensitive) == 0
+        ? QStringLiteral("light") : QStringLiteral("dark");
+}
+
+QColor themedStyleColor(const QString &description,
+                        const QString &theme,
+                        const QColor &fallback)
+{
+    const QString key = description.trimmed().toLower();
+    const bool dark = normalizedTheme(theme) == QStringLiteral("dark");
+    if (!dark) {
+        // Notepad++ classic default palette. Keep this mapping description-based
+        // so every supported QScintilla lexer receives the same visual language.
+        if (key.contains(QStringLiteral("comment doc"))) return QColor(QStringLiteral("#008080"));
+        if (key.contains(QStringLiteral("comment"))) return QColor(QStringLiteral("#008000"));
+        if (key.contains(QStringLiteral("error")) || key.contains(QStringLiteral("unclosed")))
+            return QColor(QStringLiteral("#FF0000"));
+        if (key.contains(QStringLiteral("preprocessor")) || key.contains(QStringLiteral("directive")))
+            return QColor(QStringLiteral("#804000"));
+        if (key.contains(QStringLiteral("number"))) return QColor(QStringLiteral("#FF8000"));
+        if (key.contains(QStringLiteral("string")) || key.contains(QStringLiteral("character"))
+            || key.contains(QStringLiteral("literal"))) return QColor(QStringLiteral("#808080"));
+        if (key.contains(QStringLiteral("operator"))) return QColor(QStringLiteral("#000080"));
+        if (key.contains(QStringLiteral("user defined 1"))) return QColor(QStringLiteral("#8000FF"));
+        if (key.contains(QStringLiteral("basic function"))) return QColor(QStringLiteral("#0080C0"));
+        if (key.contains(QStringLiteral("table")) || key.contains(QStringLiteral("math")))
+            return QColor(QStringLiteral("#8000FF"));
+        if (key.contains(QStringLiteral("coroutine")) || key.contains(QStringLiteral("system facilit")))
+            return QColor(QStringLiteral("#0000A0"));
+        if (key.contains(QStringLiteral("function")) || key.contains(QStringLiteral("method"))
+            || key.contains(QStringLiteral("program"))) return QColor(QStringLiteral("#95004A"));
+        if (key.contains(QStringLiteral("class")) || key.contains(QStringLiteral("type")))
+            return QColor(QStringLiteral("#8000FF"));
+        if (key.contains(QStringLiteral("keyword")) || key.contains(QStringLiteral("reserved"))
+            || key.contains(QStringLiteral("g code")) || key.contains(QStringLiteral("m code")))
+            return QColor(QStringLiteral("#0000FF"));
+        if (key.contains(QStringLiteral("variable")) || key.contains(QStringLiteral("property"))
+            || key.contains(QStringLiteral("axis")) || key.contains(QStringLiteral("parameter"))
+            || key.contains(QStringLiteral("feed and speed")) || key.contains(QStringLiteral("tool and offset")))
+            return QColor(QStringLiteral("#804000"));
+        if (key.contains(QStringLiteral("block"))) return QColor(QStringLiteral("#808080"));
+        return fallback.isValid() ? fallback : QColor(QStringLiteral("#000000"));
+    }
+    if (key.contains(QStringLiteral("comment")))
+        return QColor(QStringLiteral("#6A9955"));
+    if (key.contains(QStringLiteral("error")) || key.contains(QStringLiteral("unclosed")))
+        return QColor(QStringLiteral("#F44747"));
+    if (key.contains(QStringLiteral("string")) || key.contains(QStringLiteral("character"))
+        || key.contains(QStringLiteral("literal")))
+        return QColor(QStringLiteral("#CE9178"));
+    if (key.contains(QStringLiteral("number")))
+        return QColor(QStringLiteral("#B5CEA8"));
+    if (key.contains(QStringLiteral("function")) || key.contains(QStringLiteral("method")))
+        return QColor(QStringLiteral("#DCDCAA"));
+    if (key.contains(QStringLiteral("preprocessor")) || key.contains(QStringLiteral("directive")))
+        return QColor(QStringLiteral("#C586C0"));
+    if (key.contains(QStringLiteral("keyword")) || key.contains(QStringLiteral("reserved"))
+        || key.contains(QStringLiteral("g code")) || key.contains(QStringLiteral("m code"))
+        || key.contains(QStringLiteral("program")))
+        return QColor(QStringLiteral("#569CD6"));
+    if (key.contains(QStringLiteral("variable")) || key.contains(QStringLiteral("property"))
+        || key.contains(QStringLiteral("axis")) || key.contains(QStringLiteral("parameter")))
+        return QColor(QStringLiteral("#9CDCFE"));
+    if (key.contains(QStringLiteral("operator")))
+        return QColor(QStringLiteral("#D4D4D4"));
+    if (key.contains(QStringLiteral("user defined 1")))
+        return QColor(QStringLiteral("#9CDCFE"));
+    if (key.contains(QStringLiteral("block")))
+        return QColor(QStringLiteral("#9CA3AF"));
+    if (!fallback.isValid() || fallback.lightness() < 110)
+        return QColor(QStringLiteral("#D4D4D4"));
+    return fallback;
+}
+
+QFont themedStyleFont(const QString &description, const QString &theme, const QFont &fallback)
+{
+    QFont font = fallback;
+    const QString key = description.trimmed().toLower();
+    if (normalizedTheme(theme) == QStringLiteral("light")) {
+        const bool bold = key.contains(QStringLiteral("keyword"))
+            || key.contains(QStringLiteral("instruction"))
+            || key.contains(QStringLiteral("operator"))
+            || key.contains(QStringLiteral("literal string"))
+            || key.contains(QStringLiteral("basic function"))
+            || key.contains(QStringLiteral("table"))
+            || key.contains(QStringLiteral("math"))
+            || key.contains(QStringLiteral("coroutine"))
+            || key.contains(QStringLiteral("system facilit"))
+            || key.contains(QStringLiteral("g code"))
+            || key.contains(QStringLiteral("m code"))
+            || key.contains(QStringLiteral("program"));
+        font.setBold(bold);
+        font.setItalic(key.contains(QStringLiteral("coroutine"))
+                       || key.contains(QStringLiteral("system facilit")));
+    }
+    return font;
+}
+
+enum CncStyle {
+    CncDefault = 0,
+    CncComment,
+    CncProgram,
+    CncGCode,
+    CncMCode,
+    CncBlock,
+    CncAxis,
+    CncFeedSpeed,
+    CncToolOffset,
+    CncVariable,
+    CncKeyword,
+    CncOperator,
+    CncNumber,
+};
+
+struct StyleRule {
+    QRegularExpression expression;
+    int style = CncDefault;
+};
+
+class CncLexer final : public QsciLexerCustom
+{
+public:
+    explicit CncLexer(const QString &dialect, QObject *parent)
+        : QsciLexerCustom(parent)
+        , m_dialect(dialect)
+    {
+        buildRules();
+    }
+
+    const char *language() const override { return "CNC"; }
+
+    QString description(int style) const override
+    {
+        static const char *const descriptions[] = {
+            "Default", "Comment", "Program", "G code", "M code", "Block",
+            "Axis", "Feed and speed", "Tool and offset", "Variable", "Keyword",
+            "Operator", "Number"
+        };
+        return style >= CncDefault && style <= CncNumber
+            ? QString::fromLatin1(descriptions[style]) : QString();
+    }
+
+    QColor defaultColor(int style) const override
+    {
+        switch (style) {
+        case CncComment: return QColor(QStringLiteral("#008000"));
+        case CncProgram: return QColor(QStringLiteral("#95004A"));
+        case CncGCode:
+        case CncMCode:
+        case CncKeyword: return QColor(QStringLiteral("#0000FF"));
+        case CncBlock: return QColor(QStringLiteral("#808080"));
+        case CncVariable: return QColor(QStringLiteral("#804000"));
+        case CncOperator: return QColor(QStringLiteral("#000080"));
+        case CncNumber: return QColor(QStringLiteral("#FF8000"));
+        default: return QColor(QStringLiteral("#000000"));
+        }
+    }
+
+    QFont defaultFont(int style) const override
+    {
+        QFont font(QStringLiteral("Courier New"), 10);
+        font.setStyleHint(QFont::Monospace);
+        font.setBold(style == CncProgram || style == CncGCode
+                     || style == CncMCode || style == CncKeyword);
+        return font;
+    }
+
+    void styleText(int start, int end) override
+    {
+        QsciScintilla *sci = editor();
+        if (sci == nullptr || end <= start) {
+            return;
+        }
+
+        QByteArray bytes = sci->bytes(start, end);
+        if (!bytes.isEmpty() && bytes.endsWith('\0')) {
+            bytes.chop(1);
+        }
+        const QString source = QString::fromUtf8(bytes);
+        QVector<int> styles(bytes.size(), CncDefault);
+
+        for (const StyleRule &rule : m_rules) {
+            QRegularExpressionMatchIterator matches = rule.expression.globalMatch(source);
+            while (matches.hasNext()) {
+                const QRegularExpressionMatch match = matches.next();
+                const int charStart = match.capturedStart();
+                const int charEnd = match.capturedEnd();
+                if (charStart < 0 || charEnd <= charStart) {
+                    continue;
+                }
+                const int byteStart = source.left(charStart).toUtf8().size();
+                const int byteEnd = source.left(charEnd).toUtf8().size();
+                for (int pos = byteStart; pos < byteEnd && pos < styles.size(); ++pos) {
+                    styles[pos] = rule.style;
+                }
+            }
+        }
+
+        startStyling(start);
+        for (int pos = 0; pos < styles.size();) {
+            const int style = styles.at(pos);
+            int next = pos + 1;
+            while (next < styles.size() && styles.at(next) == style) {
+                ++next;
+            }
+            setStyling(next - pos, style);
+            pos = next;
+        }
+    }
+
+private:
+    void addRule(const QString &pattern, int style,
+                 QRegularExpression::PatternOptions options = QRegularExpression::CaseInsensitiveOption)
+    {
+        m_rules.push_back({QRegularExpression(pattern, options), style});
+    }
+
+    void addIsoRules()
+    {
+        addRule(QStringLiteral(R"(\bN\d+\b)"), CncBlock);
+        addRule(QStringLiteral(R"(\bG\d+(?:\.\d+)?\b)"), CncGCode);
+        addRule(QStringLiteral(R"(\bM\d+(?:\.\d+)?\b)"), CncMCode);
+        addRule(QStringLiteral(R"(\b[XYZABCUVW][-+]?\d*(?:\.\d+)?\b)"), CncAxis);
+        addRule(QStringLiteral(R"(\b[FS][-+]?\d*(?:\.\d+)?\b)"), CncFeedSpeed);
+        addRule(QStringLiteral(R"(\b[TDH][-+]?\d*(?:\.\d+)?\b)"), CncToolOffset);
+        addRule(QStringLiteral(R"((?:#\d+|\bR\d+\b))"), CncVariable);
+        addRule(QStringLiteral(R"([+\-*/=<>\[\]{}])"), CncOperator,
+                QRegularExpression::NoPatternOption);
+        addRule(QStringLiteral(R"((?<![A-Z_])[-+]?\d+(?:\.\d+)?(?![A-Z_]))"), CncNumber);
+    }
+
+    void buildRules()
+    {
+        addIsoRules();
+
+        if (m_dialect == QStringLiteral("fanuc")) {
+            addRule(QStringLiteral(R"(\b(?:IF|THEN|ELSE|WHILE|DO\d*|END\d*|GOTO\d*|AND|OR|XOR|NOT|EQ|NE|GT|LT|GE|LE|SIN|COS|TAN|ATAN|ABS|SQRT|ROUND|FIX|FUP|MOD|DPRINT)\b)"), CncKeyword);
+            addRule(QStringLiteral(R"((?:^|\s)(?:O|:)\d+\b)"), CncProgram);
+        } else if (m_dialect == QStringLiteral("sinumerik840")) {
+            addRule(QStringLiteral(R"(\$[A-Z_][A-Z0-9_]*)"), CncVariable);
+            addRule(QStringLiteral(R"(\b(?:IF|THEN|ELSE|ENDIF|BEGIN|END|DEFINE|AS|DO|WHILE|FOR|TO|NEXT|REPEAT|UNTIL|WHEN|GOSUB|RETURN|RET|PROC|SUPA|STOPRE|MSG|SAVE|PGM)\b)"), CncKeyword);
+            addRule(QStringLiteral(R"((?:^|\n)%_N_[A-Z][A-Z0-9_]{0,30}_(?:MPF|SPF|TEA|COM|INI|PLC|DEF)\b)"), CncProgram);
+            addRule(QStringLiteral(R"((?:^|\n);\$PATH=/[^\r\n]*)"), CncProgram);
+        } else if (m_dialect == QStringLiteral("heidenhain")) {
+            addRule(QStringLiteral(R"(\b(?:BEGIN|END)\s+PGM\s+[A-Z0-9_+*\-]+\s+(?:MM|INCH)\b)"), CncProgram);
+            addRule(QStringLiteral(R"(\b(?:TOOL\s+CALL|TOOL\s+DEF|CALL\s+PGM|CALL\s+LBL|CYCL\s+DEF|BLK\s+FORM|LBL|APPR|DEP|CC|C|CR|CT|CP|L|LP|LN|FN)\b)"), CncKeyword);
+        } else if (m_dialect == QStringLiteral("heidenhain_iso")) {
+            addRule(QStringLiteral(R"((?:^|\s)%F\d{1,4}\b)"), CncProgram);
+        } else {
+            addRule(QStringLiteral(R"((?:^|\s)(?:%|O)\d*\b)"), CncProgram);
+        }
+
+        // Comments are applied last so code-like text inside them stays a comment.
+        if (m_dialect == QStringLiteral("sinumerik840")) {
+            addRule(QStringLiteral(R"(;(?!\$PATH=)[^\r\n]*)"), CncComment);
+        } else {
+            addRule(QStringLiteral(R"(;[^\r\n]*)"), CncComment);
+        }
+        addRule(QStringLiteral(R"(\([^\r\n]*\))"), CncComment);
+    }
+
+    QString m_dialect;
+    QVector<StyleRule> m_rules;
+};
+
+} // namespace
+
+namespace SciLexerFactory {
+
+QString normalizeLanguage(const QString &language)
+{
+    QString normalized = language.trimmed().toLower();
+    if (normalized.startsWith(QLatin1Char('.'))) {
+        normalized.remove(0, 1);
+    }
+    if (normalized.isEmpty()) return QStringLiteral("lua");
+    if (normalized == QStringLiteral("c++")) return QStringLiteral("cpp");
+    if (normalized == QStringLiteral("js")) return QStringLiteral("javascript");
+    if (normalized == QStringLiteral("py")) return QStringLiteral("python");
+    if (normalized == QStringLiteral("nc") || normalized == QStringLiteral("cnc")
+        || normalized == QStringLiteral("tap") || normalized == QStringLiteral("ngc")) {
+        return QStringLiteral("gcode");
+    }
+    if (normalized == QStringLiteral("mpf") || normalized == QStringLiteral("spf")
+        || normalized == QStringLiteral("tea")) {
+        return QStringLiteral("sinumerik840");
+    }
+    static const QStringList supported = {
+        QStringLiteral("text"), QStringLiteral("lua"), QStringLiteral("cpp"),
+        QStringLiteral("javascript"), QStringLiteral("python"), QStringLiteral("json"),
+        QStringLiteral("sql"),
+        QStringLiteral("gcode"), QStringLiteral("fanuc"), QStringLiteral("sinumerik840"),
+        QStringLiteral("heidenhain"), QStringLiteral("heidenhain_iso")
+    };
+    return supported.contains(normalized) ? normalized : QStringLiteral("lua");
+}
+
+QsciLexer *createLexer(const QString &language, QObject *parent)
+{
+    const QString normalized = normalizeLanguage(language);
+    if (normalized == QStringLiteral("text")) return nullptr;
+    if (normalized == QStringLiteral("cpp")) return new QsciLexerCPP(parent);
+    if (normalized == QStringLiteral("javascript")) return new QsciLexerJavaScript(parent);
+    if (normalized == QStringLiteral("python")) return new QsciLexerPython(parent);
+    if (normalized == QStringLiteral("json")) return new QsciLexerJSON(parent);
+    if (normalized == QStringLiteral("sql")) return new QsciLexerSQL(parent);
+    if (normalized == QStringLiteral("gcode") || normalized == QStringLiteral("fanuc")
+        || normalized == QStringLiteral("sinumerik840")
+        || normalized == QStringLiteral("heidenhain")
+        || normalized == QStringLiteral("heidenhain_iso")) {
+        return new CncLexer(normalized, parent);
+    }
+    return new PublishedApiLuaLexer(parent);
+}
+
+QColor syntaxThemeTextColor(const QString &theme)
+{
+    return normalizedTheme(theme) == QStringLiteral("dark")
+        ? QColor(QStringLiteral("#D4D4D4"))
+        : QColor(QStringLiteral("#000000"));
+}
+
+QColor syntaxThemePaperColor(const QString &theme)
+{
+    return normalizedTheme(theme) == QStringLiteral("dark")
+        ? QColor(QStringLiteral("#1E1E1E"))
+        : QColor(QStringLiteral("#FFFFFF"));
+}
+
+QVariantList defaultSyntaxStyles(const QString &language, const QString &theme)
+{
+    QVariantList result;
+    QScopedPointer<QsciLexer> lexer(createLexer(language, nullptr));
+    if (lexer.isNull()) return result;
+
+    for (int style = 0; style < 128; ++style) {
+        const QString description = lexer->description(style).trimmed();
+        if (description.isEmpty()) continue;
+        const QFont styleFont = themedStyleFont(description, theme, lexer->defaultFont(style));
+        result.push_back(QVariantMap{
+            {QStringLiteral("style"), style},
+            {QStringLiteral("name"), description},
+            {QStringLiteral("color"),
+             themedStyleColor(description, theme, lexer->defaultColor(style)).name(QColor::HexRgb)},
+            {QStringLiteral("bold"), styleFont.bold()},
+            {QStringLiteral("italic"), styleFont.italic()}
+        });
+    }
+    return result;
+}
+
+void applyEditorStyle(QsciLexer *lexer,
+                      const QFont &font,
+                      const QColor &textColor,
+                      const QColor &paperColor,
+                      const QVariantList &syntaxStyles)
+{
+    if (lexer == nullptr) return;
+    const QColor defaultColor = textColor.isValid() ? textColor : QColor(QStringLiteral("#000000"));
+    const QColor backgroundColor = paperColor.isValid() ? paperColor : QColor(QStringLiteral("#FFFFFF"));
+    const QColor commentColor(QStringLiteral("#008000"));
+    const QColor docCommentColor(QStringLiteral("#008080"));
+    const QColor keywordColor(QStringLiteral("#0000FF"));
+    const QColor numberColor(QStringLiteral("#FF8000"));
+    const QColor stringColor(QStringLiteral("#808080"));
+    const QColor operatorColor(QStringLiteral("#000080"));
+    const QColor preprocessorColor(QStringLiteral("#804000"));
+    const QColor functionColor(QStringLiteral("#95004A"));
+    const QColor typeColor(QStringLiteral("#8000FF"));
+    const QColor errorColor(QStringLiteral("#FF0000"));
+
+    lexer->setDefaultFont(font);
+    lexer->setDefaultColor(defaultColor);
+    lexer->setDefaultPaper(backgroundColor);
+    for (int style = 0; style < 128; ++style) {
+        const QString description = lexer->description(style).trimmed().toLower();
+        if (description.isEmpty()) continue;
+
+        QColor color = defaultColor;
+        QFont styleFont = font;
+        if (description.contains(QStringLiteral("comment doc"))) {
+            color = docCommentColor;
+        } else if (description.contains(QStringLiteral("comment"))) {
+            color = commentColor;
+        } else if (description.contains(QStringLiteral("unclosed"))
+                   || description.contains(QStringLiteral("error"))) {
+            color = errorColor;
+        } else if (description.contains(QStringLiteral("preprocessor"))) {
+            color = preprocessorColor;
+        } else if (description.contains(QStringLiteral("number"))) {
+            color = numberColor;
+        } else if (description.contains(QStringLiteral("string"))
+                   || description.contains(QStringLiteral("character"))) {
+            color = stringColor;
+        } else if (description.contains(QStringLiteral("operator"))) {
+            color = operatorColor;
+            styleFont.setBold(true);
+        } else if (description.contains(QStringLiteral("user defined 1"))) {
+            color = typeColor;
+        } else if (description == QStringLiteral("g code")
+                   || description == QStringLiteral("m code")) {
+            color = keywordColor;
+            styleFont.setBold(true);
+        } else if (description == QStringLiteral("program")) {
+            color = functionColor;
+            styleFont.setBold(true);
+        } else if (description == QStringLiteral("block")) {
+            color = stringColor;
+        } else if (description == QStringLiteral("variable")
+                   || description == QStringLiteral("feed and speed")
+                   || description == QStringLiteral("tool and offset")) {
+            color = preprocessorColor;
+        } else if (description.contains(QStringLiteral("function"))) {
+            color = functionColor;
+        } else if (description.contains(QStringLiteral("class"))
+                   || description.contains(QStringLiteral("type"))) {
+            color = typeColor;
+        } else if (description.contains(QStringLiteral("keyword"))
+                   || description.contains(QStringLiteral("instruction"))) {
+            color = keywordColor;
+            styleFont.setBold(true);
+        }
+
+        lexer->setFont(styleFont, style);
+        lexer->setColor(color, style);
+        lexer->setPaper(backgroundColor, style);
+    }
+    lexer->setColor(defaultColor, lexer->defaultStyle());
+    for (const QVariant &entryValue : syntaxStyles) {
+        const QVariantMap entry = entryValue.toMap();
+        const int style = entry.value(QStringLiteral("style"), -1).toInt();
+        if (style < 0 || style >= 128 || lexer->description(style).isEmpty()) continue;
+        const QColor color(entry.value(QStringLiteral("color")).toString());
+        if (color.isValid()) lexer->setColor(color, style);
+        QFont styleFont = font;
+        styleFont.setBold(entry.value(QStringLiteral("bold"), false).toBool());
+        styleFont.setItalic(entry.value(QStringLiteral("italic"), false).toBool());
+        lexer->setFont(styleFont, style);
+    }
+}
+
+} // namespace SciLexerFactory

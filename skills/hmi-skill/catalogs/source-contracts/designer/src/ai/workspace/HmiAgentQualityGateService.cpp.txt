@@ -1,0 +1,345 @@
+#include "ai/workspace/HmiAgentQualityGateService.h"
+
+#include "document/RuntimeArtifactValidator.h"
+#include "document/PageDocument.h"
+#include "document/ProjectDocument.h"
+#include "document/SourceProjectBuilder.h"
+#include "document/SourceProjectStorage.h"
+#include "document/SourceProjectValidator.h"
+#include "editor/PipeControl.h"
+#include "print/DesignerPrintController.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QRectF>
+#include <QTemporaryDir>
+
+namespace
+{
+ProjectDocumentPatchResult failure(const QString &code,
+                                   const QString &message,
+                                   const QJsonObject &details)
+{
+    ProjectDocumentPatchResult result;
+    result.errorCode = code;
+    result.message = message;
+    result.details = details;
+    return result;
+}
+
+QString fileSha256(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return QString();
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    return hash.addData(&file)
+        ? QString::fromLatin1(hash.result().toHex()) : QString();
+}
+
+QJsonArray diagnostics(const SourceProjectValidationResult &validation)
+{
+    QJsonArray result;
+    for (const SourceProjectDiagnostic &entry : validation.diagnostics) {
+        result.append(QJsonObject{
+            {QStringLiteral("severity"), entry.severity},
+            {QStringLiteral("code"), entry.code},
+            {QStringLiteral("message"), entry.message},
+            {QStringLiteral("filePath"), entry.filePath},
+            {QStringLiteral("jsonPointer"), entry.jsonPointer},
+            {QStringLiteral("entityId"), entry.entityId},
+            {QStringLiteral("line"), entry.line},
+            {QStringLiteral("column"), entry.column},
+        });
+    }
+    return result;
+}
+
+QSize boundedRenderSize(const QSizeF &pageSize)
+{
+    QSize size = pageSize.toSize();
+    if (!size.isValid()) return QSize(1280, 720);
+    if (size.width() > 4096 || size.height() > 4096) {
+        size.scale(QSize(4096, 4096), Qt::KeepAspectRatio);
+    }
+    return size;
+}
+
+bool hasVisibleVariation(const QImage &image)
+{
+    if (image.isNull()) return false;
+    const QRgb baseline = image.pixel(0, 0);
+    const qsizetype total = image.width() * image.height();
+    const qsizetype stride = qMax<qsizetype>(1, total / 200000);
+    int variedSamples = 0;
+    for (qsizetype offset = 0; offset < total; offset += stride) {
+        const int x = static_cast<int>(offset % image.width());
+        const int y = static_cast<int>(offset / image.width());
+        if (image.pixel(x, y) != baseline && ++variedSamples >= 16)
+            return true;
+    }
+    return false;
+}
+
+QJsonObject check(bool required,
+                  bool passed,
+                  const QJsonObject &evidence = {})
+{
+    return QJsonObject{
+        {QStringLiteral("required"), required},
+        {QStringLiteral("passed"), passed},
+        {QStringLiteral("satisfied"), !required || passed},
+        {QStringLiteral("evidence"), evidence},
+    };
+}
+}
+
+ProjectDocumentPatchResult HmiAgentQualityGateService::validate(
+    const QString &manifestFilePath,
+    const HmiAgentQualityGateOptions &options)
+{
+    QJsonObject checks;
+    QJsonArray errors;
+    const SourceProjectValidationResult liveValidation =
+        SourceProjectValidator::validate(manifestFilePath, true);
+    checks.insert(QStringLiteral("sourceValidation"),
+                  check(true, liveValidation.isValid(), QJsonObject{
+                      {QStringLiteral("pageCount"), liveValidation.pageCount},
+                      {QStringLiteral("deviceCount"), liveValidation.deviceCount},
+                      {QStringLiteral("pointCount"), liveValidation.pointCount},
+                      {QStringLiteral("diagnostics"), diagnostics(liveValidation)},
+                  }));
+    for (const QString &error : liveValidation.errors) errors.append(error);
+    if (!liveValidation.isValid()) {
+        return failure(QStringLiteral("agent_quality_source_invalid"),
+                       QStringLiteral("Native source validation failed."),
+                       QJsonObject{{QStringLiteral("checks"), checks},
+                                   {QStringLiteral("errors"), errors}});
+    }
+
+    QTemporaryDir temporaryDirectory;
+    if (!temporaryDirectory.isValid()) {
+        return failure(QStringLiteral("agent_quality_workspace_failed"),
+                       QStringLiteral("Cannot create a clean-room workspace."),
+                       QJsonObject{{QStringLiteral("checks"), checks}});
+    }
+    QString effectiveManifest = manifestFilePath;
+    if (options.cleanRoom) {
+        effectiveManifest = QDir(temporaryDirectory.path()).filePath(
+            QStringLiteral("source/%1").arg(
+                QFileInfo(manifestFilePath).fileName()));
+        QString cloneError;
+        const bool cloned = SourceProjectStorage::cloneProject(
+            manifestFilePath, effectiveManifest, &cloneError);
+        checks.insert(QStringLiteral("cleanRoomRestore"),
+                      check(true, cloned, QJsonObject{
+                          {QStringLiteral("error"), cloneError},
+                      }));
+        if (!cloned) {
+            errors.append(cloneError);
+            return failure(QStringLiteral("agent_quality_clean_room_failed"),
+                           QStringLiteral("Clean-room restore failed."),
+                           QJsonObject{{QStringLiteral("checks"), checks},
+                                       {QStringLiteral("errors"), errors}});
+        }
+    } else {
+        checks.insert(QStringLiteral("cleanRoomRestore"), check(false, true));
+    }
+
+    ProjectDocument project;
+    QString reloadError;
+    const bool reloaded = SourceProjectStorage::loadProject(
+        &project, effectiveManifest, nullptr, &reloadError);
+    checks.insert(QStringLiteral("sourceReload"),
+                  check(true, reloaded,
+                        QJsonObject{{QStringLiteral("error"), reloadError}}));
+    if (!reloaded) {
+        errors.append(reloadError);
+        return failure(QStringLiteral("agent_quality_reload_failed"),
+                       QStringLiteral("The clean source project could not be reloaded."),
+                       QJsonObject{{QStringLiteral("checks"), checks},
+                                   {QStringLiteral("errors"), errors}});
+    }
+
+    QJsonArray layoutPages;
+    bool layoutPassed = true;
+    for (PageDocument *page : project.pageDocuments()) {
+        if (page == nullptr) continue;
+        QJsonArray invalidWidgets;
+        const QRectF pageRect(QPointF(0, 0), page->pageSize());
+        for (const PageWidgetRecord &widget : page->widgetRecords()) {
+            const QRectF widgetRect(widget.position, widget.state.size);
+            if (widgetRect.width() <= 0.0 || widgetRect.height() <= 0.0
+                || !pageRect.contains(widgetRect)) {
+                invalidWidgets.append(QJsonObject{
+                    {QStringLiteral("widgetId"), widget.state.widgetId},
+                    {QStringLiteral("x"), widgetRect.x()},
+                    {QStringLiteral("y"), widgetRect.y()},
+                    {QStringLiteral("width"), widgetRect.width()},
+                    {QStringLiteral("height"), widgetRect.height()},
+                });
+                layoutPassed = false;
+            }
+        }
+        layoutPages.append(QJsonObject{
+            {QStringLiteral("pageId"), page->uiCode()},
+            {QStringLiteral("invalidWidgets"), invalidWidgets},
+        });
+    }
+    checks.insert(QStringLiteral("layoutBounds"),
+                  check(true, layoutPassed,
+                        QJsonObject{{QStringLiteral("pages"), layoutPages}}));
+    if (!layoutPassed)
+        errors.append(QStringLiteral("One or more widgets are outside their page bounds."));
+
+    // Informational only: a logical network may intentionally span separated
+    // drawings. AI authoring can opt in to requiring physically aligned joins.
+    QJsonArray pipeGeometryPages;
+    bool pipeGeometryComplete = true;
+    bool pipeGeometryPassed = true;
+    for (PageDocument *page : project.pageDocuments()) {
+        if (page == nullptr) continue;
+        QHash<QString, PipeGeometryDiagnosticNode> nodes;
+        for (const PageWidgetRecord &widget : page->widgetRecords()) {
+            PipeGeometryDiagnosticNode node;
+            node.widgetType = widget.state.widgetType;
+            node.pageRect = QRectF(widget.position, widget.state.size);
+            node.props = widget.state.props;
+            nodes.insert(widget.state.widgetId, node);
+        }
+        const QJsonObject analysis = analyzePipeConnectionGeometry(nodes);
+        pipeGeometryComplete = pipeGeometryComplete
+            && analysis.value(QStringLiteral("complete")).toBool(false);
+        pipeGeometryPassed = pipeGeometryPassed
+            && analysis.value(QStringLiteral("passed")).toBool(false);
+        pipeGeometryPages.append(QJsonObject{
+            {QStringLiteral("pageId"), page->uiCode()},
+            {QStringLiteral("analysis"), analysis},
+        });
+    }
+    checks.insert(QStringLiteral("pipeConnectionGeometry"),
+                  check(false, pipeGeometryComplete && pipeGeometryPassed,
+                        QJsonObject{
+                            {QStringLiteral("complete"), pipeGeometryComplete},
+                            {QStringLiteral("pages"), pipeGeometryPages},
+                            {QStringLiteral("scope"), QStringLiteral(
+                                "Resolved native page/world endpoints; not flow simulation or PLC verification.")},
+                        }));
+
+    bool renderPassed = true;
+    QJsonArray renderedPages;
+    if (options.renderAllPages) {
+        if (!options.renderOutputDirectory.trimmed().isEmpty()
+            && !QDir().mkpath(options.renderOutputDirectory)) {
+            renderPassed = false;
+            errors.append(QStringLiteral("Cannot create the render output directory."));
+        }
+        for (PageDocument *page : project.pageDocuments()) {
+            if (page == nullptr) continue;
+            QString renderError;
+            const QImage image = DesignerPrintController::renderPageImage(
+                *page, boundedRenderSize(page->pageSize()), &renderError);
+            const bool variation = hasVisibleVariation(image);
+            QString imagePath;
+            bool saved = true;
+            if (!image.isNull()
+                && !options.renderOutputDirectory.trimmed().isEmpty()) {
+                imagePath = QDir(options.renderOutputDirectory).filePath(
+                    page->uiCode() + QStringLiteral(".png"));
+                saved = image.save(imagePath, "PNG");
+            }
+            const bool pagePassed = !image.isNull() && renderError.isEmpty()
+                && saved
+                && (!options.requireVisibleVariation || variation);
+            renderPassed = renderPassed && pagePassed;
+            const QByteArray pixels = image.isNull() ? QByteArray()
+                : QByteArray(reinterpret_cast<const char *>(image.constBits()),
+                             static_cast<int>(image.sizeInBytes()));
+            renderedPages.append(QJsonObject{
+                {QStringLiteral("pageId"), page->uiCode()},
+                {QStringLiteral("passed"), pagePassed},
+                {QStringLiteral("width"), image.width()},
+                {QStringLiteral("height"), image.height()},
+                {QStringLiteral("hasVisibleVariation"), variation},
+                {QStringLiteral("sha256"), QString::fromLatin1(
+                     QCryptographicHash::hash(pixels, QCryptographicHash::Sha256)
+                         .toHex())},
+                {QStringLiteral("imagePath"), imagePath},
+                {QStringLiteral("error"), renderError},
+            });
+        }
+        if (project.pageDocuments().isEmpty()) renderPassed = false;
+        if (!renderPassed)
+            errors.append(QStringLiteral("One or more pages failed offscreen render verification."));
+    }
+    checks.insert(QStringLiteral("renderAllPages"),
+                  check(options.renderAllPages, renderPassed,
+                        QJsonObject{{QStringLiteral("pages"), renderedPages}}));
+
+    QString artifactPath = options.buildOutputPath.trimmed();
+    if (artifactPath.isEmpty()) {
+        artifactPath = QDir(temporaryDirectory.path()).filePath(
+            QStringLiteral("runtime/agent-quality.xdp"));
+    }
+    bool buildPassed = true;
+    QString buildError;
+    if (options.build) {
+        buildPassed = SourceProjectBuilder::build(
+            effectiveManifest, artifactPath, nullptr, &buildError);
+        if (!buildPassed) errors.append(buildError);
+    }
+    checks.insert(QStringLiteral("releaseBuild"),
+                  check(options.build, buildPassed, QJsonObject{
+                      {QStringLiteral("artifactPath"),
+                       options.buildOutputPath.trimmed().isEmpty()
+                           ? QString() : artifactPath},
+                      {QStringLiteral("artifactSha256"), fileSha256(artifactPath)},
+                      {QStringLiteral("error"), buildError},
+                  }));
+
+    bool runtimePassed = true;
+    QJsonObject runtimeEvidence;
+    if (options.runRuntime) {
+        if (!options.build) {
+            runtimePassed = false;
+            errors.append(QStringLiteral("Runtime validation requires the build gate."));
+        } else if (buildPassed) {
+            const RuntimeValidation::RuntimeArtifactValidationResult runtime =
+                RuntimeValidation::RuntimeProjectProcessValidator::validateArtifact(
+                    artifactPath,
+                    liveValidation.pageCount,
+                    options.runtimeExecutablePath,
+                    QDir(temporaryDirectory.path()).filePath(
+                        QStringLiteral("runtime-report")));
+            runtimePassed = runtime.executed && runtime.passed;
+            runtimeEvidence = runtime.details;
+            for (const QString &error : runtime.errors) errors.append(error);
+        } else {
+            runtimePassed = false;
+        }
+    }
+    checks.insert(QStringLiteral("headlessRuntime"),
+                  check(options.runRuntime, runtimePassed, runtimeEvidence));
+
+    const bool passed = liveValidation.isValid() && reloaded && layoutPassed
+        && (!options.renderAllPages || renderPassed)
+        && (!options.build || buildPassed)
+        && (!options.runRuntime || runtimePassed);
+    ProjectDocumentPatchResult result;
+    result.success = passed;
+    result.errorCode = passed ? QString()
+                              : QStringLiteral("agent_quality_gate_failed");
+    result.message = passed
+        ? QStringLiteral("All requested native project quality gates passed.")
+        : QStringLiteral("One or more native project quality gates failed.");
+    result.details = QJsonObject{
+        {QStringLiteral("passed"), passed},
+        {QStringLiteral("checks"), checks},
+        {QStringLiteral("errors"), errors},
+    };
+    return result;
+}

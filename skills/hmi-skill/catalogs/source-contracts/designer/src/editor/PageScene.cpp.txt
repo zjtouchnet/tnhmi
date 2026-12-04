@@ -1,0 +1,1324 @@
+#include "editor/PageScene.h"
+
+#include "editor/CanvasPerformanceTrace.h"
+
+#include "common/CommonPictureCatalog.h"
+#include "editor/IWidgetRenderer.h"
+#include "editor/PipeControl.h"
+#include "editor/PageWidgetItem.h"
+#include "editor/WidgetDefaults.h"
+#include "editor/WidgetRendererRegistry.h"
+#include "resource/HmiPictureRepository.h"
+
+#include <QBrush>
+#include <QFileInfo>
+#include <QGraphicsPathItem>
+#include <QGraphicsPixmapItem>
+#include <QGraphicsRectItem>
+#include <QGraphicsSceneMouseEvent>
+#include <QElapsedTimer>
+#include <QFontMetricsF>
+#include <QPainter>
+#include <QPixmap>
+#include <QPen>
+#include <QSvgRenderer>
+
+#include <cmath>
+
+namespace {
+
+// The persisted page stays at the view origin (0, 0). Extra editor work area
+// exists only to its right and below, so the page never appears centered or
+// offset from the designer's top-left coordinate system.
+constexpr qreal kDesignerWorkAreaMargin = 240.0;
+
+void paintControlIdLabel(QPainter *painter,
+                         const QRectF &controlRect,
+                         const QString &widgetId)
+{
+    const QString textValue = widgetId.trimmed();
+    if (painter == nullptr || textValue.isEmpty() || !controlRect.isValid()) {
+        return;
+    }
+
+    painter->save();
+    QFont font = painter->font();
+    font.setPointSizeF(qMax(8.0, font.pointSizeF() - 1.0));
+    painter->setFont(font);
+
+    const QFontMetricsF metrics(font);
+    const qreal maxWidth = qMax<qreal>(40.0, controlRect.width() - 10.0);
+    const QString text = metrics.elidedText(textValue, Qt::ElideMiddle, maxWidth - 10.0);
+    const qreal width = qMin(maxWidth, metrics.horizontalAdvance(text) + 10.0);
+    const QRectF chipRect(controlRect.left() + 4.0,
+                          controlRect.top() + 4.0,
+                          width,
+                          16.0);
+
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor(15, 23, 42, 200));
+    painter->drawRoundedRect(chipRect, 4.0, 4.0);
+    painter->setPen(Qt::white);
+    painter->drawText(chipRect.adjusted(5.0, 0.0, -5.0, 0.0),
+                      Qt::AlignVCenter | Qt::AlignLeft,
+                      text);
+    painter->restore();
+}
+
+QString normalizedPageFillType(const QString &fillType)
+{
+    const QString normalized = fillType.trimmed().toLower();
+    if (normalized == QStringLiteral("solid")) {
+        return QStringLiteral("color");
+    }
+    if (normalized == QStringLiteral("image") || normalized == QStringLiteral("none")) {
+        return normalized;
+    }
+    return QStringLiteral("color");
+}
+
+QString normalizedPageImageMode(const QString &imageMode)
+{
+    const QString normalized = imageMode.trimmed().toLower();
+    return normalized.isEmpty() ? QStringLiteral("stretch") : normalized;
+}
+
+bool renderSvgBackground(QPainter *painter,
+                         const QByteArray &content,
+                         const QRectF &targetRect,
+                         const QString &imageMode)
+{
+    QSvgRenderer renderer(content);
+    if (!renderer.isValid()) {
+        return false;
+    }
+
+    QSizeF svgSize = renderer.defaultSize();
+    if (!svgSize.isValid() || svgSize.width() <= 0.0 || svgSize.height() <= 0.0) {
+        svgSize = targetRect.size();
+    }
+
+    if (imageMode == QStringLiteral("tile")) {
+        const QSize tileSize = svgSize.toSize().expandedTo(QSize(1, 1));
+        QPixmap tilePixmap(tileSize);
+        tilePixmap.fill(Qt::transparent);
+        QPainter tilePainter(&tilePixmap);
+        renderer.render(&tilePainter, QRectF(QPointF(0.0, 0.0), QSizeF(tileSize)));
+        painter->drawTiledPixmap(targetRect, tilePixmap);
+        return true;
+    }
+
+    QSizeF drawSize = targetRect.size();
+    if (imageMode == QStringLiteral("contain")) {
+        drawSize = svgSize.scaled(targetRect.size(), Qt::KeepAspectRatio);
+    } else if (imageMode == QStringLiteral("cover")) {
+        drawSize = svgSize.scaled(targetRect.size(), Qt::KeepAspectRatioByExpanding);
+    } else if (imageMode == QStringLiteral("center")) {
+        drawSize = svgSize;
+    }
+
+    const QRectF drawRect(targetRect.center().x() - drawSize.width() / 2.0,
+                          targetRect.center().y() - drawSize.height() / 2.0,
+                          drawSize.width(),
+                          drawSize.height());
+    painter->save();
+    painter->setClipRect(targetRect);
+    renderer.render(painter, drawRect);
+    painter->restore();
+    return true;
+}
+
+QColor designGridColorForBackground(const QColor &backgroundColor, bool hasImage)
+{
+    if (hasImage) {
+        return QColor(31, 41, 55, 78);
+    }
+
+    const int lightness = qGray(backgroundColor.rgb());
+    return lightness < 128 ? QColor(255, 255, 255, 82) : QColor(31, 41, 55, 58);
+}
+
+QString previewAliasForInsert(const QString &type, const QVariantMap &presetProps)
+{
+    Q_UNUSED(presetProps);
+    if (type == QStringLiteral("line")) {
+        return QStringLiteral("line");
+    }
+    if (type == QStringLiteral("rect")
+        || type == QStringLiteral("ellipse")
+        || type == QStringLiteral("circle")) {
+        return type;
+    }
+    return {};
+}
+
+QPainterPath previewPolylinePath(const QVector<QPointF> &points)
+{
+    QPainterPath path;
+    if (points.isEmpty()) {
+        return path;
+    }
+    path.moveTo(points.first());
+    for (int index = 1; index < points.size(); ++index) {
+        path.lineTo(points.at(index));
+    }
+    return path;
+}
+
+void populatePreviewGeometry(QVariantMap &props,
+                             const QRectF &rect,
+                             const QPointF &start,
+                             const QPointF &end)
+{
+    QVariantMap geometry = props.value(QStringLiteral("geometry")).toMap();
+    const qreal width = qMax<qreal>(1.0, rect.width());
+    const qreal height = qMax<qreal>(1.0, rect.height());
+    geometry.insert(QStringLiteral("startX"), qBound(0.0, (start.x() - rect.left()) / width, 1.0));
+    geometry.insert(QStringLiteral("startY"), qBound(0.0, (start.y() - rect.top()) / height, 1.0));
+    geometry.insert(QStringLiteral("endX"), qBound(0.0, (end.x() - rect.left()) / width, 1.0));
+    geometry.insert(QStringLiteral("endY"), qBound(0.0, (end.y() - rect.top()) / height, 1.0));
+    props.insert(QStringLiteral("geometry"), geometry);
+}
+
+bool isFulldrawShapeInsertProps(const QVariantMap &props)
+{
+    return CommonPictureCatalog::isCommonPictureLibrary(props)
+        && CommonPictureCatalog::categoryForProps(props) == QStringLiteral("component.shape")
+        && !CommonPictureCatalog::groupForProps(props).isEmpty();
+}
+
+int normalizedPointCount(const QString &text)
+{
+    const QStringList entries = text.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    int count = 0;
+    for (const QString &entry : entries) {
+        if (!entry.trimmed().isEmpty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+QString fulldrawShapeInsertCreationMode(const QVariantMap &props)
+{
+    if (!isFulldrawShapeInsertProps(props)) {
+        return QString();
+    }
+
+    const QString groupKey = QFileInfo(CommonPictureCatalog::groupForProps(props)).completeBaseName();
+    if (groupKey == QStringLiteral("line")) {
+        return QStringLiteral("point_to_point");
+    }
+    if (groupKey == QStringLiteral("polyline")
+        || groupKey == QStringLiteral("closed_polyline")
+        || groupKey == QStringLiteral("quadratic_bezier")
+        || groupKey == QStringLiteral("cubic_bezier")) {
+        return QStringLiteral("polyline_click");
+    }
+    return QStringLiteral("rect_drag");
+}
+
+int fulldrawShapeInsertPointCount(const QVariantMap &props)
+{
+    if (!isFulldrawShapeInsertProps(props)) {
+        return 0;
+    }
+
+    const QString creationMode = fulldrawShapeInsertCreationMode(props);
+    if (creationMode == QStringLiteral("point_to_point")) {
+        return 2;
+    }
+    if (creationMode != QStringLiteral("polyline_click")) {
+        return 0;
+    }
+
+    const QVector<CommonPictureCatalog::ParamDefinition> definitions =
+        CommonPictureCatalog::paramDefinitionsForGroup(CommonPictureCatalog::groupForProps(props));
+    for (const CommonPictureCatalog::ParamDefinition &definition : definitions) {
+        if (definition.name == QStringLiteral("points")) {
+            return qMax(2, normalizedPointCount(definition.defaultValue));
+        }
+    }
+    return 0;
+}
+
+QString normalizedPointsTextForRect(const QRectF &rect, const QVector<QPointF> &points)
+{
+    if (!rect.isValid() || points.size() < 2) {
+        return QString();
+    }
+
+    QStringList entries;
+    entries.reserve(points.size());
+    const qreal width = qMax<qreal>(1.0, rect.width());
+    const qreal height = qMax<qreal>(1.0, rect.height());
+    for (const QPointF &point : points) {
+        const qreal normalizedX = qBound(0.0, (point.x() - rect.left()) / width, 1.0);
+        const qreal normalizedY = qBound(0.0, (point.y() - rect.top()) / height, 1.0);
+        entries.push_back(QStringLiteral("%1:%2")
+                              .arg(QString::number(normalizedX, 'f', 4),
+                                   QString::number(normalizedY, 'f', 4)));
+    }
+    return entries.join(QLatin1Char(';'));
+}
+
+QVariantMap buildFulldrawShapePropsOverride(const QVariantMap &presetProps,
+                                            const QRectF &rect,
+                                            const QVector<QPointF> &points)
+{
+    QVariantMap propsOverride;
+    if (!isFulldrawShapeInsertProps(presetProps) || !rect.isValid() || points.size() < 2) {
+        return propsOverride;
+    }
+
+    propsOverride.insert(QStringLiteral("points"), normalizedPointsTextForRect(rect, points));
+    return propsOverride;
+}
+
+QVariantMap buildPreviewProps(const QString &type,
+                              const QVariantMap &presetProps,
+                              const QRectF &rect,
+                              const QPointF &start,
+                              const QPointF &end)
+{
+    QVariantMap props = presetProps;
+    props.remove(QStringLiteral("insertDefaultSize"));
+    if (type == QStringLiteral("line")) {
+        populatePreviewGeometry(props, rect, start, end);
+    } else if (type == QStringLiteral("shape")
+               && fulldrawShapeInsertCreationMode(props) == QStringLiteral("point_to_point")) {
+        const QVariantMap propsOverride =
+            buildFulldrawShapePropsOverride(props, rect, QVector<QPointF>{start, end});
+        for (auto it = propsOverride.constBegin(); it != propsOverride.constEnd(); ++it) {
+            props.insert(it.key(), it.value());
+        }
+    }
+    return props;
+}
+
+QVariantMap buildPipePreviewProps(const QVariantMap &presetProps)
+{
+    QVariantMap props = presetProps;
+    props.remove(QStringLiteral("insertDefaultSize"));
+    props.remove(QStringLiteral("shapeDefaultSize"));
+    return normalizedPipeProps(props);
+}
+
+} // namespace
+
+PageScene::PageScene(QObject *parent)
+    : QGraphicsScene(parent)
+    , m_pageSize(1280.0, 720.0)
+{
+    m_pageSurface = addRect(pageRect(), Qt::NoPen, QBrush(Qt::NoBrush));
+    m_pageSurface->setAcceptedMouseButtons(Qt::NoButton);
+    m_pageSurface->setZValue(-1000000.0);
+    m_pageImageSurface = addPixmap(QPixmap());
+    m_pageImageSurface->setAcceptedMouseButtons(Qt::NoButton);
+    m_pageImageSurface->setZValue(-999999.0);
+    m_pageImageSurface->setVisible(false);
+    m_gridSurface = addPath(QPainterPath());
+    m_gridSurface->setAcceptedMouseButtons(Qt::NoButton);
+    m_gridSurface->setZValue(-999998.0);
+    m_gridSurface->setVisible(false);
+    setPageSize(m_pageSize);
+
+}
+
+void PageScene::setPageSize(const QSizeF &pageSize)
+{
+    m_pageSize = pageSize;
+    if (m_pageSurface != nullptr) {
+        m_pageSurface->setRect(pageRect());
+    }
+    updatePageImageSurface();
+    updateGridSurface();
+    setSceneRect(pageRect().adjusted(0.0,
+                                    0.0,
+                                    kDesignerWorkAreaMargin,
+                                    kDesignerWorkAreaMargin));
+    invalidate(sceneRect(), QGraphicsScene::BackgroundLayer);
+    update();
+}
+
+void PageScene::setPageBackground(const QString &fillType,
+                                  const QString &color,
+                                  const QString &imagePath,
+                                  const QString &imageMode,
+                                  double opacity)
+{
+    m_pageFillType = normalizedPageFillType(fillType);
+    const QColor resolved(color);
+    m_pageFillColor = resolved.isValid() ? resolved : QColor("#FFFFFF");
+    if (m_pageSurface != nullptr) {
+        // "None" means that the runtime page has no explicit background.  In
+        // the designer we still need a paper-like page surface so its bounds
+        // remain visible against the grey work area.  Do not reuse the last
+        // configured colour when switching back to "None".
+        if (m_pageFillType == QStringLiteral("color")) {
+            m_pageSurface->setBrush(QBrush(m_pageFillColor));
+        } else if (m_pageFillType == QStringLiteral("none")) {
+            m_pageSurface->setBrush(QBrush(Qt::white));
+        } else {
+            m_pageSurface->setBrush(QBrush(Qt::NoBrush));
+        }
+    }
+    m_pageImagePath = imagePath;
+    m_pageImageMode = normalizedPageImageMode(imageMode);
+    m_pageOpacity = qBound(0.0, opacity, 1.0);
+    updatePageImageSurface();
+    updateGridSurface();
+    invalidate(sceneRect(), QGraphicsScene::BackgroundLayer);
+    update();
+}
+
+void PageScene::updatePageImageSurface()
+{
+    if (m_pageImageSurface == nullptr) {
+        return;
+    }
+
+    m_pageImageSurface->setVisible(false);
+    m_pageImageSurface->setPixmap(QPixmap());
+    if (m_pageFillType != QStringLiteral("image")
+        || m_pageImagePath.trimmed().isEmpty()
+        || !m_pageSize.isValid()
+        || m_pageSize.width() <= 0.0
+        || m_pageSize.height() <= 0.0) {
+        return;
+    }
+
+    HmiPictureRepository repository;
+    QString fileExt;
+    const QByteArray content =
+        repository.loadPictureRenderBytes(m_pageImagePath, &fileExt);
+    if (content.isEmpty()) {
+        return;
+    }
+
+    const QSize canvasSize(qMax(1, qCeil(m_pageSize.width())),
+                           qMax(1, qCeil(m_pageSize.height())));
+    QPixmap canvas(canvasSize);
+    canvas.fill(Qt::transparent);
+    QPainter painter(&canvas);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.setOpacity(m_pageOpacity);
+    const QRectF targetRect(QPointF(0.0, 0.0), QSizeF(canvasSize));
+
+    const bool isSvg =
+        fileExt.compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0
+        || content.startsWith("<svg")
+        || content.contains("<svg");
+    bool rendered = false;
+    if (isSvg) {
+        rendered = renderSvgBackground(
+            &painter, content, targetRect, m_pageImageMode);
+    } else {
+        QPixmap source;
+        rendered = source.loadFromData(content);
+        if (rendered) {
+            if (m_pageImageMode == QStringLiteral("tile")) {
+                painter.drawTiledPixmap(targetRect, source);
+            } else {
+                QSizeF drawSize = targetRect.size();
+                if (m_pageImageMode == QStringLiteral("contain")) {
+                    drawSize = source.size().scaled(
+                        targetRect.size().toSize(), Qt::KeepAspectRatio);
+                } else if (m_pageImageMode == QStringLiteral("cover")) {
+                    drawSize = source.size().scaled(
+                        targetRect.size().toSize(),
+                        Qt::KeepAspectRatioByExpanding);
+                } else if (m_pageImageMode == QStringLiteral("center")) {
+                    drawSize = source.size();
+                }
+                const QRectF drawRect(
+                    targetRect.center().x() - drawSize.width() / 2.0,
+                    targetRect.center().y() - drawSize.height() / 2.0,
+                    drawSize.width(),
+                    drawSize.height());
+                painter.save();
+                painter.setClipRect(targetRect);
+                painter.drawPixmap(
+                    drawRect,
+                    source,
+                    QRectF(QPointF(0.0, 0.0), source.size()));
+                painter.restore();
+            }
+        }
+    }
+    painter.end();
+
+    if (!rendered) {
+        return;
+    }
+    m_pageImageSurface->setPos(pageRect().topLeft());
+    m_pageImageSurface->setPixmap(canvas);
+    m_pageImageSurface->setVisible(true);
+}
+
+void PageScene::updateGridSurface()
+{
+    if (m_gridSurface == nullptr) {
+        return;
+    }
+
+    constexpr int gridSize = 20;
+    QPainterPath gridPath;
+    const QRectF rect = pageRect();
+    const int right = static_cast<int>(std::ceil(rect.right()));
+    const int bottom = static_cast<int>(std::ceil(rect.bottom()));
+    for (int x = 0; x <= right; x += gridSize) {
+        gridPath.moveTo(x, rect.top());
+        gridPath.lineTo(x, rect.bottom());
+    }
+    for (int y = 0; y <= bottom; y += gridSize) {
+        gridPath.moveTo(rect.left(), y);
+        gridPath.lineTo(rect.right(), y);
+    }
+    m_gridSurface->setPath(gridPath);
+    m_gridSurface->setPen(
+        QPen(designGridColorForBackground(
+                 m_pageFillColor,
+                 m_pageFillType == QStringLiteral("image")),
+             1.0));
+    m_gridSurface->setVisible(m_showGrid);
+}
+
+QSizeF PageScene::pageSize() const
+{
+    return m_pageSize;
+}
+
+QRectF PageScene::pageRect() const
+{
+    return QRectF(QPointF(0.0, 0.0), m_pageSize);
+}
+
+void PageScene::setInsertType(const QString &type)
+{
+    if (m_insertType == type) {
+        return;
+    }
+
+    m_insertType = type;
+    resetInsertPreviewState();
+    update();
+}
+
+void PageScene::setInsertPresetProps(const QVariantMap &presetProps)
+{
+    m_insertPresetProps = presetProps;
+}
+
+QString PageScene::insertType() const
+{
+    return m_insertType;
+}
+
+bool PageScene::isInsertMode() const
+{
+    return !m_insertType.isEmpty();
+}
+
+void PageScene::setShowDesignBadges(bool show)
+{
+    if (m_showDesignBadges == show) {
+        return;
+    }
+    m_showDesignBadges = show;
+    update();
+}
+
+bool PageScene::showDesignBadges() const
+{
+    return m_showDesignBadges;
+}
+
+void PageScene::setShowBindingVariables(bool show)
+{
+    if (m_showBindingVariables == show) {
+        return;
+    }
+    m_showBindingVariables = show;
+    update();
+}
+
+bool PageScene::showBindingVariables() const
+{
+    return m_showBindingVariables;
+}
+
+void PageScene::setShowControlIds(bool show)
+{
+    if (m_showControlIds == show) {
+        return;
+    }
+    m_showControlIds = show;
+    update();
+}
+
+bool PageScene::showControlIds() const
+{
+    return m_showControlIds;
+}
+
+void PageScene::setShowGrid(bool show)
+{
+    if (m_showGrid == show) {
+        return;
+    }
+    m_showGrid = show;
+    updateGridSurface();
+    update();
+}
+
+bool PageScene::showGrid() const
+{
+    return m_showGrid;
+}
+
+void PageScene::setAlignmentGuides(const QLineF &verticalGuide,
+                                   const QLineF &horizontalGuide)
+{
+    m_showVerticalAlignmentGuide = !verticalGuide.isNull();
+    m_verticalAlignmentGuide = verticalGuide;
+    m_showHorizontalAlignmentGuide = !horizontalGuide.isNull();
+    m_horizontalAlignmentGuide = horizontalGuide;
+    update();
+}
+
+void PageScene::clearAlignmentGuides()
+{
+    if (!m_showVerticalAlignmentGuide && !m_showHorizontalAlignmentGuide) {
+        return;
+    }
+    m_showVerticalAlignmentGuide = false;
+    m_showHorizontalAlignmentGuide = false;
+    m_verticalAlignmentGuide = QLineF();
+    m_horizontalAlignmentGuide = QLineF();
+    update();
+}
+
+void PageScene::clearInsertMode()
+{
+    if (m_insertType.isEmpty() && !m_draggingInsert) {
+        return;
+    }
+
+    m_insertType.clear();
+    m_insertPresetProps.clear();
+    resetInsertPreviewState();
+    update();
+}
+
+void PageScene::beginTranslatePathDrawing(const QString &widgetId,
+                                          const QString &movementType,
+                                          const QPointF &startPoint)
+{
+    clearInsertMode();
+    m_translatePathWidgetId = widgetId.trimmed();
+    m_translatePathMovementType = movementType.trimmed();
+    m_translatePathPoints.clear();
+    m_translatePathPoints.append(clampPointToPage(startPoint));
+    m_translatePathDragging = false;
+    m_dragCurrent = m_translatePathPoints.constFirst();
+    update();
+}
+
+bool PageScene::isTranslatePathDrawing() const
+{
+    return !m_translatePathWidgetId.isEmpty();
+}
+
+void PageScene::cancelTranslatePathDrawing(bool notifyEditor, bool contextMenuGesture)
+{
+    if (!isTranslatePathDrawing()) return;
+    const QString widgetId = m_translatePathWidgetId;
+    m_translatePathWidgetId.clear();
+    m_translatePathMovementType.clear();
+    m_translatePathPoints.clear();
+    m_translatePathDragging = false;
+    update();
+    if (notifyEditor) emit translatePathCanceled(widgetId, contextMenuGesture);
+}
+
+void PageScene::drawBackground(QPainter *painter, const QRectF &rect)
+{
+    const bool traceCanvasPaint = canvasPerformanceTraceEnabled();
+    QElapsedTimer paintTimer;
+    if (traceCanvasPaint) {
+        paintTimer.start();
+    }
+    // This is an editor-only work area.  It must be darker than the page, but
+    // must never replace the page's runtime background colour.
+    const QColor workAreaColor(QStringLiteral("#808080"));
+    painter->fillRect(rect, workAreaColor);
+
+    const QRectF pageRect = this->pageRect();
+    // The runtime page defaults to white when no valid colour is stored.
+    // For an explicit colour, paint that exact colour; do not substitute a
+    // designer near-white when it happens to resemble the old work area.
+    painter->fillRect(pageRect.intersected(rect), QColor("#FFFFFF"));
+
+    painter->save();
+    painter->setOpacity(m_pageOpacity);
+    bool backgroundPainterActive = true;
+    if (m_pageFillType == QStringLiteral("image") && !m_pageImagePath.isEmpty()) {
+        HmiPictureRepository repository;
+        QString fileExt;
+        const QByteArray content = repository.loadPictureRenderBytes(m_pageImagePath, &fileExt);
+        const bool isSvg = fileExt.compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0
+            || content.startsWith("<svg")
+            || content.contains("<svg");
+        if (!content.isEmpty() && isSvg && renderSvgBackground(painter, content, pageRect, m_pageImageMode)) {
+            painter->restore();
+            backgroundPainterActive = false;
+        } else {
+            const QPixmap pixmap = HmiPictureRepository::loadOriginalPixmapByFileName(m_pageImagePath);
+            if (!pixmap.isNull()) {
+                if (m_pageImageMode == QStringLiteral("tile")) {
+                    painter->drawTiledPixmap(pageRect, pixmap);
+                } else if (m_pageImageMode == QStringLiteral("center")) {
+                    const QPointF topLeft(pageRect.center().x() - pixmap.width() / 2.0,
+                                          pageRect.center().y() - pixmap.height() / 2.0);
+                    painter->save();
+                    painter->setClipRect(pageRect);
+                    painter->drawPixmap(topLeft, pixmap);
+                    painter->restore();
+                } else {
+                    QSizeF targetSize = pageRect.size();
+                    if (m_pageImageMode == QStringLiteral("contain")) {
+                        targetSize = pixmap.size().scaled(pageRect.size().toSize(), Qt::KeepAspectRatio);
+                    } else if (m_pageImageMode == QStringLiteral("cover")) {
+                        targetSize = pixmap.size().scaled(pageRect.size().toSize(), Qt::KeepAspectRatioByExpanding);
+                    }
+                    const QRectF targetRect(pageRect.center().x() - targetSize.width() / 2.0,
+                                            pageRect.center().y() - targetSize.height() / 2.0,
+                                            targetSize.width(),
+                                            targetSize.height());
+                    painter->save();
+                    painter->setClipRect(pageRect);
+                    painter->drawPixmap(targetRect, pixmap, QRectF(QPointF(0.0, 0.0), pixmap.size()));
+                    painter->restore();
+                }
+            } else {
+                painter->setPen(QPen(QColor("#94A3B8"), 1.0, Qt::DashLine));
+                painter->setBrush(QColor(255, 255, 255, 140));
+                painter->drawRect(pageRect.adjusted(12.0, 12.0, -12.0, -12.0));
+                painter->setPen(QColor("#475569"));
+                painter->drawText(pageRect.adjusted(20.0, 20.0, -20.0, -20.0),
+                                  Qt::AlignCenter | Qt::TextWordWrap,
+                                  QStringLiteral("Background image not found\n%1").arg(QFileInfo(m_pageImagePath).fileName()));
+            }
+        }
+    }
+    if (backgroundPainterActive) {
+        painter->restore();
+    }
+
+    painter->setPen(QPen(QColor("#8B919B"), 2));
+    painter->setBrush(Qt::NoBrush);
+    painter->drawRect(pageRect);
+    if (traceCanvasPaint) {
+        recordCanvasBackgroundPaint(paintTimer.elapsed(), rect);
+    }
+}
+
+void PageScene::drawForeground(QPainter *painter, const QRectF &rect)
+{
+    if (m_showControlIds) {
+        const QList<QGraphicsItem *> visibleItems = items(rect,
+                                                          Qt::IntersectsItemBoundingRect,
+                                                          Qt::AscendingOrder);
+        for (QGraphicsItem *graphicsItem : visibleItems) {
+            auto *widgetItem = dynamic_cast<PageWidgetItem *>(graphicsItem);
+            if (widgetItem == nullptr || !widgetItem->isVisible()) {
+                continue;
+            }
+
+            const WidgetRenderState state = widgetItem->renderState();
+            const QRectF controlRect = widgetItem->mapToScene(
+                QRectF(QPointF(0.0, 0.0), widgetItem->widgetSize())).boundingRect();
+            paintControlIdLabel(painter, controlRect, state.widgetId);
+        }
+    }
+
+    if (m_showVerticalAlignmentGuide || m_showHorizontalAlignmentGuide) {
+        QPen guidePen(QColor(37, 99, 235), 1.0, Qt::DashLine);
+        guidePen.setCosmetic(true);
+        painter->save();
+        painter->setPen(guidePen);
+        if (m_showVerticalAlignmentGuide) {
+            painter->drawLine(m_verticalAlignmentGuide);
+        }
+        if (m_showHorizontalAlignmentGuide) {
+            painter->drawLine(m_horizontalAlignmentGuide);
+        }
+        painter->restore();
+    }
+
+    if (isTranslatePathDrawing()) {
+        drawTranslatePathPreview(painter);
+        return;
+    }
+
+    if (!m_draggingInsert || m_insertType.isEmpty()) {
+        return;
+    }
+
+    const QString creationMode = insertCreationMode();
+    QVector<QPointF> previewPoints = m_insertClickPoints;
+    if (creationMode == QStringLiteral("polyline_click") && !m_insertClickPoints.isEmpty()) {
+        if (previewPoints.isEmpty() || previewPoints.back() != m_dragCurrent) {
+            previewPoints.push_back(m_dragCurrent);
+        }
+    }
+    const QRectF previewRect = creationMode == QStringLiteral("polyline_click")
+        ? buildPolylineInsertRect(previewPoints)
+        : buildInsertRect(m_dragStart, m_dragCurrent);
+    const QString previewAlias = previewAliasForInsert(m_insertType, m_insertPresetProps);
+    QVariantMap previewProps;
+    if (creationMode == QStringLiteral("polyline_click")) {
+        previewProps = m_insertPresetProps;
+        previewProps.remove(QStringLiteral("insertDefaultSize"));
+        previewProps.remove(QStringLiteral("shapeDefaultSize"));
+        const QVariantMap polylineProps = m_insertType == QStringLiteral("shape")
+                ? buildFulldrawShapePropsOverride(m_insertPresetProps, previewRect, previewPoints)
+                : buildPolylineInsertProps(previewRect, previewPoints);
+        for (auto it = polylineProps.constBegin(); it != polylineProps.constEnd(); ++it) {
+            previewProps.insert(it.key(), it.value());
+        }
+    } else {
+        previewProps = buildPreviewProps(m_insertType, m_insertPresetProps, previewRect, m_dragStart, m_dragCurrent);
+    }
+    QRectF visualBounds = previewRect;
+    painter->save();
+    const QColor previewStroke(QStringLiteral("#2563EB"));
+    QRectF textRect;
+    if (m_insertType == QStringLiteral("pipe")) {
+        const QVariantMap pipePreviewProps = buildPipePreviewProps(m_insertPresetProps);
+        const TnDrawPipeMainType pipeType = pipeMainTypeFromProps(pipePreviewProps);
+        const TnDrawPipeProperties pipeProperties = pipePropertiesFromProps(pipePreviewProps);
+        const TnDrawPipeGeometryMetadata pipeGeometry =
+            tnDrawPipeResolvedGeometryMetadata(pipeType, previewRect, pipeProperties);
+
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(Qt::NoBrush);
+        painter->setOpacity(0.82);
+        paintPipeStaticPreview(painter, previewRect, pipePreviewProps);
+        painter->restore();
+
+        visualBounds = pipeGeometry.bounds.isValid() ? pipeGeometry.bounds : previewRect;
+    } else {
+        painter->setPen(QPen(previewStroke, 1.5, Qt::DashLine));
+        painter->setBrush(QColor(37, 99, 235, 28));
+        if (m_insertType == QStringLiteral("line")) {
+            // Draw the drag preview through the same renderer and with the
+            // same defaults as the item created on release.  The old generic
+            // blue dashed preview used different pen/cap/antialiasing rules,
+            // so the line visibly jumped even when its stored endpoints were
+            // unchanged.
+            WidgetRenderState previewState = makeWidgetSchemaState(m_insertType);
+            for (auto it = previewProps.constBegin(); it != previewProps.constEnd(); ++it) {
+                previewState.props.insert(it.key(), it.value());
+            }
+            previewState.size = previewRect.size();
+            const IWidgetRenderer *renderer =
+                WidgetRendererRegistry::instance().rendererForType(m_insertType);
+            if (renderer != nullptr) {
+                renderer->paint(painter, previewState, previewRect);
+            }
+            visualBounds = previewRect.adjusted(-6.0, -6.0, 6.0, 6.0);
+        } else if (m_insertType == QStringLiteral("shape")
+            && CommonPictureCatalog::isCommonPictureLibrary(previewProps)) {
+            painter->save();
+            if (!CommonPictureCatalog::paint(painter, previewRect, previewProps)) {
+                painter->setBrush(Qt::NoBrush);
+                painter->drawRoundedRect(previewRect, 4.0, 4.0);
+            }
+            painter->restore();
+            visualBounds = previewRect.adjusted(-4.0, -4.0, 4.0, 4.0);
+        } else {
+            QPainterPath previewPath;
+            if (previewAlias == QStringLiteral("rect")) {
+                previewPath.addRect(previewRect);
+            } else if (previewAlias == QStringLiteral("ellipse")) {
+                previewPath.addEllipse(previewRect);
+            } else if (previewAlias == QStringLiteral("circle")) {
+                const qreal side = qMin(previewRect.width(), previewRect.height());
+                previewPath.addEllipse(QRectF(previewRect.center().x() - side / 2.0,
+                                             previewRect.center().y() - side / 2.0,
+                                             side,
+                                             side));
+            }
+            if (creationMode == QStringLiteral("polyline_click")) {
+                previewPath = previewPolylinePath(previewPoints);
+            }
+            if (!previewPath.isEmpty()) {
+                if (creationMode == QStringLiteral("polyline_click")) {
+                    painter->setPen(QPen(previewStroke, 1.5, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+                    painter->setBrush(Qt::NoBrush);
+                    painter->drawPath(previewPath);
+                    visualBounds = previewPath.boundingRect().adjusted(-6.0, -6.0, 6.0, 6.0);
+                } else {
+                    painter->setBrush(QColor(37, 99, 235, 28));
+                    painter->drawPath(previewPath);
+                    visualBounds = previewPath.boundingRect().adjusted(-6.0, -6.0, 6.0, 6.0);
+                }
+                if (creationMode == QStringLiteral("point_to_point")) {
+                    painter->setBrush(QColor("#2563EB"));
+                    painter->drawEllipse(m_dragStart, 2.5, 2.5);
+                    painter->drawEllipse(m_dragCurrent, 2.5, 2.5);
+                    visualBounds = visualBounds.united(QRectF(m_dragStart.x() - 4.0, m_dragStart.y() - 4.0, 8.0, 8.0));
+                    visualBounds = visualBounds.united(QRectF(m_dragCurrent.x() - 4.0, m_dragCurrent.y() - 4.0, 8.0, 8.0));
+                } else if (creationMode == QStringLiteral("polyline_click")) {
+                    painter->setBrush(QColor("#2563EB"));
+                    for (const QPointF &point : previewPoints) {
+                        visualBounds = visualBounds.united(QRectF(point.x() - 4.0, point.y() - 4.0, 8.0, 8.0));
+                        painter->drawEllipse(point, 2.5, 2.5);
+                    }
+                } else if (creationMode == QStringLiteral("anchored_drag")) {
+                    painter->setBrush(QColor("#2563EB"));
+                    painter->drawEllipse(m_dragStart, 2.5, 2.5);
+                    visualBounds = visualBounds.united(QRectF(m_dragStart.x() - 4.0, m_dragStart.y() - 4.0, 8.0, 8.0));
+                }
+            } else if (creationMode == QStringLiteral("point_to_point")) {
+                painter->setBrush(Qt::NoBrush);
+                painter->drawLine(m_dragStart, m_dragCurrent);
+                painter->setBrush(QColor("#2563EB"));
+                painter->drawEllipse(m_dragStart, 2.5, 2.5);
+                painter->drawEllipse(m_dragCurrent, 2.5, 2.5);
+                visualBounds = QRectF(m_dragStart, m_dragCurrent).normalized().adjusted(-6.0, -6.0, 6.0, 6.0);
+            } else {
+                painter->drawRoundedRect(previewRect, 4.0, 4.0);
+                visualBounds = previewRect.adjusted(-4.0, -4.0, 4.0, 4.0);
+                if (creationMode == QStringLiteral("polyline_click")) {
+                    painter->setBrush(QColor("#2563EB"));
+                    for (const QPointF &point : previewPoints) {
+                        visualBounds = visualBounds.united(QRectF(point.x() - 4.0, point.y() - 4.0, 8.0, 8.0));
+                        painter->drawEllipse(point, 2.5, 2.5);
+                    }
+                } else if (creationMode == QStringLiteral("anchored_drag")) {
+                    painter->setBrush(QColor("#2563EB"));
+                    painter->drawEllipse(m_dragStart, 2.5, 2.5);
+                    visualBounds = visualBounds.united(QRectF(m_dragStart.x() - 4.0, m_dragStart.y() - 4.0, 8.0, 8.0));
+                }
+            }
+        }
+        // Point-to-point drawing should preview only the stroke, not a wide
+        // control-size badge that looks like an additional rectangle.
+        if (creationMode == QStringLiteral("point_to_point")) {
+            painter->restore();
+            return;
+        }
+        const QString label = controlUsesDragSize(m_insertType)
+            ? m_insertType + QStringLiteral("  %1 x %2").arg(int(previewRect.width())).arg(int(previewRect.height()))
+            : m_insertType + QStringLiteral("  %1 x %2").arg(int(insertDefaultSize().width())).arg(int(insertDefaultSize().height()));
+        textRect = QRectF(visualBounds.left(),
+                          visualBounds.top() - 24.0,
+                          qMax(140.0, visualBounds.width()),
+                          20.0);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor("#1D4ED8"));
+        painter->drawRoundedRect(textRect, 4.0, 4.0);
+        painter->setPen(Qt::white);
+        painter->drawText(textRect.adjusted(8.0, 0.0, -8.0, 0.0), Qt::AlignVCenter | Qt::AlignLeft, label);
+    }
+
+    painter->restore();
+}
+
+void PageScene::mousePressEvent(QGraphicsSceneMouseEvent *event)
+{
+    if (isTranslatePathDrawing()) {
+        if (event->button() == Qt::RightButton) {
+            const QString widgetId = m_translatePathWidgetId;
+            const QString movementType = m_translatePathMovementType;
+            const QVector<QPointF> points = m_translatePathPoints;
+            cancelTranslatePathDrawing(points.size() < 2, true);
+            if (points.size() >= 2) emit translatePathCommitted(widgetId, movementType, points);
+            event->accept();
+            return;
+        }
+        if (event->button() == Qt::LeftButton) {
+            const QPointF point = constrainedTranslatePathPoint(clampPointToPage(event->scenePos()));
+            if (m_translatePathPoints.isEmpty()) {
+                m_translatePathPoints.append(point);
+            } else if (m_translatePathMovementType == QStringLiteral("arbitrary")
+                       && QLineF(m_translatePathPoints.constLast(), point).length() > 0.5) {
+                m_translatePathPoints.append(point);
+            }
+            m_dragCurrent = point;
+            m_translatePathDragging = true;
+            update();
+            event->accept();
+            return;
+        }
+    }
+    if (isInsertMode() && event->button() == Qt::RightButton) {
+        clearInsertMode();
+        emit insertModeCanceled();
+        event->accept();
+        return;
+    }
+
+    if (isInsertMode() && event->button() == Qt::LeftButton) {
+        clearSelection();
+        const QPointF scenePoint = clampPointToPage(event->scenePos());
+        if (isPolylineClickInsert()) {
+            if (!m_draggingInsert) {
+                resetInsertPreviewState();
+                m_draggingInsert = true;
+                m_dragStart = scenePoint;
+            }
+            m_dragCurrent = scenePoint;
+            m_insertClickPoints.push_back(scenePoint);
+            const int requiredPointCount = insertPolylinePointCount();
+            if (requiredPointCount > 1 && m_insertClickPoints.size() >= requiredPointCount) {
+                m_polylineCommitPending = true;
+                m_pendingInsertRect = buildPolylineInsertRect(m_insertClickPoints);
+                m_pendingInsertProps = m_insertType == QStringLiteral("shape")
+                        ? buildFulldrawShapePropsOverride(m_insertPresetProps,
+                                                          m_pendingInsertRect,
+                                                          m_insertClickPoints)
+                        : buildPolylineInsertProps(m_pendingInsertRect, m_insertClickPoints);
+                m_pendingInsertStart = m_insertClickPoints.first();
+                m_pendingInsertEnd = m_insertClickPoints.last();
+                update();
+            } else {
+                update();
+            }
+            event->accept();
+            return;
+        }
+        m_draggingInsert = true;
+        m_dragStart = scenePoint;
+        m_dragCurrent = m_dragStart;
+        update();
+        event->accept();
+        return;
+    }
+
+    QGraphicsScene::mousePressEvent(event);
+}
+
+void PageScene::mouseMoveEvent(QGraphicsSceneMouseEvent *event)
+{
+    if (isTranslatePathDrawing()) {
+        if (m_translatePathDragging) {
+            m_dragCurrent = constrainedTranslatePathPoint(clampPointToPage(event->scenePos()));
+        }
+        update();
+        event->accept();
+        return;
+    }
+    if (m_draggingInsert) {
+        const QPointF nextScenePos = clampPointToPage(event->scenePos());
+        m_dragCurrent = nextScenePos;
+        update();
+        event->accept();
+        return;
+    }
+
+    QGraphicsScene::mouseMoveEvent(event);
+}
+
+QPointF PageScene::constrainedTranslatePathPoint(const QPointF &point) const
+{
+    if (m_translatePathPoints.isEmpty()) return point;
+    const QPointF firstPoint = m_translatePathPoints.constFirst();
+    if (m_translatePathMovementType == QStringLiteral("horizontal")) return QPointF(point.x(), firstPoint.y());
+    if (m_translatePathMovementType == QStringLiteral("vertical")) return QPointF(firstPoint.x(), point.y());
+    return point;
+}
+
+void PageScene::drawTranslatePathPreview(QPainter *painter) const
+{
+    QVector<QPointF> previewPoints = m_translatePathPoints;
+    if (m_translatePathDragging && !previewPoints.isEmpty()
+        && previewPoints.constLast() != m_dragCurrent) {
+        previewPoints.append(m_dragCurrent);
+    }
+    painter->save();
+    painter->setPen(QPen(QColor(37, 99, 235), 1.5, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+    painter->setBrush(Qt::NoBrush);
+    if (previewPoints.size() >= 2) painter->drawPolyline(previewPoints.constData(), previewPoints.size());
+    for (int index = 0; index < previewPoints.size(); ++index) {
+        painter->setBrush(index == 0 ? QColor(34, 197, 94) : QColor(37, 99, 235));
+        painter->drawEllipse(previewPoints.at(index), 4.0, 4.0);
+    }
+    painter->restore();
+}
+
+void PageScene::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
+{
+    if (isTranslatePathDrawing() && event->button() == Qt::LeftButton && m_translatePathDragging) {
+        const QPointF point = constrainedTranslatePathPoint(clampPointToPage(event->scenePos()));
+        m_dragCurrent = point;
+        m_translatePathDragging = false;
+        if (m_translatePathPoints.isEmpty()) {
+            event->accept();
+            return;
+        }
+        if (QLineF(m_translatePathPoints.constLast(), point).length() > 0.5) {
+            m_translatePathPoints.append(point);
+        }
+        const bool straightPath = m_translatePathMovementType == QStringLiteral("horizontal")
+            || m_translatePathMovementType == QStringLiteral("vertical");
+        if (straightPath && m_translatePathPoints.size() >= 2) {
+            const QString widgetId = m_translatePathWidgetId;
+            const QString movementType = m_translatePathMovementType;
+            const QVector<QPointF> points = m_translatePathPoints;
+            cancelTranslatePathDrawing();
+            emit translatePathCommitted(widgetId, movementType, points);
+        } else {
+            update();
+        }
+        event->accept();
+        return;
+    }
+    if (m_draggingInsert && isPolylineClickInsert() && event->button() == Qt::LeftButton) {
+        if (m_polylineCommitPending) {
+            const QRectF finalRect = m_pendingInsertRect;
+            const QPointF startPoint = m_pendingInsertStart;
+            const QPointF endPoint = m_pendingInsertEnd;
+            const QVariantMap propsOverride = m_pendingInsertProps;
+            resetInsertPreviewState();
+            update();
+            if (finalRect.isValid()) {
+                emit insertRectCommitted(m_insertType, finalRect, startPoint, endPoint, propsOverride);
+            }
+            event->accept();
+            return;
+        }
+        event->accept();
+        return;
+    }
+
+    if (m_draggingInsert && event->button() == Qt::LeftButton) {
+        const QPointF releasePoint = clampPointToPage(event->scenePos());
+        const QPointF startPoint = m_dragStart;
+        // Keep the endpoint that was actually shown in the last drag preview.
+        // On fast drags Qt/Windows can deliver a release position that differs
+        // slightly from the final move event.  Replacing m_dragCurrent here
+        // makes only the far endpoint jump after the mouse button is released.
+        // If no useful move event arrived, fall back to the release position.
+        const QPointF endPoint = QLineF(startPoint, m_dragCurrent).length() > 0.5
+            ? m_dragCurrent
+            : releasePoint;
+        const QRectF finalRect = buildInsertRect(startPoint, endPoint);
+        QVariantMap propsOverride;
+        if (m_insertType == QStringLiteral("shape")
+            && insertCreationMode() == QStringLiteral("point_to_point")) {
+            propsOverride = buildFulldrawShapePropsOverride(m_insertPresetProps,
+                                                            finalRect,
+                                                            QVector<QPointF>{startPoint, endPoint});
+        }
+        resetInsertPreviewState();
+        update();
+        if (finalRect.isValid()) {
+            emit insertRectCommitted(m_insertType,
+                                     finalRect,
+                                     startPoint,
+                                     endPoint,
+                                     propsOverride);
+        }
+        event->accept();
+        return;
+    }
+
+    QGraphicsScene::mouseReleaseEvent(event);
+}
+
+QString PageScene::insertCreationMode() const
+{
+    if (m_insertType == QStringLiteral("shape")) {
+        const QString creationMode = fulldrawShapeInsertCreationMode(m_insertPresetProps);
+        if (!creationMode.isEmpty()) {
+            return creationMode;
+        }
+    }
+    if (m_insertType == QStringLiteral("line")) {
+        return QStringLiteral("point_to_point");
+    }
+    return QStringLiteral("rect_drag");
+}
+
+QSizeF PageScene::insertDefaultSize() const
+{
+    const QVariant genericValue = m_insertPresetProps.value(QStringLiteral("insertDefaultSize"));
+    if (genericValue.canConvert<QSizeF>()) {
+        const QSizeF size = genericValue.toSizeF();
+        if (size.isValid()) {
+            return size;
+        }
+    }
+    return defaultWidgetSize(m_insertType);
+}
+
+QPointF PageScene::clampPointToPage(const QPointF &point) const
+{
+    const QRectF pageRect = this->pageRect();
+    return QPointF(qBound(pageRect.left(), point.x(), pageRect.right()),
+                   qBound(pageRect.top(), point.y(), pageRect.bottom()));
+}
+
+QRectF PageScene::buildInsertRect(const QPointF &start, const QPointF &end) const
+{
+    const QSizeF defaultSize = insertDefaultSize();
+    const QRectF pageRect = this->pageRect();
+    const QString creationMode = insertCreationMode();
+    if (!controlUsesDragSize(m_insertType)) {
+        QRectF raw(start, end);
+        raw = raw.normalized();
+        QPointF topLeft = raw.width() < 2.0 && raw.height() < 2.0 ? start : raw.topLeft();
+        topLeft.setX(qBound(pageRect.left(), topLeft.x(), pageRect.right() - defaultSize.width()));
+        topLeft.setY(qBound(pageRect.top(), topLeft.y(), pageRect.bottom() - defaultSize.height()));
+        return QRectF(topLeft, defaultSize);
+    }
+
+    QRectF raw(start, end);
+    raw = raw.normalized();
+    if (creationMode == QStringLiteral("point_to_point")) {
+        if (std::abs(start.x() - end.x()) < 4.0 && std::abs(start.y() - end.y()) < 4.0) {
+            QPointF topLeft = start;
+            topLeft.setX(qBound(pageRect.left(), topLeft.x(), pageRect.right() - defaultSize.width()));
+            topLeft.setY(qBound(pageRect.top(), topLeft.y(), pageRect.bottom() - defaultSize.height()));
+            return QRectF(topLeft, defaultSize);
+        }
+
+        QRectF lineBounds = raw;
+        if (lineBounds.width() < 2.0) {
+            lineBounds.setLeft(raw.center().x() - 1.0);
+            lineBounds.setWidth(2.0);
+        }
+        if (lineBounds.height() < 2.0) {
+            lineBounds.setTop(raw.center().y() - 1.0);
+            lineBounds.setHeight(2.0);
+        }
+        QRectF bounded = lineBounds.intersected(pageRect);
+        if (!bounded.isValid()) {
+            return QRectF();
+        }
+        return bounded;
+    }
+    if (creationMode == QStringLiteral("polyline_click")) {
+        return buildPolylineInsertRect(QVector<QPointF>{start, end});
+    }
+    if (raw.width() < 8.0 || raw.height() < 8.0) {
+        QPointF topLeft = start;
+        topLeft.setX(qBound(pageRect.left(), topLeft.x(), pageRect.right() - defaultSize.width()));
+        topLeft.setY(qBound(pageRect.top(), topLeft.y(), pageRect.bottom() - defaultSize.height()));
+        return QRectF(topLeft, defaultSize);
+    }
+
+    QRectF bounded = raw.intersected(pageRect);
+    if (!bounded.isValid() || bounded.width() < 1.0 || bounded.height() < 1.0) {
+        return QRectF();
+    }
+    return bounded;
+}
+
+bool PageScene::isPolylineClickInsert() const
+{
+    return insertCreationMode() == QStringLiteral("polyline_click");
+}
+
+int PageScene::insertPolylinePointCount() const
+{
+    const int explicitCount =
+        qMax(0, m_insertPresetProps.value(QStringLiteral("shapePolylinePointCount")).toInt());
+    if (explicitCount > 0) {
+        return explicitCount;
+    }
+    return fulldrawShapeInsertPointCount(m_insertPresetProps);
+}
+
+QRectF PageScene::buildPolylineInsertRect(const QVector<QPointF> &points) const
+{
+    if (points.isEmpty()) {
+        return QRectF();
+    }
+
+    qreal minX = points.first().x();
+    qreal maxX = points.first().x();
+    qreal minY = points.first().y();
+    qreal maxY = points.first().y();
+    for (int index = 1; index < points.size(); ++index) {
+        const QPointF point = points.at(index);
+        minX = qMin(minX, point.x());
+        maxX = qMax(maxX, point.x());
+        minY = qMin(minY, point.y());
+        maxY = qMax(maxY, point.y());
+    }
+    QRectF bounds(QPointF(minX, minY), QPointF(maxX, maxY));
+    if (bounds.width() < 2.0) {
+        bounds.adjust(-1.0, 0.0, 1.0, 0.0);
+    }
+    if (bounds.height() < 2.0) {
+        bounds.adjust(0.0, -1.0, 0.0, 1.0);
+    }
+    bounds = bounds.intersected(pageRect());
+    if (!bounds.isValid()) {
+        return QRectF();
+    }
+    return bounds;
+}
+
+QVariantMap PageScene::buildPolylineInsertProps(const QRectF &rect, const QVector<QPointF> &points) const
+{
+    QVariantMap propsOverride;
+    if (!rect.isValid() || points.size() < 2) {
+        return propsOverride;
+    }
+
+    QVariantMap geometry;
+    QVariantList polylinePoints;
+    QVariantList scenePolylinePoints;
+    polylinePoints.reserve(points.size());
+    scenePolylinePoints.reserve(points.size());
+    const qreal width = qMax<qreal>(1.0, rect.width());
+    const qreal height = qMax<qreal>(1.0, rect.height());
+    for (const QPointF &point : points) {
+        QVariantMap pointMap;
+        pointMap.insert(QStringLiteral("x"), qBound(0.0, (point.x() - rect.left()) / width, 1.0));
+        pointMap.insert(QStringLiteral("y"), qBound(0.0, (point.y() - rect.top()) / height, 1.0));
+        polylinePoints.push_back(pointMap);
+
+        QVariantMap scenePointMap;
+        scenePointMap.insert(QStringLiteral("x"), point.x());
+        scenePointMap.insert(QStringLiteral("y"), point.y());
+        scenePolylinePoints.push_back(scenePointMap);
+    }
+
+    const QVariantMap firstPoint = polylinePoints.first().toMap();
+    const QVariantMap lastPoint = polylinePoints.last().toMap();
+    geometry.insert(QStringLiteral("startX"), firstPoint.value(QStringLiteral("x")));
+    geometry.insert(QStringLiteral("startY"), firstPoint.value(QStringLiteral("y")));
+    geometry.insert(QStringLiteral("endX"), lastPoint.value(QStringLiteral("x")));
+    geometry.insert(QStringLiteral("endY"), lastPoint.value(QStringLiteral("y")));
+    if (polylinePoints.size() >= 3) {
+        const QVariantMap midPoint = polylinePoints.at(1).toMap();
+        geometry.insert(QStringLiteral("midX"), midPoint.value(QStringLiteral("x")));
+        geometry.insert(QStringLiteral("midY"), midPoint.value(QStringLiteral("y")));
+    }
+    geometry.insert(QStringLiteral("polylinePoints"), polylinePoints);
+    propsOverride.insert(QStringLiteral("geometry"), geometry);
+    propsOverride.insert(QStringLiteral("__scenePolylinePoints"), scenePolylinePoints);
+    return propsOverride;
+}
+
+void PageScene::resetInsertPreviewState()
+{
+    m_draggingInsert = false;
+    m_dragStart = QPointF();
+    m_dragCurrent = QPointF();
+    m_insertClickPoints.clear();
+    m_polylineCommitPending = false;
+    m_pendingInsertRect = QRectF();
+    m_pendingInsertStart = QPointF();
+    m_pendingInsertEnd = QPointF();
+    m_pendingInsertProps.clear();
+}

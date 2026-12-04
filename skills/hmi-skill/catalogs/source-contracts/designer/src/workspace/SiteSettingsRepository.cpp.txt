@@ -1,0 +1,849 @@
+#include "workspace/SiteSettingsRepository.h"
+
+#include "document/CanonicalJson.h"
+#include "database/DesignerSQLiteDatabase.h"
+#include "document/SourceProjectTransaction.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QTextCodec>
+
+namespace {
+
+std::string localBytes(const QString &value)
+{
+    const QByteArray bytes = value.toLocal8Bit();
+    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+}
+QString databaseError(CTNLuaSQLiteUtil &database)
+{
+    std::string message = database.lastError();
+    if (message.empty()) message = database.error();
+    return QString::fromLocal8Bit(message.data(), static_cast<int>(message.size()));
+}
+
+QString sqlText(const QString &value)
+{
+    return QStringLiteral("CAST(X'%1' AS TEXT)")
+        .arg(QString::fromLatin1(value.toUtf8().toHex()));
+}
+
+bool execute(CTNLuaSQLiteUtil &database,
+             const QString &sql,
+             const QString &context,
+             QString *errorMessage)
+{
+    if (database.execSQL(localBytes(sql), "")) return true;
+    if (errorMessage != nullptr) {
+        *errorMessage = context + QStringLiteral(": ") + databaseError(database);
+    }
+    return false;
+}
+
+bool selectRows(CTNLuaSQLiteUtil &database,
+                const QString &sql,
+                CSelectHelp *rows,
+                const QString &context,
+                QString *errorMessage)
+{
+    std::string selectError;
+    if (database.select(localBytes(sql), "", *rows, selectError) >= 0) return true;
+    if (errorMessage != nullptr) {
+        *errorMessage = context + QStringLiteral(": ")
+            + (selectError.empty()
+                   ? databaseError(database)
+                   : QString::fromLocal8Bit(selectError));
+    }
+    return false;
+}
+
+int queryNextSettingId(CTNLuaSQLiteUtil &database, QString *errorMessage)
+{
+    CSelectHelp rows;
+    if (!selectRows(database,
+                    QStringLiteral("SELECT COALESCE(MAX(set_id), 0) + 1 "
+                                   "FROM site_sys_setting_l"),
+                    &rows,
+                    QStringLiteral("Failed to query next site setting id"),
+                    errorMessage)
+        || rows.size() <= 0) {
+        return -1;
+    }
+    return rows.valueInt(0, 0, -1);
+}
+
+QTextCodec *gbkCodec()
+{
+    static QTextCodec *codec = QTextCodec::codecForName("GBK");
+    return codec;
+}
+
+QString decodeStoredSettingText(const std::string &value)
+{
+    const QByteArray bytes(value.data(), static_cast<int>(value.size()));
+    if (bytes.isEmpty()) {
+        return QString();
+    }
+
+    const QString utf8Text = QString::fromUtf8(bytes);
+    if (!utf8Text.isEmpty() && utf8Text.toUtf8() == bytes) {
+        return utf8Text.trimmed();
+    }
+
+    QTextCodec *codec = gbkCodec();
+    return (codec == nullptr ? QString::fromLocal8Bit(bytes) : codec->toUnicode(bytes)).trimmed();
+}
+
+QString effectiveSettingValue(const std::string &storedValue,
+                              const std::string &storedDefaultValue,
+                              const SiteSettingDefinition &definition)
+{
+    const QString decodedValue = decodeStoredSettingText(storedValue);
+    if (!decodedValue.isEmpty()) {
+        return decodedValue;
+    }
+    const QString decodedDefault = decodeStoredSettingText(storedDefaultValue);
+    if (!decodedDefault.isEmpty()) {
+        return decodedDefault;
+    }
+    return definition.defaultValue;
+}
+
+bool isSourceProjectPath(const QString &path)
+{
+    return QFileInfo(path).suffix().compare(
+               QStringLiteral("tnp"), Qt::CaseInsensitive) == 0;
+}
+
+bool readSourceProject(const QString &path,
+                       QJsonObject *root,
+                       QString *errorMessage)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage != nullptr) *errorMessage = file.errorString();
+        return false;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document =
+        QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (errorMessage != nullptr) {
+            *errorMessage =
+                QStringLiteral("Invalid project.tnp: %1").arg(parseError.errorString());
+        }
+        return false;
+    }
+    *root = document.object();
+    return true;
+}
+bool writeSourceProject(const QString &path,
+                        const QJsonObject &root,
+                        QString *errorMessage)
+{
+    const QString projectDirectory = QFileInfo(path).absolutePath();
+    QJsonObject projectRoot = root;
+    projectRoot.remove(QStringLiteral("pageFolders"));
+    return SourceProjectTransaction::commit(
+        projectDirectory,
+        {{QDir(projectDirectory).relativeFilePath(QFileInfo(path).absoluteFilePath()),
+          CanonicalJson::serialize(projectRoot)}},
+        {},
+        errorMessage);
+}
+
+QJsonObject siteValuesToJson(const SiteSettingsValueMap &settings)
+{
+    QJsonObject result;
+    for (const SiteSettingDefinition &definition : siteSettingDefinitions()) {
+        result.insert(
+            definition.setName,
+            settings.value(definition.setName, definition.defaultValue));
+    }
+    return result;
+}
+
+void loadSiteValuesFromJson(const QJsonObject &projectRoot,
+                            SiteSettingsValueMap *settings)
+{
+    settings->clear();
+    const QJsonObject values = projectRoot.value(QStringLiteral("settings"))
+                                   .toObject()
+                                   .value(QStringLiteral("site"))
+                                   .toObject();
+    for (const SiteSettingDefinition &definition : siteSettingDefinitions()) {
+        settings->insert(
+            definition.setName,
+            values.value(definition.setName).toVariant().toString().isEmpty()
+                ? definition.defaultValue
+                : values.value(definition.setName).toVariant().toString());
+    }
+}
+
+QJsonArray modbusMappingsToJson(const ModbusServerMappingList &mappings)
+{
+    QJsonArray result;
+    for (int index = 0; index < mappings.size(); ++index) {
+        const ModbusServerMapping &mapping = mappings.at(index);
+        result.append(QJsonObject{
+            {QStringLiteral("mappingId"),
+             mapping.mappingId > 0 ? mapping.mappingId : index + 1},
+            {QStringLiteral("sortOrder"), index},
+            {QStringLiteral("enabled"), mapping.enabled},
+            {QStringLiteral("addressMode"), mapping.addressMode},
+            {QStringLiteral("accessMode"), mapping.accessMode},
+            {QStringLiteral("modbusArea"), mapping.modbusArea},
+            {QStringLiteral("modbusStart"), mapping.modbusStart},
+            {QStringLiteral("serverStation"), mapping.serverStation},
+            {QStringLiteral("targetDeviceId"),
+             mapping.targetDeviceId.trimmed().isEmpty()
+                 ? QStringLiteral("0")
+                 : mapping.targetDeviceId.trimmed()},
+            {QStringLiteral("targetSegment"), mapping.targetSegment},
+            {QStringLiteral("targetAddress"), mapping.targetAddress},
+            {QStringLiteral("targetUnitBytes"), mapping.targetUnitBytes},
+            {QStringLiteral("size"), mapping.size},
+            {QStringLiteral("byteSwap"), mapping.byteSwap},
+            {QStringLiteral("wordSwap"), mapping.wordSwap},
+        });
+    }
+    return result;
+}
+
+ModbusServerMappingList modbusMappingsFromJson(const QJsonObject &projectRoot)
+{
+    ModbusServerMappingList result;
+    const QJsonArray values = projectRoot.value(QStringLiteral("settings"))
+                                  .toObject()
+                                  .value(QStringLiteral("modbusServerMappings"))
+                                  .toArray();
+    for (int index = 0; index < values.size(); ++index) {
+        const QJsonObject value = values.at(index).toObject();
+        ModbusServerMapping mapping;
+        mapping.mappingId = value.value(QStringLiteral("mappingId")).toInt(index + 1);
+        mapping.sortOrder = value.value(QStringLiteral("sortOrder")).toInt(index);
+        mapping.enabled = value.value(QStringLiteral("enabled")).toBool(true);
+        mapping.addressMode =
+            value.value(QStringLiteral("addressMode")).toString(QStringLiteral("word"));
+        mapping.accessMode =
+            value.value(QStringLiteral("accessMode")).toString(QStringLiteral("rw"));
+        mapping.modbusArea =
+            value.value(QStringLiteral("modbusArea")).toString(QStringLiteral("4x"));
+        mapping.modbusStart = value.value(QStringLiteral("modbusStart")).toInt(1);
+        mapping.serverStation = value.value(QStringLiteral("serverStation")).toInt();
+        mapping.targetDeviceId =
+            value.value(QStringLiteral("targetDeviceId")).toString(QStringLiteral("0"));
+        mapping.targetSegment =
+            value.value(QStringLiteral("targetSegment")).toString(QStringLiteral("4x"));
+        mapping.targetAddress =
+            value.value(QStringLiteral("targetAddress")).toString(QStringLiteral("0"));
+        mapping.targetUnitBytes =
+            value.value(QStringLiteral("targetUnitBytes")).toInt(2);
+        mapping.size = value.value(QStringLiteral("size")).toInt(1);
+        mapping.byteSwap = value.value(QStringLiteral("byteSwap")).toBool();
+        mapping.wordSwap = value.value(QStringLiteral("wordSwap")).toBool();
+        result.push_back(mapping);
+    }
+    return result;
+}
+
+constexpr char kGlobalTimersSettingName[] = "global_timers_json";
+
+bool parseGlobalTimers(const QString &text,
+                       QJsonArray *globalTimers,
+                       QString *errorMessage)
+{
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isArray()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Invalid global timer configuration: %1")
+                                .arg(parseError.errorString());
+        }
+        return false;
+    }
+    *globalTimers = document.array();
+    return true;
+}
+
+bool upsertGlobalTimers(CTNLuaSQLiteUtil &database,
+                        const QJsonArray &globalTimers,
+                        QString *errorMessage)
+{
+    const QString jsonText = QString::fromUtf8(
+        QJsonDocument(globalTimers).toJson(QJsonDocument::Compact));
+    CSelectHelp rows;
+    if (!selectRows(database,
+                    QStringLiteral("SELECT set_id FROM site_sys_setting_l "
+                                   "WHERE set_name = %1 ORDER BY rowid DESC LIMIT 1")
+                        .arg(sqlText(QString::fromLatin1(kGlobalTimersSettingName))),
+                    &rows,
+                    QStringLiteral("Failed to query global timer configuration"),
+                    errorMessage)) {
+        return false;
+    }
+    if (rows.size() > 0) {
+        return execute(database,
+                       QStringLiteral("UPDATE site_sys_setting_l SET set_value = %1 "
+                                      "WHERE set_name = %2")
+                           .arg(sqlText(jsonText),
+                                sqlText(QString::fromLatin1(kGlobalTimersSettingName))),
+                       QStringLiteral("Failed to save global timer configuration"),
+                       errorMessage);
+    }
+
+    const int settingId = queryNextSettingId(database, errorMessage);
+    if (settingId < 0) return false;
+    return execute(database,
+                   QStringLiteral(
+                       "INSERT INTO site_sys_setting_l "
+                       "(set_id, site_id, set_name, set_value, default_value, description, "
+                       "group_id, is_local, group_name) "
+                       "VALUES (%1, %2, %3, %4, %5, %6, 0, 1, %7)")
+                       .arg(settingId)
+                       .arg(sqlText(QStringLiteral("0")),
+                            sqlText(QString::fromLatin1(kGlobalTimersSettingName)),
+                            sqlText(jsonText),
+                            sqlText(QStringLiteral("[]")),
+                            sqlText(QStringLiteral("Project global timers")),
+                            sqlText(QStringLiteral("Runtime"))),
+                   QStringLiteral("Failed to insert global timer configuration"),
+                   errorMessage);
+}
+
+bool insertMappings(CTNLuaSQLiteUtil &database,
+                    const ModbusServerMappingList &mappings,
+                    QString *errorMessage)
+{
+    if (!execute(database,
+                 QStringLiteral("DELETE FROM site_modbus_mapping_l"),
+                 QStringLiteral("Failed to clear Modbus mappings"),
+                 errorMessage)) {
+        return false;
+    }
+    for (int index = 0; index < mappings.size(); ++index) {
+        const ModbusServerMapping &mapping = mappings.at(index);
+        const QString targetDeviceId = mapping.targetDeviceId.trimmed().isEmpty()
+            ? QStringLiteral("0")
+            : mapping.targetDeviceId.trimmed();
+        const QString sql = QStringLiteral(
+            "INSERT INTO site_modbus_mapping_l "
+            "(mapping_id, sort_order, enabled, address_mode, access_mode, modbus_area, "
+            "modbus_start, server_station, target_device_id, target_segment, target_address, "
+            "target_unit_bytes, mapping_size, byte_swap, word_swap) "
+            "VALUES (%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15)")
+            .arg(mapping.mappingId > 0 ? mapping.mappingId : index + 1)
+            .arg(index)
+            .arg(mapping.enabled ? 1 : 0)
+            .arg(sqlText(mapping.addressMode),
+                 sqlText(mapping.accessMode),
+                 sqlText(mapping.modbusArea))
+            .arg(mapping.modbusStart)
+            .arg(mapping.serverStation)
+            .arg(sqlText(targetDeviceId),
+                 sqlText(mapping.targetSegment),
+                 sqlText(mapping.targetAddress))
+            .arg(mapping.targetUnitBytes)
+            .arg(mapping.size)
+            .arg(mapping.byteSwap ? 1 : 0)
+            .arg(mapping.wordSwap ? 1 : 0);
+        if (!execute(database, sql,
+                     QStringLiteral("Failed to save Modbus mapping"),
+                     errorMessage)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+SiteSettingsRepository::SiteSettingsRepository(const QString &databasePath)
+    : m_databasePath(databasePath.trimmed())
+{
+}
+
+QString SiteSettingsRepository::databasePath() const
+{
+    return m_databasePath;
+}
+
+bool SiteSettingsRepository::load(SiteSettingsValueMap *settings, QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (settings == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to load site settings: output map is null.");
+        }
+        return false;
+    }
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        loadSiteValuesFromJson(root, settings);
+        return true;
+    }
+
+    return withDatabase(
+        [this, settings](CTNLuaSQLiteUtil &database, QString *callbackErrorMessage) {
+            settings->clear();
+            return ensureDefinitions(database, settings, callbackErrorMessage);
+        },
+        errorMessage);
+}
+
+bool SiteSettingsRepository::save(const SiteSettingsValueMap &settings, QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        QJsonObject projectSettings = root.value(QStringLiteral("settings")).toObject();
+        projectSettings.insert(QStringLiteral("site"), siteValuesToJson(settings));
+        root.insert(QStringLiteral("settings"), projectSettings);
+        return writeSourceProject(m_databasePath, root, errorMessage);
+    }
+    return withDatabase(
+        [this, &settings](CTNLuaSQLiteUtil &database, QString *callbackErrorMessage) {
+            database.commit();
+            if (!database.beginImmediate()) {
+                if (callbackErrorMessage != nullptr) {
+                    *callbackErrorMessage = QStringLiteral("Failed to start site settings transaction: ")
+                        + databaseError(database);
+                }
+                return false;
+            }
+            if (!ensureDefinitions(database, nullptr, callbackErrorMessage)) {
+                database.rollback();
+                return false;
+            }
+
+            const QVector<SiteSettingDefinition> &definitions = siteSettingDefinitions();
+            for (const SiteSettingDefinition &definition : definitions) {
+                const QString sql = QStringLiteral(
+                    "UPDATE site_sys_setting_l SET set_value = %1 WHERE set_name = %2")
+                    .arg(sqlText(settings.value(definition.setName,
+                                               definition.defaultValue)),
+                         sqlText(definition.setName));
+                if (!execute(database, sql,
+                             QStringLiteral("Failed to save site setting `%1`")
+                                 .arg(definition.setName),
+                             callbackErrorMessage)) {
+                    database.rollback();
+                    return false;
+                }
+            }
+
+            if (!database.commit()) {
+                if (callbackErrorMessage != nullptr) {
+                    *callbackErrorMessage = QStringLiteral("Failed to commit site settings transaction: ")
+                        + databaseError(database);
+                }
+                database.rollback();
+                return false;
+            }
+            return true;
+        },
+        errorMessage);
+}
+
+bool SiteSettingsRepository::save(const SiteSettingsValueMap &settings,
+                                  const ModbusServerMappingList &mappings,
+                                  QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        QJsonObject projectSettings = root.value(QStringLiteral("settings")).toObject();
+        projectSettings.insert(QStringLiteral("site"), siteValuesToJson(settings));
+        projectSettings.insert(
+            QStringLiteral("modbusServerMappings"),
+            modbusMappingsToJson(mappings));
+        root.insert(QStringLiteral("settings"), projectSettings);
+        return writeSourceProject(m_databasePath, root, errorMessage);
+    }
+    return withDatabase(
+        [this, &settings, &mappings](CTNLuaSQLiteUtil &database, QString *callbackError) {
+            database.commit();
+            if (!database.beginImmediate()) {
+                if (callbackError != nullptr) {
+                    *callbackError = QStringLiteral("Failed to start project settings transaction: ")
+                        + databaseError(database);
+                }
+                return false;
+            }
+            if (!ensureDefinitions(database, nullptr, callbackError)
+                || !ensureModbusMappingTable(database, callbackError)) {
+                database.rollback();
+                return false;
+            }
+
+            for (const SiteSettingDefinition &definition : siteSettingDefinitions()) {
+                const QString sql = QStringLiteral(
+                    "UPDATE site_sys_setting_l SET set_value = %1 WHERE set_name = %2")
+                    .arg(sqlText(settings.value(definition.setName,
+                                               definition.defaultValue)),
+                         sqlText(definition.setName));
+                if (!execute(database, sql,
+                             QStringLiteral("Failed to save site setting `%1`")
+                                 .arg(definition.setName),
+                             callbackError)) {
+                    database.rollback();
+                    return false;
+                }
+            }
+
+            if (!insertMappings(database, mappings, callbackError)) {
+                database.rollback();
+                return false;
+            }
+            if (!database.commit()) {
+                if (callbackError != nullptr) {
+                    *callbackError = QStringLiteral("Failed to commit project settings: ")
+                        + databaseError(database);
+                }
+                database.rollback();
+                return false;
+            }
+            return true;
+        },
+        errorMessage);
+}
+
+bool SiteSettingsRepository::save(const SiteSettingsValueMap &settings,
+                                  const ModbusServerMappingList &mappings,
+                                  const QJsonArray &globalTimers,
+                                  QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        QJsonObject projectSettings = root.value(QStringLiteral("settings")).toObject();
+        projectSettings.insert(QStringLiteral("site"), siteValuesToJson(settings));
+        projectSettings.insert(QStringLiteral("modbusServerMappings"),
+                               modbusMappingsToJson(mappings));
+        projectSettings.insert(QStringLiteral("globalTimers"), globalTimers);
+        root.insert(QStringLiteral("settings"), projectSettings);
+        return writeSourceProject(m_databasePath, root, errorMessage);
+    }
+    return withDatabase(
+        [this, &settings, &mappings, &globalTimers](
+            CTNLuaSQLiteUtil &database, QString *callbackError) {
+            database.commit();
+            if (!database.beginImmediate()) {
+                if (callbackError != nullptr) {
+                    *callbackError = QStringLiteral("Failed to start project settings transaction: ")
+                        + databaseError(database);
+                }
+                return false;
+            }
+            if (!ensureDefinitions(database, nullptr, callbackError)
+                || !ensureModbusMappingTable(database, callbackError)) {
+                database.rollback();
+                return false;
+            }
+            for (const SiteSettingDefinition &definition : siteSettingDefinitions()) {
+                const QString sql = QStringLiteral(
+                    "UPDATE site_sys_setting_l SET set_value = %1 WHERE set_name = %2")
+                    .arg(sqlText(settings.value(definition.setName,
+                                               definition.defaultValue)),
+                         sqlText(definition.setName));
+                if (!execute(database, sql,
+                             QStringLiteral("Failed to save site setting `%1`")
+                                 .arg(definition.setName),
+                             callbackError)) {
+                    database.rollback();
+                    return false;
+                }
+            }
+            if (!insertMappings(database, mappings, callbackError)
+                || !upsertGlobalTimers(database, globalTimers, callbackError)) {
+                database.rollback();
+                return false;
+            }
+            if (!database.commit()) {
+                if (callbackError != nullptr) {
+                    *callbackError = QStringLiteral("Failed to commit project settings: ")
+                        + databaseError(database);
+                }
+                database.rollback();
+                return false;
+            }
+            return true;
+        },
+        errorMessage);
+}
+
+bool SiteSettingsRepository::loadGlobalTimers(QJsonArray *globalTimers,
+                                              bool *settingPresent,
+                                              QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (globalTimers == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to load global timers: output array is null.");
+        }
+        return false;
+    }
+    *globalTimers = QJsonArray();
+    if (settingPresent != nullptr) *settingPresent = false;
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        const QJsonObject projectSettings = root.value(QStringLiteral("settings")).toObject();
+        if (!projectSettings.contains(QStringLiteral("globalTimers"))) return true;
+        if (!projectSettings.value(QStringLiteral("globalTimers")).isArray()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Invalid project globalTimers: an array is required.");
+            }
+            return false;
+        }
+        *globalTimers = projectSettings.value(QStringLiteral("globalTimers")).toArray();
+        if (settingPresent != nullptr) *settingPresent = true;
+        return true;
+    }
+    return withDatabase(
+        [globalTimers, settingPresent](CTNLuaSQLiteUtil &database, QString *callbackError) {
+            CSelectHelp rows;
+            if (!selectRows(database,
+                            QStringLiteral("SELECT set_value FROM site_sys_setting_l "
+                                           "WHERE set_name = %1 ORDER BY rowid DESC LIMIT 1")
+                                .arg(sqlText(QString::fromLatin1(kGlobalTimersSettingName))),
+                            &rows,
+                            QStringLiteral("Failed to load global timer configuration"),
+                            callbackError)) {
+                return false;
+            }
+            if (rows.size() <= 0) return true;
+            if (settingPresent != nullptr) *settingPresent = true;
+            return parseGlobalTimers(decodeStoredSettingText(rows.valueString(0, 0)),
+                                     globalTimers,
+                                     callbackError);
+        },
+        errorMessage);
+}
+
+bool SiteSettingsRepository::loadModbusMappings(ModbusServerMappingList *mappings,
+                                                QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (mappings == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to load Modbus mappings: output list is null.");
+        }
+        return false;
+    }
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        *mappings = modbusMappingsFromJson(root);
+        return true;
+    }
+    return withDatabase([this, mappings](CTNLuaSQLiteUtil &database, QString *callbackError) {
+        if (!ensureModbusMappingTable(database, callbackError)) {
+            return false;
+        }
+        CSelectHelp rows;
+        if (!selectRows(database, QStringLiteral(
+            "SELECT mapping_id, sort_order, enabled, address_mode, access_mode, modbus_area, "
+            "modbus_start, server_station, target_device_id, target_segment, target_address, "
+            "target_unit_bytes, mapping_size, byte_swap, word_swap "
+            "FROM site_modbus_mapping_l ORDER BY sort_order, mapping_id"),
+            &rows, QStringLiteral("Failed to load Modbus mappings"), callbackError)) {
+            return false;
+        }
+        mappings->clear();
+        for (int row = 0; row < rows.size(); ++row) {
+            const auto text = [&rows, row](int column) {
+                const std::string value = rows.valueString(row, column);
+                return QString::fromUtf8(value.data(), static_cast<int>(value.size()));
+            };
+            ModbusServerMapping mapping;
+            mapping.mappingId = rows.valueInt(row, 0, 0);
+            mapping.sortOrder = rows.valueInt(row, 1, 0);
+            mapping.enabled = rows.valueInt(row, 2, 0) != 0;
+            mapping.addressMode = text(3);
+            mapping.accessMode = text(4);
+            mapping.modbusArea = text(5);
+            mapping.modbusStart = rows.valueInt(row, 6, 1);
+            mapping.serverStation = rows.valueInt(row, 7, 0);
+            mapping.targetDeviceId = text(8);
+            mapping.targetSegment = text(9);
+            mapping.targetAddress = text(10);
+            mapping.targetUnitBytes = rows.valueInt(row, 11, 2);
+            mapping.size = rows.valueInt(row, 12, 1);
+            mapping.byteSwap = rows.valueInt(row, 13, 0) != 0;
+            mapping.wordSwap = rows.valueInt(row, 14, 0) != 0;
+            mappings->append(mapping);
+        }
+        return true;
+    }, errorMessage);
+}
+
+bool SiteSettingsRepository::saveModbusMappings(const ModbusServerMappingList &mappings,
+                                                QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (isSourceProjectPath(m_databasePath)) {
+        QJsonObject root;
+        if (!readSourceProject(m_databasePath, &root, errorMessage)) return false;
+        QJsonObject projectSettings = root.value(QStringLiteral("settings")).toObject();
+        projectSettings.insert(
+            QStringLiteral("modbusServerMappings"),
+            modbusMappingsToJson(mappings));
+        root.insert(QStringLiteral("settings"), projectSettings);
+        return writeSourceProject(m_databasePath, root, errorMessage);
+    }
+    return withDatabase([this, &mappings](CTNLuaSQLiteUtil &database, QString *callbackError) {
+        database.commit();
+        if (!database.beginImmediate()) {
+            if (callbackError != nullptr) {
+                *callbackError = QStringLiteral("Failed to start Modbus mapping transaction: ")
+                    + databaseError(database);
+            }
+            return false;
+        }
+        if (!ensureModbusMappingTable(database, callbackError)
+            || !insertMappings(database, mappings, callbackError)) {
+            database.rollback();
+            return false;
+        }
+        if (!database.commit()) {
+            if (callbackError != nullptr) {
+                *callbackError = QStringLiteral("Failed to commit Modbus mappings: ")
+                    + databaseError(database);
+            }
+            database.rollback();
+            return false;
+        }
+        return true;
+    }, errorMessage);
+}
+
+bool SiteSettingsRepository::withDatabase(
+    const std::function<bool(CTNLuaSQLiteUtil &, QString *)> &callback,
+                                          QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (m_databasePath.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Project database path is empty.");
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDesignerSQLiteDatabase(m_databasePath, false, errorMessage)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to open project database `%1`: %2")
+                .arg(m_databasePath, databaseError(database));
+        }
+        return false;
+    }
+    return callback(database, errorMessage);
+}
+
+bool SiteSettingsRepository::ensureDefinitions(CTNLuaSQLiteUtil &database,
+                                               SiteSettingsValueMap *settings,
+                                               QString *errorMessage) const
+{
+    int nextSettingId = queryNextSettingId(database, errorMessage);
+    if (nextSettingId < 0) {
+        return false;
+    }
+
+    const QVector<SiteSettingDefinition> &definitions = siteSettingDefinitions();
+    for (const SiteSettingDefinition &definition : definitions) {
+        CSelectHelp rows;
+        if (!selectRows(database, QStringLiteral(
+            "SELECT set_value, default_value FROM site_sys_setting_l "
+            "WHERE set_name = %1 ORDER BY rowid DESC LIMIT 1")
+                .arg(sqlText(definition.setName)),
+            &rows,
+            QStringLiteral("Failed to load site setting `%1`").arg(definition.setName),
+            errorMessage)) {
+            return false;
+        }
+
+        QString effectiveValue = definition.defaultValue;
+        if (rows.size() > 0) {
+            effectiveValue = effectiveSettingValue(rows.valueString(0, 0),
+                                                   rows.valueString(0, 1),
+                                                   definition);
+        } else {
+            const QString insertSql = QStringLiteral(
+                "INSERT INTO site_sys_setting_l "
+                "(set_id, site_id, set_name, set_value, default_value, description, group_id, is_local, group_name) "
+                "VALUES (%1, %2, %3, %4, %5, %6, %7, 1, %8)")
+                .arg(nextSettingId++)
+                .arg(sqlText(QStringLiteral("0")),
+                     sqlText(definition.setName),
+                     sqlText(definition.defaultValue),
+                     sqlText(definition.defaultValue),
+                     sqlText(definition.description))
+                .arg(definition.groupId)
+                .arg(sqlText(definition.groupName));
+            if (!execute(database, insertSql,
+                         QStringLiteral("Failed to insert default site setting `%1`")
+                             .arg(definition.setName),
+                         errorMessage)) {
+                return false;
+            }
+        }
+
+        if (settings != nullptr) {
+            settings->insert(definition.setName, effectiveValue);
+        }
+    }
+
+    return true;
+}
+
+bool SiteSettingsRepository::ensureModbusMappingTable(CTNLuaSQLiteUtil &database,
+                                                      QString *errorMessage) const
+{
+    if (!execute(database, QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS site_modbus_mapping_l ("
+        "mapping_id INTEGER PRIMARY KEY, sort_order INTEGER NOT NULL DEFAULT 0, "
+        "enabled INTEGER NOT NULL DEFAULT 1, address_mode TEXT NOT NULL DEFAULT 'word', "
+        "access_mode TEXT NOT NULL DEFAULT 'rw', modbus_area TEXT NOT NULL DEFAULT '4x', "
+        "modbus_start INTEGER NOT NULL DEFAULT 1, server_station INTEGER NOT NULL DEFAULT 0, "
+        "target_device_id TEXT NOT NULL DEFAULT '', target_segment TEXT NOT NULL DEFAULT '4x', "
+        "target_address TEXT NOT NULL DEFAULT '0', target_unit_bytes INTEGER NOT NULL DEFAULT 2, "
+        "mapping_size INTEGER NOT NULL DEFAULT 1, "
+        "byte_swap INTEGER NOT NULL DEFAULT 0, word_swap INTEGER NOT NULL DEFAULT 0)"),
+        QStringLiteral("Failed to create Modbus mapping table"), errorMessage)) {
+        return false;
+    }
+    CSelectHelp columns;
+    if (!selectRows(database, QStringLiteral("PRAGMA table_info(site_modbus_mapping_l)"),
+                    &columns, QStringLiteral("Failed to inspect Modbus mapping table"),
+                    errorMessage)) {
+        return false;
+    }
+    bool hasTargetUnitBytes = false;
+    for (int row = 0; row < columns.size(); ++row) {
+        if (QString::fromLocal8Bit(columns.valueString(row, 1))
+            == QStringLiteral("target_unit_bytes")) {
+            hasTargetUnitBytes = true;
+            break;
+        }
+    }
+    if (!hasTargetUnitBytes) {
+        if (!execute(database, QStringLiteral(
+            "ALTER TABLE site_modbus_mapping_l "
+            "ADD COLUMN target_unit_bytes INTEGER NOT NULL DEFAULT 2"),
+            QStringLiteral("Failed to migrate Modbus mapping table"),
+            errorMessage)) {
+            return false;
+        }
+    }
+    return true;
+}

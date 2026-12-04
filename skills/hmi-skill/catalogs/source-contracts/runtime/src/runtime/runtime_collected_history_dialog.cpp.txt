@@ -1,0 +1,673 @@
+#include "runtime/runtime_collected_history_dialog.h"
+#include "widget_factory/controls/soft_keyboard_layout.h"
+
+#include "common/TranslationManager.h"
+#include "document/runtime_collected_models.h"
+#include "document/runtime_project.h"
+#include "runtime/runtime_kernel.h"
+
+#include <QAbstractItemView>
+#include <QComboBox>
+#include <QCloseEvent>
+#include <QDateTimeEdit>
+#include <QFileDialog>
+#include <QFrame>
+#include <QHash>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMetaObject>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPushButton>
+#include <QSet>
+#include <QStyle>
+#include <QSaveFile>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QTextStream>
+#include <QThread>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <memory>
+
+namespace
+{
+constexpr int kHistoryPageSize = 500;
+constexpr int kMaxTrendVariables = 8;
+
+struct HistoryQueryResult
+{
+    QVector<CollectedDataHistoryRow> rows;
+    QVector<CollectedDataHistoryRow> trendRows;
+    int totalRows = 0;
+    QString error;
+    bool cancelled = false;
+};
+
+struct HistoryExportResult
+{
+    bool completed = false;
+    bool cancelled = false;
+    QString error;
+};
+
+QString displayPointName(const RuntimeCollectedVariableRecord& record)
+{
+    return record.reportVariableName.isEmpty() ? record.variableName : record.reportVariableName;
+}
+
+QString csvValue(QString value)
+{
+    value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+    return QStringLiteral("\"%1\"").arg(value);
+}
+
+}
+
+bool writeCollectedHistoryCsv(
+    CCollectedDataHistoryService* service,
+    const QStringList& variableIds,
+    const QDateTime& begin,
+    const QDateTime& end,
+    const QString& filename,
+    const QStringList& headers,
+    QString* errorMessage,
+    const std::atomic_bool* cancelRequested)
+{
+    if (errorMessage != NULL)
+        errorMessage->clear();
+    if (service == NULL || filename.trimmed().isEmpty() || headers.isEmpty())
+    {
+        if (errorMessage != NULL)
+            *errorMessage = QStringLiteral("history_export_arguments_invalid");
+        return false;
+    }
+
+    QSaveFile file(filename);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+    {
+        if (errorMessage != NULL)
+            *errorMessage = QStringLiteral("export_file_open_failed");
+        return false;
+    }
+    QTextStream stream(&file);
+    stream.setEncoding(QStringConverter::Utf8);
+    stream << "\xEF\xBB\xBF" << headers.join(QLatin1Char(',')) << '\n';
+
+    int totalRows = 0;
+    const bool completed = service->visitRows(
+        variableIds, begin, end, 1000,
+        [&stream](const QVector<CollectedDataHistoryRow>& batch) {
+            for (const CollectedDataHistoryRow& row : batch)
+                stream << csvValue(row.pickTime.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"))) << ','
+                       << csvValue(row.variableName) << ',' << csvValue(row.segment) << ','
+                       << csvValue(row.address) << ',' << csvValue(row.value) << ','
+                       << csvValue(row.variableId) << '\n';
+            return stream.status() == QTextStream::Ok;
+        },
+        &totalRows, errorMessage, cancelRequested);
+    stream.flush();
+    const bool streamOk = stream.status() == QTextStream::Ok && file.flush();
+    if (!completed || !streamOk)
+    {
+        file.cancelWriting();
+        if (errorMessage != NULL && errorMessage->isEmpty())
+            *errorMessage = QStringLiteral("history_export_write_failed");
+        return false;
+    }
+    if (!file.commit())
+    {
+        if (errorMessage != NULL)
+            *errorMessage = QStringLiteral("history_export_commit_failed");
+        return false;
+    }
+    return true;
+}
+
+class CCollectedHistoryTrendWidget : public QWidget
+{
+public:
+    explicit CCollectedHistoryTrendWidget(QWidget* parent = NULL)
+        : QWidget(parent)
+    {
+        setMinimumHeight(280);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+
+    void setRows(const QVector<CollectedDataHistoryRow>& rows)
+    {
+        m_rows = rows;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor(255, 255, 255));
+        const QRect plot = rect().adjusted(58, 22, -18, -38);
+        if (plot.width() < 20 || plot.height() < 20)
+            return;
+
+        painter.setPen(QPen(QColor(220, 230, 241)));
+        for (int index = 0; index <= 5; ++index)
+        {
+            const int y = plot.top() + (plot.height() * index / 5);
+            painter.drawLine(plot.left(), y, plot.right(), y);
+        }
+        for (int index = 0; index <= 6; ++index)
+        {
+            const int x = plot.left() + (plot.width() * index / 6);
+            painter.drawLine(x, plot.top(), x, plot.bottom());
+        }
+
+        if (m_rows.isEmpty())
+        {
+            painter.setPen(QColor(112, 128, 144));
+            painter.drawText(plot, Qt::AlignCenter, trs("No historical data found"));
+            return;
+        }
+
+        QHash<QString, QVector<QPair<qint64, double>>> series;
+        QStringList ids;
+        qint64 minTime = m_rows.first().pickTime.toMSecsSinceEpoch();
+        qint64 maxTime = minTime;
+        double minValue = 0.0;
+        double maxValue = 0.0;
+        bool hasValue = false;
+        for (const CollectedDataHistoryRow& row : m_rows)
+        {
+            bool ok = false;
+            const double value = row.value.toDouble(&ok);
+            if (!ok)
+                continue;
+            if (!series.contains(row.variableId) && ids.size() >= kMaxTrendVariables)
+                continue;
+            if (!series.contains(row.variableId))
+                ids.append(row.variableId);
+            series[row.variableId].append(qMakePair(row.pickTime.toMSecsSinceEpoch(), value));
+            minTime = qMin(minTime, row.pickTime.toMSecsSinceEpoch());
+            maxTime = qMax(maxTime, row.pickTime.toMSecsSinceEpoch());
+            minValue = hasValue ? qMin(minValue, value) : value;
+            maxValue = hasValue ? qMax(maxValue, value) : value;
+            hasValue = true;
+        }
+        if (!hasValue)
+        {
+            painter.setPen(QColor(112, 128, 144));
+            painter.drawText(plot, Qt::AlignCenter, trs("No numeric historical data found"));
+            return;
+        }
+        if (minTime == maxTime)
+            ++maxTime;
+        if (qFuzzyCompare(minValue, maxValue))
+        {
+            minValue -= 1.0;
+            maxValue += 1.0;
+        }
+
+        const QList<QColor> colors{QColor(22, 119, 218), QColor(242, 126, 39), QColor(123, 91, 224), QColor(0, 164, 151), QColor(204, 72, 120), QColor(130, 150, 32)};
+        painter.setPen(QColor(97, 117, 140));
+        painter.drawText(QRect(2, plot.top() - 10, 52, 20), Qt::AlignRight | Qt::AlignVCenter, QString::number(maxValue, 'g', 6));
+        painter.drawText(QRect(2, plot.bottom() - 10, 52, 20), Qt::AlignRight | Qt::AlignVCenter, QString::number(minValue, 'g', 6));
+        for (int index = 0; index < 4; ++index)
+        {
+            const qint64 time = minTime + (maxTime - minTime) * index / 3;
+            const int x = plot.left() + plot.width() * index / 3;
+            const QRect labelRect(x - 40, plot.bottom() + 8, 80, 20);
+            painter.drawText(labelRect, Qt::AlignHCenter | Qt::AlignVCenter,
+                             QDateTime::fromMSecsSinceEpoch(time).toString("HH:mm:ss"));
+        }
+
+        for (int seriesIndex = 0; seriesIndex < ids.size(); ++seriesIndex)
+        {
+            const QColor color = colors.at(seriesIndex % colors.size());
+            painter.setPen(QPen(color, 2));
+            QPainterPath path;
+            const QVector<QPair<qint64, double>>& values = series.value(ids.at(seriesIndex));
+            for (int index = 0; index < values.size(); ++index)
+            {
+                const double xRatio = double(values.at(index).first - minTime) / double(maxTime - minTime);
+                const double yRatio = (values.at(index).second - minValue) / (maxValue - minValue);
+                const QPointF point(plot.left() + xRatio * plot.width(), plot.bottom() - yRatio * plot.height());
+                if (index == 0)
+                    path.moveTo(point);
+                else
+                    path.lineTo(point);
+            }
+            painter.drawPath(path);
+        }
+    }
+
+private:
+    QVector<CollectedDataHistoryRow> m_rows;
+};
+
+CRuntimeCollectedHistoryDialog::CRuntimeCollectedHistoryDialog(CRuntimeKernel* kernel, QWidget* parent)
+    : CRuntimePopupDialog(parent)
+    , m_kernel(kernel)
+    , m_service(NULL)
+    , m_device(NULL)
+    , m_pointFilter(NULL)
+    , m_points(NULL)
+    , m_begin(NULL)
+    , m_end(NULL)
+    , m_table(NULL)
+    , m_resultTabs(NULL)
+    , m_trend(NULL)
+    , m_resultSummary(NULL)
+    , m_status(NULL)
+    , m_pageStatus(NULL)
+    , m_queryButton(NULL)
+    , m_exportButton(NULL)
+    , m_cancelButton(NULL)
+    , m_previousPageButton(NULL)
+    , m_nextPageButton(NULL)
+    , m_pageBar(NULL)
+    , m_totalRows(0)
+    , m_pageOffset(0)
+    , m_cancelRequested(false)
+    , m_workerRunning(false)
+    , m_workerThread(NULL)
+{
+    setShellTitle(trs("Historical Collected Data"));
+    buildUi();
+    reloadPoints();
+}
+
+CRuntimeCollectedHistoryDialog::~CRuntimeCollectedHistoryDialog()
+{
+    m_destroying = true;
+    m_cancelRequested.store(true);
+    if (m_workerThread != NULL)
+        m_workerThread->wait();
+    delete m_service;
+}
+
+void CRuntimeCollectedHistoryDialog::closeEvent(QCloseEvent* event)
+{
+    if (m_workerRunning.load())
+    {
+        cancelWork();
+        event->ignore();
+        return;
+    }
+    CRuntimePopupDialog::closeEvent(event);
+}
+
+void CRuntimeCollectedHistoryDialog::buildUi()
+{
+    QWidget* content = new QWidget(this);
+    content->setObjectName(QStringLiteral("collectedHistoryContent"));
+    content->setStyleSheet(QStringLiteral(
+        "QWidget#collectedHistoryContent { background: #edf3f7; }"
+        "QFrame#historyHeader { background: #1f4e83; border-bottom: 3px solid #1896d4; }"
+        "QFrame#historyQueryBar, QFrame#historySidePanel, QFrame#historyResultPanel { background: #ffffff; border: 1px solid #d7e2ed; }"
+        "QLabel#historyTitle { color: white; font-size: 18px; font-weight: bold; }"
+        "QLabel#historyHeaderInfo { color: #d7e7f8; }"
+        "QLabel#historySubtle { color: #71839a; }"
+        "QListWidget#historyPointList { border: none; }"
+        "QListWidget#historyPointList::item { min-height: 29px; border-bottom: 1px solid #e5edf4; }"
+        "QListWidget#historyPointList::item:selected { background: #dceeff; color: #172b4d; }"
+        "QTabBar::tab { padding: 8px 16px; }"
+        "QTabBar::tab:selected { color: #0879c9; border-bottom: 2px solid #0879c9; }"));
+    setContentWidget(content);
+    setContentMinimumSize(QSize(1000, 640));
+    resizeForContent(QSize(1180, 720));
+
+    QVBoxLayout* root = new QVBoxLayout(content);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    QFrame* queryBar = new QFrame(content);
+    queryBar->setObjectName(QStringLiteral("historyQueryBar"));
+    QHBoxLayout* queryLayout = new QHBoxLayout(queryBar);
+    queryLayout->setContentsMargins(18, 9, 18, 9);
+    queryLayout->setSpacing(7);
+    queryLayout->addWidget(new QLabel(trs("Query Time"), queryBar));
+    const struct { const char* text; int seconds; } quickRanges[] = {{"1 Hour", 3600}, {"8 Hours", 28800}, {"24 Hours", 86400}};
+    for (const auto& range : quickRanges)
+    {
+        QPushButton* button = new QPushButton(trs(range.text), queryBar);
+        connect(button, &QPushButton::clicked, this, [this, range]() { applyQuickRange(range.seconds); });
+        queryLayout->addWidget(button);
+    }
+    QPushButton* yesterday = new QPushButton(trs("Yesterday"), queryBar);
+    connect(yesterday, &QPushButton::clicked, this, [this]() { applyYesterdayRange(); });
+    queryLayout->addWidget(yesterday);
+    queryLayout->addSpacing(12);
+    queryLayout->addWidget(new QLabel(trs("Start Time"), queryBar));
+    m_begin = new QDateTimeEdit(QDateTime::currentDateTime().addSecs(-86400), queryBar);
+    m_end = new QDateTimeEdit(QDateTime::currentDateTime(), queryBar);
+    m_begin->setObjectName(QStringLiteral("historyBeginTime"));
+    m_end->setObjectName(QStringLiteral("historyEndTime"));
+    for (QDateTimeEdit* edit : {m_begin, m_end})
+    {
+        edit->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        edit->setMinimumWidth(168);
+        installRuntimeTouchDateTimePicker(edit);
+    }
+    queryLayout->addWidget(m_begin);
+    queryLayout->addWidget(new QLabel(trs("End Time"), queryBar));
+    queryLayout->addWidget(m_end);
+    queryLayout->addStretch();
+    m_cancelButton = new QPushButton(trs("Cancel"), queryBar);
+    m_cancelButton->setEnabled(false);
+    connect(m_cancelButton, &QPushButton::clicked, this, [this]() { cancelWork(); });
+    m_exportButton = new QPushButton(trs("Export CSV"), queryBar);
+    connect(m_exportButton, &QPushButton::clicked, this, [this]() { exportCsv(); });
+    m_queryButton = new QPushButton(trs("Query"), queryBar);
+    m_queryButton->setObjectName(QStringLiteral("historyQueryButton"));
+    m_queryButton->setDefault(true);
+    connect(m_queryButton, &QPushButton::clicked, this, [this]() { runQuery(); });
+    queryLayout->addWidget(m_cancelButton);
+    queryLayout->addWidget(m_exportButton);
+    queryLayout->addWidget(m_queryButton);
+    root->addWidget(queryBar);
+
+    QWidget* workspace = new QWidget(content);
+    QHBoxLayout* workspaceLayout = new QHBoxLayout(workspace);
+    workspaceLayout->setContentsMargins(18, 18, 18, 12);
+    workspaceLayout->setSpacing(16);
+    QFrame* sidePanel = new QFrame(workspace);
+    sidePanel->setObjectName(QStringLiteral("historySidePanel"));
+    sidePanel->setMinimumWidth(235);
+    sidePanel->setMaximumWidth(290);
+    QVBoxLayout* sideLayout = new QVBoxLayout(sidePanel);
+    sideLayout->setContentsMargins(14, 12, 14, 12);
+    sideLayout->addWidget(new QLabel(trs("Device"), sidePanel));
+    m_device = new QComboBox(sidePanel);
+    m_device->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    sideLayout->addWidget(m_device);
+    sideLayout->addWidget(new QLabel(trs("Point"), sidePanel));
+    m_pointFilter = new QLineEdit(sidePanel);
+    m_pointFilter->setPlaceholderText(trs("Search point name"));
+    installRuntimeSoftKeyboard(m_pointFilter, ESoftKeyboardType::Text, trs("Point"));
+    sideLayout->addWidget(m_pointFilter);
+    m_points = new QListWidget(sidePanel);
+    m_points->setObjectName(QStringLiteral("historyPointList"));
+    m_points->setSelectionMode(QAbstractItemView::SingleSelection);
+    sideLayout->addWidget(m_points, 1);
+    workspaceLayout->addWidget(sidePanel);
+
+    QFrame* resultPanel = new QFrame(workspace);
+    resultPanel->setObjectName(QStringLiteral("historyResultPanel"));
+    QVBoxLayout* resultLayout = new QVBoxLayout(resultPanel);
+    resultLayout->setContentsMargins(12, 8, 12, 10);
+    m_resultTabs = new QTabWidget(resultPanel);
+    m_resultTabs->setDocumentMode(true);
+    m_trend = new CCollectedHistoryTrendWidget(m_resultTabs);
+    m_resultTabs->addTab(m_trend, trs("Trend"));
+    m_table = new QTableWidget(m_resultTabs);
+    m_table->setObjectName(QStringLiteral("historyDataTable"));
+    m_table->setColumnCount(5);
+    m_table->setHorizontalHeaderLabels({trs("Time"), trs("Point"), trs("Segment"), trs("Address"), trs("Value")});
+    m_table->setColumnWidth(0, 210);
+    m_table->horizontalHeader()->setStretchLastSection(true);
+    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_table->setAlternatingRowColors(true);
+    m_resultTabs->addTab(m_table, trs("Data Table"));
+    m_resultSummary = new QLabel(resultPanel);
+    m_resultSummary->setObjectName(QStringLiteral("historySubtle"));
+    m_resultTabs->setCornerWidget(m_resultSummary, Qt::TopRightCorner);
+    resultLayout->addWidget(m_resultTabs, 1);
+    m_pageBar = new QWidget(resultPanel);
+    QHBoxLayout* pageLayout = new QHBoxLayout(m_pageBar);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    pageLayout->addStretch();
+    m_previousPageButton = new QPushButton(trs("Previous"), resultPanel);
+    m_pageStatus = new QLabel(resultPanel);
+    m_nextPageButton = new QPushButton(trs("Next"), resultPanel);
+    m_previousPageButton->setEnabled(false);
+    m_nextPageButton->setEnabled(false);
+    connect(m_previousPageButton, &QPushButton::clicked, this, [this]() {
+        startQuery(qMax(0, m_pageOffset - kHistoryPageSize));
+    });
+    connect(m_nextPageButton, &QPushButton::clicked, this, [this]() {
+        startQuery(m_pageOffset + kHistoryPageSize);
+    });
+    pageLayout->addWidget(m_previousPageButton);
+    pageLayout->addWidget(m_pageStatus);
+    pageLayout->addWidget(m_nextPageButton);
+    resultLayout->addWidget(m_pageBar);
+    workspaceLayout->addWidget(resultPanel, 1);
+    root->addWidget(workspace, 1);
+
+    m_status = new QLabel(content);
+    m_status->setObjectName(QStringLiteral("historySubtle"));
+    m_status->setContentsMargins(18, 0, 18, 8);
+    root->addWidget(m_status);
+
+    connect(m_device, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { reloadPoints(); });
+    connect(m_pointFilter, &QLineEdit::textChanged, this, [this](const QString&) { reloadPoints(); });
+    connect(m_points, &QListWidget::itemClicked, this, [this](QListWidgetItem*) { runQuery(); });
+    m_resultTabs->setCurrentIndex(0);
+}
+
+void CRuntimeCollectedHistoryDialog::reloadPoints()
+{
+    if (m_points == NULL || m_kernel == NULL || m_kernel->project() == NULL)
+        return;
+    const CRuntimeProject& project = *m_kernel->project();
+    if (m_service == NULL)
+        m_service = new CCollectedDataHistoryService(project);
+    if (m_device->count() == 0)
+    {
+        for (const RuntimeCollectedDeviceRecord& device : project.collectedDeviceRecords())
+            m_device->addItem(device.description.isEmpty() ? device.deviceId : device.description, device.deviceId);
+    }
+
+    const QString deviceId = m_device->currentData().toString();
+    const QString filter = m_pointFilter->text().trimmed();
+    QSet<QString> addedVariableIds;
+    m_points->blockSignals(true);
+    m_points->clear();
+    for (const RuntimeCollectedVariableRecord& record : project.collectedVariableRecords())
+    {
+        if (!record.manuallyConfigured
+            || (record.reportCycleMs <= 0 && !record.changeReportEnabled)
+            || record.deviceId != deviceId
+            || record.reportVariableId.isEmpty())
+            continue;
+        const QString pointName = displayPointName(record);
+        if ((!filter.isEmpty() && !pointName.contains(filter, Qt::CaseInsensitive)) || addedVariableIds.contains(record.reportVariableId))
+            continue;
+        addedVariableIds.insert(record.reportVariableId);
+        QListWidgetItem* item = new QListWidgetItem(pointName, m_points);
+        item->setData(Qt::UserRole, record.reportVariableId);
+        item->setToolTip(pointName);
+    }
+    if (m_points->count() > 0)
+        m_points->setCurrentRow(0);
+    m_points->blockSignals(false);
+}
+
+void CRuntimeCollectedHistoryDialog::runQuery()
+{
+    startQuery(0);
+}
+
+QStringList CRuntimeCollectedHistoryDialog::selectedVariableIds() const
+{
+    QStringList variableIds;
+    QListWidgetItem* item = m_points == NULL ? NULL : m_points->currentItem();
+    if (item != NULL)
+        variableIds.append(item->data(Qt::UserRole).toString());
+    return variableIds;
+}
+
+void CRuntimeCollectedHistoryDialog::setBusy(bool busy)
+{
+    if (m_queryButton != NULL) m_queryButton->setEnabled(!busy);
+    if (m_exportButton != NULL) m_exportButton->setEnabled(!busy);
+    if (m_cancelButton != NULL) m_cancelButton->setEnabled(busy);
+    if (m_device != NULL) m_device->setEnabled(!busy);
+    if (m_pointFilter != NULL) m_pointFilter->setEnabled(!busy);
+    if (m_points != NULL) m_points->setEnabled(!busy);
+    if (m_begin != NULL) m_begin->setEnabled(!busy);
+    if (m_end != NULL) m_end->setEnabled(!busy);
+    if (m_previousPageButton != NULL)
+        m_previousPageButton->setEnabled(!busy && m_pageOffset > 0);
+    if (m_nextPageButton != NULL)
+        m_nextPageButton->setEnabled(!busy && m_pageOffset + m_rows.size() < m_totalRows);
+}
+
+void CRuntimeCollectedHistoryDialog::startQuery(int offset)
+{
+    if (m_service == NULL)
+        return;
+    const QStringList variableIds = selectedVariableIds();
+    if (variableIds.isEmpty())
+    {
+        m_status->setText(trs("Select at least one point"));
+        return;
+    }
+    if (m_workerRunning.load())
+        return;
+    const QDateTime begin = m_begin->dateTime();
+    const QDateTime end = m_end->dateTime();
+    m_pageOffset = qMax(0, offset);
+    const int pageOffset = m_pageOffset;
+    m_cancelRequested.store(false);
+    m_workerRunning.store(true);
+    setBusy(true);
+    m_status->setText(trs("Querying historical data..."));
+    const std::shared_ptr<HistoryQueryResult> result =
+        std::make_shared<HistoryQueryResult>();
+    QThread* worker = QThread::create(
+        [service = m_service, variableIds, begin, end, pageOffset,
+         cancelRequested = &m_cancelRequested, result]() {
+        result->rows = service->query(
+            variableIds, begin, end, kHistoryPageSize, pageOffset,
+            &result->totalRows, &result->error, cancelRequested);
+        result->trendRows = result->rows;
+        std::sort(result->trendRows.begin(), result->trendRows.end(),
+                  [](const CollectedDataHistoryRow& left, const CollectedDataHistoryRow& right) {
+                      return left.pickTime < right.pickTime;
+                  });
+        result->cancelled = cancelRequested->load();
+    });
+    worker->setParent(this);
+    m_workerThread = worker;
+    connect(worker, &QThread::finished, this, [this, worker, result]() {
+        if (m_workerThread == worker)
+            m_workerThread = NULL;
+        if (!m_destroying)
+        {
+            m_workerRunning.store(false);
+            m_rows = std::move(result->rows);
+            m_totalRows = result->totalRows;
+            refreshTable();
+            m_trend->setRows(result->trendRows);
+            m_resultSummary->setText(
+                result->error.isEmpty() ? trs("%1 records found").arg(m_totalRows) : QString());
+            const int pageNumber = m_totalRows <= 0 ? 0 : m_pageOffset / kHistoryPageSize + 1;
+            const int pageCount = m_totalRows <= 0 ? 0
+                : (m_totalRows + kHistoryPageSize - 1) / kHistoryPageSize;
+            m_pageStatus->setText(trs("Page %1 / %2").arg(pageNumber).arg(pageCount));
+            if (result->cancelled)
+                m_status->setText(trs("Operation cancelled"));
+            else if (!result->error.isEmpty())
+                m_status->setText(result->error);
+            else
+                m_status->setText(trs("Query completed"));
+            setBusy(false);
+        }
+        worker->deleteLater();
+    });
+    worker->start();
+}
+
+void CRuntimeCollectedHistoryDialog::refreshTable()
+{
+    m_table->setRowCount(m_rows.size());
+    for (int rowIndex = 0; rowIndex < m_rows.size(); ++rowIndex)
+    {
+        const CollectedDataHistoryRow& row = m_rows.at(rowIndex);
+        const QStringList values{row.pickTime.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")), row.variableName, row.segment, row.address, row.value};
+        for (int column = 0; column < values.size(); ++column)
+            m_table->setItem(rowIndex, column, new QTableWidgetItem(values.at(column)));
+    }
+}
+
+void CRuntimeCollectedHistoryDialog::refreshTrend()
+{
+    m_trend->setRows(m_rows);
+}
+
+void CRuntimeCollectedHistoryDialog::applyQuickRange(int seconds)
+{
+    m_end->setDateTime(QDateTime::currentDateTime());
+    m_begin->setDateTime(m_end->dateTime().addSecs(-seconds));
+}
+
+void CRuntimeCollectedHistoryDialog::applyYesterdayRange()
+{
+    const QDate yesterday = QDate::currentDate().addDays(-1);
+    m_begin->setDateTime(QDateTime(yesterday, QTime(0, 0, 0)));
+    m_end->setDateTime(QDateTime(yesterday, QTime(23, 59, 59)));
+}
+
+void CRuntimeCollectedHistoryDialog::exportCsv()
+{
+    if (m_service == NULL || selectedVariableIds().isEmpty())
+        return;
+    const QString filename = QFileDialog::getSaveFileName(this, trs("Export CSV"),
+                                                          QStringLiteral("collected_history.csv"),
+                                                          QStringLiteral("CSV (*.csv)"));
+    if (filename.isEmpty())
+        return;
+    if (m_workerRunning.load())
+        return;
+    const QStringList variableIds = selectedVariableIds();
+    const QDateTime begin = m_begin->dateTime();
+    const QDateTime end = m_end->dateTime();
+    const QStringList headers{trs("Time"), trs("Point"), trs("Segment"),
+                              trs("Address"), trs("Value"), trs("Variable ID")};
+    m_cancelRequested.store(false);
+    m_workerRunning.store(true);
+    setBusy(true);
+    m_status->setText(trs("Exporting historical data..."));
+    const std::shared_ptr<HistoryExportResult> result =
+        std::make_shared<HistoryExportResult>();
+    QThread* worker = QThread::create(
+        [service = m_service, cancelRequested = &m_cancelRequested,
+         filename, variableIds, begin, end, headers, result]() {
+        result->completed = writeCollectedHistoryCsv(
+            service, variableIds, begin, end, filename, headers,
+            &result->error, cancelRequested);
+        result->cancelled = cancelRequested->load();
+    });
+    worker->setParent(this);
+    m_workerThread = worker;
+    connect(worker, &QThread::finished, this, [this, worker, result]() {
+        if (m_workerThread == worker)
+            m_workerThread = NULL;
+        if (!m_destroying)
+        {
+            m_workerRunning.store(false);
+            if (result->cancelled)
+                m_status->setText(trs("Operation cancelled"));
+            else if (!result->completed)
+                m_status->setText(result->error.isEmpty()
+                    || result->error == QStringLiteral("export_file_open_failed")
+                    ? trs("Unable to write the export file") : result->error);
+            else
+                m_status->setText(trs("Export completed"));
+            setBusy(false);
+        }
+        worker->deleteLater();
+    });
+    worker->start();
+}
+
+void CRuntimeCollectedHistoryDialog::cancelWork()
+{
+    m_cancelRequested.store(true);
+    m_status->setText(trs("Cancelling..."));
+}

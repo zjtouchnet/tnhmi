@@ -1,0 +1,596 @@
+#include "widget_factory/controls/timer_control.h"
+
+#include "app/runtime_service_registry.h"
+#include "document/runtime_page.h"
+#include "document/runtime_project.h"
+#include "document/runtime_variable_write_result.h"
+#include "document/runtime_widget.h"
+#include "service/collected_io_runtime_service.h"
+#include "service/virtual_plc_service.h"
+#include "widget_factory/widget_factory.h"
+
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QPointer>
+#include <QTimer>
+#include <QVariant>
+#include <QVariantMap>
+#include <QWidget>
+
+#include <memory>
+#include <vector>
+
+namespace
+{
+
+QVariantMap timerConfig(const CRuntimeWidget& widget)
+{
+    return widget.props().value(QStringLiteral("timer")).toMap();
+}
+
+bool hasAddress(const QVariantMap& address)
+{
+    return !address.value(QStringLiteral("deviceId")).toString().trimmed().isEmpty()
+        && !address.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+        && !address.value(QStringLiteral("address")).toString().trimmed().isEmpty();
+}
+
+CVirtualPlcService* virtualPlcService()
+{
+    CRuntimeServiceRegistry* registry = CWidgetFactory::sharedServiceRegistry();
+    return registry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcService*>(registry->service("virtual_plc_service"));
+}
+
+bool readAddress(CVirtualPlcService* service, const QVariantMap& address, QVariant& value)
+{
+    value.clear();
+    return service != NULL
+        && hasAddress(address)
+        && service->readRuntimeAddress(address, value)
+        && value.isValid()
+        && !value.isNull();
+}
+
+void queueAddressWrite(CVirtualPlcService* service, const QVariantMap& address, const QVariant& value)
+{
+    if (service == NULL || !hasAddress(address))
+    {
+        return;
+    }
+    CRuntimeVariableWriteResult result;
+    service->queueRuntimeAddressWrite(address, value, result);
+}
+
+bool addressCommunicationAvailable(const QVariantMap& address)
+{
+    if (!hasAddress(address))
+    {
+        return true;
+    }
+    CRuntimeServiceRegistry* registry = CWidgetFactory::sharedServiceRegistry();
+    CCollectedIoRuntimeService* collected = registry == NULL
+        ? NULL
+        : static_cast<CCollectedIoRuntimeService*>(
+              registry->service("collected_io_runtime_service"));
+    const std::string deviceId = address.value(QStringLiteral("deviceId"))
+                                     .toString().trimmed().toStdString();
+    if (collected == NULL || !collected->hasDeviceSession(deviceId))
+    {
+        return true;
+    }
+    return collected->deviceSessionConnectionState(deviceId) == 2;
+}
+
+class RuntimeTimerWorker final : public QObject
+{
+public:
+    RuntimeTimerWorker(const QVariantMap& config, bool resetOnDestroy, QObject* parent)
+        : QObject(parent)
+        , m_config(config)
+        , m_mode(runtimeTimerModeFromString(config.value(QStringLiteral("mode")).toString()))
+        , m_input(config.value(QStringLiteral("input")).toMap())
+        , m_output(config.value(QStringLiteral("output")).toMap())
+        , m_measurement(config.value(QStringLiteral("measurement")).toMap())
+        , m_elapsedConfig(config.value(QStringLiteral("elapsed")).toMap())
+        , m_elapsed(m_elapsedConfig.value(QStringLiteral("address")).toMap())
+        , m_presetConfig(config.value(QStringLiteral("preset")).toMap())
+        , m_preset(m_presetConfig.value(QStringLiteral("address")).toMap())
+        , m_reset(config.value(QStringLiteral("reset")).toMap())
+        , m_elapsedEnabled(m_elapsedConfig.value(QStringLiteral("enabled"), false).toBool())
+        , m_constantPreset(m_presetConfig.value(QStringLiteral("constant"), false).toBool())
+        , m_constantPresetTicks(qBound(0, m_presetConfig.value(QStringLiteral("value"), 10).toInt(), 86400))
+        , m_resetOnDestroy(resetOnDestroy)
+        , m_timeBaseMs(qMax(1, config.value(QStringLiteral("timeBaseMs"), 100).toInt()))
+        , m_pollIntervalMs(qMin(100, m_timeBaseMs))
+    {
+        m_elapsedClock.start();
+        m_timer.setInterval(m_pollIntervalMs);
+        m_timer.setTimerType(Qt::PreciseTimer);
+        connect(&m_timer, &QTimer::timeout, this, [this]() { tick(true); });
+        m_timer.start();
+        QTimer::singleShot(0, this, [this]() {
+            resetPublishedValues();
+            tick(false);
+        });
+    }
+
+    ~RuntimeTimerWorker() override
+    {
+        if (m_resetOnDestroy)
+        {
+            resetPublishedValues();
+        }
+    }
+
+    void resetPublishedValues()
+    {
+        CVirtualPlcService* service = virtualPlcService();
+        queueAddressWrite(service, m_output, false);
+        queueAddressWrite(service, m_measurement, false);
+        if (m_elapsedEnabled)
+        {
+            queueAddressWrite(service, m_elapsed, 0);
+        }
+    }
+
+private:
+    void tick(bool accountElapsedTime)
+    {
+        const qint64 elapsedSinceLastTickMs = accountElapsedTime
+            ? qMax<qint64>(0, m_elapsedClock.restart())
+            : 0;
+        if (!accountElapsedTime)
+        {
+            m_elapsedClock.restart();
+        }
+        CVirtualPlcService* service = virtualPlcService();
+        if (!addressCommunicationAvailable(m_input)
+            || !addressCommunicationAvailable(m_output)
+            || !addressCommunicationAvailable(m_measurement)
+            || (m_elapsedEnabled && !addressCommunicationAvailable(m_elapsed))
+            || (!m_constantPreset && !addressCommunicationAvailable(m_preset))
+            || ((m_mode == RuntimeTimerMode::AccumulatedOnDelay
+                 || m_mode == RuntimeTimerMode::AccumulatedOffDelay)
+                && !addressCommunicationAvailable(m_reset)))
+        {
+            return;
+        }
+        QVariant inputValue;
+        if (!readAddress(service, m_input, inputValue))
+        {
+            return;
+        }
+
+        int presetTicks = m_constantPresetTicks;
+        if (!m_constantPreset)
+        {
+            QVariant presetValue;
+            if (!readAddress(service, m_preset, presetValue))
+            {
+                return;
+            }
+            presetTicks = qBound(0, presetValue.toInt(), 86400);
+        }
+
+        bool reset = false;
+        if (m_mode == RuntimeTimerMode::AccumulatedOnDelay
+            || m_mode == RuntimeTimerMode::AccumulatedOffDelay)
+        {
+            QVariant resetValue;
+            if (!readAddress(service, m_reset, resetValue))
+            {
+                return;
+            }
+            reset = resetValue.toBool();
+        }
+
+        const bool wasInitialized = m_state.initialized;
+        const bool oldOutput = m_state.output;
+        const bool oldMeasurement = m_state.measurement;
+        const int oldElapsed = m_state.elapsedTicks;
+        advanceRuntimeTimer(m_state, m_mode, inputValue.toBool(), reset, presetTicks, false);
+        if (accountElapsedTime && m_state.measurement)
+        {
+            m_validElapsedMs += elapsedSinceLastTickMs;
+            while (m_state.measurement && m_validElapsedMs >= m_timeBaseMs)
+            {
+                advanceRuntimeTimer(m_state, m_mode, inputValue.toBool(), reset, presetTicks, true);
+                m_validElapsedMs -= m_timeBaseMs;
+            }
+        }
+        if (!m_state.measurement
+            && m_mode != RuntimeTimerMode::AccumulatedOnDelay
+            && m_mode != RuntimeTimerMode::AccumulatedOffDelay)
+        {
+            m_validElapsedMs = 0;
+        }
+        if (reset || m_state.completed)
+        {
+            m_validElapsedMs = 0;
+        }
+
+        if (reset)
+        {
+            // EasyBuilder's accumulated timers treat R as a momentary reset:
+            // after consuming it, the timer clears the reset bit itself.
+            queueAddressWrite(service, m_reset, false);
+        }
+
+        if (!wasInitialized || oldOutput != m_state.output)
+        {
+            queueAddressWrite(service, m_output, m_state.output);
+        }
+        if (!wasInitialized || oldMeasurement != m_state.measurement)
+        {
+            queueAddressWrite(service, m_measurement, m_state.measurement);
+        }
+        if (m_elapsedEnabled && (!wasInitialized || oldElapsed != m_state.elapsedTicks))
+        {
+            queueAddressWrite(service, m_elapsed, m_state.elapsedTicks);
+        }
+    }
+
+    QVariantMap m_config;
+    RuntimeTimerMode m_mode;
+    QVariantMap m_input;
+    QVariantMap m_output;
+    QVariantMap m_measurement;
+    QVariantMap m_elapsedConfig;
+    QVariantMap m_elapsed;
+    QVariantMap m_presetConfig;
+    QVariantMap m_preset;
+    QVariantMap m_reset;
+    bool m_elapsedEnabled;
+    bool m_constantPreset;
+    int m_constantPresetTicks;
+    bool m_resetOnDestroy;
+    int m_timeBaseMs;
+    int m_pollIntervalMs;
+    qint64 m_validElapsedMs = 0;
+    QElapsedTimer m_elapsedClock;
+    RuntimeTimerState m_state;
+    QTimer m_timer;
+};
+
+class RuntimeTimerControl final : public QWidget
+{
+public:
+    RuntimeTimerControl(const CRuntimeWidget& widget, QWidget* parent)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setFocusPolicy(Qt::NoFocus);
+
+        const QVariantMap config = timerConfig(widget);
+        if (config.value(QStringLiteral("scope"), QStringLiteral("page")).toString()
+            != QStringLiteral("global"))
+        {
+            new RuntimeTimerWorker(config, true, this);
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+    }
+};
+
+class RuntimeGlobalTimerManager final : public QObject
+{
+public:
+    explicit RuntimeGlobalTimerManager(const CRuntimeProject* project)
+        : QObject(QCoreApplication::instance())
+        , m_project(project)
+    {
+        if (project == NULL)
+        {
+            return;
+        }
+        if (project->hasGlobalTimerConfiguration())
+        {
+            const QJsonArray timers = project->globalTimers();
+            for (const QJsonValue& value : timers)
+            {
+                const QJsonObject definition = value.toObject();
+                if (definition.isEmpty()
+                    || !definition.value(QStringLiteral("enabled")).toBool(true))
+                {
+                    continue;
+                }
+                QVariantMap config = definition.value(QStringLiteral("timer"))
+                                         .toObject().toVariantMap();
+                if (config.isEmpty())
+                {
+                    continue;
+                }
+                config.insert(QStringLiteral("scope"), QStringLiteral("global"));
+                new RuntimeTimerWorker(config, true, this);
+            }
+            return;
+        }
+        for (const std::string& uiCode : project->uiCodes())
+        {
+            const CRuntimePage* page = project->page(uiCode);
+            if (page == NULL)
+            {
+                continue;
+            }
+            for (const CRuntimeWidget& widget : page->widgets())
+            {
+                if (QString::fromStdString(widget.widgetType()).trimmed().toLower()
+                        != QStringLiteral("timer"))
+                {
+                    continue;
+                }
+                const QVariantMap config = timerConfig(widget);
+                if (config.value(QStringLiteral("scope"), QStringLiteral("page")).toString()
+                    == QStringLiteral("global"))
+                {
+                    new RuntimeTimerWorker(config, true, this);
+                }
+            }
+        }
+    }
+
+    const CRuntimeProject* project() const
+    {
+        return m_project;
+    }
+
+private:
+    const CRuntimeProject* m_project;
+};
+
+QPointer<RuntimeGlobalTimerManager> g_globalTimerManager;
+
+} // namespace
+
+RuntimeTimerMode runtimeTimerModeFromString(const QString& value)
+{
+    const QString normalized = value.trimmed();
+    if (normalized == QStringLiteral("offDelay")) return RuntimeTimerMode::OffDelay;
+    if (normalized == QStringLiteral("pulse")) return RuntimeTimerMode::Pulse;
+    if (normalized == QStringLiteral("accumulatedOnDelay")) return RuntimeTimerMode::AccumulatedOnDelay;
+    if (normalized == QStringLiteral("accumulatedOffDelay")) return RuntimeTimerMode::AccumulatedOffDelay;
+    return RuntimeTimerMode::OnDelay;
+}
+
+void advanceRuntimeTimer(RuntimeTimerState& state,
+                         RuntimeTimerMode mode,
+                         bool input,
+                         bool reset,
+                         int presetTicks,
+                         bool consumeTimeUnit)
+{
+    presetTicks = qBound(0, presetTicks, 86400);
+    const bool firstTick = !state.initialized;
+    const bool rising = !firstTick && !state.previousInput && input;
+    const bool falling = !firstTick && state.previousInput && !input;
+    state.initialized = true;
+
+    if ((mode == RuntimeTimerMode::AccumulatedOnDelay
+         || mode == RuntimeTimerMode::AccumulatedOffDelay) && reset)
+    {
+        state.active = false;
+        state.completed = false;
+        state.elapsedTicks = 0;
+        state.output = false;
+        state.measurement = false;
+        state.previousInput = input;
+        return;
+    }
+
+    const bool accumulatedMode = mode == RuntimeTimerMode::AccumulatedOnDelay
+        || mode == RuntimeTimerMode::AccumulatedOffDelay;
+    if (accumulatedMode && state.completed && state.elapsedTicks < presetTicks)
+    {
+        // A larger runtime PT reopens a completed accumulated timer.  Keep ET
+        // at the value already accumulated instead of jumping it to the new PT.
+        state.completed = false;
+    }
+
+    switch (mode)
+    {
+    case RuntimeTimerMode::OnDelay:
+        if (!input)
+        {
+            state.active = false;
+            state.completed = false;
+            state.elapsedTicks = 0;
+            state.output = false;
+            state.measurement = false;
+        }
+        else if (presetTicks <= 0)
+        {
+            state.active = false;
+            state.completed = true;
+            state.elapsedTicks = 0;
+            state.output = true;
+            state.measurement = false;
+        }
+        else if (!state.completed)
+        {
+            state.active = true;
+            state.measurement = true;
+            if (consumeTimeUnit && !firstTick)
+            {
+                state.elapsedTicks = qMin(presetTicks, state.elapsedTicks + 1);
+            }
+            if (state.elapsedTicks >= presetTicks)
+            {
+                state.active = false;
+                state.completed = true;
+                state.output = true;
+                state.measurement = false;
+            }
+        }
+        break;
+
+    case RuntimeTimerMode::OffDelay:
+        if (input)
+        {
+            state.active = false;
+            state.completed = false;
+            state.elapsedTicks = 0;
+            state.output = true;
+            state.measurement = false;
+        }
+        else if (falling)
+        {
+            state.active = presetTicks > 0;
+            state.completed = presetTicks <= 0;
+            state.elapsedTicks = 0;
+            state.output = presetTicks > 0;
+            state.measurement = presetTicks > 0;
+        }
+        else if (state.active && consumeTimeUnit)
+        {
+            state.elapsedTicks = qMin(presetTicks, state.elapsedTicks + 1);
+            if (state.elapsedTicks >= presetTicks)
+            {
+                state.active = false;
+                state.completed = true;
+                state.output = false;
+                state.measurement = false;
+            }
+        }
+        break;
+
+    case RuntimeTimerMode::Pulse:
+        if (rising)
+        {
+            state.active = presetTicks > 0;
+            state.completed = presetTicks <= 0;
+            state.elapsedTicks = 0;
+            state.output = presetTicks > 0;
+            state.measurement = presetTicks > 0;
+        }
+        else if (state.active && consumeTimeUnit)
+        {
+            state.elapsedTicks = qMin(presetTicks, state.elapsedTicks + 1);
+            if (state.elapsedTicks >= presetTicks)
+            {
+                state.active = false;
+                state.completed = true;
+                state.output = false;
+                state.measurement = false;
+            }
+        }
+        else if (!input)
+        {
+            state.completed = false;
+            state.elapsedTicks = 0;
+        }
+        break;
+
+    case RuntimeTimerMode::AccumulatedOnDelay:
+        if (state.completed)
+        {
+            state.elapsedTicks = presetTicks;
+            state.output = input;
+            state.measurement = false;
+        }
+        else if (presetTicks <= 0)
+        {
+            state.completed = true;
+            state.elapsedTicks = 0;
+            state.output = input;
+            state.measurement = false;
+        }
+        else if (input)
+        {
+            state.active = true;
+            state.measurement = true;
+            state.output = false;
+            if (consumeTimeUnit && !firstTick)
+            {
+                state.elapsedTicks = qMin(presetTicks, state.elapsedTicks + 1);
+            }
+            if (state.elapsedTicks >= presetTicks)
+            {
+                state.active = false;
+                state.completed = true;
+                state.output = true;
+                state.measurement = false;
+            }
+        }
+        else
+        {
+            state.active = false;
+            state.output = false;
+            state.measurement = false;
+        }
+        break;
+
+    case RuntimeTimerMode::AccumulatedOffDelay:
+        if (state.completed)
+        {
+            state.elapsedTicks = presetTicks;
+            state.output = input;
+            state.measurement = false;
+        }
+        else if (presetTicks <= 0)
+        {
+            state.completed = true;
+            state.elapsedTicks = 0;
+            state.output = input;
+            state.measurement = false;
+        }
+        else if (!input)
+        {
+            state.active = true;
+            state.output = true;
+            state.measurement = true;
+            if (consumeTimeUnit && !firstTick)
+            {
+                state.elapsedTicks = qMin(presetTicks, state.elapsedTicks + 1);
+            }
+            if (state.elapsedTicks >= presetTicks)
+            {
+                state.active = false;
+                state.completed = true;
+                state.output = false;
+                state.measurement = false;
+            }
+        }
+        else
+        {
+            state.active = false;
+            state.output = true;
+            state.measurement = false;
+        }
+        break;
+    }
+
+    state.previousInput = input;
+}
+
+QWidget* createTimerControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    return new RuntimeTimerControl(widget, parent);
+}
+
+void startRuntimeGlobalTimers(const CRuntimeProject* project)
+{
+    if (g_globalTimerManager != NULL && g_globalTimerManager->project() == project)
+    {
+        return;
+    }
+    stopRuntimeGlobalTimers();
+    if (project != NULL)
+    {
+        g_globalTimerManager = new RuntimeGlobalTimerManager(project);
+    }
+}
+
+void stopRuntimeGlobalTimers()
+{
+    delete g_globalTimerManager.data();
+    g_globalTimerManager = NULL;
+}

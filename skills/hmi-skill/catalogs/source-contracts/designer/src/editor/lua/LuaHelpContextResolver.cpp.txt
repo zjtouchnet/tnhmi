@@ -1,0 +1,176 @@
+#include "editor/lua/LuaHelpContextResolver.h"
+
+#include "editor/lua/LuaApiCatalog.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
+
+namespace {
+
+QString unquote(QString value)
+{
+    value = value.trimmed();
+    if (value.size() >= 2
+        && ((value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\'')))
+            || (value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"'))))) {
+        value = value.mid(1, value.size() - 2);
+    }
+    return value.trimmed();
+}
+
+QString expressionAt(const QString &line, int column)
+{
+    const int safeColumn = qBound(0, column, line.size());
+    int begin = safeColumn;
+    int end = safeColumn;
+    const auto allowed = [](QChar ch) {
+        return ch.isLetterOrNumber() || ch == QLatin1Char('_')
+            || ch == QLatin1Char(':') || ch == QLatin1Char('.');
+    };
+    while (begin > 0 && allowed(line.at(begin - 1))) --begin;
+    while (end < line.size() && allowed(line.at(end))) ++end;
+    return line.mid(begin, end - begin);
+}
+
+bool insideCommentOrString(const QString &line, int column)
+{
+    QChar quote;
+    bool escaped = false;
+    const int limit = qBound(0, column, line.size());
+    for (int index = 0; index < limit; ++index) {
+        const QChar ch = line.at(index);
+        if (!quote.isNull()) {
+            if (escaped) escaped = false;
+            else if (ch == QLatin1Char('\\')) escaped = true;
+            else if (ch == quote) quote = QChar();
+            continue;
+        }
+        if (ch == QLatin1Char('\'') || ch == QLatin1Char('"')) quote = ch;
+        else if (ch == QLatin1Char('-') && index + 1 < limit
+                 && line.at(index + 1) == QLatin1Char('-')) return true;
+    }
+    return !quote.isNull();
+}
+
+LuaHelpTarget ownerTarget(const QString &query, const QString &owner)
+{
+    LuaHelpTarget target;
+    target.kind = LuaHelpTarget::Kind::Owner;
+    target.query = query;
+    target.owner = owner;
+    return target;
+}
+
+LuaHelpTarget searchTarget(const QString &query)
+{
+    LuaHelpTarget target;
+    target.query = query.trimmed();
+    return target;
+}
+
+QString assignedControlId(const QString &script, const QString &object)
+{
+    if (object.isEmpty()) return {};
+    const QRegularExpression assignment(
+        QStringLiteral("(?:^|\\n)\\s*(?:local\\s+)?%1\\s*=\\s*ui\\s*[:.]\\s*get[A-Za-z0-9_]+\\s*\\(\\s*(['\"])([^'\"]+)\\1")
+            .arg(QRegularExpression::escape(object)));
+    return assignment.match(script).captured(2);
+}
+
+QString controlIdInCall(const QString &line, const QString &name)
+{
+    const QRegularExpression call(
+        QStringLiteral("\\bui\\s*[:.]\\s*%1\\s*\\(\\s*(['\"])([^'\"]+)\\1")
+            .arg(QRegularExpression::escape(name)));
+    return call.match(line).captured(2);
+}
+
+} // namespace
+
+LuaHelpTarget LuaHelpContextResolver::resolve(const QString &script, int line, int column,
+                                              const QString &selection)
+{
+    const QStringList lines = script.split(QLatin1Char('\n'));
+    const QString lineText = lines.value(qBound(0, line, qMax(0, lines.size() - 1)));
+    QString token = selection.contains(QLatin1Char('\n')) || selection.contains(QLatin1Char('\r'))
+        ? QString() : selection.trimmed();
+    if (token.isEmpty()) token = expressionAt(lineText, column);
+    const QString plainToken = unquote(token);
+
+    // "grid" is the conventional table control id in existing projects. It
+    // intentionally resolves to the table API even when it appears in a Lua string.
+    if (plainToken.compare(QStringLiteral("grid"), Qt::CaseInsensitive) == 0) {
+        LuaHelpTarget target = ownerTarget(token, QStringLiteral("CLuaGridUtil"));
+        target.controlId = plainToken;
+        return target;
+    }
+
+    if (token.isEmpty()) return searchTarget(QString());
+    if (selection.trimmed().isEmpty() && insideCommentOrString(lineText, column))
+        return searchTarget(plainToken);
+
+    static const QRegularExpression qualified(
+        QStringLiteral("^([A-Za-z_][A-Za-z0-9_]*)[:.]([A-Za-z_][A-Za-z0-9_]*)$"));
+    const QRegularExpressionMatch qualifiedMatch = qualified.match(token);
+    if (qualifiedMatch.hasMatch()) {
+        const QString object = qualifiedMatch.captured(1);
+        const QString name = qualifiedMatch.captured(2);
+        QString scriptBeforeCursor;
+        for (int index = 0; index < qBound(0, line, lines.size()); ++index)
+            scriptBeforeCursor += lines.at(index) + QLatin1Char('\n');
+        scriptBeforeCursor += lineText.left(qBound(0, column, lineText.size()));
+        QString owner = LuaApiCatalog::queryScriptOwnerType(scriptBeforeCursor, object);
+        if (owner.isEmpty()) owner = object;
+        const QJsonArray matches = LuaCapabilityCatalogV2::instance().resolve(QJsonObject{
+            {QStringLiteral("operation"), QStringLiteral("get")},
+            {QStringLiteral("owner"), owner}, {QStringLiteral("name"), name},
+            {QStringLiteral("includeCompatibility"), true}}).value(QStringLiteral("matches")).toArray();
+        if (!matches.isEmpty()) {
+            LuaHelpTarget target;
+            target.kind = LuaHelpTarget::Kind::Callable;
+            target.query = token;
+            target.owner = matches.first().toObject().value(QStringLiteral("owner")).toString();
+            target.name = name;
+            target.objectName = object;
+            target.controlId = object.compare(QStringLiteral("ui"), Qt::CaseInsensitive) == 0
+                ? controlIdInCall(lineText, name)
+                : assignedControlId(scriptBeforeCursor, object);
+            return target;
+        }
+        return searchTarget(token);
+    }
+
+    const QJsonArray owners = LuaCapabilityCatalogV2::instance().resolve(QJsonObject{
+        {QStringLiteral("operation"), QStringLiteral("get_owner")},
+        {QStringLiteral("query"), plainToken}}).value(QStringLiteral("matches")).toArray();
+    if (!owners.isEmpty())
+        return ownerTarget(plainToken, owners.first().toObject().value(QStringLiteral("owner")).toString());
+
+    const QJsonArray matches = LuaCapabilityCatalogV2::instance().resolve(QJsonObject{
+        {QStringLiteral("operation"), QStringLiteral("search")},
+        {QStringLiteral("name"), plainToken}, {QStringLiteral("query"), plainToken},
+        {QStringLiteral("includeCompatibility"), true}, {QStringLiteral("limit"), 50}})
+        .value(QStringLiteral("matches")).toArray();
+    QSet<QString> callables;
+    QString matchedOwner;
+    for (const QJsonValue &value : matches) {
+        const QJsonObject object = value.toObject();
+        if (object.value(QStringLiteral("name")).toString().compare(plainToken, Qt::CaseInsensitive) != 0)
+            continue;
+        const QString key = object.value(QStringLiteral("owner")).toString().toLower()
+            + QLatin1Char(':') + object.value(QStringLiteral("name")).toString().toLower();
+        callables.insert(key);
+        matchedOwner = object.value(QStringLiteral("owner")).toString();
+    }
+    if (callables.size() == 1) {
+        LuaHelpTarget target;
+        target.kind = LuaHelpTarget::Kind::Callable;
+        target.query = plainToken;
+        target.owner = matchedOwner;
+        target.name = plainToken;
+        return target;
+    }
+    return searchTarget(plainToken);
+}

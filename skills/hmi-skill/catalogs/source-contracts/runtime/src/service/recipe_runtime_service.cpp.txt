@@ -1,0 +1,372 @@
+#include "service/recipe_runtime_service.h"
+
+#include <QString>
+
+namespace
+{
+std::string recordBindingKey(const RuntimeRecipeDataRecord& record)
+{
+    return QString::fromStdString(record.recordName).trimmed().toStdString();
+}
+
+std::string canonicalRecipeAddress(
+    const std::string& recipeId,
+    const std::string& recordKey,
+    const std::string& fieldName)
+{
+    return QStringLiteral("RECIPE.%1.%2.%3")
+        .arg(QString::fromStdString(recipeId).trimmed(),
+             QString::fromStdString(recordKey).trimmed(),
+             QString::fromStdString(fieldName).trimmed())
+        .toStdString();
+}
+}
+
+CRecipeRuntimeService::CRecipeRuntimeService()
+    : m_bInited(false)
+    , m_bLoaded(false)
+{
+}
+
+CRecipeRuntimeService::~CRecipeRuntimeService()
+{
+    shutdownRecipeRuntimeService();
+}
+
+bool CRecipeRuntimeService::initRecipeRuntimeService()
+{
+    m_sLastError.clear();
+    clearMirror();
+    m_bInited = true;
+    return true;
+}
+
+bool CRecipeRuntimeService::shutdownRecipeRuntimeService()
+{
+    m_sLastError.clear();
+    clearMirror();
+    m_bInited = false;
+    return true;
+}
+
+bool CRecipeRuntimeService::clearMirror()
+{
+    m_sLastError.clear();
+    m_snapshot.clear();
+    m_mapFields.clear();
+    m_mapSelectedRecordKeys.clear();
+    m_mapSelectedIndexes.clear();
+    m_mapOperationResults.clear();
+    m_bLoaded = false;
+    return true;
+}
+
+bool CRecipeRuntimeService::loadSnapshot(const RuntimeRecipeSnapshot& snapshot)
+{
+    m_sLastError.clear();
+    m_snapshot = snapshot;
+
+    // Keep a stable active record for each recipe.  A saved designer selection
+    // wins; otherwise the first record is used, matching HMI recipe-view
+    // behaviour and ensuring current.<field> is always meaningful.
+    const std::map<std::string, int> previousSelections = m_mapSelectedIndexes;
+    m_mapSelectedRecordKeys.clear();
+    m_mapSelectedIndexes.clear();
+    std::map<std::string, int> recipeIndexes;
+    for (int i = 0; i < m_snapshot.records.size(); ++i)
+    {
+        const RuntimeRecipeDataRecord& record = m_snapshot.records.at(i);
+        if (record.recipeId.empty() || recordBindingKey(record).empty()) continue;
+        const int recipeIndex = recipeIndexes[record.recipeId]++;
+        if (record.isSelected || m_mapSelectedIndexes.find(record.recipeId) == m_mapSelectedIndexes.end())
+        {
+            m_mapSelectedIndexes[record.recipeId] = recipeIndex;
+            m_mapSelectedRecordKeys[record.recipeId] = recordBindingKey(record);
+        }
+    }
+    for (int i = 0; i < m_snapshot.definitions.size(); ++i)
+    {
+        const std::string recipeId = m_snapshot.definitions.at(i).recipeId;
+        const std::map<std::string, int>::const_iterator previous = previousSelections.find(recipeId);
+        if (previous != previousSelections.end())
+        {
+            m_mapSelectedIndexes[recipeId] = previous->second;
+        }
+        else if (m_mapSelectedIndexes.find(recipeId) == m_mapSelectedIndexes.end())
+        {
+            m_mapSelectedIndexes[recipeId] = 0;
+        }
+    }
+
+    rebuildFields();
+    m_bLoaded = true;
+    return true;
+}
+
+void CRecipeRuntimeService::rebuildFields()
+{
+    m_mapFields.clear();
+
+    std::map<std::string, RuntimeRecipeDefinitionRecord> definitionMap;
+    for (int i = 0; i < m_snapshot.definitions.size(); ++i)
+    {
+        definitionMap[m_snapshot.definitions.at(i).recipeId] = m_snapshot.definitions.at(i);
+    }
+
+    std::map<std::string, std::vector<RuntimeRecipeParameterRecord> > parameterMap;
+    for (int i = 0; i < m_snapshot.parameters.size(); ++i)
+    {
+        const RuntimeRecipeParameterRecord& parameter = m_snapshot.parameters.at(i);
+        parameterMap[parameter.recipeId].push_back(parameter);
+    }
+
+    std::map<std::string, std::vector<RuntimeRecipeDataRecord> > recordsByRecipe;
+    std::map<std::string, int> recordIndexesByRecipe;
+    for (std::map<std::string, RuntimeRecipeDefinitionRecord>::const_iterator it = definitionMap.begin();
+         it != definitionMap.end(); ++it)
+    {
+        recordsByRecipe[it->first] = std::vector<RuntimeRecipeDataRecord>();
+    }
+    for (int i = 0; i < m_snapshot.records.size(); ++i)
+    {
+        const RuntimeRecipeDataRecord& record = m_snapshot.records.at(i);
+        const std::map<std::string, RuntimeRecipeDefinitionRecord>::const_iterator definitionIt =
+            definitionMap.find(record.recipeId);
+        if (definitionIt == definitionMap.end())
+        {
+            continue;
+        }
+
+        const std::map<std::string, std::vector<RuntimeRecipeParameterRecord> >::const_iterator parameterIt =
+            parameterMap.find(record.recipeId);
+
+        const std::string recordKey = recordBindingKey(record);
+        if (recordKey.empty())
+        {
+            continue;
+        }
+        recordsByRecipe[record.recipeId].push_back(record);
+        const int recipeRecordIndex = recordIndexesByRecipe[record.recipeId]++;
+        if (recipeRecordIndex == 0) m_mapSelectedRecordKeys.erase(record.recipeId);
+        const bool selectedRecord = recipeRecordIndex == m_mapSelectedIndexes[record.recipeId];
+        if (selectedRecord) m_mapSelectedRecordKeys[record.recipeId] = recordKey;
+
+        static const std::vector<RuntimeRecipeParameterRecord> emptyParameters;
+        const std::vector<RuntimeRecipeParameterRecord>& recipeParameters =
+            parameterIt == parameterMap.end() ? emptyParameters : parameterIt->second;
+        for (std::size_t parameterIndex = 0; parameterIndex < recipeParameters.size(); ++parameterIndex)
+        {
+            const RuntimeRecipeParameterRecord& parameter = recipeParameters[parameterIndex];
+            const QString fieldName = QString::fromStdString(parameter.fieldName).trimmed();
+            if (fieldName.isEmpty())
+            {
+                continue;
+            }
+
+            RuntimeRecipeFieldEntry entry;
+            entry.recipeId = record.recipeId;
+            entry.recipeName = record.recipeId;
+            entry.recordName = record.recordName;
+            entry.recordKey = recordKey;
+            entry.fieldName = parameter.fieldName;
+            entry.dataType = parameter.dataType;
+            entry.canonicalAddress = canonicalRecipeAddress(
+                entry.recipeId,
+                entry.recordKey,
+                entry.fieldName);
+
+            const QString fieldKey = fieldName;
+            if (record.fieldValues.contains(fieldKey))
+            {
+                entry.value = record.fieldValues.value(fieldKey);
+            }
+            else
+            {
+                entry.value = defaultValueForType(parameter.dataType);
+            }
+
+            m_mapFields[normalizedAddressKey(entry.canonicalAddress)] = entry;
+
+            if (selectedRecord)
+            {
+                RuntimeRecipeFieldEntry currentEntry = entry;
+                currentEntry.canonicalAddress = QStringLiteral("RECIPE.%1.current.%2")
+                                                    .arg(QString::fromStdString(entry.recipeId),
+                                                         QString::fromStdString(entry.fieldName))
+                                                    .toStdString();
+                m_mapFields[normalizedAddressKey(currentEntry.canonicalAddress)] = currentEntry;
+            }
+        }
+    }
+
+    for (std::map<std::string, std::vector<RuntimeRecipeDataRecord> >::const_iterator it = recordsByRecipe.begin();
+         it != recordsByRecipe.end(); ++it)
+    {
+        const int selectedIndex = m_mapSelectedIndexes[it->first];
+        appendSystemFields(it->first, it->second, selectedIndex);
+    }
+}
+
+void CRecipeRuntimeService::appendSystemFields(
+    const std::string& recipeId,
+    const std::vector<RuntimeRecipeDataRecord>& records,
+    int selectedIndex)
+{
+    const auto add = [this, &recipeId](const QString& fieldName, const QVariant& value) {
+        RuntimeRecipeFieldEntry entry;
+        entry.recipeId = recipeId;
+        entry.recordKey = "__builtin__";
+        entry.recordName = "__builtin__";
+        entry.fieldName = fieldName.toStdString();
+        entry.dataType = "UINT16";
+        entry.value = value;
+        entry.canonicalAddress = QStringLiteral("RECIPE.%1.__builtin__.%2")
+                                     .arg(QString::fromStdString(recipeId), fieldName).toStdString();
+        m_mapFields[normalizedAddressKey(entry.canonicalAddress)] = entry;
+        entry.canonicalAddress = QStringLiteral("RECIPE.%1.sys.%2")
+                                     .arg(QString::fromStdString(recipeId), fieldName).toStdString();
+        m_mapFields[normalizedAddressKey(entry.canonicalAddress)] = entry;
+    };
+    add(QStringLiteral("Selection"), selectedIndex);
+    add(QStringLiteral("Count"), static_cast<int>(records.size()));
+    add(QStringLiteral("Command"), 0);
+    add(QStringLiteral("Result"), m_mapOperationResults[recipeId]);
+}
+
+const RuntimeRecipeSnapshot& CRecipeRuntimeService::snapshot() const
+{
+    return m_snapshot;
+}
+
+bool CRecipeRuntimeService::resolveField(
+    const std::string& canonicalAddress,
+    RuntimeRecipeFieldEntry& outEntry) const
+{
+    outEntry = RuntimeRecipeFieldEntry();
+    if (!m_bInited)
+    {
+        return false;
+    }
+
+    const std::map<std::string, RuntimeRecipeFieldEntry>::const_iterator it =
+        m_mapFields.find(normalizedAddressKey(canonicalAddress));
+    if (it == m_mapFields.end())
+    {
+        return false;
+    }
+
+    outEntry = it->second;
+    return true;
+}
+
+bool CRecipeRuntimeService::updateFieldValue(const std::string& canonicalAddress, const QVariant& value)
+{
+    RuntimeRecipeFieldEntry entry;
+    if (!resolveField(canonicalAddress, entry))
+    {
+        m_sLastError = "recipe_runtime_field_not_found";
+        return false;
+    }
+    if (entry.recordKey == "__builtin__")
+    {
+        m_sLastError = "recipe_runtime_builtin_read_only";
+        return false;
+    }
+
+    for (int i = 0; i < m_snapshot.records.size(); ++i)
+    {
+        RuntimeRecipeDataRecord& record = m_snapshot.records[i];
+        if (record.recipeId == entry.recipeId && recordBindingKey(record) == entry.recordKey)
+        {
+            record.fieldValues.insert(QString::fromStdString(entry.fieldName), value);
+            rebuildFields();
+            return true;
+        }
+    }
+    m_sLastError = "recipe_runtime_record_not_found";
+    return false;
+}
+
+bool CRecipeRuntimeService::selectRecord(const std::string& recipeId, const std::string& recordName)
+{
+    const QString requested = QString::fromStdString(recordName).trimmed();
+    for (int i = 0; i < m_snapshot.records.size(); ++i)
+    {
+        const RuntimeRecipeDataRecord& record = m_snapshot.records.at(i);
+        if (record.recipeId == recipeId
+            && QString::fromStdString(record.recordName).trimmed().compare(requested, Qt::CaseInsensitive) == 0)
+        {
+            m_mapSelectedRecordKeys[recipeId] = recordBindingKey(record);
+            int recipeIndex = 0;
+            for (int row = 0; row < m_snapshot.records.size(); ++row)
+            {
+                const RuntimeRecipeDataRecord& candidate = m_snapshot.records.at(row);
+                if (candidate.recipeId != recipeId) continue;
+                if (recordBindingKey(candidate) == recordBindingKey(record)) break;
+                ++recipeIndex;
+            }
+            m_mapSelectedIndexes[recipeId] = recipeIndex;
+            rebuildFields();
+            return true;
+        }
+    }
+    m_sLastError = "recipe_runtime_record_not_found";
+    return false;
+}
+
+bool CRecipeRuntimeService::selectRecordIndex(const std::string& recipeId, int zeroBasedIndex)
+{
+    if (zeroBasedIndex < 0 || zeroBasedIndex > 65535)
+    {
+        m_sLastError = "recipe_runtime_selection_out_of_range";
+        return false;
+    }
+    m_mapSelectedIndexes[recipeId] = zeroBasedIndex;
+    rebuildFields();
+    return true;
+}
+
+void CRecipeRuntimeService::setOperationResult(const std::string& recipeId, int resultCode)
+{
+    m_mapOperationResults[recipeId] = resultCode;
+    rebuildFields();
+}
+
+std::string CRecipeRuntimeService::lastError() const
+{
+    return m_sLastError;
+}
+
+bool CRecipeRuntimeService::isLoaded() const
+{
+    return m_bLoaded;
+}
+
+std::string CRecipeRuntimeService::normalizedAddressKey(const std::string& canonicalAddress) const
+{
+    return QString::fromStdString(canonicalAddress).trimmed().toUpper().toStdString();
+}
+
+QVariant CRecipeRuntimeService::defaultValueForType(const std::string& dataType) const
+{
+    const QString normalized = QString::fromStdString(dataType).trimmed().toUpper();
+    if (normalized == QStringLiteral("BOOL"))
+    {
+        return QVariant(false);
+    }
+    if (normalized == QStringLiteral("REAL32") || normalized == QStringLiteral("REAL64"))
+    {
+        return QVariant(0.0);
+    }
+    if (normalized == QStringLiteral("STRING") || normalized == QStringLiteral("RAW")
+        || normalized == QStringLiteral("ASCII") || normalized == QStringLiteral("UNICODE")
+        || normalized == QStringLiteral("HIGHLOW"))
+    {
+        return QVariant(QString());
+    }
+    if (normalized.startsWith(QStringLiteral("UINT")))
+    {
+        return QVariant::fromValue<qulonglong>(0);
+    }
+    return QVariant(static_cast<qlonglong>(0));
+}

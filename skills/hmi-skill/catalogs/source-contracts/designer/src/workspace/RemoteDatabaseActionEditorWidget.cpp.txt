@@ -1,0 +1,666 @@
+#include "workspace/RemoteDatabaseActionEditorWidget.h"
+
+#include "workspace/GraphicalQueryMetadata.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/PageDocument.h"
+#include "document/ProjectDocument.h"
+#include "editor/PageEditorWidget.h"
+#include "editor/PageWidgetItem.h"
+#include "workspace/ControlDcValueSelectDialog.h"
+#include "workspace/ControlReferenceSelectDialog.h"
+#include "workspace/SiteSettingsRepository.h"
+
+#include "eutils_arm_v3.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QGraphicsScene>
+#include <QGraphicsView>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QThread>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kMappingRole = Qt::UserRole + 801;
+
+QPushButton *compactButton(const QString &text, QWidget *parent)
+{
+    auto *button = new QPushButton(text, parent);
+    button->setFixedWidth(UiScale::px(30, parent));
+    return button;
+}
+
+QWidget *readOnlyPicker(QLineEdit **editOut, QPushButton **buttonOut, QWidget *parent)
+{
+    auto *host = new QWidget(parent);
+    auto *layout = new QHBoxLayout(host);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(UiScale::px(3, host));
+    auto *edit = new QLineEdit(host);
+    edit->setReadOnly(true);
+    auto *button = new QPushButton(QStringLiteral("..."), host);
+    button->setFixedWidth(UiScale::px(30, host));
+    layout->addWidget(edit, 1);
+    layout->addWidget(button);
+    *editOut = edit;
+    *buttonOut = button;
+    return host;
+}
+
+QString addressSummary(const QVariantMap &address)
+{
+    return QStringLiteral("%1 / %2 / %3")
+        .arg(address.value(QStringLiteral("deviceId")).toString(),
+             address.value(QStringLiteral("segment")).toString(),
+             address.value(QStringLiteral("address")).toString());
+}
+
+QVariantMap addressMap(const ControlDcValueSelection &selection)
+{
+    return {{QStringLiteral("deviceId"), selection.deviceId},
+            {QStringLiteral("segment"), selection.segment},
+            {QStringLiteral("address"), selection.address},
+            {QStringLiteral("type"), selection.dataType},
+            {QStringLiteral("length"), selection.length},
+            {QStringLiteral("bitStart"), selection.bitStart}};
+}
+
+ControlDcValueSelection selectionFromAddress(const QVariantMap &address)
+{
+    ControlDcValueSelection value;
+    value.deviceId = address.value(QStringLiteral("deviceId")).toString();
+    value.segment = address.value(QStringLiteral("segment")).toString();
+    value.address = address.value(QStringLiteral("address")).toString();
+    value.dataType = address.value(QStringLiteral("type")).toString();
+    value.length = qMax(1, address.value(QStringLiteral("length"), 1).toInt());
+    value.bitStart = address.value(QStringLiteral("bitStart"), -1).toInt();
+    return value;
+}
+
+} // namespace
+
+RemoteDatabaseActionEditorWidget::RemoteDatabaseActionEditorWidget(ProjectDocument *projectDocument,
+                                                                   PageWidgetItem *currentItem,
+                                                                   Mode mode,
+                                                                   QWidget *parent)
+    : QWidget(parent)
+    , m_projectDocument(projectDocument)
+    , m_currentItem(currentItem)
+    , m_mode(mode)
+{
+    buildUi();
+}
+
+void RemoteDatabaseActionEditorWidget::buildUi()
+{
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(UiScale::px(6, this));
+    root->setAlignment(Qt::AlignTop);
+
+    auto *sqlGroup = new QGroupBox(trs("SQL"), this);
+    auto *sqlLayout = new QVBoxLayout(sqlGroup);
+    sqlLayout->setContentsMargins(UiScale::px(8, sqlGroup), UiScale::px(6, sqlGroup),
+                                  UiScale::px(8, sqlGroup), UiScale::px(8, sqlGroup));
+    m_sqlEdit = new QPlainTextEdit(sqlGroup);
+    m_sqlEdit->setFixedHeight(UiScale::px(88, this));
+    m_sqlEdit->setPlaceholderText(trs("Use OTL placeholders, for example :id<int>."));
+    sqlLayout->addWidget(m_sqlEdit);
+    root->addWidget(sqlGroup);
+    connect(m_sqlEdit, &QPlainTextEdit::textChanged, this, [this]() {
+        refreshParameterFields();
+        if (!m_loading) emit valueChanged();
+    });
+
+    auto *parameterGroup = new QGroupBox(trs("Parameters"), this);
+    auto *parameterLayout = new QVBoxLayout(parameterGroup);
+    parameterLayout->setContentsMargins(UiScale::px(8, parameterGroup), UiScale::px(6, parameterGroup),
+                                        UiScale::px(8, parameterGroup), UiScale::px(8, parameterGroup));
+    auto *parameterToolbar = new QHBoxLayout();
+    auto *parameterAdd = compactButton(QStringLiteral("+"), parameterGroup);
+    auto *parameterRemove = compactButton(QStringLiteral("-"), parameterGroup);
+    parameterAdd->setToolTip(trs("Add"));
+    parameterRemove->setToolTip(trs("Delete"));
+    parameterToolbar->addWidget(parameterAdd);
+    parameterToolbar->addWidget(parameterRemove);
+    parameterToolbar->addStretch(1);
+    parameterLayout->addLayout(parameterToolbar);
+    m_parameterTable = new QTableWidget(parameterGroup);
+    m_parameterTable->setColumnCount(3);
+    m_parameterTable->setHorizontalHeaderLabels({trs("Field"), trs("Source"), trs("Value")});
+    m_parameterTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+    m_parameterTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+    m_parameterTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    m_parameterTable->setColumnWidth(0, UiScale::px(170, this));
+    m_parameterTable->setColumnWidth(1, UiScale::px(90, this));
+    m_parameterTable->verticalHeader()->setVisible(false);
+    m_parameterTable->verticalHeader()->setDefaultSectionSize(UiScale::px(30, this));
+    m_parameterTable->setMinimumHeight(UiScale::px(96, this));
+    m_parameterTable->setMaximumHeight(UiScale::px(150, this));
+    m_parameterTable->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    parameterLayout->addWidget(m_parameterTable);
+    root->addWidget(parameterGroup);
+    connect(parameterAdd, &QPushButton::clicked, this, [this]() { addParameterRow(); emit valueChanged(); });
+    connect(parameterRemove, &QPushButton::clicked, this, [this]() {
+        const int row = m_parameterTable->currentRow();
+        if (row >= 0) { m_parameterTable->removeRow(row); emit valueChanged(); }
+    });
+
+    if (m_mode == Mode::Query) {
+        auto *rangeGroup = new QGroupBox(trs("Query Range"), this);
+        auto *rangeLayout = new QGridLayout(rangeGroup);
+        rangeLayout->setContentsMargins(UiScale::px(8, rangeGroup), UiScale::px(6, rangeGroup),
+                                        UiScale::px(8, rangeGroup), UiScale::px(8, rangeGroup));
+        rangeLayout->setHorizontalSpacing(UiScale::px(6, rangeGroup));
+        rangeLayout->setVerticalSpacing(UiScale::px(4, rangeGroup));
+        m_startSpin = new QSpinBox(rangeGroup);
+        m_startSpin->setRange(0, 100000000);
+        m_countSpin = new QSpinBox(rangeGroup);
+        m_countSpin->setRange(1, 1000000);
+        m_countSpin->setValue(100);
+        m_startSpin->setFixedWidth(UiScale::px(88, rangeGroup));
+        m_countSpin->setFixedWidth(UiScale::px(88, rangeGroup));
+        auto *startLabel = new QLabel(trs("Start Row"), rangeGroup);
+        auto *countLabel = new QLabel(trs("Row Count"), rangeGroup);
+        startLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        countLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        rangeLayout->addWidget(startLabel, 0, 0);
+        rangeLayout->addWidget(m_startSpin, 0, 1);
+        rangeLayout->addWidget(countLabel, 0, 2);
+        rangeLayout->addWidget(m_countSpin, 0, 3);
+        rangeLayout->setColumnStretch(4, 1);
+        root->addWidget(rangeGroup);
+        connect(m_startSpin, qOverload<int>(&QSpinBox::valueChanged), this, &RemoteDatabaseActionEditorWidget::valueChanged);
+        connect(m_countSpin, qOverload<int>(&QSpinBox::valueChanged), this, &RemoteDatabaseActionEditorWidget::valueChanged);
+
+        auto *outputGroup = new QGroupBox(trs("Result Output"), this);
+        auto *outputLayout = new QVBoxLayout(outputGroup);
+        outputLayout->setContentsMargins(UiScale::px(8, outputGroup), UiScale::px(6, outputGroup),
+                                         UiScale::px(8, outputGroup), UiScale::px(8, outputGroup));
+        outputLayout->setSpacing(UiScale::px(4, outputGroup));
+        m_fillGridCheck = new QCheckBox(trs("Fill Grid"), outputGroup);
+        auto *gridRow = new QHBoxLayout();
+        gridRow->setContentsMargins(0, 0, 0, 0);
+        gridRow->setSpacing(UiScale::px(6, outputGroup));
+        m_gridTargetCombo = new QComboBox(outputGroup);
+        gridRow->addWidget(m_gridTargetCombo, 1);
+        outputLayout->addWidget(m_fillGridCheck);
+        outputLayout->addLayout(gridRow);
+
+        auto *targetsRow = new QHBoxLayout();
+        targetsRow->setContentsMargins(0, 0, 0, 0);
+        targetsRow->setSpacing(UiScale::px(6, outputGroup));
+        m_writeTargetsCheck = new QCheckBox(trs("Write Targets"), outputGroup);
+        targetsRow->addWidget(m_writeTargetsCheck);
+        targetsRow->addStretch(1);
+        m_readFieldsButton = new QPushButton(trs("Read Fields"), outputGroup);
+        targetsRow->addWidget(m_readFieldsButton);
+        outputLayout->addLayout(targetsRow);
+
+        m_outputTargetsHost = new QWidget(outputGroup);
+        auto *targetsLayout = new QVBoxLayout(m_outputTargetsHost);
+        targetsLayout->setContentsMargins(0, 0, 0, 0);
+        targetsLayout->setSpacing(UiScale::px(4, m_outputTargetsHost));
+        auto *outputToolbar = new QHBoxLayout();
+        outputToolbar->setContentsMargins(0, 0, 0, 0);
+        outputToolbar->setSpacing(UiScale::px(4, m_outputTargetsHost));
+        auto *outputAdd = compactButton(QStringLiteral("+"), outputGroup);
+        auto *outputRemove = compactButton(QStringLiteral("-"), outputGroup);
+        outputToolbar->addWidget(outputAdd);
+        outputToolbar->addWidget(outputRemove);
+        outputToolbar->addStretch(1);
+        targetsLayout->addLayout(outputToolbar);
+        m_outputTable = new QTableWidget(outputGroup);
+        m_outputTable->setColumnCount(3);
+        m_outputTable->setHorizontalHeaderLabels({trs("Field"), trs("Target"), trs("Value")});
+        m_outputTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+        m_outputTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+        m_outputTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        m_outputTable->setColumnWidth(0, UiScale::px(160, this));
+        m_outputTable->setColumnWidth(1, UiScale::px(90, this));
+        m_outputTable->verticalHeader()->setVisible(false);
+        m_outputTable->verticalHeader()->setDefaultSectionSize(UiScale::px(30, this));
+        m_outputTable->setMinimumHeight(UiScale::px(96, this));
+        m_outputTable->setMaximumHeight(UiScale::px(150, this));
+        m_outputTable->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        targetsLayout->addWidget(m_outputTable);
+        outputLayout->addWidget(m_outputTargetsHost);
+        root->addWidget(outputGroup);
+        connect(m_fillGridCheck, &QCheckBox::toggled, this, [this]() { updateQueryOutputVisibility(); emit valueChanged(); });
+        connect(m_writeTargetsCheck, &QCheckBox::toggled, this, [this]() { updateQueryOutputVisibility(); emit valueChanged(); });
+        connect(m_gridTargetCombo, &QComboBox::currentTextChanged, this, [this]() {
+            if (!m_loading) emit valueChanged();
+        });
+        connect(m_readFieldsButton, &QPushButton::clicked, this, &RemoteDatabaseActionEditorWidget::readResultFields);
+        connect(outputAdd, &QPushButton::clicked, this, [this]() { addOutputRow(); emit valueChanged(); });
+        connect(outputRemove, &QPushButton::clicked, this, [this]() {
+            const int row = m_outputTable->currentRow();
+            if (row >= 0) { m_outputTable->removeRow(row); emit valueChanged(); }
+        });
+        updateQueryOutputVisibility();
+        refreshGridTargets();
+    }
+    root->addStretch(1);
+}
+
+void RemoteDatabaseActionEditorWidget::readResultFields()
+{
+    const QString sql = m_sqlEdit->toPlainText().trimmed();
+    if (sql.isEmpty()) {
+        QMessageBox::warning(this, trs("Remote Access"), trs("Please enter SQL first."));
+        return;
+    }
+
+    CIntent parameter;
+    for (int row = 0; row < m_parameterTable->rowCount(); ++row) {
+        const QVariantMap item = parameterRow(row);
+        const QString field = item.value(QStringLiteral("field")).toString().trimmed();
+        if (field.isEmpty()) continue;
+        if (item.value(QStringLiteral("source")).toString() != QStringLiteral("input")) {
+            QMessageBox::warning(this, trs("Remote Access"),
+                                 trs("Reading fields only supports Input parameter values."));
+            return;
+        }
+        parameter.set(field.toStdString(), item.value(QStringLiteral("input")).toString().toStdString());
+    }
+
+    SiteSettingsValueMap settings;
+    QString settingsError;
+    SiteSettingsRepository repository(
+        m_projectDocument != nullptr
+            ? (m_projectDocument->sourceProjectDataPath().isEmpty()
+                   ? m_projectDocument->projectFilePath()
+                   : m_projectDocument->sourceProjectDataPath())
+            : QString());
+    if (!repository.load(&settings, &settingsError)) {
+        QMessageBox::warning(this, trs("Remote Access"), settingsError);
+        return;
+    }
+    if (settings.value(QStringLiteral("remote_db_enabled")) != QStringLiteral("1")) {
+        QMessageBox::warning(this, trs("Remote Access"),
+                             trs("Enable TCE Protocol (Touchnet) in Project Settings first."));
+        return;
+    }
+    const QString server = settings.value(QStringLiteral("remote_db_server")).trimmed();
+    const int port = settings.value(QStringLiteral("remote_db_port")).toInt();
+    if (server.isEmpty() || port <= 0 || port > 65535) {
+        QMessageBox::warning(this, trs("Remote Access"),
+                             trs("Configure Remote Database Server and Port in Project Settings first."));
+        return;
+    }
+
+    m_readFieldsButton->setEnabled(false);
+    const QPointer<RemoteDatabaseActionEditorWidget> self(this);
+    QThread *worker = QThread::create([self, server, port, sql, parameterText = QString::fromStdString(parameter.toString())]() {
+        QStringList fields;
+        QString error;
+        CEICEDBUtil database;
+        database.setServer(server.toStdString().c_str(), port);
+        database.setConnectTimeOut(3000);
+        database.setInvocationTimeout(5000);
+        if (!database.login()) {
+            error = QString::fromUtf8("Unable to connect to the remote database server.");
+        } else {
+            CSelectHelp result;
+            std::string nativeError;
+            if (database.selectTop(0, 1, graphicalQueryGbkText(sql),
+                                   graphicalQueryGbkText(parameterText), result, nativeError) < 0) {
+                error = graphicalQueryGbkText(nativeError);
+            } else {
+                for (const std::string &field : result._fields)
+                    fields.push_back(graphicalQueryGbkText(field));
+            }
+            database.logout();
+        }
+        if (self.isNull()) return;
+        QMetaObject::invokeMethod(self.data(), [self, fields, error]() {
+            if (self.isNull()) return;
+            self->m_readFieldsButton->setEnabled(true);
+            if (!error.isEmpty()) {
+                QMessageBox::warning(self.data(), trs("Remote Access"), error);
+                return;
+            }
+            self->m_remoteResultFields = fields;
+            self->refreshParameterFields();
+            if (fields.isEmpty()) QMessageBox::information(self.data(), trs("Remote Access"), trs("No result fields were returned."));
+        }, Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+QList<RemoteDatabaseActionEditorWidget::OtlField> RemoteDatabaseActionEditorWidget::otlFields() const
+{
+    QList<OtlField> fields;
+    const QRegularExpression expression(QStringLiteral(R"(:([A-Za-z_][A-Za-z0-9_]*)\s*<([^>]+)>)"));
+    QRegularExpressionMatchIterator it = expression.globalMatch(m_sqlEdit->toPlainText());
+    while (it.hasNext()) {
+        const QRegularExpressionMatch match = it.next();
+        const QString name = match.captured(1).trimmed();
+        if (name.isEmpty()) continue;
+        bool exists = false;
+        for (const OtlField &field : fields) if (field.name.compare(name, Qt::CaseInsensitive) == 0) { exists = true; break; }
+        if (!exists) fields.push_back({name, match.captured(2).trimmed()});
+    }
+    return fields;
+}
+
+void RemoteDatabaseActionEditorWidget::refreshParameterFields()
+{
+    if (m_parameterTable == nullptr) return;
+    const QList<OtlField> fields = otlFields();
+    for (int row = 0; row < m_parameterTable->rowCount(); ++row) {
+        auto *combo = qobject_cast<QComboBox *>(m_parameterTable->cellWidget(row, 0));
+        if (combo == nullptr) continue;
+        const QString current = combo->currentData().toString();
+        QSignalBlocker blocker(combo);
+        combo->clear();
+        for (const OtlField &field : fields)
+            combo->addItem(QStringLiteral("%1 <%2>").arg(field.name, field.type), field.name);
+        const int index = combo->findData(current);
+        combo->setCurrentIndex(index >= 0 ? index : (combo->count() > 0 ? 0 : -1));
+    }
+    if (m_outputTable != nullptr) {
+        const QStringList outputFields = resultFieldNames();
+        for (int row = 0; row < m_outputTable->rowCount(); ++row) {
+            auto *combo = qobject_cast<QComboBox *>(m_outputTable->cellWidget(row, 0));
+            if (combo == nullptr) continue;
+            const QString current = combo->currentText();
+            QSignalBlocker blocker(combo);
+            combo->clear();
+            combo->addItems(outputFields);
+            combo->setCurrentIndex(combo->findText(current));
+        }
+    }
+}
+
+void RemoteDatabaseActionEditorWidget::addParameterRow(const QVariantMap &value)
+{
+    const int row = m_parameterTable->rowCount();
+    m_parameterTable->insertRow(row);
+    auto *field = new QComboBox(m_parameterTable);
+    for (const OtlField &item : otlFields()) field->addItem(QStringLiteral("%1 <%2>").arg(item.name, item.type), item.name);
+    const int fieldIndex = field->findData(value.value(QStringLiteral("field")).toString());
+    field->setCurrentIndex(fieldIndex >= 0 ? fieldIndex : (field->count() > 0 ? 0 : -1));
+    m_parameterTable->setCellWidget(row, 0, field);
+    auto *source = new QComboBox(m_parameterTable);
+    source->addItem(trs("Input"), QStringLiteral("input"));
+    source->addItem(trs("Control"), QStringLiteral("control"));
+    source->addItem(trs("Address"), QStringLiteral("address"));
+    const int sourceIndex = source->findData(value.value(QStringLiteral("source"), QStringLiteral("input")).toString());
+    source->setCurrentIndex(sourceIndex >= 0 ? sourceIndex : 0);
+    m_parameterTable->setCellWidget(row, 1, source);
+    auto *marker = new QTableWidgetItem;
+    marker->setData(kMappingRole, value);
+    m_parameterTable->setItem(row, 0, marker);
+    rebuildParameterValueCell(row);
+    connect(field, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() { if (!m_loading) emit valueChanged(); });
+    connect(source, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, row]() {
+        if (m_loading) return;
+        QTableWidgetItem *marker = m_parameterTable->item(row, 0);
+        if (marker != nullptr) marker->setData(kMappingRole, QVariantMap{});
+        rebuildParameterValueCell(row);
+        emit valueChanged();
+    });
+}
+
+void RemoteDatabaseActionEditorWidget::rebuildParameterValueCell(int row)
+{
+    const auto *source = qobject_cast<QComboBox *>(m_parameterTable->cellWidget(row, 1));
+    const QString sourceType = source != nullptr ? source->currentData().toString() : QStringLiteral("input");
+    const QVariantMap saved = m_parameterTable->item(row, 0) != nullptr
+        ? m_parameterTable->item(row, 0)->data(kMappingRole).toMap() : QVariantMap{};
+    m_parameterTable->removeCellWidget(row, 2);
+    if (sourceType == QStringLiteral("input")) {
+        auto *edit = new QLineEdit(saved.value(QStringLiteral("input")).toString(), m_parameterTable);
+        m_parameterTable->setCellWidget(row, 2, edit);
+        connect(edit, &QLineEdit::textChanged, this, [this]() { if (!m_loading) emit valueChanged(); });
+    } else {
+        QLineEdit *edit = nullptr;
+        QPushButton *button = nullptr;
+        QWidget *picker = readOnlyPicker(&edit, &button, m_parameterTable);
+        if (sourceType == QStringLiteral("control")) edit->setText(saved.value(QStringLiteral("controlId")).toString());
+        else edit->setText(addressSummary(saved.value(QStringLiteral("address")).toMap()));
+        m_parameterTable->setCellWidget(row, 2, picker);
+        connect(button, &QPushButton::clicked, this, [this, row, sourceType]() {
+            if (sourceType == QStringLiteral("control")) chooseControlValue(row); else chooseAddressValue(row);
+        });
+    }
+}
+
+void RemoteDatabaseActionEditorWidget::chooseControlValue(int row)
+{
+    QVariantMap saved = m_parameterTable->item(row, 0)->data(kMappingRole).toMap();
+    ControlReferenceSelectOptions options;
+    options.title = trs("Select Source Control");
+    options.includeCurrentItem = true;
+    options.extendedWidgetTypes = QStringList() << QStringLiteral("grid");
+    options.currentSelection.widgetId = saved.value(QStringLiteral("controlId")).toString();
+    options.currentSelection.widgetType = saved.value(QStringLiteral("widgetType")).toString();
+    const ControlReferenceSelection selection = ControlReferenceSelectDialog::chooseReference(this, m_currentItem, options);
+    if (!selection.isValid()) return;
+    saved.insert(QStringLiteral("controlId"), selection.widgetId);
+    saved.insert(QStringLiteral("widgetType"), selection.widgetType);
+    saved.insert(QStringLiteral("extType"), selection.extType);
+    saved.insert(QStringLiteral("extValue"), selection.extValue);
+    saved.insert(QStringLiteral("extRowNumber"), selection.extRowNumber);
+    m_parameterTable->item(row, 0)->setData(kMappingRole, saved);
+    rebuildParameterValueCell(row);
+    emit valueChanged();
+}
+
+void RemoteDatabaseActionEditorWidget::chooseAddressValue(int row)
+{
+    QVariantMap saved = m_parameterTable->item(row, 0)->data(kMappingRole).toMap();
+    const ControlDcValueSelection selection = ControlDcValueSelectDialog::chooseValue(
+        this, m_projectDocument, selectionFromAddress(saved.value(QStringLiteral("address")).toMap()));
+    if (!selection.isValid()) return;
+    saved.insert(QStringLiteral("address"), addressMap(selection));
+    m_parameterTable->item(row, 0)->setData(kMappingRole, saved);
+    rebuildParameterValueCell(row);
+    emit valueChanged();
+}
+
+QVariantMap RemoteDatabaseActionEditorWidget::parameterRow(int row) const
+{
+    const auto *field = qobject_cast<QComboBox *>(m_parameterTable->cellWidget(row, 0));
+    const auto *source = qobject_cast<QComboBox *>(m_parameterTable->cellWidget(row, 1));
+    QVariantMap result = m_parameterTable->item(row, 0)->data(kMappingRole).toMap();
+    result.insert(QStringLiteral("field"), field != nullptr ? field->currentData().toString() : QString());
+    const QString sourceType = source != nullptr ? source->currentData().toString() : QStringLiteral("input");
+    result.insert(QStringLiteral("source"), sourceType);
+    if (sourceType == QStringLiteral("input")) {
+        if (const auto *edit = qobject_cast<QLineEdit *>(m_parameterTable->cellWidget(row, 2))) result.insert(QStringLiteral("input"), edit->text());
+    }
+    return result;
+}
+
+QStringList RemoteDatabaseActionEditorWidget::resultFieldNames() const
+{
+    if (!m_remoteResultFields.isEmpty()) return m_remoteResultFields;
+    QStringList values;
+    const QString sql = m_sqlEdit->toPlainText();
+    const QRegularExpression selectExpression(QStringLiteral(R"(^\s*select\s+(.+?)\s+from\s)"), QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
+    const QRegularExpressionMatch match = selectExpression.match(sql);
+    if (!match.hasMatch()) return values;
+    const QStringList parts = match.captured(1).split(',', Qt::SkipEmptyParts);
+    for (QString part : parts) {
+        part = part.trimmed();
+        const QRegularExpression aliasExpression(QStringLiteral(R"(\s+as\s+([A-Za-z_][A-Za-z0-9_]*))"), QRegularExpression::CaseInsensitiveOption);
+        QRegularExpressionMatch alias = aliasExpression.match(part);
+        QString field = alias.hasMatch() ? alias.captured(1) : part.section('.', -1).trimmed();
+        if (field != QStringLiteral("*") && !field.isEmpty() && !values.contains(field, Qt::CaseInsensitive)) values.push_back(field);
+    }
+    return values;
+}
+
+void RemoteDatabaseActionEditorWidget::addOutputRow(const QVariantMap &value)
+{
+    const int row = m_outputTable->rowCount();
+    m_outputTable->insertRow(row);
+    auto *field = new QComboBox(m_outputTable);
+    field->addItems(resultFieldNames());
+    field->setCurrentText(value.value(QStringLiteral("field")).toString());
+    m_outputTable->setCellWidget(row, 0, field);
+    auto *targetType = new QComboBox(m_outputTable);
+    targetType->addItem(trs("Control"), QStringLiteral("control"));
+    targetType->addItem(trs("Address"), QStringLiteral("address"));
+    targetType->setCurrentIndex(targetType->findData(value.value(QStringLiteral("targetType"), QStringLiteral("control")).toString()));
+    m_outputTable->setCellWidget(row, 1, targetType);
+    auto *marker = new QTableWidgetItem;
+    marker->setData(kMappingRole, value);
+    m_outputTable->setItem(row, 0, marker);
+    rebuildOutputTargetCell(row);
+    connect(field, &QComboBox::currentTextChanged, this, [this]() { if (!m_loading) emit valueChanged(); });
+    connect(targetType, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, row]() { rebuildOutputTargetCell(row); emit valueChanged(); });
+}
+
+void RemoteDatabaseActionEditorWidget::rebuildOutputTargetCell(int row)
+{
+    const auto *type = qobject_cast<QComboBox *>(m_outputTable->cellWidget(row, 1));
+    const QString targetType = type != nullptr ? type->currentData().toString() : QStringLiteral("control");
+    const QVariantMap saved = m_outputTable->item(row, 0)->data(kMappingRole).toMap();
+    m_outputTable->removeCellWidget(row, 2);
+    QLineEdit *edit = nullptr;
+    QPushButton *button = nullptr;
+    QWidget *picker = readOnlyPicker(&edit, &button, m_outputTable);
+    edit->setText(targetType == QStringLiteral("control")
+        ? saved.value(QStringLiteral("targetControlId")).toString()
+        : addressSummary(saved.value(QStringLiteral("targetAddress")).toMap()));
+    m_outputTable->setCellWidget(row, 2, picker);
+    connect(button, &QPushButton::clicked, this, [this, row]() { chooseOutputTarget(row); });
+}
+
+void RemoteDatabaseActionEditorWidget::chooseOutputTarget(int row)
+{
+    QVariantMap saved = m_outputTable->item(row, 0)->data(kMappingRole).toMap();
+    const auto *type = qobject_cast<QComboBox *>(m_outputTable->cellWidget(row, 1));
+    if (type != nullptr && type->currentData().toString() == QStringLiteral("address")) {
+        const ControlDcValueSelection selection = ControlDcValueSelectDialog::chooseValue(
+            this, m_projectDocument, selectionFromAddress(saved.value(QStringLiteral("targetAddress")).toMap()));
+        if (!selection.isValid()) return;
+        saved.insert(QStringLiteral("targetAddress"), addressMap(selection));
+    } else {
+        ControlReferenceSelectOptions options;
+        options.title = trs("Select Target Control");
+        options.includeCurrentItem = true;
+        options.currentSelection.widgetId = saved.value(QStringLiteral("targetControlId")).toString();
+        const ControlReferenceSelection selection = ControlReferenceSelectDialog::chooseReference(this, m_currentItem, options);
+        if (!selection.isValid()) return;
+        saved.insert(QStringLiteral("targetControlId"), selection.widgetId);
+    }
+    m_outputTable->item(row, 0)->setData(kMappingRole, saved);
+    rebuildOutputTargetCell(row);
+    emit valueChanged();
+}
+
+QVariantMap RemoteDatabaseActionEditorWidget::outputRow(int row) const
+{
+    const auto *field = qobject_cast<QComboBox *>(m_outputTable->cellWidget(row, 0));
+    const auto *type = qobject_cast<QComboBox *>(m_outputTable->cellWidget(row, 1));
+    QVariantMap result = m_outputTable->item(row, 0)->data(kMappingRole).toMap();
+    result.insert(QStringLiteral("field"), field != nullptr ? field->currentText().trimmed() : QString());
+    result.insert(QStringLiteral("targetType"), type != nullptr ? type->currentData().toString() : QStringLiteral("control"));
+    return result;
+}
+
+void RemoteDatabaseActionEditorWidget::refreshGridTargets(const QString &selectedId)
+{
+    const bool wasLoading = m_loading;
+    m_loading = true;
+    QStringList gridIds;
+    PageDocument *pageDocument = nullptr;
+    if (m_currentItem != nullptr && m_currentItem->scene() != nullptr) {
+        const QList<QGraphicsView *> views = m_currentItem->scene()->views();
+        for (QGraphicsView *view : views) {
+            for (QWidget *parent = view; parent != nullptr; parent = parent->parentWidget()) {
+                if (auto *editor = qobject_cast<PageEditorWidget *>(parent)) {
+                    pageDocument = editor->document();
+                    break;
+                }
+            }
+            if (pageDocument != nullptr) break;
+        }
+    }
+    if (pageDocument != nullptr) {
+        for (const PageWidgetRecord &record : pageDocument->widgetRecords()) {
+            if (record.state.widgetType.trimmed().compare(QStringLiteral("grid"), Qt::CaseInsensitive) != 0) continue;
+            const QString widgetId = record.state.widgetId.trimmed();
+            if (!widgetId.isEmpty() && !gridIds.contains(widgetId)) gridIds.push_back(widgetId);
+        }
+    }
+    gridIds.sort();
+    const QString expectedId = selectedId.trimmed().isEmpty() && m_gridTargetCombo != nullptr
+        ? m_gridTargetCombo->currentData().toString().trimmed()
+        : selectedId.trimmed();
+    QSignalBlocker blocker(m_gridTargetCombo);
+    m_gridTargetCombo->clear();
+    for (const QString &gridId : gridIds) m_gridTargetCombo->addItem(gridId, gridId);
+    const int selectedIndex = m_gridTargetCombo->findData(expectedId);
+    m_gridTargetCombo->setCurrentIndex(selectedIndex >= 0 ? selectedIndex : -1);
+    m_loading = wasLoading;
+}
+
+void RemoteDatabaseActionEditorWidget::updateQueryOutputVisibility()
+{
+    if (m_fillGridCheck == nullptr) return;
+    const bool gridEnabled = m_fillGridCheck->isChecked();
+    m_gridTargetCombo->setEnabled(gridEnabled);
+    const bool targetsEnabled = m_writeTargetsCheck->isChecked();
+    m_outputTargetsHost->setVisible(targetsEnabled);
+}
+
+void RemoteDatabaseActionEditorWidget::setValue(const QVariantMap &value)
+{
+    m_loading = true;
+    m_sqlEdit->setPlainText(value.value(QStringLiteral("sql")).toString());
+    if (m_startSpin != nullptr) m_startSpin->setValue(value.value(QStringLiteral("start"), 0).toInt());
+    if (m_countSpin != nullptr) m_countSpin->setValue(qMax(1, value.value(QStringLiteral("count"), 100).toInt()));
+    m_parameterTable->setRowCount(0);
+    for (const QVariant &row : value.value(QStringLiteral("parameters")).toList()) addParameterRow(row.toMap());
+    if (m_fillGridCheck != nullptr) {
+        m_fillGridCheck->setChecked(value.value(QStringLiteral("fillGrid")).toBool());
+        refreshGridTargets(value.value(QStringLiteral("gridTarget")).toString());
+        m_writeTargetsCheck->setChecked(value.value(QStringLiteral("writeTargets")).toBool());
+        m_outputTable->setRowCount(0);
+        for (const QVariant &row : value.value(QStringLiteral("outputs")).toList()) addOutputRow(row.toMap());
+    }
+    m_loading = false;
+    updateQueryOutputVisibility();
+}
+
+QVariantMap RemoteDatabaseActionEditorWidget::value() const
+{
+    QVariantMap result;
+    result.insert(QStringLiteral("sql"), m_sqlEdit->toPlainText().trimmed());
+    QVariantList parameters;
+    for (int row = 0; row < m_parameterTable->rowCount(); ++row) parameters.push_back(parameterRow(row));
+    result.insert(QStringLiteral("parameters"), parameters);
+    if (m_mode == Mode::Query) {
+        result.insert(QStringLiteral("start"), m_startSpin->value());
+        result.insert(QStringLiteral("count"), m_countSpin->value());
+        result.insert(QStringLiteral("fillGrid"), m_fillGridCheck->isChecked());
+        result.insert(QStringLiteral("gridTarget"), m_gridTargetCombo->currentData().toString().trimmed());
+        result.insert(QStringLiteral("writeTargets"), m_writeTargetsCheck->isChecked());
+        QVariantList outputs;
+        for (int row = 0; row < m_outputTable->rowCount(); ++row) outputs.push_back(outputRow(row));
+        result.insert(QStringLiteral("outputs"), outputs);
+    }
+    return result;
+}

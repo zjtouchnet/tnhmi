@@ -1,0 +1,609 @@
+#include "workspace/GridAddRowEditorWidget.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "editor/PageWidgetItem.h"
+#include "editor/WidgetDefaults.h"
+#include "workspace/GridDataTableDelegate.h"
+
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QGraphicsScene>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPainter>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QTimer>
+#include <QStyle>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace {
+
+constexpr int FieldKeyRole = Qt::UserRole + 301;
+constexpr int WidgetTypeRole = Qt::UserRole + 302;
+constexpr int WidgetIDRole = Qt::UserRole + 303;
+
+class GridAddRowValueDelegate final : public GridDataTableDelegate
+{
+public:
+    using GridDataTableDelegate::GridDataTableDelegate;
+
+    void paint(QPainter *painter,
+               const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override
+    {
+        if (index.column() != 0 && index.column() != 1) {
+            GridDataTableDelegate::paint(painter, option, index);
+            return;
+        }
+
+        QStyleOptionViewItem backgroundOption(option);
+        initStyleOption(&backgroundOption, index);
+        backgroundOption.text.clear();
+        QStyle *style = option.widget != nullptr ? option.widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &backgroundOption, painter, option.widget);
+
+        painter->save();
+        painter->setPen(option.state.testFlag(QStyle::State_Selected)
+            ? QColor(QStringLiteral("#172033"))
+            : option.palette.color(QPalette::Text));
+        const int horizontalPadding = UiScale::px(8, option.widget);
+        painter->drawText(option.rect.adjusted(horizontalPadding, 0, -horizontalPadding, 0),
+                          Qt::AlignLeft | Qt::AlignVCenter,
+                          index.data(Qt::DisplayRole).toString());
+        painter->restore();
+    }
+
+    void updateEditorGeometry(QWidget *editor,
+                              const QStyleOptionViewItem &option,
+                              const QModelIndex &index) const override
+    {
+        GridDataTableDelegate::updateEditorGeometry(editor, option, index);
+        if (editor == nullptr) return;
+        editor->setAutoFillBackground(true);
+        editor->setMaximumWidth(QWIDGETSIZE_MAX);
+        editor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+};
+
+QString normalizedWidgetType(const QString &widgetType)
+{
+    return widgetType.trimmed().toLower();
+}
+
+QString gridColumnKey(const GridColumnDefinition &column)
+{
+    const QString field = column.field.trimmed();
+    return field.isEmpty() ? column.name.trimmed() : field;
+}
+
+QString normalizedCheckValue(const QString &value)
+{
+    const QString normalized = value.trimmed().toLower();
+    return normalized == QStringLiteral("1") || normalized == QStringLiteral("true")
+        || normalized == QStringLiteral("yes") || normalized == QStringLiteral("on")
+        ? QStringLiteral("1") : QStringLiteral("0");
+}
+
+QString gridColumnOptionText(const GridColumnOption &option)
+{
+    const QString name = option.name.trimmed();
+    return name.isEmpty() ? option.id.trimmed() : name;
+}
+
+QString widgetInstanceName(const WidgetRenderState &state)
+{
+    const QString text = state.props.value(QStringLiteral("text")).toString().trimmed();
+    if (!text.isEmpty()) return text;
+    if (!state.displayName.trimmed().isEmpty()) return state.displayName.trimmed();
+    return widgetTypeDisplayName(state.widgetType);
+}
+
+QVariantMap selectSourceWidget(QWidget *parent,
+                               PageWidgetItem *currentItem,
+                               const QVariantMap &currentSource)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(trs("Select Control"));
+    dialog.resize(UiScale::size(560, 380, parent));
+    dialog.setMinimumSize(UiScale::size(500, 340, parent));
+
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(UiScale::px(10, parent), UiScale::px(10, parent),
+                               UiScale::px(10, parent), UiScale::px(10, parent));
+    layout->setSpacing(UiScale::px(8, parent));
+
+    auto *searchEdit = new QLineEdit(&dialog);
+    searchEdit->setClearButtonEnabled(true);
+    searchEdit->setPlaceholderText(trs("Search name or widgetID"));
+    layout->addWidget(searchEdit);
+
+    auto *table = new QTableWidget(&dialog);
+    table->setColumnCount(3);
+    table->setHorizontalHeaderLabels({trs("Name"), QStringLiteral("widgetID"), trs("Type")});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->verticalHeader()->setVisible(false);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setAlternatingRowColors(false);
+    layout->addWidget(table, 1);
+
+    QList<WidgetRenderState> states;
+    if (currentItem != nullptr && currentItem->scene() != nullptr) {
+        const QList<QGraphicsItem *> items = currentItem->scene()->items(Qt::AscendingOrder);
+        for (QGraphicsItem *graphicsItem : items) {
+            auto *widgetItem = qgraphicsitem_cast<PageWidgetItem *>(graphicsItem);
+            if (widgetItem == nullptr || widgetItem == currentItem) continue;
+            const WidgetRenderState state = widgetItem->renderState();
+            if (!state.widgetId.trimmed().isEmpty()) states.push_back(state);
+        }
+    }
+    std::sort(states.begin(), states.end(), [](const WidgetRenderState &left,
+                                               const WidgetRenderState &right) {
+        return left.widgetId.compare(right.widgetId, Qt::CaseInsensitive) < 0;
+    });
+
+    const auto refresh = [table, searchEdit, states, currentSource]() {
+        const QString filter = searchEdit->text().trimmed();
+        const QString currentWidgetID = currentSource.value(QStringLiteral("widgetID")).toString();
+        table->setRowCount(0);
+        int selectedRow = -1;
+        for (const WidgetRenderState &state : states) {
+            const QString name = widgetInstanceName(state);
+            const QString widgetID = state.widgetId.trimmed();
+            const QString type = widgetTypeDisplayName(state.widgetType);
+            const QString searchable = QStringLiteral("%1 %2 %3").arg(name, widgetID, type);
+            if (!filter.isEmpty() && !searchable.contains(filter, Qt::CaseInsensitive)) continue;
+            const int row = table->rowCount();
+            table->insertRow(row);
+            auto *nameItem = new QTableWidgetItem(name);
+            nameItem->setData(WidgetTypeRole, state.widgetType);
+            nameItem->setData(WidgetIDRole, widgetID);
+            table->setItem(row, 0, nameItem);
+            table->setItem(row, 1, new QTableWidgetItem(widgetID));
+            table->setItem(row, 2, new QTableWidgetItem(type));
+            if (widgetID == currentWidgetID) selectedRow = row;
+        }
+        if (table->rowCount() > 0) {
+            table->selectRow(selectedRow >= 0 ? selectedRow : 0);
+        }
+    };
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(trs("OK"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(trs("Cancel"));
+    layout->addWidget(buttons);
+
+    QObject::connect(searchEdit, &QLineEdit::textChanged, &dialog,
+                     [refresh](const QString &) { refresh(); });
+    QObject::connect(table, &QTableWidget::itemDoubleClicked, &dialog,
+                     [&dialog](QTableWidgetItem *) { dialog.accept(); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    refresh();
+
+    if (dialog.exec() != QDialog::Accepted || table->currentRow() < 0) return {};
+    const QTableWidgetItem *selected = table->item(table->currentRow(), 0);
+    if (selected == nullptr) return {};
+    return {
+        {QStringLiteral("widgetID"), selected->data(WidgetIDRole).toString()},
+        {QStringLiteral("widgetType"), selected->data(WidgetTypeRole).toString()}
+    };
+}
+
+bool shouldOpenPersistentEditor(const QString &type)
+{
+    const QString normalized = type.trimmed().toLower();
+    return normalized != QStringLiteral("check")
+        && normalized != QStringLiteral("color");
+}
+
+} // namespace
+
+GridAddRowEditorWidget::GridAddRowEditorWidget(PageWidgetItem *currentItem,
+                                               const QVariantMap &parameters,
+                                               QWidget *parent)
+    : QWidget(parent)
+    , m_currentItem(currentItem)
+{
+    setProperty("elasticActionEditor", true);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    buildUi();
+    loadInitialFields(parameters.value(QStringLiteral("fields")).toList());
+    populateTargetGrids(parameters.value(QStringLiteral("widgetID")).toString());
+}
+
+void GridAddRowEditorWidget::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(UiScale::px(8, this));
+    layout->setAlignment(Qt::AlignTop);
+
+    auto *targetRow = new QHBoxLayout();
+    targetRow->setContentsMargins(0, 0, 0, 0);
+    targetRow->setSpacing(UiScale::px(8, this));
+    auto *targetLabel = new QLabel(trs("Target Grid"), this);
+    m_targetCombo = new QComboBox(this);
+    m_targetCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_targetCombo->setMinimumContentsLength(24);
+    m_targetCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    targetRow->addWidget(targetLabel);
+    targetRow->addWidget(m_targetCombo, 1);
+    layout->addLayout(targetRow);
+
+    m_targetSummary = new QLabel(this);
+    m_targetSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_targetSummary->setStyleSheet(QStringLiteral("color: #64748B;"));
+    m_currentColumnName = new QLabel(this);
+    m_currentColumnName->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_currentColumnName->setStyleSheet(QStringLiteral("color: #64748B;"));
+    auto *summaryRow = new QHBoxLayout();
+    summaryRow->setContentsMargins(0, 0, 0, 0);
+    summaryRow->addWidget(m_targetSummary);
+    summaryRow->addStretch(1);
+    summaryRow->addWidget(m_currentColumnName);
+    layout->addLayout(summaryRow);
+
+    m_fieldTable = new QTableWidget(this);
+    m_fieldTable->setColumnCount(4);
+    m_fieldTable->setHorizontalHeaderLabels(
+        {trs("Field"), trs("Type"), trs("Value Mode"), trs("Configured Value")});
+    m_fieldTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+    m_fieldTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_fieldTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
+    m_fieldTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    m_fieldTable->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_fieldTable->horizontalHeader()->setMinimumHeight(UiScale::px(32, this));
+    m_fieldTable->setColumnWidth(0, UiScale::px(150, this));
+    m_fieldTable->setColumnWidth(2, UiScale::px(120, this));
+    m_fieldTable->verticalHeader()->setVisible(false);
+    m_fieldTable->verticalHeader()->setDefaultSectionSize(UiScale::px(30, this));
+    m_fieldTable->verticalHeader()->setMinimumSectionSize(UiScale::px(30, this));
+    m_fieldTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_fieldTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_fieldTable->setAlternatingRowColors(false);
+    m_fieldTable->setShowGrid(true);
+    m_fieldTable->setCornerButtonEnabled(false);
+    m_fieldTable->setEditTriggers(QAbstractItemView::DoubleClicked
+                                  | QAbstractItemView::SelectedClicked
+                                  | QAbstractItemView::EditKeyPressed);
+    m_fieldTable->setMinimumHeight(UiScale::px(360, this));
+    m_fieldTable->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    connect(m_fieldTable->horizontalHeader(), &QHeaderView::sectionResized,
+            m_fieldTable, [this](int, int, int) {
+                m_fieldTable->doItemsLayout();
+            });
+    layout->addWidget(m_fieldTable, 1);
+
+    connect(m_targetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) {
+                if (m_loading) return;
+                rebuildFieldTable();
+                emit valueChanged();
+            });
+    connect(m_fieldTable, &QTableWidget::itemChanged, this,
+            [this](QTableWidgetItem *item) {
+                if (m_loading || item == nullptr || item->column() != 3) return;
+                const int row = item->row();
+                const QString key = fieldKey(row);
+                if (key.isEmpty()) return;
+                QVariantMap config = m_fieldConfigurations.value(key);
+                if (config.value(QStringLiteral("valueMode"), QStringLiteral("fixed")).toString()
+                    != QStringLiteral("fixed")) return;
+                config.insert(QStringLiteral("value"), fixedValue(row));
+                m_fieldConfigurations.insert(key, config);
+                emit valueChanged();
+            });
+    connect(m_fieldTable, &QTableWidget::currentCellChanged, this,
+            [this](int currentRow, int, int, int) {
+                updateCurrentColumnName(currentRow);
+            });
+}
+
+void GridAddRowEditorWidget::loadInitialFields(const QVariantList &fields)
+{
+    for (const QVariant &fieldValue : fields) {
+        const QVariantMap field = fieldValue.toMap();
+        const QString key = field.value(QStringLiteral("field")).toString().trimmed();
+        if (!key.isEmpty()) m_fieldConfigurations.insert(key, field);
+    }
+}
+
+void GridAddRowEditorWidget::populateTargetGrids(const QString &selectedWidgetID)
+{
+    m_loading = true;
+    m_gridStates.clear();
+    m_targetCombo->clear();
+    if (m_currentItem != nullptr && m_currentItem->scene() != nullptr) {
+        const QList<QGraphicsItem *> items = m_currentItem->scene()->items(Qt::AscendingOrder);
+        for (QGraphicsItem *graphicsItem : items) {
+            auto *widgetItem = qgraphicsitem_cast<PageWidgetItem *>(graphicsItem);
+            if (widgetItem == nullptr) continue;
+            const WidgetRenderState state = widgetItem->renderState();
+            if (normalizedWidgetType(state.widgetType) != QStringLiteral("grid")
+                || state.widgetId.trimmed().isEmpty()) continue;
+            m_gridStates.insert(state.widgetId.trimmed(), state);
+        }
+    }
+    const QStringList widgetIDs = m_gridStates.keys();
+    for (const QString &widgetID : widgetIDs) {
+        m_targetCombo->addItem(widgetID, widgetID);
+    }
+    const int selectedIndex = m_targetCombo->findData(selectedWidgetID.trimmed());
+    if (selectedIndex >= 0) m_targetCombo->setCurrentIndex(selectedIndex);
+    m_loading = false;
+    rebuildFieldTable();
+}
+
+void GridAddRowEditorWidget::rebuildFieldTable()
+{
+    m_loading = true;
+    const QString widgetID = m_targetCombo->currentData().toString().trimmed();
+    const WidgetRenderState state = m_gridStates.value(widgetID);
+    m_columns = gridColumnDefinitionsFromVariantList(
+        state.props.value(QStringLiteral("columns")).toList());
+    m_targetSummary->setText(widgetID.isEmpty()
+        ? trs("No grid control is available on the current page.")
+        : QStringLiteral("widgetID: %1  |  %2").arg(widgetID).arg(trs("%1 columns").arg(m_columns.size())));
+
+    m_fieldTable->clearContents();
+    m_fieldTable->setRowCount(m_columns.size());
+    for (int row = 0; row < m_columns.size(); ++row) {
+        const GridColumnDefinition &column = m_columns.at(row);
+        const QString key = gridColumnKey(column);
+        auto *fieldItem = new QTableWidgetItem(key);
+        fieldItem->setData(FieldKeyRole, key);
+        fieldItem->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+        m_fieldTable->setItem(row, 0, fieldItem);
+        auto *typeItem = new QTableWidgetItem(typeDisplayName(column.type));
+        typeItem->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+        m_fieldTable->setItem(row, 1, typeItem);
+
+        QVariantMap config = m_fieldConfigurations.value(key);
+        if (config.isEmpty()) {
+            QString defaultValue = column.defaultValue;
+            if (column.type.trimmed().compare(QStringLiteral("check"), Qt::CaseInsensitive) == 0)
+                defaultValue = normalizedCheckValue(defaultValue);
+            config = {
+                {QStringLiteral("field"), key},
+                {QStringLiteral("type"), column.type},
+                {QStringLiteral("valueMode"), QStringLiteral("fixed")},
+                {QStringLiteral("value"), defaultValue}
+            };
+            m_fieldConfigurations.insert(key, config);
+        }
+
+        auto *modeCombo = new QComboBox(m_fieldTable);
+        modeCombo->addItem(trs("Fixed Value"), QStringLiteral("fixed"));
+        modeCombo->addItem(trs("Manual Input"), QStringLiteral("manual"));
+        modeCombo->addItem(trs("Source Control"), QStringLiteral("widget"));
+        const int modeIndex = modeCombo->findData(
+            config.value(QStringLiteral("valueMode"), QStringLiteral("fixed")).toString());
+        modeCombo->setCurrentIndex(modeIndex >= 0 ? modeIndex : 0);
+        m_fieldTable->setCellWidget(row, 2, modeCombo);
+        connect(modeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [this, row, modeCombo](int) {
+                    if (m_loading) return;
+                    const QString key = fieldKey(row);
+                    if (key.isEmpty()) return;
+                    QVariantMap config = m_fieldConfigurations.value(key);
+                    const QString mode = modeCombo->currentData().toString();
+                    config.insert(QStringLiteral("valueMode"), mode);
+                    m_fieldConfigurations.insert(key, config);
+                    rebuildValueCell(row, mode == QStringLiteral("widget"));
+                    emit valueChanged();
+                });
+
+        QList<GridColumnDefinition> delegateColumns;
+        for (int columnIndex = 0; columnIndex < 4; ++columnIndex)
+            delegateColumns.push_back(GridColumnDefinition{});
+        delegateColumns[3] = column;
+        auto *delegate = new GridAddRowValueDelegate(m_fieldTable);
+        delegate->setColumns(delegateColumns);
+        m_fieldTable->setItemDelegateForRow(row, delegate);
+        rebuildValueCell(row, false);
+        m_fieldTable->setRowHeight(row, UiScale::px(30, this));
+    }
+    m_loading = false;
+    if (m_columns.isEmpty()) {
+        updateCurrentColumnName(-1);
+    } else {
+        m_fieldTable->setCurrentCell(0, 0);
+        updateCurrentColumnName(0);
+    }
+    QTimer::singleShot(0, m_fieldTable, [this]() {
+        m_fieldTable->doItemsLayout();
+    });
+}
+
+void GridAddRowEditorWidget::updateCurrentColumnName(int row)
+{
+    const QString name = row >= 0 && row < m_columns.size()
+        ? m_columns.at(row).name.trimmed() : QString();
+    m_currentColumnName->setText(name.isEmpty()
+        ? QString() : QStringLiteral("%1: %2").arg(trs("Chinese Name"), name));
+    m_currentColumnName->setVisible(!name.isEmpty());
+}
+
+void GridAddRowEditorWidget::rebuildValueCell(int row, bool openSourceDialog)
+{
+    if (row < 0 || row >= m_columns.size()) return;
+    const QString key = fieldKey(row);
+    QVariantMap config = m_fieldConfigurations.value(key);
+    const QString mode = config.value(QStringLiteral("valueMode"), QStringLiteral("fixed")).toString();
+
+    if (QTableWidgetItem *oldItem = m_fieldTable->item(row, 3))
+        m_fieldTable->closePersistentEditor(oldItem);
+    m_fieldTable->removeCellWidget(row, 3);
+    delete m_fieldTable->takeItem(row, 3);
+
+    if (mode == QStringLiteral("manual")) {
+        auto *edit = new QLineEdit(config.value(QStringLiteral("value")).toString(), m_fieldTable);
+        m_fieldTable->setCellWidget(row, 3, edit);
+        connect(edit, &QLineEdit::textChanged, this, [this, key](const QString &text) {
+            if (m_loading) return;
+            QVariantMap current = m_fieldConfigurations.value(key);
+            current.insert(QStringLiteral("value"), text);
+            m_fieldConfigurations.insert(key, current);
+            emit valueChanged();
+        });
+        return;
+    }
+
+    if (mode == QStringLiteral("widget")) {
+        const QVariantMap source = config.value(QStringLiteral("source")).toMap();
+        const QString sourceWidgetID = source.value(QStringLiteral("widgetID")).toString().trimmed();
+        auto *button = new QPushButton(sourceWidgetID.isEmpty()
+            ? trs("Select Control...") : sourceWidgetID, m_fieldTable);
+        button->setProperty("sourceWidget", source);
+        m_fieldTable->setCellWidget(row, 3, button);
+        connect(button, &QPushButton::clicked, this, [this, row]() { chooseSourceWidget(row); });
+        if (openSourceDialog) chooseSourceWidget(row);
+        return;
+    }
+
+    QString value = config.value(QStringLiteral("value")).toString();
+    if (m_columns.at(row).type.trimmed().compare(QStringLiteral("check"), Qt::CaseInsensitive) == 0)
+        value = normalizedCheckValue(value);
+
+    const GridColumnDefinition &column = m_columns.at(row);
+    if (gridColumnTypeUsesOptions(column.type) && !column.options.isEmpty()) {
+        auto *combo = new QComboBox(m_fieldTable);
+        combo->setEditable(false);
+        combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        for (const GridColumnOption &option : column.options) {
+            const QString optionValue = option.id.trimmed();
+            if (optionValue.isEmpty()) continue;
+            combo->addItem(gridColumnOptionText(option), optionValue);
+        }
+        int valueIndex = combo->findData(value);
+        if (valueIndex < 0 && !value.trimmed().isEmpty()) {
+            combo->addItem(gridColumnDisplayTextForStoredValue(column, value), value);
+            valueIndex = combo->count() - 1;
+        }
+        if (valueIndex >= 0) {
+            combo->setCurrentIndex(valueIndex);
+        }
+        m_fieldTable->setCellWidget(row, 3, combo);
+        connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [this, key, combo](int) {
+                    if (m_loading) return;
+                    QVariantMap current = m_fieldConfigurations.value(key);
+                    current.insert(QStringLiteral("value"), combo->currentData().toString());
+                    m_fieldConfigurations.insert(key, current);
+                    emit valueChanged();
+                });
+        return;
+    }
+
+    const QString displayValue = column.type.trimmed().compare(
+        QStringLiteral("password"), Qt::CaseInsensitive) == 0
+        ? (value.isEmpty() ? QString() : QStringLiteral("••••"))
+        : gridColumnDisplayTextForStoredValue(column, value);
+    auto *item = new QTableWidgetItem(displayValue);
+    item->setData(GridDataTableDelegate::ValueRole, value);
+    item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsEditable);
+    m_fieldTable->setItem(row, 3, item);
+    if (shouldOpenPersistentEditor(column.type))
+        m_fieldTable->openPersistentEditor(item);
+}
+
+void GridAddRowEditorWidget::chooseSourceWidget(int row)
+{
+    const QString key = fieldKey(row);
+    if (key.isEmpty()) return;
+    QVariantMap config = m_fieldConfigurations.value(key);
+    const QVariantMap selected = selectSourceWidget(this, m_currentItem,
+                                                     config.value(QStringLiteral("source")).toMap());
+    if (selected.isEmpty()) return;
+    config.insert(QStringLiteral("source"), selected);
+    m_fieldConfigurations.insert(key, config);
+    if (auto *button = qobject_cast<QPushButton *>(m_fieldTable->cellWidget(row, 3)))
+        button->setText(selected.value(QStringLiteral("widgetID")).toString());
+    emit valueChanged();
+}
+
+QString GridAddRowEditorWidget::fieldKey(int row) const
+{
+    const QTableWidgetItem *item = m_fieldTable->item(row, 0);
+    return item == nullptr ? QString() : item->data(FieldKeyRole).toString().trimmed();
+}
+
+QString GridAddRowEditorWidget::fixedValue(int row) const
+{
+    if (auto *combo = qobject_cast<QComboBox *>(m_fieldTable->cellWidget(row, 3)))
+        return combo->currentData().toString();
+    const QTableWidgetItem *item = m_fieldTable->item(row, 3);
+    if (item == nullptr) return QString();
+    const QVariant stored = item->data(GridDataTableDelegate::ValueRole);
+    return stored.isValid() ? stored.toString() : item->text();
+}
+
+QVariantMap GridAddRowEditorWidget::fieldConfiguration(int row) const
+{
+    const QString key = fieldKey(row);
+    QVariantMap config = m_fieldConfigurations.value(key);
+    config.insert(QStringLiteral("field"), key);
+    if (row >= 0 && row < m_columns.size())
+        config.insert(QStringLiteral("type"), m_columns.at(row).type);
+    const QString mode = config.value(QStringLiteral("valueMode"), QStringLiteral("fixed")).toString();
+    if (mode == QStringLiteral("fixed")) {
+        config.insert(QStringLiteral("value"), fixedValue(row));
+        config.remove(QStringLiteral("source"));
+    } else if (mode == QStringLiteral("manual")) {
+        if (auto *edit = qobject_cast<QLineEdit *>(m_fieldTable->cellWidget(row, 3)))
+            config.insert(QStringLiteral("value"), edit->text());
+        config.remove(QStringLiteral("source"));
+    } else {
+        config.remove(QStringLiteral("value"));
+    }
+    return config;
+}
+
+QVariantMap GridAddRowEditorWidget::parameters() const
+{
+    QVariantList fields;
+    for (int row = 0; row < m_columns.size(); ++row)
+        fields.push_back(fieldConfiguration(row));
+    return {
+        {QStringLiteral("widgetID"), m_targetCombo->currentData().toString().trimmed()},
+        {QStringLiteral("fields"), fields}
+    };
+}
+
+QString GridAddRowEditorWidget::typeDisplayName(const QString &type)
+{
+    static const QMap<QString, QString> names = {
+        {QStringLiteral("text"), trs("Text")},
+        {QStringLiteral("check"), trs("Checkbox")},
+        {QStringLiteral("select"), trs("Select")},
+        {QStringLiteral("color"), trs("Color")},
+        {QStringLiteral("password"), trs("Password")},
+        {QStringLiteral("int"), trs("Integer")},
+        {QStringLiteral("float"), trs("Float")},
+        {QStringLiteral("slider"), trs("Slider")},
+        {QStringLiteral("directory"), trs("Directory")},
+        {QStringLiteral("time"), trs("Time")},
+        {QStringLiteral("date"), trs("Date")},
+        {QStringLiteral("datetime"), trs("Date Time")},
+        {QStringLiteral("progress"), trs("Progress")},
+        {QStringLiteral("customdialog"), trs("Custom Dialog")},
+        {QStringLiteral("propertydialog"), trs("Property Dialog")}
+    };
+    const QString normalized = type.trimmed().toLower();
+    return names.value(normalized, type.trimmed());
+}

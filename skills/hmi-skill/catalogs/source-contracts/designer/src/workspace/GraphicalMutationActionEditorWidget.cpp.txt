@@ -1,0 +1,812 @@
+#include "workspace/GraphicalMutationActionEditorWidget.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/ProjectDocument.h"
+#include "editor/PageWidgetItem.h"
+#include "workspace/ControlReferenceSelectDialog.h"
+#include "workspace/GraphicalQueryMetadata.h"
+#include "workspace/SiteSettingsRepository.h"
+#include "workspace/ValueSourceEditorWidget.h"
+
+#include "eutils_arm_v3.h"
+
+#include <QAbstractItemView>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QSet>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QThread>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kConfigRole = Qt::UserRole + 947;
+
+QString operationName(GraphicalMutationActionEditorWidget::Mode mode)
+{
+    if (mode == GraphicalMutationActionEditorWidget::Mode::Update) return trs("Graphical Update");
+    if (mode == GraphicalMutationActionEditorWidget::Mode::Delete) return trs("Graphical Delete");
+    return trs("Graphical Insert");
+}
+
+QString operationId(GraphicalMutationActionEditorWidget::Mode mode)
+{
+    if (mode == GraphicalMutationActionEditorWidget::Mode::Update) return QStringLiteral("update");
+    if (mode == GraphicalMutationActionEditorWidget::Mode::Delete) return QStringLiteral("delete");
+    return QStringLiteral("insert");
+}
+
+QString chooseTable(QWidget *parent, const QStringList &tables)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(trs("Add Table"));
+    dialog.resize(UiScale::px(560, parent), UiScale::px(520, parent));
+    auto *root = new QVBoxLayout(&dialog);
+    root->setContentsMargins(UiScale::px(8, parent), UiScale::px(8, parent),
+                            UiScale::px(8, parent), UiScale::px(8, parent));
+    auto *search = new QLineEdit(&dialog);
+    search->setPlaceholderText(trs("Enter a table name to filter"));
+    root->addWidget(search);
+    auto *list = new QListWidget(&dialog);
+    list->addItems(tables);
+    root->addWidget(list, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    root->addWidget(buttons);
+    buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+    QObject::connect(search, &QLineEdit::textChanged, &dialog, [list](const QString &text) {
+        for (int row = 0; row < list->count(); ++row)
+            list->item(row)->setHidden(!list->item(row)->text().contains(text, Qt::CaseInsensitive));
+    });
+    QObject::connect(list, &QListWidget::currentItemChanged, &dialog,
+                     [buttons](QListWidgetItem *item) {
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(item != nullptr);
+    });
+    QObject::connect(list, &QListWidget::itemDoubleClicked, &dialog,
+                     [&dialog](QListWidgetItem *) { dialog.accept(); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted || list->currentItem() == nullptr) return {};
+    return list->currentItem()->text();
+}
+
+QString valueSourceSummary(const QVariantMap &source)
+{
+    const QString type = source.value(QStringLiteral("sourceType"), QStringLiteral("constant")).toString();
+    if (type == QStringLiteral("constant"))
+        return source.value(type).toMap().value(QStringLiteral("value")).toString();
+    if (type == QStringLiteral("controlProperty"))
+        return trs("Control") + QStringLiteral(": ")
+            + source.value(type).toMap().value(QStringLiteral("controlId")).toString();
+    if (type == QStringLiteral("deviceVariable")) {
+        const QVariantMap value = source.value(type).toMap();
+        return QStringLiteral("%1 / %2 / %3").arg(value.value(QStringLiteral("deviceId")).toString(),
+            value.value(QStringLiteral("segment")).toString(), value.value(QStringLiteral("address")).toString());
+    }
+    if (type == QStringLiteral("function")) return trs("Function Value");
+    if (type == QStringLiteral("special")) {
+        const QVariantMap special = source.value(type).toMap();
+        const QString kind = special.value(QStringLiteral("kind")).toString();
+        if (kind == QStringLiteral("sysdate")) return QStringLiteral("sysdate");
+        return (kind == QStringLiteral("numberSequence") ? QStringLiteral("$$") : QStringLiteral("##"))
+            + special.value(QStringLiteral("key")).toString();
+    }
+    return type;
+}
+
+QString outputSummary(const QVariantMap &output)
+{
+    return output.value(QStringLiteral("controlProperty")).toMap()
+        .value(QStringLiteral("controlId")).toString();
+}
+
+bool validValueSource(const QVariantMap &source, bool allowSpecial)
+{
+    const QString sourceType = source.value(QStringLiteral("sourceType")).toString().trimmed();
+    const QVariantMap payload = source.value(sourceType).toMap();
+    if (sourceType == QStringLiteral("constant")) return true;
+    if (sourceType == QStringLiteral("controlProperty"))
+        return !payload.value(QStringLiteral("controlId")).toString().trimmed().isEmpty();
+    if (sourceType == QStringLiteral("deviceVariable")) {
+        return !payload.value(QStringLiteral("deviceId")).toString().trimmed().isEmpty()
+            && !payload.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+            && !payload.value(QStringLiteral("address")).toString().trimmed().isEmpty();
+    }
+    if (sourceType == QStringLiteral("function"))
+        return !payload.value(QStringLiteral("code")).toString().trimmed().isEmpty();
+    if (sourceType == QStringLiteral("special")) {
+        if (!allowSpecial) return false;
+        const QString kind = payload.value(QStringLiteral("kind")).toString().trimmed();
+        if (kind == QStringLiteral("sysdate")) return true;
+        if (kind != QStringLiteral("numberSequence") && kind != QStringLiteral("barcode"))
+            return false;
+        return QRegularExpression(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$"))
+            .match(payload.value(QStringLiteral("key")).toString().trimmed()).hasMatch();
+    }
+    return false;
+}
+
+bool validOutputTarget(const QVariantMap &output)
+{
+    if (output.isEmpty()) return true;
+    if (output.value(QStringLiteral("targetType")).toString() != QStringLiteral("controlProperty"))
+        return false;
+    const QVariantMap target = output.value(QStringLiteral("controlProperty")).toMap();
+    return !target.value(QStringLiteral("controlId")).toString().trimmed().isEmpty()
+        && !target.value(QStringLiteral("property"), QStringLiteral("value"))
+                .toString().trimmed().isEmpty();
+}
+
+class GraphicalMutationDialog final : public QDialog
+{
+public:
+    GraphicalMutationDialog(ProjectDocument *projectDocument, PageWidgetItem *currentItem,
+                            GraphicalMutationActionEditorWidget::Mode mode,
+                            const QVariantMap &config, QWidget *parent)
+        : QDialog(parent), m_projectDocument(projectDocument), m_currentItem(currentItem), m_mode(mode)
+    {
+        setWindowTitle(operationName(mode));
+        resize(UiScale::dialogSize(1120, 760, this));
+        buildUi();
+        load(config);
+    }
+
+    QVariantMap config() const { return m_config; }
+
+protected:
+    void accept() override
+    {
+        QVariantMap result = collect();
+        QString error;
+        if (!validate(result, &error)) {
+            QMessageBox::warning(this, operationName(m_mode), error);
+            return;
+        }
+        m_config = result;
+        QDialog::accept();
+    }
+
+private:
+    void buildUi()
+    {
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                                UiScale::px(8, this), UiScale::px(8, this));
+        root->setSpacing(UiScale::px(6, this));
+        auto *tools = new QHBoxLayout;
+        auto *refresh = new QPushButton(trs("Refresh Structure"), this);
+        m_addTable = new QPushButton(trs("Add Table"), this);
+        auto *remove = new QPushButton(trs("Remove Table"), this);
+        auto *check = new QPushButton(trs("Validate"), this);
+        tools->addWidget(refresh);
+        tools->addWidget(m_addTable);
+        tools->addWidget(remove);
+        tools->addWidget(check);
+        tools->addStretch(1);
+        root->addLayout(tools);
+
+        auto *tableGroup = new QGroupBox(trs("Table Fields"), this);
+        auto *tableLayout = new QVBoxLayout(tableGroup);
+        tableLayout->setContentsMargins(UiScale::px(8, tableGroup), UiScale::px(6, tableGroup),
+                                        UiScale::px(8, tableGroup), UiScale::px(8, tableGroup));
+        m_fields = new QTreeWidget(tableGroup);
+        m_fields->setHeaderLabels({trs("Field"), trs("Data Type"), trs("OTL Type")});
+        m_fields->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+        m_fields->setMinimumHeight(UiScale::px(230, tableGroup));
+        tableLayout->addWidget(m_fields);
+        root->addWidget(tableGroup, 2);
+
+        m_tabs = new QTabWidget(this);
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Delete)
+            m_tabs->addTab(buildAssignmentsPage(), m_mode == GraphicalMutationActionEditorWidget::Mode::Insert
+                ? trs("Insert Fields") : trs("Update Fields"));
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Insert)
+            m_tabs->addTab(buildConditionsPage(), trs("Conditions"));
+        m_tabs->addTab(buildExecutionPage(), trs("Execution"));
+        root->addWidget(m_tabs, 3);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        root->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, this, &GraphicalMutationDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        connect(refresh, &QPushButton::clicked, this, [this]() { refreshStructure(false); });
+        connect(m_addTable, &QPushButton::clicked, this, [this]() { addTable(); });
+        connect(remove, &QPushButton::clicked, this, [this]() { removeTable(); });
+        connect(check, &QPushButton::clicked, this, [this]() {
+            QString error;
+            QMessageBox::information(this, operationName(m_mode), validate(collect(), &error)
+                ? trs("Configuration is valid.") : error);
+        });
+        connect(m_fields, &QTreeWidget::itemChanged, this,
+                [this](QTreeWidgetItem *item, int column) {
+            if (m_loading || item == nullptr || column != 0) return;
+            syncCheckedField(item->data(0, kConfigRole).toMap(), item->checkState(0) == Qt::Checked);
+        });
+    }
+
+    QWidget *buildAssignmentsPage()
+    {
+        auto *page = new QWidget(this);
+        auto *layout = new QVBoxLayout(page);
+        layout->setContentsMargins(UiScale::px(6, page), UiScale::px(6, page),
+                                  UiScale::px(6, page), UiScale::px(6, page));
+        m_assignments = new QTableWidget(page);
+        m_assignments->setColumnCount(4);
+        m_assignments->setHorizontalHeaderLabels({trs("Field"), trs("Data Type"),
+                                                   trs("Value Source"), trs("Output Control")});
+        m_assignments->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+        m_assignments->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+        m_assignments->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        m_assignments->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+        m_assignments->verticalHeader()->setVisible(false);
+        m_assignments->setSelectionBehavior(QAbstractItemView::SelectRows);
+        layout->addWidget(m_assignments, 1);
+        auto *buttons = new QHBoxLayout;
+        auto *source = new QPushButton(trs("Configure Value Source"), page);
+        auto *output = new QPushButton(trs("Configure Output"), page);
+        auto *clearOutput = new QPushButton(trs("Clear Output"), page);
+        buttons->addWidget(source);
+        buttons->addWidget(output);
+        buttons->addWidget(clearOutput);
+        buttons->addStretch(1);
+        layout->addLayout(buttons);
+        connect(source, &QPushButton::clicked, this, [this]() { editAssignmentSource(); });
+        connect(output, &QPushButton::clicked, this, [this]() { editAssignmentOutput(); });
+        connect(clearOutput, &QPushButton::clicked, this, [this]() {
+            const int row = m_assignments->currentRow();
+            if (row < 0) return;
+            m_assignments->item(row, 3)->setData(kConfigRole, QVariantMap{});
+            m_assignments->item(row, 3)->setText(QString());
+        });
+        connect(m_assignments, &QTableWidget::cellDoubleClicked, this,
+                [this](int, int column) { column == 3 ? editAssignmentOutput() : editAssignmentSource(); });
+        return page;
+    }
+
+    QWidget *buildConditionsPage()
+    {
+        auto *page = new QWidget(this);
+        auto *layout = new QVBoxLayout(page);
+        layout->setContentsMargins(UiScale::px(6, page), UiScale::px(6, page),
+                                  UiScale::px(6, page), UiScale::px(6, page));
+        m_conditions = new QTableWidget(page);
+        m_conditions->setColumnCount(4);
+        m_conditions->setHorizontalHeaderLabels({trs("Field"), trs("Data Type"),
+                                                  trs("Comparison"), trs("Value Source")});
+        m_conditions->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+        m_conditions->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+        m_conditions->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
+        m_conditions->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+        m_conditions->verticalHeader()->setVisible(false);
+        m_conditions->setSelectionBehavior(QAbstractItemView::SelectRows);
+        layout->addWidget(m_conditions, 1);
+        auto *buttons = new QHBoxLayout;
+        auto *add = new QPushButton(trs("Add Condition"), page);
+        auto *remove = new QPushButton(trs("Delete"), page);
+        auto *edit = new QPushButton(trs("Configure Value Source"), page);
+        if (m_mode == GraphicalMutationActionEditorWidget::Mode::Update) buttons->addWidget(add);
+        buttons->addWidget(remove);
+        buttons->addWidget(edit);
+        buttons->addStretch(1);
+        layout->addLayout(buttons);
+        connect(add, &QPushButton::clicked, this, [this]() { addCondition(); });
+        connect(remove, &QPushButton::clicked, this, [this]() {
+            const int row = m_conditions->currentRow();
+            if (row >= 0) {
+                const QString field = m_conditions->item(row, 0)->text();
+                m_conditions->removeRow(row);
+                if (m_mode == GraphicalMutationActionEditorWidget::Mode::Delete)
+                    syncTreeCheck(field, false);
+            }
+        });
+        connect(edit, &QPushButton::clicked, this, [this]() { editConditionSource(); });
+        connect(m_conditions, &QTableWidget::cellDoubleClicked, this,
+                [this](int, int) { editConditionSource(); });
+        return page;
+    }
+
+    QWidget *buildExecutionPage()
+    {
+        auto *page = new QWidget(this);
+        auto *layout = new QVBoxLayout(page);
+        layout->setContentsMargins(UiScale::px(6, page), UiScale::px(6, page),
+                                  UiScale::px(6, page), UiScale::px(6, page));
+        auto *group = new QGroupBox(trs("Execution"), page);
+        auto *row = new QHBoxLayout(group);
+        row->addWidget(new QLabel(trs("Database Type"), group));
+        m_databaseTypeLabel = new QLabel(group);
+        row->addWidget(m_databaseTypeLabel);
+        row->addStretch(1);
+        layout->addWidget(group);
+        layout->addStretch(1);
+        return page;
+    }
+
+    void load(const QVariantMap &config)
+    {
+        m_loading = true;
+        m_config = config;
+        m_databaseType = config.value(QStringLiteral("database_type")).toString();
+        m_table = config.value(QStringLiteral("table")).toMap();
+        m_assignmentValues = config.value(QStringLiteral("assignments")).toList();
+        const QVariantMap conditionRoot = config.value(QStringLiteral("conditions")).toMap();
+        m_conditionValues = conditionRoot.value(QStringLiteral("children")).toList();
+        rebuildFields();
+        rebuildAssignments();
+        rebuildConditions();
+        m_databaseTypeLabel->setText(m_databaseType);
+        m_addTable->setEnabled(m_table.isEmpty());
+        m_loading = false;
+    }
+
+    QVariantMap collect() const
+    {
+        QVariantList assignments;
+        if (m_assignments != nullptr) {
+            for (int row = 0; row < m_assignments->rowCount(); ++row) {
+                QVariantMap value = m_assignments->item(row, 0)->data(kConfigRole).toMap();
+                value.insert(QStringLiteral("valueSource"), m_assignments->item(row, 2)->data(kConfigRole).toMap());
+                const QVariantMap output = m_assignments->item(row, 3)->data(kConfigRole).toMap();
+                if (!output.isEmpty()) value.insert(QStringLiteral("output"), output);
+                assignments.push_back(value);
+            }
+        }
+        QVariantList conditions;
+        if (m_conditions != nullptr) {
+            for (int row = 0; row < m_conditions->rowCount(); ++row) {
+                QVariantMap value = m_conditions->item(row, 0)->data(kConfigRole).toMap();
+                value.insert(QStringLiteral("type"), QStringLiteral("condition"));
+                value.insert(QStringLiteral("operator"), QStringLiteral("=="));
+                value.insert(QStringLiteral("valueSource"), m_conditions->item(row, 3)->data(kConfigRole).toMap());
+                conditions.push_back(value);
+            }
+        }
+        QVariantMap result{{QStringLiteral("schemaVersion"), 1},
+                           {QStringLiteral("operation"), operationId(m_mode)},
+                           {QStringLiteral("database_type"), m_databaseType},
+                           {QStringLiteral("table"), m_table}};
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Delete)
+            result.insert(QStringLiteral("assignments"), assignments);
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Insert)
+            result.insert(QStringLiteral("conditions"), QVariantMap{{QStringLiteral("type"), QStringLiteral("group")},
+                {QStringLiteral("logic"), QStringLiteral("and")}, {QStringLiteral("children"), conditions}});
+        return result;
+    }
+
+    bool validate(const QVariantMap &config, QString *error) const
+    {
+        if (config.value(QStringLiteral("schemaVersion")).toInt() != 1) {
+            *error = trs("Unsupported graphical mutation configuration version.");
+            return false;
+        }
+        if (config.value(QStringLiteral("operation")).toString().trimmed()
+                != operationId(m_mode)) {
+            *error = trs("The configured database operation does not match this action.");
+            return false;
+        }
+        if (config.value(QStringLiteral("database_type")).toString().trimmed().isEmpty()) {
+            *error = trs("The remote database type is missing.");
+            return false;
+        }
+        const QString table = config.value(QStringLiteral("table")).toMap()
+            .value(QStringLiteral("table_name")).toString().trimmed();
+        if (table.isEmpty()) { *error = trs("Select one database table."); return false; }
+        const QVariantList tableFields = config.value(QStringLiteral("table")).toMap()
+            .value(QStringLiteral("fields")).toList();
+        QSet<QString> knownFields;
+        for (const QVariant &entry : tableFields) {
+            const QString field = entry.toMap().value(QStringLiteral("field")).toString().trimmed();
+            if (field.isEmpty() || knownFields.contains(field)) {
+                *error = trs("The selected table contains an invalid or duplicate field.");
+                return false;
+            }
+            knownFields.insert(field);
+        }
+        const QVariantList assignments = config.value(QStringLiteral("assignments")).toList();
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Delete && assignments.isEmpty()) {
+            *error = trs("Select at least one field to write."); return false;
+        }
+        const QVariantList conditions = config.value(QStringLiteral("conditions")).toMap()
+            .value(QStringLiteral("children")).toList();
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Insert && conditions.isEmpty()) {
+            *error = trs("At least one condition is required."); return false;
+        }
+        if (m_mode == GraphicalMutationActionEditorWidget::Mode::Delete && !assignments.isEmpty()) {
+            *error = trs("Delete actions cannot contain update fields.");
+            return false;
+        }
+        if (m_mode == GraphicalMutationActionEditorWidget::Mode::Insert
+            && !config.value(QStringLiteral("conditions")).toMap().isEmpty()) {
+            *error = trs("Insert actions cannot contain conditions.");
+            return false;
+        }
+        if (m_mode != GraphicalMutationActionEditorWidget::Mode::Insert) {
+            const QVariantMap root = config.value(QStringLiteral("conditions")).toMap();
+            if (root.value(QStringLiteral("type")).toString() != QStringLiteral("group")
+                || root.value(QStringLiteral("logic")).toString() != QStringLiteral("and")) {
+                *error = trs("Only an AND condition group is supported.");
+                return false;
+            }
+        }
+        QSet<QString> assignmentFields;
+        for (const QVariant &entry : assignments) {
+            const QVariantMap assignment = entry.toMap();
+            const QString field = assignment.value(QStringLiteral("field")).toString().trimmed();
+            if (field.isEmpty() || !knownFields.contains(field) || assignmentFields.contains(field)) {
+                *error = trs("An update field is missing, invalid, or duplicated.");
+                return false;
+            }
+            assignmentFields.insert(field);
+            if (!validValueSource(assignment.value(QStringLiteral("valueSource")).toMap(), true)) {
+                *error = trs("An update field has an incomplete value source.");
+                return false;
+            }
+            if (!validOutputTarget(assignment.value(QStringLiteral("output")).toMap())) {
+                *error = trs("An update field has an invalid output target.");
+                return false;
+            }
+        }
+        QSet<QString> conditionFields;
+        for (const QVariant &entry : conditions) {
+            const QVariantMap condition = entry.toMap();
+            const QString field = condition.value(QStringLiteral("field")).toString().trimmed();
+            if (field.isEmpty() || !knownFields.contains(field) || conditionFields.contains(field)) {
+                *error = trs("A condition field is missing, invalid, or duplicated.");
+                return false;
+            }
+            if (condition.value(QStringLiteral("type")).toString() != QStringLiteral("condition")
+                || condition.value(QStringLiteral("operator")).toString() != QStringLiteral("==")) {
+                *error = trs("Only equals conditions are supported.");
+                return false;
+            }
+            conditionFields.insert(field);
+            if (!validValueSource(condition.value(QStringLiteral("valueSource")).toMap(), false)) {
+                *error = trs("A condition has an incomplete value source.");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void refreshStructure(bool chooseAfter)
+    {
+        SiteSettingsValueMap settings;
+        QString error;
+        SiteSettingsRepository repository(m_projectDocument != nullptr
+            ? (m_projectDocument->sourceProjectDataPath().isEmpty()
+                ? m_projectDocument->projectFilePath() : m_projectDocument->sourceProjectDataPath()) : QString());
+        if (!repository.load(&settings, &error)) { QMessageBox::warning(this, trs("Remote Database"), error); return; }
+        const QString server = settings.value(QStringLiteral("remote_db_server")).trimmed();
+        const int port = settings.value(QStringLiteral("remote_db_port")).toInt();
+        if (settings.value(QStringLiteral("remote_db_enabled")) != QStringLiteral("1")
+            || server.isEmpty() || port <= 0 || port > 65535) {
+            QMessageBox::warning(this, trs("Remote Database"),
+                trs("Configure Remote Database Server and Port in Project Settings first."));
+            return;
+        }
+        setEnabled(false);
+        const QString selectedTable = m_table.value(QStringLiteral("table_name")).toString();
+        const QPointer<GraphicalMutationDialog> self(this);
+        QThread *worker = QThread::create([self, server, port, selectedTable, chooseAfter]() {
+            QStringList tables;
+            QVariantList fields;
+            QString errorText;
+            QString databaseTypeName;
+            CEICEDBUtil database;
+            database.setServer(server.toStdString().c_str(), port);
+            database.setConnectTimeOut(3000);
+            database.setInvocationTimeout(8000);
+            if (!database.login()) errorText = QStringLiteral("Unable to connect to the remote database server.");
+            else {
+                char segment[] = "database"; char key[] = "db_type"; std::string nativeType;
+                database.getConfigure(segment, key, nativeType);
+                databaseTypeName = graphicalQueryGbkText(nativeType).trimmed();
+                const GraphicalQueryDatabaseType dbType = graphicalQueryDatabaseType(databaseTypeName);
+                const GraphicalQueryMetadataQuery tq = graphicalQueryTableQuery(dbType);
+                CSelectHelp rows; std::string nativeError;
+                if (tq.sql.isEmpty()) errorText = trs("Unsupported remote database type: %1").arg(databaseTypeName);
+                else if (database.selectTop(0, 10000, graphicalQueryGbkText(tq.sql), std::string(), rows, nativeError) < 0)
+                    errorText = graphicalQueryGbkText(nativeError);
+                else {
+                    const int name = rows.getIndexByName("name");
+                    if (name < 0) errorText = trs("The remote database did not return a table name field.");
+                    else for (int row = 0; row < rows._count; ++row)
+                        tables.push_back(graphicalQueryGbkText(rows.valueString(row, name)));
+                }
+                if (errorText.isEmpty() && !selectedTable.isEmpty()) {
+                    GraphicalQueryMetadataQuery fq = graphicalQueryFieldQuery(dbType, selectedTable);
+                    QString sql = fq.sql;
+                    for (auto it = fq.parameters.cbegin(); it != fq.parameters.cend(); ++it) {
+                        QString literal = it.value().toString(); literal.replace(QLatin1Char('\''), QStringLiteral("''"));
+                        sql.replace(QStringLiteral(":%1<char[256]>").arg(it.key()), QStringLiteral("'%1'").arg(literal));
+                    }
+                    CSelectHelp columns;
+                    if (database.selectTop(0, 10000, graphicalQueryGbkText(sql), std::string(), columns, nativeError) < 0)
+                        errorText = graphicalQueryGbkText(nativeError);
+                    else {
+                        const int field = columns.getIndexByName("field_name");
+                        const int pk = columns.getIndexByName("is_pk");
+                        const int data = columns.getIndexByName("data_type");
+                        const int otl = columns.getIndexByName("otl_type");
+                        if (field < 0 || pk < 0 || data < 0 || otl < 0)
+                            errorText = trs("The remote database returned an invalid field structure.");
+                        else for (int row = 0; row < columns._count; ++row) fields.push_back(QVariantMap{
+                            {QStringLiteral("field"), graphicalQueryGbkText(columns.valueString(row, field))},
+                            {QStringLiteral("primary_key"), graphicalQueryGbkText(columns.valueString(row, pk))},
+                            {QStringLiteral("data_type"), graphicalQueryGbkText(columns.valueString(row, data))},
+                            {QStringLiteral("otl_type"), graphicalQueryGbkText(columns.valueString(row, otl))}});
+                    }
+                }
+                database.logout();
+            }
+            if (self.isNull()) return;
+            QMetaObject::invokeMethod(self.data(), [self, tables, fields, errorText, databaseTypeName, chooseAfter]() {
+                if (self.isNull()) return;
+                self->setEnabled(true);
+                if (!errorText.isEmpty()) { QMessageBox::warning(self.data(), trs("Remote Database"), errorText); return; }
+                self->m_availableTables = tables;
+                self->m_databaseType = databaseTypeName;
+                self->m_databaseTypeLabel->setText(databaseTypeName);
+                if (!self->m_table.isEmpty()) self->m_table.insert(QStringLiteral("fields"), fields);
+                self->rebuildFields();
+                if (chooseAfter) {
+                    if (tables.isEmpty()) {
+                        QMessageBox::information(self.data(), trs("Remote Database"),
+                                                 trs("No database tables were found."));
+                    } else {
+                        self->addTable();
+                    }
+                }
+            }, Qt::QueuedConnection);
+        });
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        worker->start();
+    }
+
+    void addTable()
+    {
+        if (!m_table.isEmpty()) return;
+        if (m_availableTables.isEmpty()) { refreshStructure(true); return; }
+        const QString table = chooseTable(this, m_availableTables).trimmed();
+        if (table.isEmpty()) return;
+        m_table = {{QStringLiteral("table_name"), table}, {QStringLiteral("fields"), QVariantList{}}};
+        m_addTable->setEnabled(false);
+        rebuildFields();
+        refreshStructure(false);
+    }
+
+    void removeTable()
+    {
+        if (m_table.isEmpty()) return;
+        const bool hasConfig = (m_assignments != nullptr && m_assignments->rowCount() > 0)
+            || (m_conditions != nullptr && m_conditions->rowCount() > 0);
+        if (hasConfig && QMessageBox::question(this, trs("Remove Table"),
+                trs("Removing the table will also remove its configured fields. Continue?")) != QMessageBox::Yes) return;
+        m_table.clear(); m_assignmentValues.clear(); m_conditionValues.clear();
+        rebuildFields(); rebuildAssignments(); rebuildConditions(); m_addTable->setEnabled(true);
+    }
+
+    void rebuildFields()
+    {
+        m_loading = true;
+        m_fields->clear();
+        const QString tableName = m_table.value(QStringLiteral("table_name")).toString();
+        if (!tableName.isEmpty()) {
+            auto *root = new QTreeWidgetItem(m_fields, {tableName, QString(), QString()});
+            root->setFirstColumnSpanned(true);
+            root->setExpanded(true);
+            for (const QVariant &entry : m_table.value(QStringLiteral("fields")).toList()) {
+                const QVariantMap field = entry.toMap();
+                auto *item = new QTreeWidgetItem(root, {field.value(QStringLiteral("field")).toString(),
+                    field.value(QStringLiteral("data_type")).toString(), field.value(QStringLiteral("otl_type")).toString()});
+                item->setData(0, kConfigRole, field);
+                item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                const QString name = field.value(QStringLiteral("field")).toString();
+                bool checked = false;
+                const QVariantList source = m_mode == GraphicalMutationActionEditorWidget::Mode::Delete
+                    ? m_conditionValues : m_assignmentValues;
+                for (const QVariant &configured : source)
+                    if (configured.toMap().value(QStringLiteral("field")).toString() == name) { checked = true; break; }
+                item->setCheckState(0, checked ? Qt::Checked : Qt::Unchecked);
+            }
+        }
+        m_loading = false;
+    }
+
+    void rebuildAssignments()
+    {
+        if (m_assignments == nullptr) return;
+        m_assignments->setRowCount(0);
+        for (const QVariant &entry : m_assignmentValues) addAssignmentRow(entry.toMap());
+    }
+
+    void rebuildConditions()
+    {
+        if (m_conditions == nullptr) return;
+        m_conditions->setRowCount(0);
+        for (const QVariant &entry : m_conditionValues) addConditionRow(entry.toMap());
+    }
+
+    void addAssignmentRow(QVariantMap field)
+    {
+        if (!field.contains(QStringLiteral("valueSource"))) field.insert(QStringLiteral("valueSource"),
+            QVariantMap{{QStringLiteral("sourceType"), QStringLiteral("constant")},
+                        {QStringLiteral("constant"), QVariantMap{{QStringLiteral("value"), QString()}}}});
+        const int row = m_assignments->rowCount(); m_assignments->insertRow(row);
+        auto *name = new QTableWidgetItem(field.value(QStringLiteral("field")).toString());
+        name->setFlags(name->flags() & ~Qt::ItemIsEditable); name->setData(kConfigRole, field);
+        auto *type = new QTableWidgetItem(field.value(QStringLiteral("data_type")).toString()); type->setFlags(type->flags() & ~Qt::ItemIsEditable);
+        auto *source = new QTableWidgetItem(valueSourceSummary(field.value(QStringLiteral("valueSource")).toMap()));
+        source->setFlags(source->flags() & ~Qt::ItemIsEditable); source->setData(kConfigRole, field.value(QStringLiteral("valueSource")));
+        auto *output = new QTableWidgetItem(outputSummary(field.value(QStringLiteral("output")).toMap()));
+        output->setFlags(output->flags() & ~Qt::ItemIsEditable); output->setData(kConfigRole, field.value(QStringLiteral("output")));
+        m_assignments->setItem(row, 0, name); m_assignments->setItem(row, 1, type);
+        m_assignments->setItem(row, 2, source); m_assignments->setItem(row, 3, output);
+    }
+
+    void addConditionRow(QVariantMap field)
+    {
+        if (!field.contains(QStringLiteral("valueSource"))) field.insert(QStringLiteral("valueSource"),
+            QVariantMap{{QStringLiteral("sourceType"), QStringLiteral("constant")},
+                        {QStringLiteral("constant"), QVariantMap{{QStringLiteral("value"), QString()}}}});
+        const int row = m_conditions->rowCount(); m_conditions->insertRow(row);
+        auto *name = new QTableWidgetItem(field.value(QStringLiteral("field")).toString());
+        name->setFlags(name->flags() & ~Qt::ItemIsEditable); name->setData(kConfigRole, field);
+        auto *type = new QTableWidgetItem(field.value(QStringLiteral("data_type")).toString()); type->setFlags(type->flags() & ~Qt::ItemIsEditable);
+        auto *op = new QTableWidgetItem(trs("Equals")); op->setFlags(op->flags() & ~Qt::ItemIsEditable);
+        auto *source = new QTableWidgetItem(valueSourceSummary(field.value(QStringLiteral("valueSource")).toMap()));
+        source->setFlags(source->flags() & ~Qt::ItemIsEditable); source->setData(kConfigRole, field.value(QStringLiteral("valueSource")));
+        m_conditions->setItem(row, 0, name); m_conditions->setItem(row, 1, type);
+        m_conditions->setItem(row, 2, op); m_conditions->setItem(row, 3, source);
+    }
+
+    void syncCheckedField(const QVariantMap &field, bool checked)
+    {
+        const QString name = field.value(QStringLiteral("field")).toString();
+        QTableWidget *table = m_mode == GraphicalMutationActionEditorWidget::Mode::Delete ? m_conditions : m_assignments;
+        if (table == nullptr) return;
+        int row = -1;
+        for (int i = 0; i < table->rowCount(); ++i) if (table->item(i, 0)->text() == name) { row = i; break; }
+        if (checked && row < 0) {
+            if (table == m_assignments) addAssignmentRow(field); else addConditionRow(field);
+        } else if (!checked && row >= 0) table->removeRow(row);
+    }
+
+    void syncTreeCheck(const QString &field, bool checked)
+    {
+        if (m_fields->topLevelItemCount() == 0) return;
+        const QSignalBlocker blocker(m_fields);
+        QTreeWidgetItem *root = m_fields->topLevelItem(0);
+        for (int i = 0; i < root->childCount(); ++i)
+            if (root->child(i)->text(0) == field) root->child(i)->setCheckState(0, checked ? Qt::Checked : Qt::Unchecked);
+    }
+
+    QVariantMap fieldByName(const QString &name) const
+    {
+        for (const QVariant &entry : m_table.value(QStringLiteral("fields")).toList())
+            if (entry.toMap().value(QStringLiteral("field")).toString() == name) return entry.toMap();
+        return {};
+    }
+
+    void addCondition()
+    {
+        QStringList names;
+        for (const QVariant &entry : m_table.value(QStringLiteral("fields")).toList()) names.push_back(entry.toMap().value(QStringLiteral("field")).toString());
+        bool ok = false;
+        const QString selected = QInputDialog::getItem(this, trs("Add Condition"), trs("Field"), names, 0, false, &ok);
+        if (!ok || selected.isEmpty()) return;
+        for (int row = 0; row < m_conditions->rowCount(); ++row)
+            if (m_conditions->item(row, 0)->text() == selected) { m_conditions->selectRow(row); return; }
+        addConditionRow(fieldByName(selected));
+    }
+
+    QVariantMap editSource(const QVariantMap &current, bool allowSpecial)
+    {
+        QDialog dialog(this); dialog.setWindowTitle(trs("Configure Value Source"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *editor = new ValueSourceEditorWidget(m_projectDocument, m_currentItem, &dialog);
+        editor->setSpecialValuesEnabled(allowSpecial); editor->setValue(current); layout->addWidget(editor);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog); layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        return dialog.exec() == QDialog::Accepted ? editor->value() : QVariantMap{};
+    }
+
+    void editAssignmentSource()
+    {
+        const int row = m_assignments->currentRow(); if (row < 0) return;
+        const QVariantMap value = editSource(m_assignments->item(row, 2)->data(kConfigRole).toMap(), true);
+        if (value.isEmpty()) return;
+        m_assignments->item(row, 2)->setData(kConfigRole, value); m_assignments->item(row, 2)->setText(valueSourceSummary(value));
+    }
+
+    void editConditionSource()
+    {
+        const int row = m_conditions->currentRow(); if (row < 0) return;
+        const QVariantMap value = editSource(m_conditions->item(row, 3)->data(kConfigRole).toMap(), false);
+        if (value.isEmpty()) return;
+        m_conditions->item(row, 3)->setData(kConfigRole, value); m_conditions->item(row, 3)->setText(valueSourceSummary(value));
+    }
+
+    void editAssignmentOutput()
+    {
+        const int row = m_assignments->currentRow(); if (row < 0) return;
+        const QVariantMap old = m_assignments->item(row, 3)->data(kConfigRole).toMap();
+        ControlReferenceSelectOptions options; options.title = trs("Select Target Control"); options.includeCurrentItem = true;
+        options.currentSelection.widgetId = old.value(QStringLiteral("controlProperty")).toMap().value(QStringLiteral("controlId")).toString();
+        const ControlReferenceSelection selected = ControlReferenceSelectDialog::chooseReference(this, m_currentItem, options);
+        if (!selected.isValid()) return;
+        const QVariantMap output{{QStringLiteral("targetType"), QStringLiteral("controlProperty")},
+            {QStringLiteral("controlProperty"), QVariantMap{{QStringLiteral("controlId"), selected.widgetId},
+                                                             {QStringLiteral("property"), QStringLiteral("value")}}}};
+        m_assignments->item(row, 3)->setData(kConfigRole, output); m_assignments->item(row, 3)->setText(outputSummary(output));
+    }
+
+    ProjectDocument *m_projectDocument = nullptr;
+    PageWidgetItem *m_currentItem = nullptr;
+    GraphicalMutationActionEditorWidget::Mode m_mode;
+    QVariantMap m_config;
+    QVariantMap m_table;
+    QVariantList m_assignmentValues;
+    QVariantList m_conditionValues;
+    QStringList m_availableTables;
+    QString m_databaseType;
+    QTreeWidget *m_fields = nullptr;
+    QTableWidget *m_assignments = nullptr;
+    QTableWidget *m_conditions = nullptr;
+    QTabWidget *m_tabs = nullptr;
+    QPushButton *m_addTable = nullptr;
+    QLabel *m_databaseTypeLabel = nullptr;
+    bool m_loading = false;
+};
+
+} // namespace
+
+GraphicalMutationActionEditorWidget::GraphicalMutationActionEditorWidget(
+    ProjectDocument *projectDocument, PageWidgetItem *currentItem, Mode mode, QWidget *parent)
+    : QWidget(parent), m_projectDocument(projectDocument), m_currentItem(currentItem), m_mode(mode)
+{
+    auto *root = new QHBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(UiScale::px(6, this));
+    m_summary = new QLabel(this);
+    m_summary->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *button = new QPushButton(trs("Configure..."), this);
+    root->addWidget(m_summary, 1); root->addWidget(button);
+    connect(button, &QPushButton::clicked, this, &GraphicalMutationActionEditorWidget::configure);
+    refreshSummary();
+}
+
+void GraphicalMutationActionEditorWidget::setValue(const QVariantMap &value) { m_value = value; refreshSummary(); }
+QVariantMap GraphicalMutationActionEditorWidget::value() const { return m_value; }
+
+void GraphicalMutationActionEditorWidget::configure()
+{
+    GraphicalMutationDialog dialog(m_projectDocument, m_currentItem, m_mode, m_value, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    m_value = dialog.config(); refreshSummary(); emit valueChanged();
+}
+
+void GraphicalMutationActionEditorWidget::refreshSummary()
+{
+    const QString table = m_value.value(QStringLiteral("table")).toMap().value(QStringLiteral("table_name")).toString();
+    const int assignments = m_value.value(QStringLiteral("assignments")).toList().size();
+    const int conditions = m_value.value(QStringLiteral("conditions")).toMap().value(QStringLiteral("children")).toList().size();
+    m_summary->setText(table.isEmpty() ? trs("Not configured")
+        : trs("%1: %2 fields, %3 conditions").arg(table).arg(assignments).arg(conditions));
+}

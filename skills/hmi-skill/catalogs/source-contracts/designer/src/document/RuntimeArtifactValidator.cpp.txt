@@ -1,0 +1,174 @@
+#include "document/RuntimeArtifactValidator.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLibraryInfo>
+#include <QProcess>
+#include <QProcessEnvironment>
+
+namespace RuntimeValidation {
+namespace {
+
+QString fileSha256(const QString &filePath)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) return QString();
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    return hash.addData(&file)
+        ? QString::fromLatin1(hash.result().toHex()) : QString();
+}
+
+QJsonObject readObject(const QString &filePath)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    return document.isObject() ? document.object() : QJsonObject();
+}
+
+QProcessEnvironment runtimeEnvironment(const QString &executable)
+{
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    const QString runtimeDirectory = QFileInfo(executable).absolutePath();
+    const QString qtBinaries = QLibraryInfo::path(QLibraryInfo::BinariesPath);
+    QStringList searchPaths = {runtimeDirectory};
+    if (!qtBinaries.isEmpty() && qtBinaries != runtimeDirectory)
+        searchPaths.append(qtBinaries);
+    const QString existingPath = environment.value(QStringLiteral("PATH"));
+    if (!existingPath.isEmpty()) searchPaths.append(existingPath);
+    environment.insert(QStringLiteral("PATH"),
+                       searchPaths.join(QDir::listSeparator()));
+    environment.remove(QStringLiteral("QT_PLUGIN_PATH"));
+    environment.insert(QStringLiteral("QT_QPA_PLATFORM"),
+                       QStringLiteral("offscreen"));
+    const QString deployedPlatformPlugins =
+        QDir(runtimeDirectory).filePath(QStringLiteral("platforms"));
+    const QString platformPlugins = QDir(deployedPlatformPlugins).exists()
+        ? deployedPlatformPlugins
+        : QDir(QLibraryInfo::path(QLibraryInfo::PluginsPath))
+              .filePath(QStringLiteral("platforms"));
+    environment.insert(QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"),
+                       platformPlugins);
+    return environment;
+}
+
+} // namespace
+
+QString RuntimeProjectProcessValidator::resolveExecutable(
+    const QString &configuredPath)
+{
+    QStringList candidates;
+    if (!configuredPath.trimmed().isEmpty()) candidates.append(configuredPath);
+    const QString applicationDirectory = QCoreApplication::applicationDirPath();
+    candidates.append(QDir(applicationDirectory).filePath(QStringLiteral("tn_app.exe")));
+    for (const QString &candidate : candidates) {
+        const QFileInfo info(candidate);
+        if (info.exists() && info.isFile() && info.isExecutable()) {
+            return info.absoluteFilePath();
+        }
+    }
+    return QString();
+}
+
+RuntimeArtifactValidationResult RuntimeProjectProcessValidator::validateArtifact(
+    const QString &artifactFilePath,
+    int expectedPageCount,
+    const QString &runtimeExecutablePath,
+    const QString &reportDirectory)
+{
+    RuntimeArtifactValidationResult result;
+    const QString executable = resolveExecutable(runtimeExecutablePath);
+    if (executable.isEmpty()) {
+        result.errors.append(QStringLiteral("Runtime executable was not found."));
+        return result;
+    }
+    const QString generationDirectory = reportDirectory.trimmed().isEmpty()
+        ? QFileInfo(artifactFilePath).absolutePath()
+        : reportDirectory;
+    QDir().mkpath(generationDirectory);
+    const QString reportPath = QDir(generationDirectory).filePath(
+        QStringLiteral("runtime-validation.json"));
+    QFile::remove(reportPath);
+
+    QProcess process;
+    process.setProcessEnvironment(runtimeEnvironment(executable));
+    process.setProgram(executable);
+    process.setWorkingDirectory(QFileInfo(executable).absolutePath());
+    process.setArguments({QStringLiteral("--validate-runtime-project"), artifactFilePath,
+                          QStringLiteral("--runtime-validation-report"), reportPath,
+                          QStringLiteral("--runtime-lua-smoke")});
+    process.setProcessChannelMode(QProcess::MergedChannels);
+    process.start();
+    if (!process.waitForStarted(10000)) {
+        result.errors.append(QStringLiteral("Runtime process did not start: %1")
+                                 .arg(process.errorString()));
+        return result;
+    }
+    result.executed = true;
+    if (!process.waitForFinished(30000)) {
+        process.terminate();
+        if (!process.waitForFinished(3000)) {
+            process.kill();
+            process.waitForFinished(3000);
+        }
+        QString output = QString::fromLocal8Bit(process.readAll()).trimmed();
+        result.details = {
+            {QStringLiteral("mode"), QStringLiteral("headless-runtime-project-load")},
+            {QStringLiteral("runtimeExecutable"), executable},
+            {QStringLiteral("runtimeExecutableSha256"), fileSha256(executable)},
+            {QStringLiteral("timedOut"), true},
+            {QStringLiteral("processOutput"), output.right(4000)},
+            {QStringLiteral("report"), readObject(reportPath)}
+        };
+        result.errors.append(QStringLiteral("Runtime project validation timed out."));
+        return result;
+    }
+    const QJsonObject report = readObject(reportPath);
+    result.passed = process.exitStatus() == QProcess::NormalExit
+        && process.exitCode() == 0
+        && report.value(QStringLiteral("status")).toString()
+               == QStringLiteral("ready")
+        && report.value(QStringLiteral("pageCount")).toInt() == expectedPageCount
+        && report.value(QStringLiteral("runtimeLuaSmokeExecuted")).toBool(false)
+        && report.value(QStringLiteral("luaSmokeEvidenceLevel")).toString()
+               == QStringLiteral("runtime-page-host-execution")
+        && report.value(QStringLiteral("executedLuaScriptCount")).toInt()
+               == report.value(QStringLiteral("nonEmptyLuaScriptCount")).toInt();
+    result.details = {
+        {QStringLiteral("mode"), QStringLiteral("headless-runtime-project-load")},
+        {QStringLiteral("runtimeExecutable"), executable},
+        {QStringLiteral("runtimeExecutableSha256"), fileSha256(executable)},
+        {QStringLiteral("exitCode"), process.exitCode()},
+        {QStringLiteral("report"), report},
+        {QStringLiteral("requiredPageCount"), expectedPageCount},
+        {QStringLiteral("reportPath"), reportPath}
+    };
+    if (!result.passed) {
+        QString output = QString::fromLocal8Bit(process.readAll()).trimmed();
+        if (output.size() > 2000) output = output.right(2000);
+        const QString reportError = report.value(QStringLiteral("errors"))
+                                        .toArray().toVariantList().isEmpty()
+            ? QString() : QString::fromUtf8(QJsonDocument(report.value(
+                  QStringLiteral("errors")).toArray()).toJson(QJsonDocument::Compact));
+        const quint32 nativeExitCode = static_cast<quint32>(process.exitCode());
+        if (nativeExitCode == 0xC0000135u) {
+            result.errors.append(QStringLiteral(
+                "Runtime project validation could not start because a dependent DLL was not found. "
+                "Runtime directory: %1; platform plugins: %2")
+                                     .arg(QFileInfo(executable).absolutePath(),
+                                          process.processEnvironment().value(
+                                              QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"))));
+        } else {
+            result.errors.append(QStringLiteral("Runtime project validation failed: %1 %2")
+                                     .arg(output, reportError).trimmed());
+        }
+    }
+    return result;
+}
+
+} // namespace RuntimeValidation

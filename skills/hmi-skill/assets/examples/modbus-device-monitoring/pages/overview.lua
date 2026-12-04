@@ -1,0 +1,1 @@
+-- This example intentionally performs no network or write operation in Lua.

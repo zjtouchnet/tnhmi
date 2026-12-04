@@ -1,0 +1,3170 @@
+#include "runtime/collected_device_worker_session.h"
+#include "runtime/runtime_fault_reporter.h"
+#include "runtime/runtime_log_store.h"
+#include "service/s7_db_address_compat.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QDateTime>
+#include <QDebug>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QThread>
+#include <QUrl>
+#include <QByteArray>
+#include <QRegularExpression>
+#include <QStringList>
+#include <QString>
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <limits>
+#include "tndas_interface.h"
+#include "document/runtime_variable_result.h"
+
+namespace
+{
+const qint64 kCollectedReadTimeoutMs = 30000;
+const qint64 kCollectedWriteRequestTimeoutMs = 3000;
+const int kCollectedReadFailureThreshold = 8;
+const QString kCollectedFaultCode =
+    QStringLiteral("TN.ACQ.POINT.NO_COMMUNICATION");
+
+QString encodedFaultObjectPart(const QString& value)
+{
+    return QString::fromLatin1(QUrl::toPercentEncoding(value.trimmed()));
+}
+
+QString collectedPointFaultObjectId(
+    const RuntimeCollectedDeviceRecord& device,
+    const RuntimeCollectedVariableRecord& variable)
+{
+    return QStringLiteral("device=%1;segment=%2;address=%3;var=%4")
+        .arg(encodedFaultObjectPart(device.deviceId),
+             encodedFaultObjectPart(variable.segment),
+             encodedFaultObjectPart(variable.address),
+             encodedFaultObjectPart(variable.variableId));
+}
+
+QString collectedConnectionFaultObjectId(const QString& deviceId)
+{
+    return QStringLiteral("device=%1;connection")
+        .arg(encodedFaultObjectPart(deviceId));
+}
+const qint64 kDefaultReconnectBackoff1Ms = 5000;
+const qint64 kDefaultReconnectBackoff2Ms = 10000;
+const qint64 kDefaultReconnectBackoff3Ms = 15000;
+const qint64 kDefaultReconnectBackoff4Ms = 30000;
+
+bool ensurePthreadRuntimeInitialized()
+{
+#ifdef _WIN32
+    static std::once_flag initFlag;
+    static bool initialized = false;
+    std::call_once(initFlag, []() {
+        // baselib_v4_all is a static aggregate.  Some link layouts omit the
+        // pthreads-win32 CRT initializer even though pthread_create resolves,
+        // leaving created worker threads unable to enter their start routine.
+        initialized = pthread_win32_process_attach_np() != 0;
+    });
+    return initialized;
+#else
+    return true;
+#endif
+}
+
+int effectiveAcquisitionCycleMs(const RuntimeCollectedVariableRecord& record)
+{
+    return record.acquisitionCycleMs > 0 ? record.acquisitionCycleMs : 1000;
+}
+
+int physicalDataLength(const RuntimeCollectedVariableRecord& record)
+{
+    return record.bitStart >= 0 ? 1 : qMax(1, record.dataLength);
+}
+
+int collectedIntegerTypeBits(const QString& dataType);
+
+QString physicalAddressKey(const RuntimeCollectedVariableRecord& record)
+{
+    const int integerBits = collectedIntegerTypeBits(record.dataType);
+    const QString storageType = integerBits > 0
+        ? QStringLiteral("INT%1_BITS").arg(integerBits)
+        : record.dataType.trimmed().toUpper();
+    return QStringLiteral("%1|%2|%3|%4|%5")
+        .arg(record.deviceId.trimmed().toUpper(),
+             record.segment.trimmed().toUpper(),
+             record.address.trimmed(),
+             storageType,
+             QString::number(physicalDataLength(record)));
+}
+
+int collectedIntegerTypeBits(const QString& dataType)
+{
+    const QString type = dataType.trimmed().toUpper();
+    if (type == QStringLiteral("INT8") || type == QStringLiteral("UINT8")) return 8;
+    if (type == QStringLiteral("INT16") || type == QStringLiteral("UINT16")) return 16;
+    if (type == QStringLiteral("INT32") || type == QStringLiteral("UINT32")) return 32;
+    if (type == QStringLiteral("INT64") || type == QStringLiteral("UINT64")) return 64;
+    return 0;
+}
+
+bool projectCollectedValue(const RuntimeCollectedVariableRecord& record,
+                           const QVariant& rawValue,
+                           QVariant& outValue)
+{
+    const int typeBits = collectedIntegerTypeBits(record.dataType);
+    if (record.bitStart < 0)
+    {
+        if (typeBits <= 0)
+        {
+            outValue = rawValue;
+            return true;
+        }
+        bool ok = false;
+        qulonglong bits = rawValue.toULongLong(&ok);
+        if (!ok) bits = static_cast<qulonglong>(rawValue.toLongLong(&ok));
+        if (!ok) return false;
+        const qulonglong mask = typeBits == 64
+            ? ~qulonglong(0) : ((qulonglong(1) << typeBits) - 1);
+        bits &= mask;
+        if (record.dataType.trimmed().startsWith(QStringLiteral("UINT"), Qt::CaseInsensitive))
+        {
+            outValue = QVariant::fromValue(bits);
+        }
+        else if (typeBits == 64)
+        {
+            outValue = QVariant::fromValue(static_cast<qlonglong>(bits));
+        }
+        else
+        {
+            const qulonglong signBit = qulonglong(1) << (typeBits - 1);
+            const qlonglong signedValue = (bits & signBit) != 0
+                ? static_cast<qlonglong>(bits | ~mask)
+                : static_cast<qlonglong>(bits);
+            outValue = QVariant::fromValue(signedValue);
+        }
+        return true;
+    }
+    const int width = record.dataLength;
+    if (typeBits <= 0 || width <= 0 || record.bitStart >= typeBits
+        || width > typeBits - record.bitStart)
+    {
+        return false;
+    }
+    bool ok = false;
+    qulonglong raw = rawValue.toULongLong(&ok);
+    if (!ok)
+    {
+        raw = static_cast<qulonglong>(rawValue.toLongLong(&ok));
+    }
+    if (!ok) return false;
+    const qulonglong mask = width == 64
+        ? ~qulonglong(0) : ((qulonglong(1) << width) - 1);
+    const qulonglong projected = (raw >> record.bitStart) & mask;
+    outValue = width == 1 ? QVariant(projected != 0)
+                          : QVariant::fromValue(projected);
+    return true;
+}
+
+bool mergeCollectedBitField(const RuntimeCollectedVariableRecord& record,
+                            const QVariant& rawValue,
+                            const QVariant& fieldValue,
+                            QVariant& outValue)
+{
+    if (record.bitStart < 0)
+    {
+        outValue = fieldValue;
+        return true;
+    }
+    const int width = record.dataLength;
+    const int typeBits = collectedIntegerTypeBits(record.dataType);
+    if (typeBits <= 0 || width <= 0 || record.bitStart >= typeBits
+        || width > typeBits - record.bitStart)
+    {
+        return false;
+    }
+    bool rawOk = false;
+    bool fieldOk = false;
+    qulonglong raw = rawValue.toULongLong(&rawOk);
+    if (!rawOk) raw = static_cast<qulonglong>(rawValue.toLongLong(&rawOk));
+    const qulonglong field = fieldValue.toULongLong(&fieldOk);
+    if (!rawOk || !fieldOk) return false;
+    const qulonglong mask = width == 64
+        ? ~qulonglong(0) : ((qulonglong(1) << width) - 1);
+    if ((field & ~mask) != 0) return false;
+    const qulonglong shiftedMask = mask << record.bitStart;
+    outValue = QVariant::fromValue((raw & ~shiftedMask)
+                                   | ((field & mask) << record.bitStart));
+    return true;
+}
+
+void deviceSessionTraceLog(const QString& message, const QString& requestedLevel = QString())
+{
+    const QString text = message.trimmed();
+    if (text.isEmpty())
+    {
+        return;
+    }
+    const bool isFailure = text.contains(QStringLiteral(" failed |"))
+        || text.startsWith(QStringLiteral("read disabled:"), Qt::CaseInsensitive)
+        || text.startsWith(QStringLiteral("batch address invalid"), Qt::CaseInsensitive);
+    const QString level = requestedLevel.trimmed().isEmpty()
+        ? (isFailure ? QStringLiteral("error") : QStringLiteral("info"))
+        : requestedLevel.trimmed();
+    RuntimeLogStore::append(level,
+                            QStringLiteral("Collected"),
+                            text);
+}
+
+QString jsonValueToPluginPropertyText(const QJsonValue& value)
+{
+    if (value.isString())
+    {
+        return value.toString().trimmed();
+    }
+    if (value.isBool())
+    {
+        return value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    }
+    if (value.isDouble())
+    {
+        return QString::number(value.toDouble(), 'g', 15);
+    }
+    return QString();
+}
+
+// Windows names the plugin "modbus_tcp.dll"; Linux uses "libmodbus_tcp.so".
+// Normalize to the bare stem, then append the platform-specific name.
+QString pluginTargetFileName(const QString& fileName)
+{
+#ifdef _WIN32
+    return fileName;
+#else
+    QString stem = fileName;
+    const QString lower = fileName.toLower();
+
+    if (lower.endsWith(QStringLiteral(".dll")))
+    {
+        stem = fileName.left(fileName.size() - 4);
+        return QStringLiteral("lib") + stem + QStringLiteral(".so");
+    }
+    else if (lower.endsWith(QStringLiteral(".so")))
+    {
+        return fileName;
+    }
+    return fileName;
+#endif
+}
+
+qint64 reconnectDelayMsForFailureCount(int failureCount)
+{
+    qint64 delay1 = kDefaultReconnectBackoff1Ms;
+    qint64 delay2 = kDefaultReconnectBackoff2Ms;
+    qint64 delay3 = kDefaultReconnectBackoff3Ms;
+    qint64 delay4 = kDefaultReconnectBackoff4Ms;
+
+    const QString rawValue = qEnvironmentVariable("TN_APP_V2_COLLECTED_RECONNECT_BACKOFF_MS").trimmed();
+    if (!rawValue.isEmpty())
+    {
+        const QStringList parts = rawValue.split(',', Qt::SkipEmptyParts);
+        qint64 parsedDelays[4] = {
+            kDefaultReconnectBackoff1Ms,
+            kDefaultReconnectBackoff2Ms,
+            kDefaultReconnectBackoff3Ms,
+            kDefaultReconnectBackoff4Ms
+        };
+        int parsedCount = 0;
+        for (int i = 0; i < parts.size() && parsedCount < 4; ++i)
+        {
+            bool ok = false;
+            const qint64 parsedValue = parts.at(i).trimmed().toLongLong(&ok);
+            if (!ok || parsedValue <= 0)
+            {
+                continue;
+            }
+            parsedDelays[parsedCount] = parsedValue;
+            ++parsedCount;
+        }
+        if (parsedCount > 0)
+        {
+            delay1 = parsedDelays[0];
+            delay2 = parsedDelays[(parsedCount >= 2) ? 1 : 0];
+            delay3 = parsedDelays[(parsedCount >= 3) ? 2 : (parsedCount >= 2 ? 1 : 0)];
+            delay4 = parsedDelays[(parsedCount >= 4) ? 3 : (parsedCount >= 3 ? 2 : (parsedCount >= 2 ? 1 : 0))];
+        }
+    }
+
+    if (failureCount <= 1)
+    {
+        return delay1;
+    }
+    if (failureCount == 2)
+    {
+        return delay2;
+    }
+    if (failureCount == 3)
+    {
+        return delay3;
+    }
+    return delay4;
+}
+
+bool isConnectionFailureText(const QString& errorText)
+{
+    const QString lowered = errorText.trimmed().toLower();
+    return lowered.contains(QStringLiteral("connect"))
+        || lowered.contains(QStringLiteral("connection"))
+        || lowered.contains(QStringLiteral("timeout"))
+        || lowered.contains(QStringLiteral("timed out"))
+        || lowered.contains(QStringLiteral("socket"))
+        || lowered.contains(QStringLiteral("broken"))
+        || lowered.contains(QStringLiteral("reset"))
+        || lowered.contains(QStringLiteral("network"))
+        || lowered.contains(QStringLiteral("refused"))
+        || lowered.contains(QStringLiteral("unreachable"));
+}
+
+qint64 collectedWriteSimulatedDelayMs()
+{
+    bool ok = false;
+    const qint64 delayMs = qEnvironmentVariable("TN_APP_V2_COLLECTED_WRITE_DELAY_MS").trimmed().toLongLong(&ok);
+    if (!ok || delayMs <= 0)
+    {
+        return 0;
+    }
+    return delayMs;
+}
+
+QString collectedWriteTimeoutText()
+{
+    return QStringLiteral("write request timed out after %1 ms")
+        .arg(QString::number(kCollectedWriteRequestTimeoutMs));
+}
+
+bool isWordAddressSegment(const QString& segment)
+{
+    const QString normalized = segment.trimmed().toUpper();
+    return normalized == QStringLiteral("LW")
+        || normalized == QStringLiteral("W")
+        || normalized == QStringLiteral("D")
+        || normalized == QStringLiteral("3X")
+        || normalized == QStringLiteral("4X");
+}
+
+bool parseWordAddress(const QString& address, int& outWordOffset, int& outBitOffset)
+{
+    static const QRegularExpression pattern(QStringLiteral("^(\\d+)(?:\\.(\\d+))?$"));
+    const QRegularExpressionMatch match = pattern.match(address.trimmed());
+    if (!match.hasMatch())
+    {
+        return false;
+    }
+
+    bool offsetOk = false;
+    const int wordOffset = match.captured(1).toInt(&offsetOk);
+    if (!offsetOk || wordOffset < 0)
+    {
+        return false;
+    }
+
+    int bitOffset = -1;
+    if (!match.captured(2).isEmpty())
+    {
+        bool bitOk = false;
+        bitOffset = match.captured(2).toInt(&bitOk);
+        if (!bitOk || bitOffset < 0 || bitOffset >= 16)
+        {
+            return false;
+        }
+    }
+
+    outWordOffset = wordOffset;
+    outBitOffset = bitOffset;
+    return true;
+}
+
+bool isS7DbFixedSegment(const QString& segment)
+{
+    const QString normalized = segment.trimmed().toUpper();
+    return normalized == QStringLiteral("DBB")
+        || normalized == QStringLiteral("DBW");
+}
+
+bool parseS7DbFixedAddress(const QString& segment,
+                           const QString& address,
+                           int& outDbNumber,
+                           int& outByteOffset)
+{
+    const QString normalizedSegment = segment.trimmed().toUpper();
+    if (!isS7DbFixedSegment(normalizedSegment))
+    {
+        return false;
+    }
+
+    static const QRegularExpression pattern(
+        QStringLiteral("^DB(\\d+)\\.DB([BW])(\\d+)$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = pattern.match(address.trimmed());
+    if (!match.hasMatch())
+    {
+        return false;
+    }
+
+    const QString expectedArea = normalizedSegment.mid(2);
+    if (match.captured(2).toUpper() != expectedArea)
+    {
+        return false;
+    }
+
+    bool dbOk = false;
+    bool offsetOk = false;
+    const int dbNumber = match.captured(1).toInt(&dbOk, 10);
+    const int byteOffset = match.captured(3).toInt(&offsetOk, 10);
+    if (!dbOk || !offsetOk || dbNumber < 0 || byteOffset < 0)
+    {
+        return false;
+    }
+
+    outDbNumber = dbNumber;
+    outByteOffset = byteOffset;
+    return true;
+}
+
+int fixedS7DbReadByteLength(const RuntimeCollectedVariableRecord& record)
+{
+    const QString segment = record.segment.trimmed().toUpper();
+    const QString type = record.dataType.trimmed().toUpper();
+    if (segment == QStringLiteral("DBB"))
+    {
+        if (type == QStringLiteral("UINT8") || type == QStringLiteral("BYTE")
+            || type == QStringLiteral("INT8") || type == QStringLiteral("SBYTE"))
+        {
+            return 1;
+        }
+    }
+    else if (segment == QStringLiteral("DBW"))
+    {
+        if (type == QStringLiteral("UINT16") || type == QStringLiteral("WORD")
+            || type == QStringLiteral("INT16") || type == QStringLiteral("SHORT"))
+        {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+bool isSiemensS7PluginFile(const QString& pluginFile)
+{
+    const QString sourceFileName = QFileInfo(pluginFile.trimmed()).fileName();
+    const QString targetFileName = pluginTargetFileName(sourceFileName);
+    QString stem = QFileInfo(targetFileName).completeBaseName().trimmed().toLower();
+    if (stem.startsWith(QStringLiteral("lib")))
+    {
+        stem.remove(0, 3);
+    }
+    return stem == QStringLiteral("siemens_s7");
+}
+
+int fixedReadByteLength(const RuntimeCollectedVariableRecord& record, int bitOffset)
+{
+    if (bitOffset >= 0)
+    {
+        return 2;
+    }
+
+    const QString type = record.dataType.trimmed().toUpper();
+    if (type == QStringLiteral("BOOL") || type == QStringLiteral("BIT")
+        || type == QStringLiteral("UINT16") || type == QStringLiteral("INT16")
+        || type == QStringLiteral("WORD") || type == QStringLiteral("SHORT"))
+    {
+        return 2;
+    }
+    if (type == QStringLiteral("UINT32") || type == QStringLiteral("INT32")
+        || type == QStringLiteral("DWORD") || type == QStringLiteral("INT")
+        || type == QStringLiteral("FLOAT") || type == QStringLiteral("REAL"))
+    {
+        return 4;
+    }
+    return 0;
+}
+
+quint16 readUInt16BigEndian(const unsigned char* bytes)
+{
+    return (quint16(bytes[0]) << 8) | quint16(bytes[1]);
+}
+
+quint32 readUInt32BigEndian(const unsigned char* bytes)
+{
+    return (quint32(bytes[0]) << 24)
+        | (quint32(bytes[1]) << 16)
+        | (quint32(bytes[2]) << 8)
+        | quint32(bytes[3]);
+}
+
+}
+
+bool CCollectedDeviceWorkerSession::isNonRetryableReadAddressFailure(
+    int errorCode,
+    const QString& errorText)
+{
+    const QString lowered = errorText.trimmed().toLower();
+    return errorCode == 202
+        || errorCode == TNDAS_ERR_INVALID_ADDRESS
+        || lowered.contains(QStringLiteral("invalid address"))
+        || lowered.contains(QStringLiteral("illegal data address"))
+        || lowered.contains(QStringLiteral("address invalid"));
+}
+
+bool CCollectedDeviceWorkerSession::shouldFallbackBatchRead(
+    bool s7DbBatch,
+    int batchRet,
+    int errorCode,
+    const QString& errorText,
+    bool rawResponseInvalid)
+{
+    if (isConnectionFailureText(errorText))
+    {
+        return false;
+    }
+
+    return isNonRetryableReadAddressFailure(errorCode, errorText)
+        || (s7DbBatch
+            && ((batchRet == TNDAS_OK && rawResponseInvalid)
+                || errorCode == TNDAS_ERR_NOT_IMPLEMENTED
+                || errorCode == TNDAS_ERR_INVALID_DATA_TYPE
+                || errorCode == TNDAS_ERR_INVALID_AREA
+                || errorCode == TNDAS_ERR_ADDRESS_OUT_OF_RANGE
+                || errorCode == TNDAS_ERR_DATA_SIZE
+                || errorCode == TNDAS_ERR_OVERFLOW));
+}
+
+QVariant CCollectedDeviceWorkerSession::decodeBatchMemberValue(
+    const QString& dataType,
+    const unsigned char* bytes,
+    int byteLength,
+    int bitOffset)
+{
+    if (bytes == NULL || byteLength <= 0)
+    {
+        return QVariant();
+    }
+
+    const QString type = dataType.trimmed().toUpper();
+    if (byteLength == 1)
+    {
+        if (type == QStringLiteral("UINT8") || type == QStringLiteral("BYTE"))
+        {
+            return QVariant(static_cast<uint>(bytes[0]));
+        }
+        if (type == QStringLiteral("INT8") || type == QStringLiteral("SBYTE"))
+        {
+            return QVariant(static_cast<int>(static_cast<qint8>(bytes[0])));
+        }
+        return QVariant();
+    }
+
+    if (byteLength < 2)
+    {
+        return QVariant();
+    }
+
+    const quint16 word = readUInt16BigEndian(bytes);
+    if (bitOffset >= 0)
+    {
+        return QVariant((word >> bitOffset) & 0x1);
+    }
+
+    if (type == QStringLiteral("BOOL") || type == QStringLiteral("BIT"))
+    {
+        return QVariant(word != 0 ? 1 : 0);
+    }
+    if (type == QStringLiteral("UINT16") || type == QStringLiteral("WORD"))
+    {
+        return QVariant(word);
+    }
+    if (type == QStringLiteral("INT16") || type == QStringLiteral("SHORT"))
+    {
+        return QVariant(qint16(word));
+    }
+    if (byteLength < 4)
+    {
+        return QVariant();
+    }
+
+    const quint32 doubleWord = readUInt32BigEndian(bytes);
+    if (type == QStringLiteral("UINT32") || type == QStringLiteral("DWORD"))
+    {
+        return QVariant(doubleWord);
+    }
+    if (type == QStringLiteral("INT32") || type == QStringLiteral("INT"))
+    {
+        return QVariant(qint32(doubleWord));
+    }
+    if (type == QStringLiteral("FLOAT") || type == QStringLiteral("REAL"))
+    {
+        float value = 0.0f;
+        std::memcpy(&value, &doubleWord, sizeof(value));
+        return QVariant(double(value));
+    }
+    return QVariant();
+}
+
+CCollectedDeviceWorkerSession::CCollectedDeviceWorkerSession()
+    : m_pPluginClient(NULL)
+    , m_iLastErrorCode(TNDAS_OK)
+    , m_thread()
+    , m_mutex()
+    , m_commMutex()
+    , m_pendingMutex()
+    , m_cond()
+    , m_iState(kStateStopped)
+    , m_bThreadCreated(false)
+    , m_bStopRequested(false)
+    , m_bPluginPrepared(false)
+    , m_bPluginLoaded(false)
+    , m_bConnectionOpened(false)
+    , m_bInitialized(false)
+    , m_bForceReconnectRequested(false)
+    , m_bConnectionFaultActive(false)
+    , m_bConnectionReporterStateReconciled(false)
+    , m_iConnectionState(kConnectionDisconnected)
+    , m_iReconnectFailureCount(0)
+    , m_iNextReconnectAtMs(0)
+    , m_iBatchReadMaxBytes(0)
+    , m_pendingWriteRequest()
+    , m_ullWriteSequence(0)
+    , m_ullSessionGeneration(0)
+    , m_bConnectionOpenInProgress(false)
+{
+}
+
+CCollectedDeviceWorkerSession::~CCollectedDeviceWorkerSession()
+{
+    shutdownSession();
+}
+
+bool CCollectedDeviceWorkerSession::initSession(const RuntimeCollectedDeviceRecord& deviceRecord)
+{
+    shutdownSession();
+    if (!deviceRecord.enabled)
+    {
+        m_deviceRecord = deviceRecord;
+        m_sLastErrorKey = "device_disabled";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("Device disabled"));
+        return false;
+    }
+    if (deviceRecord.deviceId.trimmed().isEmpty())
+    {
+        return false;
+    }
+    if (!ensurePthreadRuntimeInitialized())
+    {
+        return false;
+    }
+
+    if (pthread_mutex_init(&m_mutex, NULL) != 0)
+    {
+        return false;
+    }
+    if (pthread_mutex_init(&m_commMutex, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_mutex);
+        return false;
+    }
+    if (pthread_mutex_init(&m_pendingMutex, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_commMutex);
+        pthread_mutex_destroy(&m_mutex);
+        return false;
+    }
+    if (pthread_cond_init(&m_cond, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_pendingMutex);
+        pthread_mutex_destroy(&m_commMutex);
+        pthread_mutex_destroy(&m_mutex);
+        return false;
+    }
+
+    m_deviceRecord = deviceRecord;
+    ++m_ullSessionGeneration;
+    m_bConnectionOpenInProgress = false;
+    m_sPluginPath = deviceRecord.pluginFile.trimmed().toStdString();
+    m_sResolvedPluginPath.clear();
+    m_iState = kStateIdle;
+    m_bStopRequested = false;
+    m_pPluginClient = new CDCPluginClient();
+    if (m_pPluginClient != NULL)
+        m_pPluginClient->setTimeout(1000);
+    m_bPluginPrepared = (m_pPluginClient != NULL && !m_sPluginPath.empty());
+    m_bPluginLoaded = false;
+    m_bConnectionOpened = false;
+    m_bInitialized = true;
+    m_bForceReconnectRequested = false;
+    m_bConnectionFaultActive = false;
+    m_bConnectionReporterStateReconciled = false;
+    m_iConnectionState = kConnectionDisconnected;
+    m_iReconnectFailureCount = 0;
+    m_iNextReconnectAtMs = 0;
+    m_iBatchReadMaxBytes = 0;
+    m_pendingWriteRequest = PendingWriteRequest();
+    m_ullWriteSequence = 0;
+    clearLastError();
+    if (pthread_create(&m_thread, NULL, &CCollectedDeviceWorkerSession::threadEntry, this) != 0)
+    {
+        delete m_pPluginClient;
+        m_pPluginClient = NULL;
+        m_bPluginPrepared = false;
+        m_bInitialized = false;
+        m_iState = kStateStopped;
+        pthread_cond_destroy(&m_cond);
+        pthread_mutex_destroy(&m_pendingMutex);
+        pthread_mutex_destroy(&m_commMutex);
+        pthread_mutex_destroy(&m_mutex);
+        return false;
+    }
+    m_bThreadCreated = true;
+    return true;
+}
+
+void CCollectedDeviceWorkerSession::shutdownSession()
+{
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_lock(&m_mutex);
+        m_bStopRequested = true;
+        ++m_ullSessionGeneration;
+        pthread_cond_broadcast(&m_cond);
+        pthread_mutex_unlock(&m_mutex);
+        pthread_join(m_thread, NULL);
+        m_bThreadCreated = false;
+        pthread_cond_destroy(&m_cond);
+        pthread_mutex_destroy(&m_pendingMutex);
+        pthread_mutex_destroy(&m_commMutex);
+        pthread_mutex_destroy(&m_mutex);
+    }
+    m_deviceRecord = RuntimeCollectedDeviceRecord();
+    m_mapConfiguredVariables.clear();
+    m_setActiveVariableIds.clear();
+    m_mapNextReadDueMs.clear();
+    m_readPlan.clear();
+    m_vPendingUpdates.clear();
+    m_vPendingWriteCompletions.clear();
+    m_mapLastValues.clear();
+    m_mapVariableReadStates.clear();
+    m_mapNextReadDueMs.clear();
+    delete m_pPluginClient;
+    m_pPluginClient = NULL;
+    m_sPluginPath.clear();
+    m_sResolvedPluginPath.clear();
+    m_iState = kStateStopped;
+    m_bStopRequested = false;
+    m_bPluginPrepared = false;
+    m_bPluginLoaded = false;
+    m_bConnectionOpened = false;
+    m_bInitialized = false;
+    m_bForceReconnectRequested = false;
+    m_bConnectionFaultActive = false;
+    m_bConnectionReporterStateReconciled = false;
+    m_iConnectionState = kConnectionDisconnected;
+    m_bConnectionOpenInProgress = false;
+    m_iReconnectFailureCount = 0;
+    m_iNextReconnectAtMs = 0;
+    m_iBatchReadMaxBytes = 0;
+    m_pendingWriteRequest = PendingWriteRequest();
+    m_ullWriteSequence = 0;
+    clearLastError();
+}
+
+std::string CCollectedDeviceWorkerSession::deviceId() const
+{
+    return m_deviceRecord.deviceId.trimmed().toStdString();
+}
+
+RuntimeCollectedDeviceRecord CCollectedDeviceWorkerSession::deviceRecord() const
+{
+    return m_deviceRecord;
+}
+
+int CCollectedDeviceWorkerSession::state() const
+{
+    if (!m_bThreadCreated) return m_iState;
+    pthread_mutex_lock(&m_mutex);
+    const int value = m_iState;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+bool CCollectedDeviceWorkerSession::isInitialized() const
+{
+    return m_bInitialized;
+}
+
+bool CCollectedDeviceWorkerSession::isThreadRunning() const
+{
+    return m_bThreadCreated;
+}
+
+bool CCollectedDeviceWorkerSession::isPluginPrepared() const
+{
+    return m_bPluginPrepared;
+}
+
+bool CCollectedDeviceWorkerSession::isPluginLoaded() const
+{
+    if (!m_bThreadCreated) return m_bPluginLoaded;
+    pthread_mutex_lock(&m_mutex);
+    const bool value = m_bPluginLoaded;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+int CCollectedDeviceWorkerSession::connectionState() const
+{
+    if (!m_bThreadCreated) return m_iConnectionState;
+    pthread_mutex_lock(&m_mutex);
+    const int value = m_iConnectionState;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+int CCollectedDeviceWorkerSession::reconnectFailureCount() const
+{
+    if (!m_bThreadCreated) return m_iReconnectFailureCount;
+    pthread_mutex_lock(&m_mutex);
+    const int value = m_iReconnectFailureCount;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+int CCollectedDeviceWorkerSession::consecutiveAbnormalCount() const
+{
+    if (m_bThreadCreated) pthread_mutex_lock(&m_mutex);
+    int abnormalCount = m_iReconnectFailureCount;
+    for (std::map<std::string, VariableReadState>::const_iterator it =
+             m_mapVariableReadStates.begin();
+         it != m_mapVariableReadStates.end();
+         ++it)
+    {
+        abnormalCount = qMax(abnormalCount, it->second.consecutiveFailureCount);
+    }
+    if (m_bThreadCreated) pthread_mutex_unlock(&m_mutex);
+    return abnormalCount;
+}
+
+qint64 CCollectedDeviceWorkerSession::reconnectRemainingMs() const
+{
+    if (m_bThreadCreated) pthread_mutex_lock(&m_mutex);
+    const qint64 value = (m_iConnectionState != kConnectionWaitingReconnect
+                          || m_iNextReconnectAtMs <= 0)
+        ? 0
+        : qMax<qint64>(0, m_iNextReconnectAtMs
+                             - QDateTime::currentMSecsSinceEpoch());
+    if (m_bThreadCreated) pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+std::string CCollectedDeviceWorkerSession::pluginPath() const
+{
+    return m_sPluginPath;
+}
+
+QString CCollectedDeviceWorkerSession::pluginPropertyValue(const QString& name) const
+{
+    if (m_pPluginClient == NULL || name.trimmed().isEmpty())
+    {
+        return QString();
+    }
+
+    char value[256];
+    memset(value, 0, sizeof(value));
+    pthread_mutex_lock(&m_commMutex);
+    const int getRet =
+        m_pPluginClient->getProperty(name.trimmed().toStdString().c_str(), value, (int)sizeof(value));
+    pthread_mutex_unlock(&m_commMutex);
+    if (getRet != TNDAS_OK)
+    {
+        return QString();
+    }
+    return QString::fromLocal8Bit(value).trimmed();
+}
+
+int CCollectedDeviceWorkerSession::lastErrorCode() const
+{
+    if (!m_bThreadCreated) return m_iLastErrorCode;
+    pthread_mutex_lock(&m_mutex);
+    const int value = m_iLastErrorCode;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+QString CCollectedDeviceWorkerSession::lastErrorText() const
+{
+    if (!m_bThreadCreated) return m_sLastErrorText;
+    pthread_mutex_lock(&m_mutex);
+    const QString value = m_sLastErrorText;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+std::string CCollectedDeviceWorkerSession::lastErrorKey() const
+{
+    if (!m_bThreadCreated) return m_sLastErrorKey;
+    pthread_mutex_lock(&m_mutex);
+    const std::string value = m_sLastErrorKey;
+    pthread_mutex_unlock(&m_mutex);
+    return value;
+}
+
+bool CCollectedDeviceWorkerSession::writeVariable(
+    const RuntimeCollectedVariableRecord& record,
+    const QVariant& value,
+    int& outErrorCode,
+    QString& outErrorText)
+{
+    outErrorCode = TNDAS_OK;
+    outErrorText.clear();
+    const qint64 deadlineMs = QDateTime::currentMSecsSinceEpoch() + kCollectedWriteRequestTimeoutMs;
+    const QString timeoutText = collectedWriteTimeoutText();
+
+    if (!m_deviceRecord.enabled)
+    {
+        m_sLastErrorKey = "device_disabled";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("Device disabled"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        return false;
+    }
+
+    deviceSessionTraceLog(QStringLiteral(
+        "write queued | deviceId=%1 variableId=%2 addr=%3/%4 value=%5")
+        .arg(m_deviceRecord.deviceId.trimmed(),
+             record.variableId.trimmed(),
+             record.segment.trimmed(),
+             record.address.trimmed(),
+             value.toString()));
+
+    pthread_mutex_lock(&m_mutex);
+    if (!m_bInitialized || !m_bThreadCreated)
+    {
+        m_sLastErrorKey = "collected_device_session_not_ready";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("collected device session is not ready"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    while (!m_bStopRequested
+           && (m_pendingWriteRequest.queued
+               || m_pendingWriteRequest.inProgress
+               || m_pendingWriteRequest.completed))
+    {
+        if (!waitOnSessionCondUntil(deadlineMs))
+        {
+            m_sLastErrorKey = "collected_write_timeout";
+            setLastError(-1, timeoutText);
+            outErrorCode = m_iLastErrorCode;
+            outErrorText = m_sLastErrorText;
+            pthread_mutex_unlock(&m_mutex);
+            return false;
+        }
+    }
+
+    if (m_bStopRequested)
+    {
+        m_sLastErrorKey = "collected_device_session_stopped";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("collected device session has stopped"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    m_pendingWriteRequest = PendingWriteRequest();
+    m_pendingWriteRequest.queued = true;
+    m_pendingWriteRequest.sequence = ++m_ullWriteSequence;
+    m_pendingWriteRequest.deadlineMs = deadlineMs;
+    m_pendingWriteRequest.record = record;
+    m_pendingWriteRequest.value = value;
+    const quint64 sequence = m_pendingWriteRequest.sequence;
+    pthread_cond_broadcast(&m_cond);
+
+    while (!m_bStopRequested
+           && m_pendingWriteRequest.sequence == sequence
+           && !m_pendingWriteRequest.completed)
+    {
+        if (!waitOnSessionCondUntil(deadlineMs))
+        {
+            if (m_pendingWriteRequest.sequence == sequence && !m_pendingWriteRequest.completed)
+            {
+                m_pendingWriteRequest.timedOut = true;
+                pthread_cond_broadcast(&m_cond);
+            }
+            m_sLastErrorKey = "collected_write_timeout";
+            setLastError(-1, timeoutText);
+            outErrorCode = m_iLastErrorCode;
+            outErrorText = m_sLastErrorText;
+            pthread_mutex_unlock(&m_mutex);
+            return false;
+        }
+    }
+
+    if (m_bStopRequested)
+    {
+        m_sLastErrorKey = "collected_device_session_stopped";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("collected device session has stopped"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    const bool success = m_pendingWriteRequest.success;
+    outErrorCode = m_pendingWriteRequest.errorCode;
+    outErrorText = m_pendingWriteRequest.errorText;
+    m_sLastErrorKey = m_pendingWriteRequest.errorKey;
+    if (success)
+    {
+        clearLastError();
+    }
+    else
+    {
+        setLastError(outErrorCode, outErrorText);
+    }
+    m_pendingWriteRequest = PendingWriteRequest();
+    pthread_cond_broadcast(&m_cond);
+    pthread_mutex_unlock(&m_mutex);
+    return success;
+}
+
+bool CCollectedDeviceWorkerSession::queueWriteVariable(
+    const RuntimeCollectedVariableRecord& record,
+    const QVariant& value,
+    QString& outErrorKey)
+{
+    outErrorKey.clear();
+    if (!m_deviceRecord.enabled)
+    {
+        outErrorKey = QStringLiteral("device_disabled");
+        return false;
+    }
+    pthread_mutex_lock(&m_mutex);
+    if (!m_bInitialized || !m_bThreadCreated)
+    {
+        outErrorKey = QStringLiteral("collected_device_session_not_ready");
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+    if (m_pendingWriteRequest.queued || m_pendingWriteRequest.inProgress || m_pendingWriteRequest.completed)
+    {
+        outErrorKey = QStringLiteral("collected_write_pending");
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+    m_pendingWriteRequest = PendingWriteRequest();
+    m_pendingWriteRequest.queued = true;
+    m_pendingWriteRequest.asynchronous = true;
+    m_pendingWriteRequest.sequence = ++m_ullWriteSequence;
+    m_pendingWriteRequest.deadlineMs = QDateTime::currentMSecsSinceEpoch() + kCollectedWriteRequestTimeoutMs;
+    m_pendingWriteRequest.record = record;
+    m_pendingWriteRequest.value = value;
+    pthread_cond_broadcast(&m_cond);
+    pthread_mutex_unlock(&m_mutex);
+    return true;
+}
+
+QVector<CCollectedDeviceWorkerSession::RuntimeCollectedWriteCompletion>
+CCollectedDeviceWorkerSession::takePendingWriteCompletions()
+{
+    QVector<RuntimeCollectedWriteCompletion> result;
+    if (m_bThreadCreated) pthread_mutex_lock(&m_pendingMutex);
+    result.swap(m_vPendingWriteCompletions);
+    if (m_bThreadCreated) pthread_mutex_unlock(&m_pendingMutex);
+    return result;
+}
+
+bool CCollectedDeviceWorkerSession::readVariableNow(
+    const RuntimeCollectedVariableRecord& record,
+    QVariant& outValue,
+    int& outErrorCode,
+    QString& outErrorText)
+{
+    outValue.clear();
+    outErrorCode = TNDAS_OK;
+    outErrorText.clear();
+
+    if (!m_deviceRecord.enabled)
+    {
+        m_sLastErrorKey = "device_disabled";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("Device disabled"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        return false;
+    }
+
+    pthread_mutex_lock(&m_mutex);
+    if (!m_bInitialized || !m_bThreadCreated || !m_bPluginPrepared || m_pPluginClient == NULL)
+    {
+        m_sLastErrorKey = "collected_device_session_not_ready";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("collected device session is not ready"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    if (!m_bPluginLoaded)
+    {
+        const std::string pluginPath = resolvePluginPath(m_sPluginPath);
+        lockCommunication();
+        const int loadRet = pluginPath.empty() ? -1 : m_pPluginClient->load(pluginPath.c_str());
+        unlockCommunication();
+        if (loadRet != TNDAS_OK)
+        {
+            m_sLastErrorKey = "plugin_not_loaded";
+            syncLastErrorFromClient(loadRet, pluginPath.empty() ? "plugin path is empty or not resolved" : "plugin load failed");
+            setLastError(m_iLastErrorCode,
+                         QStringLiteral("%1 | requested=%2 | resolved=%3")
+                             .arg(m_sLastErrorText,
+                                  QString::fromStdString(m_sPluginPath),
+                                  QString::fromStdString(pluginPath)));
+            outErrorCode = m_iLastErrorCode;
+            outErrorText = m_sLastErrorText;
+            pthread_mutex_unlock(&m_mutex);
+            return false;
+        }
+        m_sResolvedPluginPath = pluginPath;
+        m_bPluginLoaded = true;
+    }
+
+    if (!ensureConnectionOpened(
+            false, QDateTime::currentMSecsSinceEpoch() + 1000))
+    {
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    const QString dataType = record.dataType.trimmed().toUpper();
+    const QByteArray pluginAddress = S7DbAddressCompat::pluginAddress(
+        record.segment, record.address).toLocal8Bit();
+    int readRet = TNDAS_OK;
+    if (dataType == QStringLiteral("RAW"))
+    {
+        CDCValue rawValue;
+        lockCommunication();
+        readRet = m_pPluginClient->readValue(
+            record.segment.trimmed().toStdString().c_str(),
+            pluginAddress.constData(),
+            TNDAS_DT_RAW, rawValue, m_pPluginClient->timeout(), qMax(1, record.dataLength));
+        unlockCommunication();
+        if (readRet == TNDAS_OK)
+        {
+            if (rawValue.data() == NULL || rawValue.size() < qMax(1, record.dataLength))
+            {
+                readRet = TNDAS_ERR_DATA_SIZE;
+            }
+            else
+            {
+                outValue = QByteArray(static_cast<const char*>(rawValue.data()), rawValue.size());
+            }
+        }
+    }
+    else
+    {
+        char textBuffer[256];
+        memset(textBuffer, 0, sizeof(textBuffer));
+        lockCommunication();
+        readRet = m_pPluginClient->readText(
+            record.segment.trimmed().toStdString().c_str(),
+            pluginAddress.constData(),
+            dataTypeCode(record.dataType), textBuffer, (int)sizeof(textBuffer), m_pPluginClient->timeout(),
+            S7DbAddressCompat::stringReadHint(
+                record.segment, record.dataType, record.dataLength));
+        unlockCommunication();
+        if (readRet == TNDAS_OK)
+        {
+            outValue = variantFromText(record.dataType, QString::fromLocal8Bit(textBuffer));
+        }
+    }
+    if (readRet != TNDAS_OK)
+    {
+        m_sLastErrorKey = "plugin_read_failed";
+        syncLastErrorFromClient(readRet, "device foreground readText failed");
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    if (!outValue.isValid())
+    {
+        m_sLastErrorKey = "plugin_read_parse_failed";
+        setLastError(TNDAS_ERR_DATA_SIZE, QStringLiteral("device foreground read returned an invalid value"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+
+    QVariant projectedValue;
+    if (!projectCollectedValue(record, outValue, projectedValue))
+    {
+        m_sLastErrorKey = "bit_field_value_invalid";
+        setLastError(TNDAS_ERR_DATA_SIZE, QStringLiteral("unable to project collected bit field"));
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        pthread_mutex_unlock(&m_mutex);
+        return false;
+    }
+    outValue = projectedValue;
+
+    const std::string key = QString(record.variableId).trimmed().toUpper().toStdString();
+    VariableReadState& readState = m_mapVariableReadStates[key];
+    readState.hasSuccessfulRead = true;
+    readState.isTimedOut = false;
+    readState.consecutiveFailureCount = 0;
+    readState.lastSuccessTimestampMs = QDateTime::currentMSecsSinceEpoch();
+    m_mapLastValues[key] = outValue;
+    clearLastError();
+    pthread_mutex_unlock(&m_mutex);
+    return true;
+}
+
+bool CCollectedDeviceWorkerSession::waitOnSessionCondUntil(qint64 deadlineMs)
+{
+    qint64 waitMs = deadlineMs - QDateTime::currentMSecsSinceEpoch();
+    if (waitMs <= 0)
+    {
+        return false;
+    }
+
+    timespec ts;
+#ifdef _WIN32
+    const qint64 nextTick = QDateTime::currentMSecsSinceEpoch() + waitMs;
+    ts.tv_sec = (long)(nextTick / 1000);
+    ts.tv_nsec = (long)((nextTick % 1000) * 1000000);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += waitMs * 1000000;
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec += (long)(ts.tv_nsec / 1000000000L);
+        ts.tv_nsec %= 1000000000L;
+    }
+#endif
+    return pthread_cond_timedwait(&m_cond, &m_mutex, &ts) == 0;
+}
+
+bool CCollectedDeviceWorkerSession::executeWriteVariableLocked(
+    const RuntimeCollectedVariableRecord& record,
+    const QVariant& value,
+    qint64 deadlineMs,
+    int& outErrorCode,
+    QString& outErrorText,
+    std::string& outErrorKey)
+{
+    outErrorCode = TNDAS_OK;
+    outErrorText.clear();
+    outErrorKey.clear();
+
+    if (QDateTime::currentMSecsSinceEpoch() > deadlineMs)
+    {
+        outErrorKey = "collected_write_timeout";
+        outErrorCode = -1;
+        outErrorText = collectedWriteTimeoutText();
+        return false;
+    }
+
+    if (!m_bPluginPrepared || m_pPluginClient == NULL)
+    {
+        m_sLastErrorKey = "plugin_not_loaded";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("plugin is not prepared"));
+        outErrorKey = m_sLastErrorKey;
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        deviceSessionTraceLog(QStringLiteral(
+            "write failed | deviceId=%1 variableId=%2 error=%3 text=%4")
+            .arg(m_deviceRecord.deviceId.trimmed(),
+                 record.variableId.trimmed(),
+                 QString::fromStdString(m_sLastErrorKey),
+                 m_sLastErrorText));
+        return false;
+    }
+
+    if (!m_bPluginLoaded)
+    {
+        const std::string pluginPath = resolvePluginPath(m_sPluginPath);
+        lockCommunication();
+        const int loadRet = pluginPath.empty() ? -1 : m_pPluginClient->load(pluginPath.c_str());
+        unlockCommunication();
+        if (loadRet != TNDAS_OK)
+        {
+            m_sLastErrorKey = "plugin_not_loaded";
+            syncLastErrorFromClient(
+                loadRet,
+                pluginPath.empty() ? "plugin path is empty or not resolved" : "plugin load failed");
+            setLastError(m_iLastErrorCode,
+                         QStringLiteral("%1 | requested=%2 | resolved=%3")
+                             .arg(m_sLastErrorText,
+                                  QString::fromStdString(m_sPluginPath),
+                                  QString::fromStdString(pluginPath)));
+            outErrorKey = m_sLastErrorKey;
+            outErrorCode = m_iLastErrorCode;
+            outErrorText = m_sLastErrorText;
+            deviceSessionTraceLog(QStringLiteral(
+                "plugin load failed | deviceId=%1 variableId=%2 text=%3")
+                .arg(m_deviceRecord.deviceId.trimmed(),
+                     record.variableId.trimmed(),
+                     m_sLastErrorText));
+            return false;
+        }
+        m_sResolvedPluginPath = pluginPath;
+        m_bPluginLoaded = true;
+    }
+
+    if (!ensureConnectionOpened(false, deadlineMs))
+    {
+        outErrorKey = m_sLastErrorKey;
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        deviceSessionTraceLog(QStringLiteral(
+            "connection open failed | deviceId=%1 variableId=%2 text=%3")
+            .arg(m_deviceRecord.deviceId.trimmed(),
+                 record.variableId.trimmed(),
+                 m_sLastErrorText));
+        return false;
+    }
+
+    const qint64 simulatedDelayMs = collectedWriteSimulatedDelayMs();
+    if (simulatedDelayMs > 0)
+    {
+        pthread_mutex_unlock(&m_mutex);
+        QThread::msleep((unsigned long)simulatedDelayMs);
+        pthread_mutex_lock(&m_mutex);
+    }
+
+    if (QDateTime::currentMSecsSinceEpoch() > deadlineMs)
+    {
+        m_sLastErrorKey = "collected_write_timeout";
+        setLastError(-1, collectedWriteTimeoutText());
+        outErrorKey = m_sLastErrorKey;
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        return false;
+    }
+
+    const QString dataType = record.dataType.trimmed().toUpper();
+    const QByteArray pluginAddress = S7DbAddressCompat::pluginAddress(
+        record.segment, record.address).toLocal8Bit();
+    int writeRet = TNDAS_OK;
+    QVariant physicalValue = value;
+    if (dataType == QStringLiteral("RAW"))
+    {
+        const QByteArray rawBytes = value.toByteArray();
+        if (rawBytes.size() != qMax(1, record.dataLength))
+        {
+            m_sLastErrorKey = "plugin_write_raw_size_invalid";
+            setLastError(TNDAS_ERR_DATA_SIZE, QStringLiteral("raw write length does not match the requested byte length"));
+            outErrorKey = m_sLastErrorKey;
+            outErrorCode = m_iLastErrorCode;
+            outErrorText = m_sLastErrorText;
+            return false;
+        }
+        CDCValue rawValue;
+        if (rawValue.setRaw(rawBytes.constData(), rawBytes.size()) != TNDAS_OK)
+        {
+            m_sLastErrorKey = "plugin_write_raw_prepare_failed";
+            setLastError(TNDAS_ERR_DATA_SIZE, QStringLiteral("unable to prepare raw write value"));
+            outErrorKey = m_sLastErrorKey;
+            outErrorCode = m_iLastErrorCode;
+            outErrorText = m_sLastErrorText;
+            return false;
+        }
+        lockCommunication();
+        writeRet = m_pPluginClient->write(
+            record.segment.trimmed().toStdString().c_str(),
+            pluginAddress.constData(), rawValue, m_pPluginClient->timeout());
+    }
+    else
+    {
+        lockCommunication();
+        if (record.bitStart >= 0)
+        {
+            char currentText[256];
+            memset(currentText, 0, sizeof(currentText));
+            const int readRet = m_pPluginClient->readText(
+                record.segment.trimmed().toStdString().c_str(),
+                pluginAddress.constData(),
+                dataTypeCode(record.dataType), currentText, (int)sizeof(currentText), m_pPluginClient->timeout(), 0);
+            if (readRet != TNDAS_OK)
+            {
+                unlockCommunication();
+                syncLastErrorFromClient(readRet, "device bit-field read before write failed");
+                m_sLastErrorKey = "plugin_read_failed";
+                outErrorKey = m_sLastErrorKey;
+                outErrorCode = m_iLastErrorCode;
+                outErrorText = m_sLastErrorText;
+                return false;
+            }
+            const QVariant currentValue = variantFromText(
+                record.dataType, QString::fromLocal8Bit(currentText));
+            if (!mergeCollectedBitField(record, currentValue, value, physicalValue))
+            {
+                unlockCommunication();
+                m_sLastErrorKey = "bit_field_value_invalid";
+                setLastError(TNDAS_ERR_DATA_SIZE,
+                             QStringLiteral("bit-field write value exceeds the configured width"));
+                outErrorKey = m_sLastErrorKey;
+                outErrorCode = m_iLastErrorCode;
+                outErrorText = m_sLastErrorText;
+                return false;
+            }
+        }
+        const QString textValue = textFromVariant(record.dataType, physicalValue);
+        writeRet = m_pPluginClient->writeText(
+            record.segment.trimmed().toStdString().c_str(),
+            pluginAddress.constData(),
+            dataTypeCode(record.dataType), textValue.toLocal8Bit().constData(), m_pPluginClient->timeout());
+    }
+    if (writeRet != TNDAS_OK)
+    {
+        unlockCommunication();
+        syncLastErrorFromClient(writeRet, "device writeText failed");
+        const QString loweredErrorText = m_sLastErrorText.trimmed().toLower();
+        if (loweredErrorText.contains(QStringLiteral("connect"))
+            || loweredErrorText.contains(QStringLiteral("connection"))
+            || loweredErrorText.contains(QStringLiteral("timeout")))
+        {
+            m_sLastErrorKey = "plugin_connection_open_failed";
+        }
+        else
+        {
+            m_sLastErrorKey = "plugin_write_failed";
+        }
+        outErrorKey = m_sLastErrorKey;
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        deviceSessionTraceLog(QStringLiteral(
+            "writeText failed | deviceId=%1 variableId=%2 error=%3 text=%4")
+            .arg(m_deviceRecord.deviceId.trimmed(),
+                 record.variableId.trimmed(),
+                 QString::fromStdString(m_sLastErrorKey),
+                 m_sLastErrorText));
+        return false;
+    }
+
+    if (QDateTime::currentMSecsSinceEpoch() > deadlineMs)
+    {
+        unlockCommunication();
+        m_sLastErrorKey = "collected_write_timeout";
+        setLastError(-1, collectedWriteTimeoutText());
+        outErrorKey = m_sLastErrorKey;
+        outErrorCode = m_iLastErrorCode;
+        outErrorText = m_sLastErrorText;
+        return false;
+    }
+
+    clearLastError();
+    const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+    const QString writtenPhysicalKey = physicalAddressKey(record);
+    bool projectedConfiguredValue = false;
+    for (std::map<std::string, RuntimeCollectedVariableRecord>::const_iterator it =
+             m_mapConfiguredVariables.begin(); it != m_mapConfiguredVariables.end(); ++it)
+    {
+        if (physicalAddressKey(it->second) != writtenPhysicalKey) continue;
+        QVariant projectedValue;
+        if (!projectCollectedValue(it->second, physicalValue, projectedValue)) continue;
+        enqueueReadSuccessLocked(it->second, it->first, projectedValue, timestampMs);
+        projectedConfiguredValue = true;
+    }
+    if (!projectedConfiguredValue)
+    {
+        const std::string key = QString(record.variableId).trimmed().toUpper().toStdString();
+        m_mapLastValues[key] = value;
+    }
+    deviceSessionTraceLog(QStringLiteral(
+        "write ok | deviceId=%1 variableId=%2 value=%3")
+        .arg(m_deviceRecord.deviceId.trimmed(),
+             record.variableId.trimmed(),
+             value.toString()));
+    unlockCommunication();
+    return true;
+}
+
+void CCollectedDeviceWorkerSession::setConfiguredVariables(const RuntimeCollectedVariableRecordList& records)
+{
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_lock(&m_mutex);
+    }
+    m_mapConfiguredVariables.clear();
+    for (int i = 0; i < records.size(); ++i)
+    {
+        const std::string key = QString(records.at(i).variableId).trimmed().toUpper().toStdString();
+        if (!key.empty())
+        {
+            m_mapConfiguredVariables[key] = records.at(i);
+        }
+    }
+    // A new project/configuration is the explicit recovery point for an
+    // address that was previously rejected by the device plugin.
+    m_mapVariableReadStates.clear();
+    m_setBatchFallbackVariableIds.clear();
+    rebuildReadPlanLocked();
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_unlock(&m_mutex);
+    }
+}
+
+void CCollectedDeviceWorkerSession::setActiveVariableIds(const std::set<std::string>& variableIds)
+{
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_lock(&m_mutex);
+    }
+
+    std::set<std::string> newlyActivatedVariableIds;
+    for (std::set<std::string>::const_iterator it = variableIds.begin();
+         it != variableIds.end();
+         ++it)
+    {
+        if (m_setActiveVariableIds.find(*it) == m_setActiveVariableIds.end())
+        {
+            newlyActivatedVariableIds.insert(*it);
+        }
+    }
+
+    m_setActiveVariableIds = variableIds;
+    for (std::map<std::string, qint64>::iterator it = m_mapNextReadDueMs.begin();
+         it != m_mapNextReadDueMs.end();)
+    {
+        if (m_setActiveVariableIds.find(it->first) == m_setActiveVariableIds.end())
+        {
+            it = m_mapNextReadDueMs.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (std::set<std::string>::const_iterator it = newlyActivatedVariableIds.begin();
+         it != newlyActivatedVariableIds.end();
+         ++it)
+    {
+        // Force one fresh dispatch after activation so the first real device read
+        // is not swallowed by a stale cached last value from a previous active window.
+        m_mapLastValues.erase(*it);
+        m_mapNextReadDueMs[*it] = 0;
+    }
+    rebuildReadPlanLocked();
+    QStringList activeIds;
+    for (std::set<std::string>::const_iterator it = m_setActiveVariableIds.begin();
+         it != m_setActiveVariableIds.end();
+         ++it)
+    {
+        activeIds.push_back(QString::fromStdString(*it));
+    }
+    deviceSessionTraceLog(QStringLiteral(
+        "active set updated | deviceId=%1 activeCount=%2 activeIds=%3")
+        .arg(m_deviceRecord.deviceId.trimmed(),
+             QString::number(activeIds.size()),
+             activeIds.join(QStringLiteral(", "))));
+    if (!m_bInitialized)
+    {
+        m_iState = kStateStopped;
+        if (m_bThreadCreated)
+        {
+            pthread_mutex_unlock(&m_mutex);
+        }
+        return;
+    }
+    m_iState = m_setActiveVariableIds.empty() ? kStateIdle : kStateActive;
+    if (m_iState == kStateIdle)
+    {
+        m_iNextReconnectAtMs = 0;
+        if (!m_bConnectionOpened && !m_bConnectionOpenInProgress)
+        {
+            m_iConnectionState = kConnectionDisconnected;
+        }
+    }
+    else if (!m_bConnectionOpened && m_iConnectionState == kConnectionConnected)
+    {
+        m_iConnectionState = kConnectionDisconnected;
+    }
+    if (m_bThreadCreated)
+    {
+        pthread_cond_signal(&m_cond);
+        pthread_mutex_unlock(&m_mutex);
+    }
+}
+
+void CCollectedDeviceWorkerSession::rebuildReadPlanLocked()
+{
+    m_readPlan.clear();
+
+    const int readMaxBytes = m_iBatchReadMaxBytes;
+    struct Candidate
+    {
+        ReadPlanMember member;
+        int wordOffset = 0;
+        int dbNumber = 0;
+        int beginByte = 0;
+        int endByte = 0;
+        bool s7DbArea = false;
+    };
+
+    const bool isS7Plugin = isSiemensS7PluginFile(m_deviceRecord.pluginFile);
+    std::vector<Candidate> candidates;
+    for (std::set<std::string>::const_iterator it = m_setActiveVariableIds.begin();
+         it != m_setActiveVariableIds.end();
+         ++it)
+    {
+        const std::map<std::string, RuntimeCollectedVariableRecord>::const_iterator recordIt =
+            m_mapConfiguredVariables.find(*it);
+        if (recordIt == m_mapConfiguredVariables.end())
+        {
+            continue;
+        }
+
+        const std::map<std::string, VariableReadState>::const_iterator readStateIt =
+            m_mapVariableReadStates.find(*it);
+        if (readStateIt != m_mapVariableReadStates.end() && readStateIt->second.isReadDisabled)
+        {
+            continue;
+        }
+
+        const RuntimeCollectedVariableRecord& record = recordIt->second;
+        int wordOffset = 0;
+        int bitOffset = -1;
+        int dbNumber = 0;
+        int dbByteOffset = 0;
+        const bool wordAddress = isWordAddressSegment(record.segment)
+            && parseWordAddress(record.address, wordOffset, bitOffset);
+        const bool s7DbAddress = isS7Plugin
+            && parseS7DbFixedAddress(record.segment, record.address, dbNumber, dbByteOffset);
+        const int byteLength = s7DbAddress
+            ? fixedS7DbReadByteLength(record)
+            : (wordAddress ? fixedReadByteLength(record, bitOffset) : 0);
+        const bool s7AddressRangeOverflow = s7DbAddress && byteLength > 0
+            && dbByteOffset > std::numeric_limits<int>::max() - byteLength;
+        if (readMaxBytes <= 0 || byteLength <= 0 || byteLength > readMaxBytes
+            || s7AddressRangeOverflow
+            || m_setBatchFallbackVariableIds.find(*it) != m_setBatchFallbackVariableIds.end())
+        {
+            ReadPlanTask task;
+            task.segment = record.segment;
+            task.startAddress = record.address;
+            ReadPlanMember member;
+            member.record = record;
+            task.members.push_back(member);
+            m_readPlan.push_back(task);
+            continue;
+        }
+
+        Candidate candidate;
+        candidate.member.record = record;
+        candidate.member.byteLength = byteLength;
+        candidate.member.bitOffset = bitOffset;
+        candidate.wordOffset = wordOffset;
+        candidate.dbNumber = dbNumber;
+        candidate.s7DbArea = s7DbAddress;
+        candidate.beginByte = s7DbAddress ? dbByteOffset : wordOffset * 2;
+        candidate.endByte = candidate.beginByte + byteLength;
+        candidates.push_back(candidate);
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) {
+        const int segmentCompare = QString::compare(left.member.record.segment,
+                                                    right.member.record.segment,
+                                                    Qt::CaseInsensitive);
+        if (segmentCompare != 0)
+        {
+            return segmentCompare < 0;
+        }
+        const int leftCycle = effectiveAcquisitionCycleMs(left.member.record);
+        const int rightCycle = effectiveAcquisitionCycleMs(right.member.record);
+        if (leftCycle != rightCycle)
+        {
+            return leftCycle < rightCycle;
+        }
+        if (left.s7DbArea != right.s7DbArea)
+        {
+            return left.s7DbArea < right.s7DbArea;
+        }
+        if (left.s7DbArea && left.dbNumber != right.dbNumber)
+        {
+            return left.dbNumber < right.dbNumber;
+        }
+        if (left.beginByte != right.beginByte)
+        {
+            return left.beginByte < right.beginByte;
+        }
+        return left.member.record.variableId < right.member.record.variableId;
+    });
+
+    std::vector<Candidate> group;
+    int groupBeginByte = 0;
+    int groupEndByte = 0;
+    const auto appendGroup = [this, &group, &groupBeginByte, &groupEndByte]() {
+        if (group.empty())
+        {
+            return;
+        }
+        if (group.size() >= 3)
+        {
+            ReadPlanTask task;
+            task.batch = true;
+            task.segment = group.front().member.record.segment;
+            if (group.front().s7DbArea)
+            {
+                task.startAddress = QStringLiteral("DB%1.%2%3")
+                    .arg(QString::number(group.front().dbNumber),
+                         group.front().member.record.segment.trimmed().toUpper(),
+                         QString::number(groupBeginByte));
+            }
+            else
+            {
+                task.startAddress = QString::number(group.front().wordOffset);
+            }
+            task.rawByteLength = groupEndByte - groupBeginByte;
+            for (std::vector<Candidate>::const_iterator item = group.begin(); item != group.end(); ++item)
+            {
+                ReadPlanMember member = item->member;
+                member.byteOffset = item->beginByte - groupBeginByte;
+                task.members.push_back(member);
+            }
+            m_readPlan.push_back(task);
+        }
+        else
+        {
+            for (std::vector<Candidate>::const_iterator item = group.begin(); item != group.end(); ++item)
+            {
+                ReadPlanTask task;
+                task.segment = item->member.record.segment;
+                task.startAddress = item->member.record.address;
+                task.members.push_back(item->member);
+                m_readPlan.push_back(task);
+            }
+        }
+        group.clear();
+        groupBeginByte = 0;
+        groupEndByte = 0;
+    };
+
+    for (std::vector<Candidate>::const_iterator item = candidates.begin(); item != candidates.end(); ++item)
+    {
+        if (group.empty())
+        {
+            group.push_back(*item);
+            groupBeginByte = item->beginByte;
+            groupEndByte = item->endByte;
+            continue;
+        }
+
+        const bool sameSegment = group.front().member.record.segment.compare(
+            item->member.record.segment, Qt::CaseInsensitive) == 0;
+        const bool sameCycle =
+            effectiveAcquisitionCycleMs(group.front().member.record)
+            == effectiveAcquisitionCycleMs(item->member.record);
+        const bool sameAddressRegion = group.front().s7DbArea == item->s7DbArea
+            && (!item->s7DbArea || group.front().dbNumber == item->dbNumber);
+        const int nextEndByte = qMax(groupEndByte, item->endByte);
+        if (!sameSegment || !sameCycle || !sameAddressRegion || item->beginByte > groupEndByte
+            || nextEndByte - groupBeginByte > readMaxBytes)
+        {
+            appendGroup();
+            group.push_back(*item);
+            groupBeginByte = item->beginByte;
+            groupEndByte = item->endByte;
+            continue;
+        }
+
+        group.push_back(*item);
+        groupEndByte = nextEndByte;
+    }
+    appendGroup();
+
+    std::vector<ReadPlanTask> mergedPlan;
+    std::map<QString, std::size_t> directTaskByPhysicalAddress;
+    for (std::vector<ReadPlanTask>::const_iterator task = m_readPlan.begin();
+         task != m_readPlan.end(); ++task)
+    {
+        if (task->batch || task->members.empty())
+        {
+            mergedPlan.push_back(*task);
+            continue;
+        }
+        const QString key = physicalAddressKey(task->members.front().record);
+        const std::map<QString, std::size_t>::const_iterator existing =
+            directTaskByPhysicalAddress.find(key);
+        if (existing == directTaskByPhysicalAddress.end())
+        {
+            directTaskByPhysicalAddress[key] = mergedPlan.size();
+            mergedPlan.push_back(*task);
+        }
+        else
+        {
+            mergedPlan[existing->second].members.insert(
+                mergedPlan[existing->second].members.end(),
+                task->members.begin(), task->members.end());
+        }
+    }
+    m_readPlan.swap(mergedPlan);
+}
+
+void CCollectedDeviceWorkerSession::enqueueReadFailureLocked(
+    const RuntimeCollectedVariableRecord& record,
+    const std::string& key,
+    qint64 timestampMs)
+{
+    VariableReadState& readState = m_mapVariableReadStates[key];
+    reportPointReadFailureLocked(
+        record, key, m_iLastErrorCode, m_sLastErrorText);
+    ++readState.consecutiveFailureCount;
+    const bool shouldTimeout = readState.hasSuccessfulRead
+        && !readState.isTimedOut
+        && readState.lastSuccessTimestampMs > 0
+        && (timestampMs - readState.lastSuccessTimestampMs) >= kCollectedReadTimeoutMs
+        && readState.consecutiveFailureCount >= kCollectedReadFailureThreshold;
+    if (!shouldTimeout)
+    {
+        return;
+    }
+
+    readState.isTimedOut = true;
+    RuntimeCollectedValueUpdate update;
+    update.variableId = record.variableId;
+    update.virtualSegment = record.virtualSegment;
+    update.virtualAddress = record.virtualAddress;
+    update.value.clear();
+    update.hasValue = false;
+    update.isTimedOut = true;
+    update.quality = kRuntimeValueQualityBad;
+    update.timestampMs = timestampMs;
+    update.diagnosticSummary = QStringLiteral("runtime_address_read_timeout");
+    update.consecutiveFailureCount = readState.consecutiveFailureCount;
+    appendPendingUpdate(update);
+}
+
+void CCollectedDeviceWorkerSession::reportPointReadFailureLocked(
+    const RuntimeCollectedVariableRecord& record,
+    const std::string& key,
+    int errorCode,
+    const QString& errorText)
+{
+    VariableReadState& readState = m_mapVariableReadStates[key];
+    readState.reporterStateReconciled = true;
+    if (readState.communicationFaultActive)
+        return;
+
+    readState.communicationFaultActive = true;
+    readState.lastLoggedErrorCode = errorCode;
+    readState.lastLoggedErrorText = errorText.trimmed();
+    const QString detail = QStringLiteral(
+        "deviceId=%1 segment=%2 address=%3 variableId=%4 errorCode=%5 error=%6")
+        .arg(m_deviceRecord.deviceId.trimmed(), record.segment.trimmed(),
+             record.address.trimmed(), record.variableId.trimmed(),
+             QString::number(errorCode),
+             errorText.trimmed().isEmpty()
+                 ? QStringLiteral("device read failed")
+                 : errorText.trimmed());
+    RuntimeFaultReporter::report(
+        kCollectedFaultCode,
+        collectedPointFaultObjectId(m_deviceRecord, record), detail);
+}
+
+void CCollectedDeviceWorkerSession::resolvePointReadFailureLocked(
+    const RuntimeCollectedVariableRecord& record,
+    const std::string& key)
+{
+    VariableReadState& readState = m_mapVariableReadStates[key];
+    if (readState.reporterStateReconciled
+        && !readState.communicationFaultActive)
+    {
+        return;
+    }
+    const QString objectId = collectedPointFaultObjectId(m_deviceRecord, record);
+    const bool wasActive = readState.communicationFaultActive
+        || (!readState.reporterStateReconciled
+            && RuntimeFaultReporter::isActive(kCollectedFaultCode, objectId));
+    readState.reporterStateReconciled = true;
+    readState.communicationFaultActive = false;
+    readState.lastLoggedErrorCode = 0;
+    readState.lastLoggedErrorText.clear();
+    if (wasActive)
+        RuntimeFaultReporter::resolve(kCollectedFaultCode, objectId);
+}
+
+void CCollectedDeviceWorkerSession::enqueueReadSuccessLocked(
+    const RuntimeCollectedVariableRecord& record,
+    const std::string& key,
+    const QVariant& value,
+    qint64 timestampMs)
+{
+    VariableReadState& readState = m_mapVariableReadStates[key];
+    ++readState.successfulReadCount;
+    const bool wasTimedOut = readState.isTimedOut;
+    const std::map<std::string, QVariant>::const_iterator lastValueIt = m_mapLastValues.find(key);
+    const bool valueChanged = lastValueIt == m_mapLastValues.end() || lastValueIt->second != value;
+    readState.hasSuccessfulRead = true;
+    readState.isTimedOut = false;
+    readState.consecutiveFailureCount = 0;
+    readState.lastSuccessTimestampMs = timestampMs;
+    m_mapLastValues[key] = value;
+    resolvePointReadFailureLocked(record, key);
+    if (!valueChanged && !wasTimedOut
+        && (!record.luaEnabled || record.luaScript.trimmed().isEmpty()))
+    {
+        return;
+    }
+
+    RuntimeCollectedValueUpdate update;
+    update.variableId = record.variableId;
+    update.virtualSegment = record.virtualSegment;
+    update.virtualAddress = record.virtualAddress;
+    update.value = value;
+    update.hasValue = true;
+    update.isTimedOut = false;
+    update.quality = kRuntimeValueQualityGood;
+    update.timestampMs = timestampMs;
+    update.diagnosticSummary.clear();
+    update.consecutiveFailureCount = 0;
+    appendPendingUpdate(update);
+}
+
+void CCollectedDeviceWorkerSession::appendPendingUpdate(
+    const RuntimeCollectedValueUpdate& update)
+{
+    pthread_mutex_lock(&m_pendingMutex);
+    m_vPendingUpdates.push_back(update);
+    pthread_mutex_unlock(&m_pendingMutex);
+}
+
+void CCollectedDeviceWorkerSession::appendPendingWriteCompletion(
+    const RuntimeCollectedWriteCompletion& completion)
+{
+    pthread_mutex_lock(&m_pendingMutex);
+    m_vPendingWriteCompletions.push_back(completion);
+    pthread_mutex_unlock(&m_pendingMutex);
+}
+
+std::size_t CCollectedDeviceWorkerSession::activeVariableCount() const
+{
+    return m_setActiveVariableIds.size();
+}
+
+quint64 CCollectedDeviceWorkerSession::successfulReadCount(const std::string& variableId)
+{
+    const std::string key =
+        QString::fromStdString(variableId).trimmed().toUpper().toStdString();
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_lock(&m_mutex);
+    }
+    const std::map<std::string, VariableReadState>::const_iterator it =
+        m_mapVariableReadStates.find(key);
+    const quint64 result =
+        it == m_mapVariableReadStates.end() ? 0 : it->second.successfulReadCount;
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_unlock(&m_mutex);
+    }
+    return result;
+}
+
+RuntimeCollectedValueUpdateList CCollectedDeviceWorkerSession::takePendingUpdates()
+{
+    RuntimeCollectedValueUpdateList result;
+    if (m_bThreadCreated) pthread_mutex_lock(&m_pendingMutex);
+    result.swap(m_vPendingUpdates);
+    if (m_bThreadCreated) pthread_mutex_unlock(&m_pendingMutex);
+    return result;
+}
+
+void CCollectedDeviceWorkerSession::forceDisconnect()
+{
+    if (m_bThreadCreated)
+    {
+        pthread_mutex_lock(&m_mutex);
+    }
+
+    m_sLastErrorKey = "session_forced_disconnect";
+    setLastError(TNDAS_ERR_OPEN_FAILED, QStringLiteral("session forced disconnect"));
+    m_bForceReconnectRequested = true;
+
+    if (m_bThreadCreated)
+    {
+        pthread_cond_signal(&m_cond);
+        pthread_mutex_unlock(&m_mutex);
+    }
+}
+
+void* CCollectedDeviceWorkerSession::threadEntry(void* context)
+{
+    CCollectedDeviceWorkerSession* self = static_cast<CCollectedDeviceWorkerSession*>(context);
+    if (self != NULL)
+    {
+        self->threadLoop();
+    }
+    return NULL;
+}
+
+void CCollectedDeviceWorkerSession::lockCommunication()
+{
+    pthread_mutex_lock(&m_commMutex);
+}
+
+void CCollectedDeviceWorkerSession::unlockCommunication()
+{
+    pthread_mutex_unlock(&m_commMutex);
+}
+
+void CCollectedDeviceWorkerSession::threadLoop()
+{
+    pthread_mutex_lock(&m_mutex);
+    while (!m_bStopRequested)
+    {
+        m_iState = m_setActiveVariableIds.empty() ? kStateIdle : kStateActive;
+        if (m_pendingWriteRequest.queued && !m_pendingWriteRequest.inProgress)
+        {
+            m_pendingWriteRequest.queued = false;
+            m_pendingWriteRequest.inProgress = true;
+
+            int writeErrorCode = TNDAS_OK;
+            QString writeErrorText;
+            std::string writeErrorKey;
+            const bool writeOk = executeWriteVariableLocked(
+                m_pendingWriteRequest.record,
+                m_pendingWriteRequest.value,
+                m_pendingWriteRequest.deadlineMs,
+                writeErrorCode,
+                writeErrorText,
+                writeErrorKey);
+
+            if (m_pendingWriteRequest.timedOut)
+            {
+                m_pendingWriteRequest = PendingWriteRequest();
+            }
+            else if (m_pendingWriteRequest.asynchronous)
+            {
+                RuntimeCollectedWriteCompletion completion;
+                completion.record = m_pendingWriteRequest.record;
+                completion.value = m_pendingWriteRequest.value;
+                completion.success = writeOk;
+                completion.errorCode = writeErrorCode;
+                completion.errorText = writeErrorText;
+                completion.errorKey = writeErrorKey;
+                appendPendingWriteCompletion(completion);
+                m_pendingWriteRequest = PendingWriteRequest();
+            }
+            else
+            {
+                m_pendingWriteRequest.inProgress = false;
+                m_pendingWriteRequest.completed = true;
+                m_pendingWriteRequest.success = writeOk;
+                m_pendingWriteRequest.errorCode = writeErrorCode;
+                m_pendingWriteRequest.errorText = writeErrorText;
+                m_pendingWriteRequest.errorKey = writeErrorKey;
+            }
+            pthread_cond_broadcast(&m_cond);
+            continue;
+        }
+        if (m_bForceReconnectRequested)
+        {
+            m_bForceReconnectRequested = false;
+            scheduleReconnect(true);
+        }
+        if (m_iState == kStateActive && m_bPluginPrepared && !m_bPluginLoaded && m_pPluginClient != NULL)
+        {
+            const std::string pluginPath = resolvePluginPath(m_sPluginPath);
+            m_iConnectionState = kConnectionConnecting;
+            pthread_mutex_unlock(&m_mutex);
+            lockCommunication();
+            const int loadResult = pluginPath.empty() ? -1 : m_pPluginClient->load(pluginPath.c_str());
+            unlockCommunication();
+            pthread_mutex_lock(&m_mutex);
+            if (m_bStopRequested)
+            {
+                continue;
+            }
+            if (loadResult == TNDAS_OK)
+            {
+                m_sResolvedPluginPath = pluginPath;
+                m_bPluginLoaded = true;
+                clearLastError();
+                if (!m_bConnectionOpened)
+                {
+                    m_iConnectionState = kConnectionDisconnected;
+                }
+            }
+            else
+            {
+                m_sLastErrorKey = "plugin_not_loaded";
+                syncLastErrorFromClient(
+                    loadResult,
+                    pluginPath.empty() ? "plugin path is empty or not resolved" : "plugin load failed");
+                setLastError(m_iLastErrorCode,
+                             QStringLiteral("%1 | requested=%2 | resolved=%3")
+                                 .arg(m_sLastErrorText,
+                                      QString::fromStdString(m_sPluginPath),
+                                      QString::fromStdString(pluginPath)));
+                deviceSessionTraceLog(QStringLiteral(
+                    "plugin load failed | deviceId=%1 requested=%2 resolved=%3 errorCode=%4 text=%5")
+                    .arg(m_deviceRecord.deviceId.trimmed(),
+                         QString::fromStdString(m_sPluginPath),
+                         QString::fromStdString(pluginPath),
+                         QString::number(m_iLastErrorCode),
+                         m_sLastErrorText));
+                scheduleReconnect(false);
+            }
+        }
+
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const bool shouldAttemptReconnect = m_iState == kStateActive
+            && m_bPluginLoaded
+            && !m_bConnectionOpened
+            && (m_iConnectionState != kConnectionWaitingReconnect || m_iNextReconnectAtMs <= nowMs);
+        if (shouldAttemptReconnect)
+        {
+            const bool connectionOpened = ensureConnectionOpened(true);
+            if (m_bStopRequested)
+            {
+                continue;
+            }
+            if (!connectionOpened)
+            {
+                scheduleReconnect(false);
+            }
+        }
+
+        if (m_iState == kStateActive && m_bPluginLoaded && m_bConnectionOpened)
+        {
+            std::vector<ReadPlanTask> readPlan;
+            const qint64 planNowMs = QDateTime::currentMSecsSinceEpoch();
+            for (std::vector<ReadPlanTask>::const_iterator taskIt = m_readPlan.begin();
+                 taskIt != m_readPlan.end();
+                 ++taskIt)
+            {
+                bool due = false;
+                for (std::vector<ReadPlanMember>::const_iterator member = taskIt->members.begin();
+                     member != taskIt->members.end();
+                     ++member)
+                {
+                    const std::string key =
+                        member->record.variableId.trimmed().toUpper().toStdString();
+                    const std::map<std::string, qint64>::const_iterator dueIt =
+                        m_mapNextReadDueMs.find(key);
+                    if (dueIt == m_mapNextReadDueMs.end() || dueIt->second <= planNowMs)
+                    {
+                        due = true;
+                        break;
+                    }
+                }
+                if (!due)
+                {
+                    continue;
+                }
+                readPlan.push_back(*taskIt);
+                for (std::vector<ReadPlanMember>::const_iterator member = taskIt->members.begin();
+                     member != taskIt->members.end();
+                     ++member)
+                {
+                    const std::string key =
+                        member->record.variableId.trimmed().toUpper().toStdString();
+                    m_mapNextReadDueMs[key] =
+                        planNowMs + effectiveAcquisitionCycleMs(member->record);
+                }
+            }
+            pthread_mutex_unlock(&m_mutex);
+            bool connectionLost = false;
+            for (std::size_t i = 0; i < readPlan.size(); ++i)
+            {
+                pthread_mutex_lock(&m_mutex);
+                const bool stopReadPlan = m_bStopRequested || m_iState != kStateActive;
+                pthread_mutex_unlock(&m_mutex);
+                if (stopReadPlan)
+                {
+                    break;
+                }
+
+                const ReadPlanTask& task = readPlan[i];
+                if (task.members.empty())
+                {
+                    continue;
+                }
+                const bool s7DbBatch = isSiemensS7PluginFile(m_deviceRecord.pluginFile)
+                    && isS7DbFixedSegment(task.segment);
+                if (task.batch)
+                {
+                    CDCValue rawValue;
+                    const QByteArray pluginAddress = S7DbAddressCompat::pluginAddress(
+                        task.segment, task.startAddress).toLocal8Bit();
+                    deviceSessionTraceLog(QStringLiteral(
+                        "batch read begin | deviceId=%1 segment=%2 address=%3 bytes=%4 members=%5")
+                        .arg(m_deviceRecord.deviceId.trimmed(),
+                             task.segment,
+                             task.startAddress,
+                             QString::number(task.rawByteLength),
+                             QString::number(static_cast<int>(task.members.size()))),
+                        QStringLiteral("debug"));
+                    lockCommunication();
+                    const int batchRet = m_pPluginClient->readValue(
+                        task.segment.trimmed().toStdString().c_str(),
+                        pluginAddress.constData(),
+                        TNDAS_DT_RAW,
+                        rawValue,
+                        m_pPluginClient->timeout(),
+                        task.rawByteLength);
+                    unlockCommunication();
+                    const qint64 batchTimestampMs = QDateTime::currentMSecsSinceEpoch();
+                    const bool rawResponseInvalid = rawValue.size() < task.rawByteLength
+                        || rawValue.data() == NULL;
+                    if (batchRet != TNDAS_OK || rawResponseInvalid)
+                    {
+                        pthread_mutex_lock(&m_mutex);
+                        if (m_bStopRequested || m_iState != kStateActive)
+                        {
+                            pthread_mutex_unlock(&m_mutex);
+                            break;
+                        }
+                        if (batchRet != TNDAS_OK)
+                        {
+                            syncLastErrorFromClient(batchRet, "device batch read failed");
+                        }
+                        else
+                        {
+                            setLastError(TNDAS_ERR_DATA_SIZE, QStringLiteral("batch raw response is shorter than requested"));
+                        }
+                        const bool batchConnectionFailure =
+                            isConnectionFailureText(m_sLastErrorText);
+                        if (shouldFallbackBatchRead(
+                                s7DbBatch,
+                                batchRet,
+                                m_iLastErrorCode,
+                                m_sLastErrorText,
+                                rawResponseInvalid))
+                        {
+                            for (std::vector<ReadPlanMember>::const_iterator member = task.members.begin();
+                                 member != task.members.end();
+                                 ++member)
+                            {
+                                const std::string key = member->record.variableId.trimmed().toUpper().toStdString();
+                                m_setBatchFallbackVariableIds.insert(key);
+                            }
+                            deviceSessionTraceLog(QStringLiteral(
+                                "batch read fallback to individual reads | deviceId=%1 segment=%2 address=%3 errorCode=%4 errorText=%5")
+                                .arg(m_deviceRecord.deviceId.trimmed(), task.segment, task.startAddress,
+                                     QString::number(m_iLastErrorCode), m_sLastErrorText));
+                            rebuildReadPlanLocked();
+                            pthread_mutex_unlock(&m_mutex);
+                            continue;
+                        }
+                        deviceSessionTraceLog(QStringLiteral(
+                            "batch read failed | deviceId=%1 segment=%2 address=%3 errorCode=%4")
+                            .arg(m_deviceRecord.deviceId.trimmed(), task.segment, task.startAddress,
+                                 QString::number(batchRet)));
+                        if (!batchConnectionFailure)
+                        {
+                            for (std::vector<ReadPlanMember>::const_iterator member = task.members.begin();
+                                 member != task.members.end();
+                                 ++member)
+                            {
+                                const std::string key = member->record.variableId.trimmed().toUpper().toStdString();
+                                enqueueReadFailureLocked(member->record, key, batchTimestampMs);
+                            }
+                        }
+                        if (batchConnectionFailure)
+                        {
+                            m_sLastErrorKey = "plugin_connection_open_failed";
+                            scheduleReconnect(true);
+                            connectionLost = true;
+                        }
+                        pthread_mutex_unlock(&m_mutex);
+                        if (connectionLost)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    pthread_mutex_lock(&m_mutex);
+                    if (m_bStopRequested || m_iState != kStateActive)
+                    {
+                        pthread_mutex_unlock(&m_mutex);
+                        break;
+                    }
+                    clearLastError();
+                    const unsigned char* rawBytes = static_cast<const unsigned char*>(rawValue.data());
+                    for (std::vector<ReadPlanMember>::const_iterator member = task.members.begin();
+                         member != task.members.end();
+                         ++member)
+                    {
+                        const std::string key = member->record.variableId.trimmed().toUpper().toStdString();
+                        const QVariant rawMemberValue = decodeBatchMemberValue(
+                            member->record.dataType,
+                            rawBytes + member->byteOffset,
+                            member->byteLength,
+                            member->bitOffset);
+                        QVariant nextValue;
+                        if (!rawMemberValue.isValid()
+                            || !projectCollectedValue(member->record, rawMemberValue, nextValue))
+                        {
+                            enqueueReadFailureLocked(member->record, key, batchTimestampMs);
+                            continue;
+                        }
+                        enqueueReadSuccessLocked(member->record, key, nextValue, batchTimestampMs);
+                    }
+                    pthread_mutex_unlock(&m_mutex);
+                    continue;
+                }
+
+                const RuntimeCollectedVariableRecord& record = task.members.front().record;
+                char szText[256];
+                memset(szText, 0, sizeof(szText));
+                const QByteArray pluginAddress = S7DbAddressCompat::pluginAddress(
+                    record.segment, record.address).toLocal8Bit();
+                lockCommunication();
+                const int iRet = m_pPluginClient->readText(
+                    record.segment.trimmed().toStdString().c_str(),
+                    pluginAddress.constData(),
+                    dataTypeCode(record.dataType),
+                    szText,
+                    (int)sizeof(szText),
+                    m_pPluginClient->timeout(),
+                    S7DbAddressCompat::stringReadHint(
+                        record.segment, record.dataType, record.dataLength));
+                unlockCommunication();
+                if (iRet != TNDAS_OK)
+                {
+                    pthread_mutex_lock(&m_mutex);
+                    if (m_bStopRequested || m_iState != kStateActive)
+                    {
+                        pthread_mutex_unlock(&m_mutex);
+                        break;
+                    }
+                    syncLastErrorFromClient(iRet, "device readText failed");
+                    if (isNonRetryableReadAddressFailure(m_iLastErrorCode, m_sLastErrorText))
+                    {
+                        const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+                        for (std::vector<ReadPlanMember>::const_iterator member = task.members.begin();
+                             member != task.members.end(); ++member)
+                        {
+                            const std::string key = member->record.variableId.trimmed().toUpper().toStdString();
+                            VariableReadState& readState = m_mapVariableReadStates[key];
+                            if (readState.isReadDisabled) continue;
+                            readState.isReadDisabled = true;
+                            reportPointReadFailureLocked(
+                                member->record, key, m_iLastErrorCode,
+                                m_sLastErrorText);
+                            ++readState.consecutiveFailureCount;
+                            RuntimeCollectedValueUpdate update;
+                            update.variableId = member->record.variableId;
+                            update.virtualSegment = member->record.virtualSegment;
+                            update.virtualAddress = member->record.virtualAddress;
+                            update.value.clear();
+                            update.hasValue = false;
+                            update.isTimedOut = true;
+                            update.quality = kRuntimeValueQualityBad;
+                            update.timestampMs = timestampMs;
+                            update.diagnosticSummary = QStringLiteral("runtime_address_invalid");
+                            update.consecutiveFailureCount = readState.consecutiveFailureCount;
+                            appendPendingUpdate(update);
+                        }
+                        deviceSessionTraceLog(QStringLiteral(
+                            "read disabled: invalid address | deviceId=%1 variableId=%2 errorCode=%3 errorText=%4")
+                            .arg(m_deviceRecord.deviceId.trimmed(), record.variableId.trimmed(),
+                                 QString::number(m_iLastErrorCode), m_sLastErrorText));
+                        rebuildReadPlanLocked();
+                        pthread_mutex_unlock(&m_mutex);
+                        continue;
+                    }
+                    if (isConnectionFailureText(m_sLastErrorText))
+                    {
+                        m_sLastErrorKey = "plugin_connection_open_failed";
+                        scheduleReconnect(true);
+                        pthread_mutex_unlock(&m_mutex);
+                        connectionLost = true;
+                        break;
+                    }
+                    const qint64 failureTimestampMs = QDateTime::currentMSecsSinceEpoch();
+                    for (std::vector<ReadPlanMember>::const_iterator member = task.members.begin();
+                         member != task.members.end(); ++member)
+                    {
+                        const std::string key = member->record.variableId.trimmed().toUpper().toStdString();
+                        enqueueReadFailureLocked(member->record, key, failureTimestampMs);
+                    }
+                    pthread_mutex_unlock(&m_mutex);
+                    continue;
+                }
+
+                const QVariant rawValue = variantFromText(record.dataType, QString::fromLocal8Bit(szText));
+                const qint64 successTimestampMs = QDateTime::currentMSecsSinceEpoch();
+                pthread_mutex_lock(&m_mutex);
+                if (m_bStopRequested || m_iState != kStateActive)
+                {
+                    pthread_mutex_unlock(&m_mutex);
+                    break;
+                }
+                clearLastError();
+                for (std::vector<ReadPlanMember>::const_iterator member = task.members.begin();
+                     member != task.members.end(); ++member)
+                {
+                    QVariant nextValue;
+                    const std::string key = member->record.variableId.trimmed().toUpper().toStdString();
+                    if (!projectCollectedValue(member->record, rawValue, nextValue))
+                    {
+                        enqueueReadFailureLocked(member->record, key, successTimestampMs);
+                        continue;
+                    }
+                    enqueueReadSuccessLocked(member->record, key, nextValue, successTimestampMs);
+                }
+                pthread_mutex_unlock(&m_mutex);
+            }
+            pthread_mutex_lock(&m_mutex);
+            if (connectionLost)
+            {
+                continue;
+            }
+        }
+
+        if (m_bStopRequested)
+        {
+            continue;
+        }
+
+        if (m_iState == kStateActive)
+        {
+            timespec ts;
+            qint64 waitMs = 100;
+            if (!m_bConnectionOpened
+                && m_iConnectionState == kConnectionWaitingReconnect
+                && m_iNextReconnectAtMs > 0)
+            {
+                waitMs = qMax<qint64>(1, m_iNextReconnectAtMs - QDateTime::currentMSecsSinceEpoch());
+            }
+            else if (m_bConnectionOpened && !m_setActiveVariableIds.empty())
+            {
+                const qint64 currentMs = QDateTime::currentMSecsSinceEpoch();
+                qint64 earliestDueMs = currentMs + 1000;
+                for (std::set<std::string>::const_iterator it = m_setActiveVariableIds.begin();
+                     it != m_setActiveVariableIds.end();
+                     ++it)
+                {
+                    const std::map<std::string, qint64>::const_iterator dueIt =
+                        m_mapNextReadDueMs.find(*it);
+                    if (dueIt == m_mapNextReadDueMs.end())
+                    {
+                        earliestDueMs = currentMs;
+                        break;
+                    }
+                    earliestDueMs = qMin(earliestDueMs, dueIt->second);
+                }
+                waitMs = qBound<qint64>(qint64(1), earliestDueMs - currentMs, qint64(1000));
+            }
+#ifdef _WIN32
+            const qint64 nextTick = QDateTime::currentMSecsSinceEpoch() + waitMs;
+            ts.tv_sec = (long)(nextTick / 1000);
+            ts.tv_nsec = (long)((nextTick % 1000) * 1000000);
+#else
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += waitMs * 1000000;
+            if (ts.tv_nsec >= 1000000000L)
+            {
+                ts.tv_sec += (long)(ts.tv_nsec / 1000000000L);
+                ts.tv_nsec %= 1000000000L;
+            }
+#endif
+            if (!m_bStopRequested && m_iState == kStateActive)
+            {
+                pthread_cond_timedwait(&m_cond, &m_mutex, &ts);
+            }
+        }
+        else
+        {
+            while (!m_bStopRequested
+                   && m_iState == kStateIdle
+                   && !m_pendingWriteRequest.queued
+                   && !m_bForceReconnectRequested)
+            {
+                pthread_cond_wait(&m_cond, &m_mutex);
+            }
+        }
+    }
+    m_iState = kStateStopped;
+    pthread_mutex_unlock(&m_mutex);
+}
+
+std::string CCollectedDeviceWorkerSession::resolvePluginPath(const std::string& pluginPath) const
+{
+    const QString rawPath = QString::fromStdString(pluginPath).trimmed();
+    if (rawPath.isEmpty())
+    {
+        return std::string();
+    }
+
+    QFileInfo fileInfo(rawPath);
+    if (fileInfo.isAbsolute() && fileInfo.exists())
+    {
+        return fileInfo.absoluteFilePath().toStdString();
+    }
+
+    // A project stores the plugin file name, while the runtime may be
+    // installed on a different machine than the one used to build it.  Do
+    // not make the compiled-in source-tree path the only lookup location.
+    // The deployed application directory is the authoritative location;
+    // the source-tree directory remains a development fallback.
+    QStringList pluginDirectories;
+    const QString applicationDirectory = QCoreApplication::applicationDirPath();
+    if (!applicationDirectory.isEmpty())
+    {
+        pluginDirectories << QDir::cleanPath(applicationDirectory + QStringLiteral("/dc"));
+    }
+
+#ifdef _DEBUG
+    const QString baseDir = QStringLiteral(TN_AI_APP_DCSERV_PLUGIN_DIR_DEBUG);
+#else
+    const QString baseDir = QStringLiteral(TN_AI_APP_DCSERV_PLUGIN_DIR_RELEASE);
+#endif
+    pluginDirectories << baseDir;
+
+    const QString targetName = pluginTargetFileName(rawPath);
+    for (int i = 0; i < pluginDirectories.size(); ++i)
+    {
+        const QFileInfo resolvedFileInfo(QDir(pluginDirectories.at(i)), targetName);
+        if (resolvedFileInfo.exists() && resolvedFileInfo.isFile())
+        {
+            return resolvedFileInfo.absoluteFilePath().toStdString();
+        }
+    }
+
+    return rawPath.toStdString();
+}
+
+int CCollectedDeviceWorkerSession::dataTypeCode(const QString& dataType) const
+{
+    const QString upper = dataType.trimmed().toUpper();
+    if (upper == QStringLiteral("BOOL") || upper == QStringLiteral("BOOLEAN")
+        || upper == QStringLiteral("BIT"))
+    {
+        return TNDAS_DT_BOOL;
+    }
+    if (upper == QStringLiteral("INT8") || upper == QStringLiteral("SBYTE"))
+    {
+        return TNDAS_DT_INT8;
+    }
+    if (upper == QStringLiteral("UINT8") || upper == QStringLiteral("BYTE"))
+    {
+        return TNDAS_DT_UINT8;
+    }
+    if (upper == QStringLiteral("UINT16") || upper == QStringLiteral("WORD"))
+    {
+        return TNDAS_DT_UINT16;
+    }
+    if (upper == QStringLiteral("INT16") || upper == QStringLiteral("SHORT"))
+    {
+        return TNDAS_DT_INT16;
+    }
+    if (upper == QStringLiteral("UINT32") || upper == QStringLiteral("DWORD"))
+    {
+        return TNDAS_DT_UINT32;
+    }
+    if (upper == QStringLiteral("INT32") || upper == QStringLiteral("INT"))
+    {
+        return TNDAS_DT_INT32;
+    }
+    if (upper == QStringLiteral("INT64") || upper == QStringLiteral("LINT"))
+    {
+        return TNDAS_DT_INT64;
+    }
+    if (upper == QStringLiteral("UINT64") || upper == QStringLiteral("ULINT"))
+    {
+        return TNDAS_DT_UINT64;
+    }
+    if (upper == QStringLiteral("BCD16"))
+    {
+        return TNDAS_DT_BCD16;
+    }
+    if (upper == QStringLiteral("BCD32"))
+    {
+        return TNDAS_DT_BCD32;
+    }
+    if (upper == QStringLiteral("BCD64"))
+    {
+        return TNDAS_DT_BCD64;
+    }
+    if (upper == QStringLiteral("FLOAT") || upper == QStringLiteral("REAL")
+        || upper == QStringLiteral("REAL32"))
+    {
+        return TNDAS_DT_REAL32;
+    }
+    if (upper == QStringLiteral("DOUBLE") || upper == QStringLiteral("REAL64"))
+    {
+        return TNDAS_DT_REAL64;
+    }
+    if (upper.contains(QStringLiteral("STRING")) || upper.contains(QStringLiteral("TEXT")))
+    {
+        return TNDAS_DT_STRING;
+    }
+    if (upper == QStringLiteral("RAW") || upper == QStringLiteral("BYTES"))
+    {
+        return TNDAS_DT_RAW;
+    }
+    return TNDAS_DT_UINT16;
+}
+
+QVariant CCollectedDeviceWorkerSession::variantFromText(const QString& dataType, const QString& text) const
+{
+    const QString upper = dataType.trimmed().toUpper();
+    if (upper == QStringLiteral("FLOAT") || upper == QStringLiteral("REAL")
+        || upper == QStringLiteral("REAL32") || upper == QStringLiteral("REAL64")
+        || upper == QStringLiteral("DOUBLE"))
+    {
+        return QVariant(text.trimmed().toDouble());
+    }
+    if (upper == QStringLiteral("BOOL") || upper == QStringLiteral("BOOLEAN")
+        || upper == QStringLiteral("BIT"))
+    {
+        const QString normalized = text.trimmed().toLower();
+        return QVariant(normalized == QStringLiteral("1") || normalized == QStringLiteral("true"));
+    }
+    if (upper.contains(QStringLiteral("STRING")) || upper.contains(QStringLiteral("TEXT"))
+        || upper == QStringLiteral("RAW") || upper == QStringLiteral("BYTES"))
+    {
+        return QVariant(text);
+    }
+    if (upper == QStringLiteral("UINT64") || upper == QStringLiteral("ULINT"))
+    {
+        return QVariant::fromValue(text.trimmed().toULongLong());
+    }
+    if (upper == QStringLiteral("UINT32") || upper == QStringLiteral("DWORD"))
+    {
+        return QVariant(text.trimmed().toULongLong());
+    }
+    return QVariant(text.trimmed().toLongLong());
+}
+
+QString CCollectedDeviceWorkerSession::textFromVariant(const QString& dataType, const QVariant& value) const
+{
+    const QString upper = dataType.trimmed().toUpper();
+    if (upper == QStringLiteral("FLOAT") || upper == QStringLiteral("REAL")
+        || upper == QStringLiteral("REAL32") || upper == QStringLiteral("REAL64")
+        || upper == QStringLiteral("DOUBLE"))
+    {
+        return QString::number(value.toDouble(), 'g', 15);
+    }
+    if (upper == QStringLiteral("BOOL") || upper == QStringLiteral("BIT"))
+    {
+        return value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    }
+    if (upper.contains(QStringLiteral("STRING")) || upper.contains(QStringLiteral("TEXT")))
+    {
+        return value.toString();
+    }
+    if (upper == QStringLiteral("UINT8") || upper == QStringLiteral("BYTE")
+        || upper == QStringLiteral("UINT16") || upper == QStringLiteral("WORD")
+        || upper == QStringLiteral("UINT32") || upper == QStringLiteral("DWORD")
+        || upper == QStringLiteral("UINT64") || upper == QStringLiteral("ULINT"))
+    {
+        return QString::number(value.toULongLong());
+    }
+    return QString::number(value.toLongLong());
+}
+
+bool CCollectedDeviceWorkerSession::ensureConnectionOpened(
+    bool releaseStateMutexDuringIo,
+    qint64 waitDeadlineMs)
+{
+    if (!m_deviceRecord.enabled)
+    {
+        m_sLastErrorKey = "device_disabled";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("Device disabled"));
+        return false;
+    }
+    if (m_bStopRequested)
+    {
+        m_sLastErrorKey = "collected_device_session_stopped";
+        setLastError(TNDAS_ERR_INVALID_HANDLE,
+                     QStringLiteral("collected device session has stopped"));
+        return false;
+    }
+    if (!m_bPluginLoaded || m_pPluginClient == NULL)
+    {
+        m_sLastErrorKey = "plugin_not_loaded";
+        setLastError(TNDAS_ERR_INVALID_HANDLE, QStringLiteral("plugin is not loaded"));
+        return false;
+    }
+    if (m_bConnectionOpened)
+    {
+        return true;
+    }
+
+    if (m_bConnectionOpenInProgress)
+    {
+        if (releaseStateMutexDuringIo || waitDeadlineMs <= 0)
+        {
+            m_sLastErrorKey = "plugin_connection_open_in_progress";
+            setLastError(TNDAS_ERR_OPEN_FAILED,
+                         QStringLiteral("plugin connection open is already in progress"));
+            return false;
+        }
+
+        const quint64 waitGeneration = m_ullSessionGeneration;
+        while (m_bConnectionOpenInProgress
+               && !m_bStopRequested
+               && waitGeneration == m_ullSessionGeneration)
+        {
+            if (!waitOnSessionCondUntil(waitDeadlineMs)
+                && m_bConnectionOpenInProgress
+                && !m_bStopRequested
+                && waitGeneration == m_ullSessionGeneration)
+            {
+                m_sLastErrorKey = "plugin_connection_open_wait_timeout";
+                setLastError(-1,
+                             QStringLiteral("timed out waiting for plugin connection open"));
+                return false;
+            }
+        }
+
+        if (m_bStopRequested || waitGeneration != m_ullSessionGeneration)
+        {
+            m_sLastErrorKey = "collected_device_session_stopped";
+            setLastError(TNDAS_ERR_INVALID_HANDLE,
+                         QStringLiteral("collected device session has stopped"));
+            return false;
+        }
+        // A foreground caller joins this attempt rather than starting a second
+        // set/open sequence.  The opener has already published its exact error.
+        return m_bConnectionOpened;
+    }
+
+    const RuntimeCollectedDeviceRecord deviceRecord = m_deviceRecord;
+    class CDCPluginClient* const pluginClient = m_pPluginClient;
+    const std::string resolvedPluginPath = m_sResolvedPluginPath.empty()
+        ? m_sPluginPath : m_sResolvedPluginPath;
+    const quint64 sessionGeneration = m_ullSessionGeneration;
+    const int previousConnectionState = m_iConnectionState;
+    m_bConnectionOpenInProgress = true;
+    m_iConnectionState = kConnectionConnecting;
+
+    if (releaseStateMutexDuringIo)
+    {
+        pthread_mutex_unlock(&m_mutex);
+    }
+    deviceSessionTraceLog(QStringLiteral(
+        "connection open begin | deviceId=%1 host=%2 port=%3 devAddr=%4 plugin=%5")
+        .arg(deviceRecord.deviceId.trimmed(),
+             deviceRecord.tcpHost.trimmed(),
+             QString::number(deviceRecord.tcpPort),
+             deviceRecord.deviceAddress.trimmed(),
+             QString::fromStdString(resolvedPluginPath)));
+
+    int openRet = TNDAS_OK;
+    int connectionErrorCode = TNDAS_OK;
+    QString connectionErrorText;
+    QString failureLog;
+    std::string connectionErrorKey;
+    bool replaceErrorKey = false;
+    int readMaxBytes = 0;
+    QStringList successfulSetupLogs;
+    const QString deviceId = deviceRecord.deviceId.trimmed();
+    const QString tcpHost = deviceRecord.tcpHost.trimmed();
+    const QString deviceAddress = deviceRecord.deviceAddress.trimmed();
+
+    auto captureFailure = [&](int operationRet,
+                              const char* fallbackText,
+                              const char* errorKey) {
+        openRet = operationRet;
+        connectionErrorCode = pluginClient->lastErrorCode();
+        connectionErrorText = QString::fromLocal8Bit(pluginClient->getLastErrorText()).trimmed();
+        if (connectionErrorText.isEmpty() && fallbackText != NULL)
+        {
+            connectionErrorText = QString::fromLocal8Bit(fallbackText).trimmed();
+        }
+        if (errorKey != NULL)
+        {
+            connectionErrorKey = errorKey;
+            replaceErrorKey = true;
+        }
+    };
+
+    const QJsonDocument extPropDocument = QJsonDocument::fromJson(deviceRecord.extProp.trimmed().toUtf8());
+    const QJsonObject extPropObject = extPropDocument.isObject()
+        ? extPropDocument.object() : QJsonObject();
+    QStringList appliedProps;
+    char readMaxText[64];
+    memset(readMaxText, 0, sizeof(readMaxText));
+
+    // Keep set-properties/open atomic relative to other client operations.
+    // The worker passes this point with m_mutex released; it must release this
+    // communication lock before reacquiring m_mutex. Foreground callers keep
+    // their existing m_mutex ownership while the same sequence runs.
+    lockCommunication();
+    if (!tcpHost.isEmpty() && deviceRecord.tcpPort > 0)
+    {
+        const std::string host = tcpHost.toStdString();
+        const int tcpRet = pluginClient->setTcp(host.c_str(), deviceRecord.tcpPort);
+        if (tcpRet != TNDAS_OK)
+        {
+            captureFailure(
+                tcpRet, "plugin setTcp failed",
+                "plugin_connection_open_failed");
+            failureLog = QStringLiteral(
+                "setTcp failed | deviceId=%1 host=%2 port=%3 errorCode=%4 errorText=%5")
+                .arg(deviceId, tcpHost, QString::number(deviceRecord.tcpPort),
+                     QString::number(connectionErrorCode), connectionErrorText);
+        }
+        else
+        {
+            successfulSetupLogs.push_back(QStringLiteral(
+                "setTcp ok | deviceId=%1 host=%2 port=%3")
+                .arg(deviceId, tcpHost, QString::number(deviceRecord.tcpPort)));
+        }
+    }
+    else if (tcpHost.isEmpty()
+             && (deviceRecord.commMode == QStringLiteral("1")
+                 || deviceRecord.commMode.compare(QStringLiteral("com"), Qt::CaseInsensitive) == 0
+                 || (deviceRecord.commMode.isEmpty() && deviceRecord.baudRate > 0)))
+    {
+        const QString parity = deviceRecord.parityBit.trimmed().toLower();
+        const int parityValue = parity == QStringLiteral("o") || parity == QStringLiteral("odd") ? 1
+            : parity == QStringLiteral("e") || parity == QStringLiteral("even") ? 2 : 0;
+        const int comRet = pluginClient->setCom(
+            deviceRecord.tcpPort, deviceRecord.baudRate, deviceRecord.dataBits,
+            deviceRecord.stopBits, parityValue);
+        if (comRet != TNDAS_OK)
+        {
+            captureFailure(comRet, "plugin setCom failed",
+                           "plugin_connection_open_failed");
+        }
+    }
+
+    if (openRet == TNDAS_OK && !deviceAddress.isEmpty())
+    {
+        const std::string address = deviceAddress.toStdString();
+        const int propRet = pluginClient->setProperty("dev_addr", address.c_str());
+        if (propRet != TNDAS_OK)
+        {
+            captureFailure(propRet, "plugin setProperty(dev_addr) failed",
+                           "plugin_connection_open_failed");
+            failureLog = QStringLiteral(
+                "setProperty(dev_addr) failed | deviceId=%1 devAddr=%2 errorCode=%3 errorText=%4")
+                .arg(deviceId, deviceAddress, QString::number(connectionErrorCode),
+                     connectionErrorText);
+        }
+        else
+        {
+            successfulSetupLogs.push_back(QStringLiteral(
+                "setProperty(dev_addr) ok | deviceId=%1 devAddr=%2")
+                .arg(deviceId, deviceAddress));
+        }
+    }
+
+    if (openRet == TNDAS_OK)
+    {
+        for (QJsonObject::const_iterator it = extPropObject.begin(); it != extPropObject.end(); ++it)
+        {
+            const QString propName = it.key().trimmed();
+            const QString propValue = jsonValueToPluginPropertyText(it.value());
+            if (propName.isEmpty()
+                || propValue.isEmpty()
+                || propName.startsWith(QStringLiteral("test_"), Qt::CaseInsensitive)
+                || propName.compare(QStringLiteral("protocol"), Qt::CaseInsensitive) == 0)
+            {
+                continue;
+            }
+
+            const std::string propertyName = propName.toStdString();
+            const std::string propertyValue = propValue.toStdString();
+            const int propRet = pluginClient->setProperty(
+                propertyName.c_str(), propertyValue.c_str());
+            if (propRet != TNDAS_OK)
+            {
+                captureFailure(propRet, "plugin ext_prop setProperty failed", NULL);
+                failureLog = QStringLiteral(
+                    "setProperty(ext_prop) failed | deviceId=%1 name=%2 value=%3 errorCode=%4 errorText=%5")
+                    .arg(deviceId, propName, propValue,
+                         QString::number(connectionErrorCode), connectionErrorText);
+                break;
+            }
+            // A positive per-call timeout overrides the driver's property.
+            // Preserve the old 1000ms default when no valid timeout is saved,
+            // but make every I/O route use the accepted per-device value.
+            if (propName == QStringLiteral("timeout"))
+            {
+                bool timeoutOk = false;
+                const int configuredTimeout = propValue.toInt(&timeoutOk);
+                if (timeoutOk && configuredTimeout > 0)
+                {
+                    const int timeoutRet = pluginClient->setTimeout(configuredTimeout);
+                    if (timeoutRet != TNDAS_OK)
+                    {
+                        captureFailure(timeoutRet, "plugin setTimeout failed", NULL);
+                        failureLog = QStringLiteral("setTimeout failed | deviceId=%1 timeout=%2")
+                            .arg(deviceId).arg(configuredTimeout);
+                        break;
+                    }
+                }
+            }
+            appliedProps.push_back(QStringLiteral("%1=%2").arg(propName, propValue));
+        }
+    }
+
+    if (openRet == TNDAS_OK)
+    {
+        const int pluginOpenRet = pluginClient->open();
+        if (pluginOpenRet != TNDAS_OK)
+        {
+            captureFailure(
+                pluginOpenRet, "plugin open failed",
+                "plugin_connection_open_failed");
+            failureLog = QStringLiteral(
+                "open failed | deviceId=%1 errorCode=%2 errorText=%3")
+                .arg(deviceId, QString::number(connectionErrorCode), connectionErrorText);
+        }
+        else
+        {
+            const int readMaxRet = pluginClient->getProperty(
+                "max_read", readMaxText, (int)sizeof(readMaxText));
+            bool readMaxOk = false;
+            const int configuredReadMaxBytes = readMaxRet == TNDAS_OK
+                ? QString::fromLocal8Bit(readMaxText).trimmed().toInt(&readMaxOk)
+                : 0;
+            readMaxBytes = readMaxOk && configuredReadMaxBytes > 10
+                ? configuredReadMaxBytes : 0;
+            // FINS typed reads apply the configured codec/word normalization.
+            // The generic RAW planner decodes fixed BE and must not bypass it.
+            const QString pluginName = QFileInfo(QString::fromStdString(resolvedPluginPath)).fileName();
+            if (pluginName.compare(QStringLiteral("fins_tcp.dll"), Qt::CaseInsensitive) == 0
+                || pluginName.compare(QStringLiteral("libfins_tcp.so"), Qt::CaseInsensitive) == 0)
+                readMaxBytes = 0;
+        }
+    }
+    unlockCommunication();
+
+    if (!appliedProps.isEmpty())
+    {
+        successfulSetupLogs.push_back(QStringLiteral(
+            "ext_prop applied | deviceId=%1 props=%2")
+            .arg(deviceId, appliedProps.join(QStringLiteral(","))));
+    }
+
+    if (releaseStateMutexDuringIo)
+    {
+        pthread_mutex_lock(&m_mutex);
+    }
+
+    for (QStringList::const_iterator it = successfulSetupLogs.constBegin();
+         it != successfulSetupLogs.constEnd();
+         ++it)
+    {
+        deviceSessionTraceLog(*it);
+    }
+
+    if (m_bStopRequested
+        || sessionGeneration != m_ullSessionGeneration
+        || pluginClient != m_pPluginClient
+        || !m_bInitialized)
+    {
+        m_bConnectionOpenInProgress = false;
+        pthread_cond_broadcast(&m_cond);
+        return false;
+    }
+
+    if (openRet != TNDAS_OK)
+    {
+        if (replaceErrorKey)
+        {
+            m_sLastErrorKey = connectionErrorKey;
+        }
+        setLastError(connectionErrorCode, connectionErrorText);
+        m_iConnectionState = previousConnectionState == kConnectionWaitingReconnect
+                && m_iState == kStateActive
+                && !m_setActiveVariableIds.empty()
+            ? kConnectionWaitingReconnect : kConnectionDisconnected;
+        m_bConnectionOpenInProgress = false;
+        pthread_cond_broadcast(&m_cond);
+        if (!failureLog.isEmpty())
+        {
+            deviceSessionTraceLog(failureLog);
+        }
+        return false;
+    }
+
+    m_iBatchReadMaxBytes = readMaxBytes;
+    markConnectionReady();
+    m_bConnectionOpenInProgress = false;
+    pthread_cond_broadcast(&m_cond);
+    deviceSessionTraceLog(QStringLiteral(
+        "open ok | deviceId=%1 host=%2 port=%3 devAddr=%4 readMax=%5")
+        .arg(deviceId,
+             tcpHost,
+             QString::number(deviceRecord.tcpPort),
+             deviceAddress,
+             QString::number(m_iBatchReadMaxBytes)));
+    return true;
+}
+
+void CCollectedDeviceWorkerSession::markConnectionReady()
+{
+    m_bConnectionOpened = true;
+    m_iConnectionState = kConnectionConnected;
+    m_iReconnectFailureCount = 0;
+    m_iNextReconnectAtMs = 0;
+    resolveConnectionFailureLocked();
+    for (std::set<std::string>::const_iterator it = m_setActiveVariableIds.begin();
+         it != m_setActiveVariableIds.end();
+         ++it)
+    {
+        m_mapNextReadDueMs[*it] = 0;
+        m_mapVariableReadStates[*it].consecutiveFailureCount = 0;
+    }
+    rebuildReadPlanLocked();
+    clearLastError();
+}
+
+void CCollectedDeviceWorkerSession::scheduleReconnect(bool enqueueDisconnectUpdates)
+{
+    if (m_pPluginClient != NULL && m_bConnectionOpened)
+    {
+        lockCommunication();
+        m_pPluginClient->close();
+        unlockCommunication();
+    }
+    m_bConnectionOpened = false;
+    m_iBatchReadMaxBytes = 0;
+    rebuildReadPlanLocked();
+
+    if (enqueueDisconnectUpdates)
+    {
+        enqueueDisconnectTimeoutUpdates();
+    }
+
+    reportConnectionFailureLocked();
+
+    if (m_iState != kStateActive)
+    {
+        m_iConnectionState = kConnectionDisconnected;
+        m_iNextReconnectAtMs = 0;
+        return;
+    }
+
+    ++m_iReconnectFailureCount;
+    const qint64 delayMs = reconnectDelayMsForFailureCount(m_iReconnectFailureCount);
+    m_iConnectionState = kConnectionWaitingReconnect;
+    m_iNextReconnectAtMs = QDateTime::currentMSecsSinceEpoch() + delayMs;
+    deviceSessionTraceLog(QStringLiteral(
+        "reconnect scheduled | deviceId=%1 failureCount=%2 delayMs=%3")
+        .arg(m_deviceRecord.deviceId.trimmed(),
+             QString::number(m_iReconnectFailureCount),
+             QString::number(delayMs)));
+}
+
+void CCollectedDeviceWorkerSession::reportConnectionFailureLocked()
+{
+    if (m_iState != kStateActive || m_setActiveVariableIds.empty())
+        return;
+
+    m_bConnectionReporterStateReconciled = true;
+    if (m_bConnectionFaultActive)
+        return;
+
+    m_bConnectionFaultActive = true;
+    const QString detail = QStringLiteral(
+        "deviceId=%1 host=%2 port=%3 errorCode=%4 error=%5")
+        .arg(m_deviceRecord.deviceId.trimmed(),
+             m_deviceRecord.tcpHost.trimmed(),
+             QString::number(m_deviceRecord.tcpPort),
+             QString::number(m_iLastErrorCode),
+             m_sLastErrorText.trimmed().isEmpty()
+                 ? QStringLiteral("connection unavailable; reconnect scheduled")
+                 : m_sLastErrorText.trimmed());
+    RuntimeFaultReporter::report(
+        kCollectedFaultCode,
+        collectedConnectionFaultObjectId(m_deviceRecord.deviceId), detail);
+}
+
+void CCollectedDeviceWorkerSession::resolveConnectionFailureLocked()
+{
+    const QString objectId =
+        collectedConnectionFaultObjectId(m_deviceRecord.deviceId);
+    const bool wasActive = m_bConnectionFaultActive
+        || (!m_bConnectionReporterStateReconciled
+            && RuntimeFaultReporter::isActive(kCollectedFaultCode, objectId));
+    m_bConnectionFaultActive = false;
+    m_bConnectionReporterStateReconciled = true;
+    if (wasActive)
+        RuntimeFaultReporter::resolve(kCollectedFaultCode, objectId);
+}
+
+void CCollectedDeviceWorkerSession::enqueueDisconnectTimeoutUpdates()
+{
+    const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+    for (std::set<std::string>::const_iterator it = m_setActiveVariableIds.begin();
+         it != m_setActiveVariableIds.end();
+         ++it)
+    {
+        const std::map<std::string, RuntimeCollectedVariableRecord>::const_iterator recordIt =
+            m_mapConfiguredVariables.find(*it);
+        if (recordIt == m_mapConfiguredVariables.end())
+        {
+            continue;
+        }
+
+        VariableReadState& readState = m_mapVariableReadStates[*it];
+        if (!readState.hasSuccessfulRead || readState.isTimedOut)
+        {
+            continue;
+        }
+
+        ++readState.consecutiveFailureCount;
+        readState.isTimedOut = true;
+
+        RuntimeCollectedValueUpdate update;
+        update.variableId = recordIt->second.variableId;
+        update.virtualSegment = recordIt->second.virtualSegment;
+        update.virtualAddress = recordIt->second.virtualAddress;
+        update.value.clear();
+        update.hasValue = false;
+        update.isTimedOut = true;
+        update.quality = kRuntimeValueQualityBad;
+        update.timestampMs = timestampMs;
+        update.diagnosticSummary = QStringLiteral("runtime_address_read_timeout");
+        update.consecutiveFailureCount = readState.consecutiveFailureCount;
+        appendPendingUpdate(update);
+    }
+}
+
+void CCollectedDeviceWorkerSession::setLastError(int errorCode, const QString& errorText)
+{
+    m_iLastErrorCode = errorCode;
+    m_sLastErrorText = errorText.trimmed();
+}
+
+void CCollectedDeviceWorkerSession::syncLastErrorFromClient(int fallbackCode, const char* fallbackText)
+{
+    QString errorText;
+    int errorCode = fallbackCode;
+    if (m_pPluginClient != NULL)
+    {
+        errorCode = m_pPluginClient->lastErrorCode();
+        errorText = QString::fromLocal8Bit(m_pPluginClient->getLastErrorText()).trimmed();
+    }
+    if (errorText.isEmpty() && fallbackText != NULL)
+    {
+        errorText = QString::fromLocal8Bit(fallbackText);
+    }
+    setLastError(errorCode, errorText);
+}
+
+void CCollectedDeviceWorkerSession::clearLastError()
+{
+    m_sLastErrorKey.clear();
+    m_iLastErrorCode = TNDAS_OK;
+    m_sLastErrorText.clear();
+}

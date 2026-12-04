@@ -1,0 +1,560 @@
+#include "workspace/animation/animation_property_page_host.h"
+
+#include "common/FluentTableCheckBoxPainter.h"
+#include "common/TranslationManager.h"
+#include "workspace/animation/abstract_animation_editor_page.h"
+#include "workspace/animation/animation_config_validator.h"
+
+#include <QAbstractItemView>
+#include <QCheckBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPainter>
+#include <QScopedPointer>
+#include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QVBoxLayout>
+
+namespace WorkspaceAnimation {
+namespace {
+
+constexpr int kAnimationKeyRole = Qt::UserRole + 1;
+constexpr int kEnabledColumn = 0;
+constexpr int kTitleColumn = 1;
+
+class CenteredIndicatorCheckBox final : public QCheckBox
+{
+public:
+    CenteredIndicatorCheckBox(QTreeWidget *treeWidget, int column, QWidget *parent = nullptr)
+        : QCheckBox(parent)
+        , m_treeWidget(treeWidget)
+        , m_column(column)
+    {
+    }
+
+    QSize sizeHint() const override
+    {
+        return indicatorSize();
+    }
+
+    QSize minimumSizeHint() const override
+    {
+        return indicatorSize();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const QSize size(16, 16);
+        QRect indicatorRect = QStyle::alignedRect(layoutDirection(), Qt::AlignCenter, size, rect());
+        if (m_treeWidget != nullptr && m_treeWidget->viewport() != nullptr && m_treeWidget->header() != nullptr) {
+            const QPoint itemTopLeft = mapTo(m_treeWidget->viewport(), QPoint(0, 0));
+            const int columnLeft = m_treeWidget->header()->sectionViewportPosition(m_column);
+            const int columnWidth = m_treeWidget->header()->sectionSize(m_column);
+            indicatorRect.moveLeft(columnLeft + (columnWidth - size.width()) / 2 - itemTopLeft.x());
+        }
+
+        QStyleOptionViewItem option;
+        option.initFrom(this);
+        option.rect = indicatorRect;
+        if (underMouse()) option.state |= QStyle::State_MouseOver;
+        if (isDown()) option.state |= QStyle::State_Sunken;
+
+        QPainter painter(this);
+        FluentTableCheckBoxPainter::paintIndicator(
+            &painter, option, isChecked() ? Qt::Checked : Qt::Unchecked);
+    }
+
+private:
+    QSize indicatorSize() const
+    {
+        return QSize(20, 20);
+    }
+
+    QTreeWidget *m_treeWidget = nullptr;
+    int m_column = 0;
+};
+
+bool isGeometryAnimationKey(const QString &key)
+{
+    const QString normalizedKey = key.trimmed();
+    return normalizedKey == QStringLiteral("scale")
+        || normalizedKey == QStringLiteral("translate")
+        || normalizedKey == QStringLiteral("rotate");
+}
+
+} // namespace
+
+AnimationPropertyPageHost::AnimationPropertyPageHost(QWidget *parent)
+    : QWidget(parent)
+{
+    buildUi();
+}
+
+AnimationPropertyPageHost::~AnimationPropertyPageHost()
+{
+    destroyCurrentPage();
+}
+
+void AnimationPropertyPageHost::setPageTypes(const QVector<PageTypeDefinition> &definitions)
+{
+    saveCurrentPageState();
+    destroyCurrentPage();
+
+    m_pageTypes = definitions;
+    rebuildTypeList();
+
+    QString nextKey = m_currentAnimationKey;
+    if (definitionForKey(nextKey) == nullptr) {
+        nextKey.clear();
+    }
+    if (nextKey.isEmpty()) {
+        nextKey = preferredAnimationKey(m_animationConfigs);
+    }
+
+    setCurrentAnimationKey(nextKey);
+}
+
+void AnimationPropertyPageHost::setAnimationConfigs(const AnimationConfigMap &configs)
+{
+    m_animationConfigs = configs;
+    rebuildTypeList();
+
+    QString nextKey = m_currentAnimationKey;
+    if (definitionForKey(nextKey) == nullptr) {
+        nextKey.clear();
+    }
+    if (nextKey.isEmpty() || !canSaveAnimationConfig(m_animationConfigs.value(nextKey))) {
+        nextKey = preferredAnimationKey(m_animationConfigs);
+    }
+
+    if (nextKey == m_currentAnimationKey && m_currentPage != nullptr && !nextKey.isEmpty()) {
+        selectListItem(nextKey);
+        m_currentPage->loadAnimationConfig(m_animationConfigs.value(m_currentAnimationKey));
+    } else {
+        setCurrentAnimationKey(nextKey);
+    }
+    emit animationConfigsChanged();
+}
+
+AnimationConfigMap AnimationPropertyPageHost::collectAnimationConfigs()
+{
+    saveCurrentPageState();
+    return m_animationConfigs;
+}
+
+AnimationItemConfig AnimationPropertyPageHost::animationConfig(const QString &key) const
+{
+    const QString normalizedKey = key.trimmed();
+    if (m_currentPage != nullptr && normalizedKey == m_currentAnimationKey) {
+        return m_currentPage->collectAnimationConfig();
+    }
+    return m_animationConfigs.value(normalizedKey);
+}
+
+void AnimationPropertyPageHost::setAnimationConfig(const QString &key, const AnimationItemConfig &config)
+{
+    const QString normalizedKey = key.trimmed();
+    if (normalizedKey.isEmpty()) {
+        return;
+    }
+
+    m_animationConfigs.insert(normalizedKey, config);
+    if (m_currentPage != nullptr && normalizedKey == m_currentAnimationKey) {
+        m_currentPage->loadAnimationConfig(config);
+    }
+    if (QCheckBox *checkBox = m_enableChecks.value(normalizedKey, nullptr)) {
+        const QSignalBlocker blocker(checkBox);
+        checkBox->setChecked(config.enabled);
+    }
+    emit animationConfigsChanged();
+}
+
+QString AnimationPropertyPageHost::currentAnimationKey() const
+{
+    return m_currentAnimationKey;
+}
+
+void AnimationPropertyPageHost::setCurrentAnimationKey(const QString &key)
+{
+    const QString normalizedKey = key.trimmed();
+
+    if (normalizedKey == m_currentAnimationKey && m_currentPage != nullptr) {
+        selectListItem(normalizedKey);
+        return;
+    }
+
+    saveCurrentPageState();
+    destroyCurrentPage();
+    m_currentAnimationKey = normalizedKey;
+    selectListItem(normalizedKey);
+
+    if (m_currentAnimationKey.isEmpty()) {
+        showMessagePage(m_emptyLabel, trs("No animation type selected"));
+        m_stack->setCurrentWidget(m_emptyPage);
+        emit currentAnimationChanged(QString());
+        return;
+    }
+
+    const PageTypeDefinition *definition = definitionForKey(m_currentAnimationKey);
+    if (definition == nullptr) {
+        showMessagePage(m_messageLabel, trs("The selected animation type is unavailable"));
+        m_stack->setCurrentWidget(m_messagePage);
+        emit currentAnimationChanged(m_currentAnimationKey);
+        return;
+    }
+
+    if (!definition->factory) {
+        showMessagePage(m_messageLabel, trs("The editor page for this animation type is not ready"));
+        m_stack->setCurrentWidget(m_messagePage);
+        emit currentAnimationChanged(m_currentAnimationKey);
+        return;
+    }
+
+    m_currentPage = definition->factory(m_stack);
+    if (m_currentPage == nullptr) {
+        showMessagePage(m_messageLabel, trs("Failed to create the editor page"));
+        m_stack->setCurrentWidget(m_messagePage);
+        emit currentAnimationChanged(m_currentAnimationKey);
+        return;
+    }
+
+    m_currentPage->loadAnimationConfig(m_animationConfigs.value(m_currentAnimationKey));
+    connect(m_currentPage, &AbstractAnimationEditorPage::configChanged, this, [this]() {
+        if (m_currentPage == nullptr || m_currentAnimationKey.isEmpty()) {
+            return;
+        }
+        m_animationConfigs.insert(m_currentAnimationKey, m_currentPage->collectAnimationConfig());
+        if (QCheckBox *checkBox = m_enableChecks.value(m_currentAnimationKey, nullptr)) {
+            const QSignalBlocker blocker(checkBox);
+            checkBox->setChecked(m_animationConfigs.value(m_currentAnimationKey).enabled);
+        }
+        emit animationConfigsChanged();
+    });
+
+    m_stack->addWidget(m_currentPage);
+    m_stack->setCurrentWidget(m_currentPage);
+    emit currentAnimationChanged(m_currentAnimationKey);
+}
+
+AbstractAnimationEditorPage *AnimationPropertyPageHost::currentPage() const
+{
+    return m_currentPage;
+}
+
+bool AnimationPropertyPageHost::validateCurrentPage(QString *errorMessage) const
+{
+    if (m_currentPage == nullptr) {
+        if (errorMessage != nullptr) {
+            errorMessage->clear();
+        }
+        return true;
+    }
+    return m_currentPage->validateForSave(errorMessage);
+}
+
+bool AnimationPropertyPageHost::validateForSave(QString *errorMessage)
+{
+    saveCurrentPageState();
+
+    if (m_currentPage != nullptr && !m_currentPage->validateForSave(errorMessage)) {
+        return false;
+    }
+
+    QStringList geometryTitles;
+    for (AnimationConfigMap::const_iterator it = m_animationConfigs.constBegin();
+         it != m_animationConfigs.constEnd();
+         ++it) {
+        if (!it.value().enabled || !isGeometryAnimationKey(it.key())) {
+            continue;
+        }
+
+        const PageTypeDefinition *definition = definitionForKey(it.key());
+        geometryTitles.push_back(definition != nullptr ? definition->title : it.key());
+    }
+    if (geometryTitles.size() > 1) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Only one geometry animation can be enabled at a time. Current selection: %1.")
+                .arg(geometryTitles.join(QStringLiteral(", ")));
+        }
+        return false;
+    }
+
+    for (AnimationConfigMap::const_iterator it = m_animationConfigs.constBegin();
+         it != m_animationConfigs.constEnd();
+         ++it) {
+        if (it.key() == m_currentAnimationKey || !canSaveAnimationConfig(it.value())) {
+            continue;
+        }
+
+        const PageTypeDefinition *definition = definitionForKey(it.key());
+        if (definition == nullptr || !definition->factory) {
+            continue;
+        }
+
+        QScopedPointer<AbstractAnimationEditorPage> page(definition->factory(this));
+        if (page.isNull()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Failed to create the editor page for animation \"%1\".")
+                    .arg(definition->title);
+            }
+            return false;
+        }
+
+        page->loadAnimationConfig(it.value());
+        QString pageError;
+        if (!page->validateForSave(&pageError)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = pageError.isEmpty()
+                    ? definition->title
+                    : trs("%1: %2").arg(definition->title, pageError);
+            }
+            return false;
+        }
+    }
+
+    if (errorMessage != nullptr) {
+        errorMessage->clear();
+    }
+    return true;
+}
+
+const AnimationPropertyPageHost::PageTypeDefinition *AnimationPropertyPageHost::definitionForKey(const QString &key) const
+{
+    const QString normalizedKey = key.trimmed();
+    for (const PageTypeDefinition &definition : m_pageTypes) {
+        if (definition.key.trimmed() == normalizedKey) {
+            return &definition;
+        }
+    }
+    return nullptr;
+}
+
+QString AnimationPropertyPageHost::preferredAnimationKey(const AnimationConfigMap &configs) const
+{
+    for (const PageTypeDefinition &definition : m_pageTypes) {
+        const QString key = definition.key.trimmed();
+        if (!key.isEmpty() && canSaveAnimationConfig(configs.value(key))) {
+            return key;
+        }
+    }
+
+    for (AnimationConfigMap::const_iterator it = configs.constBegin(); it != configs.constEnd(); ++it) {
+        if (definitionForKey(it.key()) != nullptr && canSaveAnimationConfig(it.value())) {
+            return it.key().trimmed();
+        }
+    }
+
+    return QString();
+}
+
+void AnimationPropertyPageHost::buildUi()
+{
+    auto *rootLayout = new QHBoxLayout(this);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
+    rootLayout->setSpacing(8);
+
+    auto *leftPanel = new QWidget(this);
+    leftPanel->setMinimumWidth(220);
+    auto *leftLayout = new QVBoxLayout(leftPanel);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+    leftLayout->setSpacing(6);
+
+    auto *typeLabel = new QLabel(trs("Animations"), leftPanel);
+    m_typeList = new QTreeWidget(leftPanel);
+    m_typeList->setColumnCount(2);
+    m_typeList->setRootIsDecorated(false);
+    m_typeList->setIndentation(0);
+    m_typeList->setUniformRowHeights(true);
+    m_typeList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_typeList->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_typeList->setHeaderLabels({trs("On"), trs("Animation")});
+    m_typeList->headerItem()->setTextAlignment(kEnabledColumn, Qt::AlignCenter);
+    m_typeList->header()->setStretchLastSection(true);
+    m_typeList->header()->setSectionResizeMode(kEnabledColumn, QHeaderView::ResizeToContents);
+    m_typeList->header()->setSectionResizeMode(kTitleColumn, QHeaderView::Stretch);
+    leftLayout->addWidget(typeLabel);
+    leftLayout->addWidget(m_typeList, 1);
+
+    auto *rightPanel = new QWidget(this);
+    auto *rightLayout = new QVBoxLayout(rightPanel);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(0);
+
+    m_stack = new QStackedWidget(rightPanel);
+    m_emptyPage = new QWidget(m_stack);
+    auto *emptyLayout = new QVBoxLayout(m_emptyPage);
+    emptyLayout->setContentsMargins(0, 0, 0, 0);
+    m_emptyLabel = new QLabel(m_emptyPage);
+    m_emptyLabel->setWordWrap(true);
+    emptyLayout->addWidget(m_emptyLabel, 0, Qt::AlignTop | Qt::AlignLeft);
+    emptyLayout->addStretch(1);
+
+    m_messagePage = new QWidget(m_stack);
+    auto *messageLayout = new QVBoxLayout(m_messagePage);
+    messageLayout->setContentsMargins(0, 0, 0, 0);
+    m_messageLabel = new QLabel(m_messagePage);
+    m_messageLabel->setWordWrap(true);
+    messageLayout->addWidget(m_messageLabel, 0, Qt::AlignTop | Qt::AlignLeft);
+    messageLayout->addStretch(1);
+
+    m_stack->addWidget(m_emptyPage);
+    m_stack->addWidget(m_messagePage);
+
+    rootLayout->addWidget(leftPanel);
+    rightLayout->addWidget(m_stack, 1);
+    rootLayout->addWidget(rightPanel, 1);
+
+    showMessagePage(m_emptyLabel, trs("No animation type selected"));
+    m_stack->setCurrentWidget(m_emptyPage);
+
+    connect(m_typeList, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *current, QTreeWidgetItem *) {
+        const QString key = current != nullptr ? current->data(kTitleColumn, kAnimationKeyRole).toString() : QString();
+        setCurrentAnimationKey(key);
+    });
+}
+
+void AnimationPropertyPageHost::rebuildTypeList()
+{
+    const QSignalBlocker blocker(m_typeList);
+    m_typeList->clear();
+    m_enableChecks.clear();
+
+    for (const PageTypeDefinition &definition : m_pageTypes) {
+        auto *item = new QTreeWidgetItem(m_typeList);
+        item->setText(kTitleColumn, definition.title);
+        item->setData(kTitleColumn, kAnimationKeyRole, definition.key);
+        if (!definition.toolTip.isEmpty()) {
+            item->setToolTip(kEnabledColumn, definition.toolTip);
+            item->setToolTip(kTitleColumn, definition.toolTip);
+        }
+
+        auto *checkHost = new QWidget(m_typeList);
+        auto *checkLayout = new QHBoxLayout(checkHost);
+        checkLayout->setContentsMargins(0, 0, 0, 0);
+        checkLayout->setSpacing(0);
+        auto *checkBox = new CenteredIndicatorCheckBox(m_typeList, kEnabledColumn, checkHost);
+        checkBox->setChecked(m_animationConfigs.value(definition.key).enabled);
+        checkLayout->addWidget(checkBox, 0, Qt::AlignCenter);
+        m_typeList->setItemWidget(item, kEnabledColumn, checkHost);
+        m_enableChecks.insert(definition.key.trimmed(), checkBox);
+
+        connect(checkBox, &QCheckBox::toggled, this, [this, key = definition.key.trimmed()](bool checked) {
+            handleTypeEnabledToggled(key, checked);
+        });
+    }
+}
+
+QTreeWidgetItem *AnimationPropertyPageHost::itemForKey(const QString &key) const
+{
+    const QString normalizedKey = key.trimmed();
+    for (int index = 0; index < m_typeList->topLevelItemCount(); ++index) {
+        QTreeWidgetItem *item = m_typeList->topLevelItem(index);
+        if (item != nullptr && item->data(kTitleColumn, kAnimationKeyRole).toString() == normalizedKey) {
+            return item;
+        }
+    }
+    return nullptr;
+}
+
+void AnimationPropertyPageHost::handleTypeEnabledToggled(const QString &key, bool enabled)
+{
+    const QString normalizedKey = key.trimmed();
+    if (normalizedKey.isEmpty()) {
+        return;
+    }
+
+    const auto updateConfigState = [this](const QString &targetKey, bool targetEnabled) {
+        AnimationItemConfig config = animationConfig(targetKey);
+        config.enabled = targetEnabled;
+
+        const bool configured = config.enabled
+            || !config.binding.isEmpty()
+            || !config.trigger.isEmpty()
+            || !config.params.isEmpty();
+        config.bindingEdited = !config.binding.isEmpty();
+        config.clearRequested = !configured;
+
+        if (config.clearRequested) {
+            m_animationConfigs.remove(targetKey);
+        } else {
+            m_animationConfigs.insert(targetKey, config);
+        }
+    };
+
+    if (enabled && isGeometryAnimationKey(normalizedKey)) {
+        for (QHash<QString, QCheckBox *>::const_iterator it = m_enableChecks.constBegin();
+             it != m_enableChecks.constEnd();
+             ++it) {
+            const QString otherKey = it.key().trimmed();
+            if (otherKey.isEmpty() || otherKey == normalizedKey || !isGeometryAnimationKey(otherKey)) {
+                continue;
+            }
+
+            QCheckBox *otherCheck = it.value();
+            if (otherCheck != nullptr && otherCheck->isChecked()) {
+                const QSignalBlocker blocker(otherCheck);
+                otherCheck->setChecked(false);
+            }
+            updateConfigState(otherKey, false);
+        }
+    }
+
+    updateConfigState(normalizedKey, enabled);
+    if (m_currentPage != nullptr && normalizedKey == m_currentAnimationKey) {
+        m_currentPage->loadAnimationConfig(m_animationConfigs.value(normalizedKey));
+    }
+    emit animationConfigsChanged();
+}
+
+void AnimationPropertyPageHost::selectListItem(const QString &key)
+{
+    const QSignalBlocker blocker(m_typeList);
+    if (key.isEmpty()) {
+        m_typeList->clearSelection();
+        m_typeList->setCurrentItem(nullptr);
+        return;
+    }
+
+    if (QTreeWidgetItem *item = itemForKey(key)) {
+        m_typeList->setCurrentItem(item);
+        return;
+    }
+
+    m_typeList->clearSelection();
+    m_typeList->setCurrentItem(nullptr);
+}
+
+void AnimationPropertyPageHost::showMessagePage(QLabel *label, const QString &message)
+{
+    if (label != nullptr) {
+        label->setText(message);
+    }
+}
+
+void AnimationPropertyPageHost::saveCurrentPageState()
+{
+    if (m_currentPage == nullptr || m_currentAnimationKey.isEmpty()) {
+        return;
+    }
+
+    m_animationConfigs.insert(m_currentAnimationKey, m_currentPage->collectAnimationConfig());
+}
+
+void AnimationPropertyPageHost::destroyCurrentPage()
+{
+    if (m_currentPage == nullptr) {
+        return;
+    }
+
+    m_stack->removeWidget(m_currentPage);
+    delete m_currentPage;
+    m_currentPage = nullptr;
+}
+
+} // namespace WorkspaceAnimation

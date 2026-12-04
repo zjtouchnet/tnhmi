@@ -1,0 +1,821 @@
+#include "workspace/ControlOutlinePanel.h"
+
+#include "common/TranslationManager.h"
+#include "document/BindingRecord.h"
+#include "document/PageDocument.h"
+#include "editor/PageEditorWidget.h"
+#include "editor/WidgetDefaults.h"
+#include "interaction/InteractionRegistry.h"
+#include "workspace/ActionEventPropertyPage.h"
+#include "workspace/animation/animation_config_serializer.h"
+
+#include <QAbstractItemView>
+#include <QDropEvent>
+#include <QHeaderView>
+#include <QIcon>
+#include <QMenu>
+#include <QMimeData>
+#include <QResizeEvent>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QStyledItemDelegate>
+#include <QTimer>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QTreeWidgetItemIterator>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace {
+
+enum class OutlineNodeType {
+    Empty,
+    Layer,
+    Control,
+    Binding,
+    Animation,
+    Event,
+    Action,
+    Branch
+};
+
+constexpr int kNodeTypeRole = Qt::UserRole + 1;
+constexpr int kWidgetIdRole = Qt::UserRole + 2;
+constexpr int kGroupRole = Qt::UserRole + 3;
+constexpr int kTabKeyRole = Qt::UserRole + 4;
+constexpr int kEventKeyRole = Qt::UserRole + 5;
+constexpr int kAnimationKeyRole = Qt::UserRole + 6;
+constexpr int kStepIdRole = Qt::UserRole + 7;
+constexpr int kWidgetTypeRole = Qt::UserRole + 8;
+
+QString iconPath(const QString &name)
+{
+    return QStringLiteral(":/app/icons/ribbon/") + name;
+}
+
+QIcon icon(const QString &name)
+{
+    return QIcon(iconPath(name));
+}
+
+OutlineNodeType nodeType(const QTreeWidgetItem *item)
+{
+    return item == nullptr
+        ? OutlineNodeType::Empty
+        : static_cast<OutlineNodeType>(item->data(0, kNodeTypeRole).toInt());
+}
+
+QString normalizedDesignGroup(const QString &group)
+{
+    const QString normalized = group.trimmed().toLower();
+    return normalized == QStringLiteral("background")
+            || normalized == QStringLiteral("other")
+        ? normalized
+        : QString();
+}
+
+QString bindingAddressText(const QVariantMap &binding)
+{
+    QStringList parts;
+    const QString deviceId = binding.value(QStringLiteral("deviceId")).toString().trimmed();
+    const QString segment = binding.value(QStringLiteral("segment")).toString().trimmed();
+    const QString address = binding.value(QStringLiteral("address")).toString().trimmed();
+    if (!deviceId.isEmpty()) parts.push_back(deviceId);
+    if (!segment.isEmpty()) parts.push_back(segment);
+    if (!address.isEmpty()) parts.push_back(address);
+    return parts.join(QStringLiteral(" / "));
+}
+
+bool hasBindingAddress(const QVariantMap &binding)
+{
+    return !binding.value(QStringLiteral("address")).toString().trimmed().isEmpty();
+}
+
+QString animationName(const QString &key)
+{
+    static const QHash<QString, QString> names = {
+        {QStringLiteral("visible"), trs("Visibility")},
+        {QStringLiteral("blink"), trs("Blink")},
+        {QStringLiteral("opacity"), trs("Opacity")},
+        {QStringLiteral("color"), trs("Color")},
+        {QStringLiteral("translate"), trs("Translate")},
+        {QStringLiteral("scale"), trs("Scale")},
+        {QStringLiteral("rotate"), trs("Rotate")},
+        {QStringLiteral("image_switch"), trs("Image Switch")},
+        {QStringLiteral("font_size"), trs("Font Size")},
+        {QStringLiteral("marquee"), trs("Marquee")}
+    };
+    return names.value(key, key);
+}
+
+QString triggerName(const QString &trigger)
+{
+    static const QHash<QString, QString> names = {
+        {QStringLiteral("click"), trs("Click Event")},
+        {QStringLiteral("doubleClick"), trs("Double Click Event")},
+        {QStringLiteral("press"), trs("Press Event")},
+        {QStringLiteral("release"), trs("Release Event")},
+        {QStringLiteral("rightClick"), trs("Right Click Event")},
+        {QStringLiteral("valueChanged"), trs("Value Changed Event")},
+        {QStringLiteral("selectionChanged"), trs("Selection Changed Event")},
+        {QStringLiteral("rowSelectionChanged"), trs("Row Selection Changed Event")},
+        {QStringLiteral("cellChanged"), trs("Cell Changed Event")},
+        {QStringLiteral("focusIn"), trs("Focus In Event")},
+        {QStringLiteral("focusOut"), trs("Focus Out Event")}
+    };
+    return names.value(trigger, trigger);
+}
+
+QString actionName(const InteractionRegistry &registry, const QString &actionType)
+{
+    if (const InteractionActionDefinition *definition = registry.action(actionType)) {
+        return trs(definition->name);
+    }
+    return actionType;
+}
+
+QString actionSummary(const QString &actionType, const QVariantMap &parameters)
+{
+    if (actionType == QStringLiteral("variable.write")) {
+        return bindingAddressText(parameters.value(QStringLiteral("target")).toMap());
+    }
+    if (actionType == QStringLiteral("variable.wait")) {
+        return bindingAddressText(parameters.value(QStringLiteral("monitor")).toMap());
+    }
+    if (actionType == QStringLiteral("window.open")
+        || actionType == QStringLiteral("window.close")
+        || actionType == QStringLiteral("page.navigate")) {
+        return parameters.value(QStringLiteral("target")).toString().trimmed();
+    }
+    if (actionType == QStringLiteral("control.update")) {
+        return QStringLiteral("%1.%2")
+            .arg(parameters.value(QStringLiteral("target")).toString().trimmed(),
+                 parameters.value(QStringLiteral("property")).toString().trimmed());
+    }
+    if (actionType == QStringLiteral("grid.addRow")
+        || actionType == QStringLiteral("selection.operate")) {
+        return parameters.value(QStringLiteral("widgetID")).toString().trimmed();
+    }
+    if (actionType == QStringLiteral("grid.operate")
+        || actionType == QStringLiteral("grid.copyRowToControls")
+        || actionType == QStringLiteral("tree.operate")) {
+        return parameters.value(QStringLiteral("target")).toString().trimmed();
+    }
+    if (actionType == QStringLiteral("ui.message")) {
+        return parameters.value(QStringLiteral("message")).toString().simplified().left(40);
+    }
+    if (actionType == QStringLiteral("flow.delay")) {
+        return trs("%1 ms").arg(parameters.value(QStringLiteral("duration")).toInt());
+    }
+    if (actionType == QStringLiteral("event.invoke")) {
+        return parameters.value(QStringLiteral("eventId")).toString().trimmed();
+    }
+    return {};
+}
+
+QString actionIconName(const QString &actionType)
+{
+    if (actionType.startsWith(QStringLiteral("variable."))) return QStringLiteral("ctx_old_variable.svg");
+    if (actionType.startsWith(QStringLiteral("window."))
+        || actionType == QStringLiteral("page.navigate")) return QStringLiteral("fluent_document.svg");
+    if (actionType.startsWith(QStringLiteral("control."))) return QStringLiteral("fluent_component.svg");
+    if (actionType.startsWith(QStringLiteral("http."))) return QStringLiteral("fluent_globe.svg");
+    if (actionType.startsWith(QStringLiteral("database."))) return QStringLiteral("database.svg");
+    if (actionType == QStringLiteral("flow.condition")) return QStringLiteral("fluent_branch.svg");
+    if (actionType == QStringLiteral("flow.delay")) return QStringLiteral("fluent_timer.svg");
+    return QStringLiteral("fluent_generate_flow.svg");
+}
+
+QString controlIconName(const QString &widgetType)
+{
+    const QString type = widgetType.trimmed().toLower();
+    if (type == QStringLiteral("button") || type == QStringLiteral("functionKey")) return QStringLiteral("fluent_button.svg");
+    if (type == QStringLiteral("picture") || type == QStringLiteral("gif") || type == QStringLiteral("svg")) return QStringLiteral("fluent_image.svg");
+    if (type == QStringLiteral("edit") || type == QStringLiteral("mult_edit")
+        || type == QStringLiteral("sci_edit")) return QStringLiteral("fluent_textbox.svg");
+    if (type == QStringLiteral("grid")) return QStringLiteral("fluent_grid.svg");
+    if (type == QStringLiteral("tree")) return QStringLiteral("tree-pine.svg");
+    if (type == QStringLiteral("chart")) return QStringLiteral("fluent_chart_multiple.svg");
+    if (type == QStringLiteral("combobox")) return QStringLiteral("fluent_combo_box.svg");
+    if (type == QStringLiteral("checkbox") || type == QStringLiteral("radiobutton")) return QStringLiteral("fluent_checkmark_square.svg");
+    if (type.contains(QStringLiteral("lamp"))) return QStringLiteral("fluent_alarm.svg");
+    if (type.contains(QStringLiteral("gauge")) || type == QStringLiteral("knob")) return QStringLiteral("fluent_gauge.svg");
+    return QStringLiteral("fluent_component.svg");
+}
+
+QTreeWidgetItem *addItem(QTreeWidgetItem *parent,
+                         OutlineNodeType type,
+                         const QString &text,
+                         const QString &iconName)
+{
+    auto *item = new QTreeWidgetItem(parent);
+    item->setText(0, text);
+    item->setToolTip(0, text);
+    item->setData(0, kNodeTypeRole, static_cast<int>(type));
+    item->setIcon(0, icon(iconName));
+    item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    return item;
+}
+
+void addBindingItem(QTreeWidgetItem *controlItem,
+                    const QString &widgetId,
+                    const QString &label,
+                    const QString &value,
+                    const QString &tabKey,
+                    const QString &iconName)
+{
+    if (value.trimmed().isEmpty()) {
+        return;
+    }
+    QTreeWidgetItem *item = addItem(
+        controlItem, OutlineNodeType::Binding,
+        QStringLiteral("%1: %2").arg(label, value), iconName);
+    item->setData(0, kWidgetIdRole, widgetId);
+    item->setData(0, kTabKeyRole, tabKey);
+}
+
+void addStepItems(QTreeWidgetItem *parent,
+                  const QString &widgetId,
+                  const QString &eventKey,
+                  const QVariantList &steps,
+                  const InteractionRegistry &registry,
+                  const QString &parentStepId = QString());
+
+void addBranchItems(QTreeWidgetItem *actionItem,
+                    const QString &widgetId,
+                    const QString &eventKey,
+                    const QVariantMap &branches,
+                    const InteractionRegistry &registry)
+{
+    static const QList<QPair<QString, QString>> branchNames = {
+        {QStringLiteral("then"), trs("Condition True")},
+        {QStringLiteral("else"), trs("Condition False")},
+        {QStringLiteral("success"), trs("Success")},
+        {QStringLiteral("failure"), trs("Failure")},
+        {QStringLiteral("error"), trs("Error")}
+    };
+    for (const auto &entry : branchNames) {
+        const QVariantMap branch = branches.value(entry.first).toMap();
+        const QVariantList steps = branch.value(QStringLiteral("steps")).toList();
+        if (steps.isEmpty()) continue;
+        QTreeWidgetItem *branchItem = addItem(
+            actionItem, OutlineNodeType::Branch, entry.second,
+            entry.first == QStringLiteral("error")
+                ? QStringLiteral("fluent_error.svg")
+                : QStringLiteral("fluent_branch.svg"));
+        branchItem->setData(0, kWidgetIdRole, widgetId);
+        branchItem->setData(0, kTabKeyRole, QStringLiteral("action"));
+        branchItem->setData(0, kEventKeyRole, eventKey);
+        branchItem->setData(0, kStepIdRole,
+                            actionItem->data(0, kStepIdRole).toString());
+        addStepItems(branchItem, widgetId, eventKey, steps, registry,
+                     actionItem->data(0, kStepIdRole).toString());
+    }
+}
+
+void addStepItems(QTreeWidgetItem *parent,
+                  const QString &widgetId,
+                  const QString &eventKey,
+                  const QVariantList &steps,
+                  const InteractionRegistry &registry,
+                  const QString &parentStepId)
+{
+    for (const QVariant &stepValue : steps) {
+        const QVariantMap step = stepValue.toMap();
+        const QString actionType = step.value(QStringLiteral("actionType")).toString().trimmed();
+        if (actionType.isEmpty()) continue;
+        const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+        const QString summary = actionSummary(actionType, parameters);
+        const QString text = summary.isEmpty()
+            ? actionName(registry, actionType)
+            : QStringLiteral("%1 → %2").arg(actionName(registry, actionType), summary);
+        QTreeWidgetItem *actionItem = addItem(
+            parent, OutlineNodeType::Action, text, actionIconName(actionType));
+        actionItem->setData(0, kWidgetIdRole, widgetId);
+        actionItem->setData(0, kTabKeyRole, QStringLiteral("action"));
+        actionItem->setData(0, kEventKeyRole, eventKey);
+        const QString stepId = step.value(QStringLiteral("id")).toString().trimmed();
+        actionItem->setData(0, kStepIdRole, stepId);
+        addBranchItems(actionItem, widgetId, eventKey,
+                       step.value(QStringLiteral("branches")).toMap(), registry);
+        if (actionType == QStringLiteral("flow.condition")) {
+            static const QList<QPair<QString, QString>> conditionBranches = {
+                {QStringLiteral("thenSteps"), trs("Condition True")},
+                {QStringLiteral("elseSteps"), trs("Condition False")}
+            };
+            for (const auto &branch : conditionBranches) {
+                const QVariantList branchSteps = parameters.value(branch.first).toList();
+                if (branchSteps.isEmpty()) continue;
+                QTreeWidgetItem *branchItem = addItem(
+                    actionItem, OutlineNodeType::Branch, branch.second,
+                    QStringLiteral("fluent_branch.svg"));
+                branchItem->setData(0, kWidgetIdRole, widgetId);
+                branchItem->setData(0, kTabKeyRole, QStringLiteral("action"));
+                branchItem->setData(0, kEventKeyRole, eventKey);
+                branchItem->setData(0, kStepIdRole,
+                                    parentStepId.isEmpty() ? stepId : parentStepId);
+                addStepItems(branchItem, widgetId, eventKey, branchSteps,
+                             registry,
+                             parentStepId.isEmpty() ? stepId : parentStepId);
+            }
+        }
+        const QVariantList errorSteps = step.value(QStringLiteral("execution")).toMap()
+            .value(QStringLiteral("error")).toMap()
+            .value(QStringLiteral("steps")).toList();
+        if (!errorSteps.isEmpty()) {
+            QVariantMap errorBranch;
+            errorBranch.insert(QStringLiteral("error"),
+                               QVariantMap{{QStringLiteral("steps"), errorSteps}});
+            addBranchItems(actionItem, widgetId, eventKey, errorBranch, registry);
+        }
+    }
+}
+
+class OutlineItemDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    QSize sizeHint(const QStyleOptionViewItem &option,
+                   const QModelIndex &index) const override
+    {
+        QSize result = QStyledItemDelegate::sizeHint(option, index);
+        if (index.column() != 0
+            || static_cast<OutlineNodeType>(index.data(kNodeTypeRole).toInt())
+                != OutlineNodeType::Binding) {
+            return result;
+        }
+
+        QStyleOptionViewItem itemOption(option);
+        initStyleOption(&itemOption, index);
+        const auto *tree = qobject_cast<const QTreeWidget *>(option.widget);
+        if (tree == nullptr) return result;
+
+        int depth = 0;
+        for (QModelIndex parent = index.parent(); parent.isValid();
+             parent = parent.parent()) {
+            ++depth;
+        }
+        int textWidth = tree->columnWidth(0)
+            - tree->indentation() * (depth + 1) - 8;
+        if (!itemOption.icon.isNull()) {
+            textWidth -= itemOption.decorationSize.width() + 4;
+        }
+        if (textWidth <= 0) return result;
+
+        const QRect textRect = itemOption.fontMetrics.boundingRect(
+            QRect(0, 0, textWidth, 10000),
+            Qt::AlignLeft | Qt::TextWordWrap | Qt::TextWrapAnywhere,
+            itemOption.text);
+        result.setHeight(std::max(result.height(), textRect.height() + 4));
+        return result;
+    }
+};
+
+class OutlineTree final : public QTreeWidget
+{
+public:
+    explicit OutlineTree(ControlOutlinePanel *panel)
+        : QTreeWidget(panel)
+        , m_panel(panel)
+    {
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QTreeWidget::resizeEvent(event);
+        scheduleDelayedItemsLayout();
+    }
+
+    void startDrag(Qt::DropActions supportedActions) override
+    {
+        QStringList ids;
+        for (QTreeWidgetItem *item : selectedItems()) {
+            if (nodeType(item) != OutlineNodeType::Control) continue;
+            const QString id = item->data(0, kWidgetIdRole).toString();
+            if (!id.isEmpty() && !ids.contains(id)) ids.push_back(id);
+        }
+        if (ids.isEmpty()) return;
+        m_draggedWidgetIds = ids;
+        QTreeWidget::startDrag(supportedActions);
+    }
+
+    void dropEvent(QDropEvent *event) override
+    {
+        QTreeWidgetItem *target = itemAt(event->position().toPoint());
+        if (target == nullptr || m_draggedWidgetIds.isEmpty()) {
+            event->ignore();
+            return;
+        }
+
+        QString group;
+        QString beforeId;
+        if (nodeType(target) == OutlineNodeType::Layer) {
+            group = target->data(0, kGroupRole).toString();
+            if (target->childCount() > 0) {
+                beforeId = target->child(0)->data(0, kWidgetIdRole).toString();
+            }
+        } else if (nodeType(target) == OutlineNodeType::Control) {
+            group = target->data(0, kGroupRole).toString();
+            const int row = target->parent() != nullptr
+                ? target->parent()->indexOfChild(target) : -1;
+            if (dropIndicatorPosition() == QAbstractItemView::BelowItem
+                && target->parent() != nullptr
+                && row + 1 < target->parent()->childCount()) {
+                beforeId = target->parent()->child(row + 1)
+                    ->data(0, kWidgetIdRole).toString();
+            } else if (dropIndicatorPosition() != QAbstractItemView::BelowItem) {
+                beforeId = target->data(0, kWidgetIdRole).toString();
+            }
+        } else {
+            event->ignore();
+            return;
+        }
+
+        event->acceptProposedAction();
+        m_panel->handleControlDrop(m_draggedWidgetIds, group, beforeId);
+        m_draggedWidgetIds.clear();
+    }
+
+private:
+    ControlOutlinePanel *m_panel = nullptr;
+    QStringList m_draggedWidgetIds;
+};
+
+} // namespace
+
+ControlOutlinePanel::ControlOutlinePanel(QWidget *parent)
+    : QWidget(parent)
+{
+    buildUi();
+}
+
+void ControlOutlinePanel::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    m_tree = new OutlineTree(this);
+    m_tree->setColumnCount(2);
+    m_tree->setHeaderHidden(true);
+    m_tree->header()->setStretchLastSection(false);
+    m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_tree->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+    m_tree->setColumnWidth(1, 22);
+    m_tree->setTextElideMode(Qt::ElideNone);
+    m_tree->setWordWrap(true);
+    m_tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_tree->setDragEnabled(true);
+    m_tree->setAcceptDrops(true);
+    m_tree->setDropIndicatorShown(true);
+    m_tree->setDragDropMode(QAbstractItemView::InternalMove);
+    m_tree->setDefaultDropAction(Qt::MoveAction);
+    m_tree->setIconSize(QSize(16, 16));
+    m_tree->setUniformRowHeights(false);
+    m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_tree->setItemDelegate(new OutlineItemDelegate(m_tree));
+    layout->addWidget(m_tree, 1);
+
+    connect(m_tree, &QTreeWidget::itemClicked,
+            this, &ControlOutlinePanel::handleItemClicked);
+    connect(m_tree, &QWidget::customContextMenuRequested,
+            this, &ControlOutlinePanel::showContextMenu);
+}
+
+void ControlOutlinePanel::setPageEditor(PageEditorWidget *editor)
+{
+    if (m_editor == editor) {
+        syncSelectionFromEditor();
+        return;
+    }
+    if (m_editor != nullptr) {
+        disconnect(m_editor, nullptr, this, nullptr);
+        if (m_editor->document() != nullptr) {
+            disconnect(m_editor->document(), nullptr, this, nullptr);
+        }
+    }
+    m_editor = editor;
+    if (m_editor != nullptr) {
+        connect(m_editor, &PageEditorWidget::selectionFormattingChanged,
+                this, &ControlOutlinePanel::syncSelectionFromEditor);
+        if (m_editor->document() != nullptr) {
+            connect(m_editor->document(), &PageDocument::widgetRecordsChanged,
+                    this, &ControlOutlinePanel::rebuild);
+            connect(m_editor->document(), &PageDocument::bindingsChanged,
+                    this, &ControlOutlinePanel::rebuild);
+        }
+    }
+    rebuild();
+}
+
+void ControlOutlinePanel::rebuild()
+{
+    if (m_tree == nullptr) return;
+
+    QSet<QString> expandedIds;
+    for (QTreeWidgetItemIterator it(m_tree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        if (item->isExpanded()
+            && nodeType(item) == OutlineNodeType::Control) {
+            expandedIds.insert(item->data(0, kWidgetIdRole).toString());
+        }
+    }
+
+    const QSignalBlocker blocker(m_tree);
+    m_tree->clear();
+    if (m_editor == nullptr || m_editor->document() == nullptr) {
+        auto *emptyItem = new QTreeWidgetItem(m_tree);
+        emptyItem->setText(0, trs("No page is open"));
+        emptyItem->setIcon(0, icon(QStringLiteral("fluent_document.svg")));
+        emptyItem->setData(0, kNodeTypeRole, static_cast<int>(OutlineNodeType::Empty));
+        emptyItem->setFlags(Qt::ItemIsEnabled);
+        return;
+    }
+
+    struct LayerSpec {
+        QString group;
+        QString title;
+        QString iconName;
+    };
+    const QList<LayerSpec> layers = {
+        {QStringLiteral("background"), trs("Background Layer"), QStringLiteral("ctx_layer_bottom.svg")},
+        {QString(), trs("Main Layer"), QStringLiteral("fluent_layer.svg")},
+        {QStringLiteral("other"), trs("Other Layer"), QStringLiteral("ctx_layer_top.svg")}
+    };
+
+    QHash<QString, QTreeWidgetItem *> layerItems;
+    for (const LayerSpec &layer : layers) {
+        auto *item = new QTreeWidgetItem(m_tree);
+        item->setText(0, layer.title);
+        item->setIcon(0, icon(layer.iconName));
+        item->setData(0, kNodeTypeRole, static_cast<int>(OutlineNodeType::Layer));
+        item->setData(0, kGroupRole, layer.group);
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDropEnabled);
+        item->setExpanded(true);
+        layerItems.insert(layer.group, item);
+    }
+
+    QVector<PageWidgetRecord> records = m_editor->controlOutlineRecords();
+    QHash<QString, int> recordIndexes;
+    for (int index = 0; index < records.size(); ++index) {
+        recordIndexes.insert(records.at(index).state.widgetId, index);
+    }
+    std::sort(records.begin(), records.end(), [&recordIndexes](
+                  const PageWidgetRecord &left, const PageWidgetRecord &right) {
+        if (!qFuzzyCompare(left.zValue + 1.0, right.zValue + 1.0)) {
+            return left.zValue > right.zValue;
+        }
+        return recordIndexes.value(left.state.widgetId)
+            > recordIndexes.value(right.state.widgetId);
+    });
+
+    QMultiHash<QString, BindingRecord> legacyBindings;
+    for (const BindingRecord &binding : m_editor->document()->bindings()) {
+        legacyBindings.insert(binding.controlId.trimmed(), binding);
+    }
+
+    InteractionRegistry registry;
+    registry.load();
+
+    for (const PageWidgetRecord &record : records) {
+        const WidgetRenderState &state = record.state;
+        const QString widgetId = state.widgetId.trimmed();
+        const QString group = normalizedDesignGroup(
+            state.props.value(QStringLiteral("designGroup")).toString());
+        QTreeWidgetItem *layerItem = layerItems.value(group, nullptr);
+        if (layerItem == nullptr || widgetId.isEmpty()) continue;
+
+        const QString typeName = widgetTypeDisplayName(state.widgetType);
+        QTreeWidgetItem *controlItem = addItem(
+            layerItem, OutlineNodeType::Control,
+            QStringLiteral("%1  [%2]").arg(typeName, widgetId),
+            controlIconName(state.widgetType));
+        controlItem->setData(0, kWidgetIdRole, widgetId);
+        controlItem->setData(0, kWidgetTypeRole, state.widgetType);
+        controlItem->setData(0, kGroupRole, group);
+        controlItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable
+                              | Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled);
+        if (state.hasError) {
+            controlItem->setIcon(1, icon(QStringLiteral("fluent_error.svg")));
+            controlItem->setToolTip(1, trs("Configuration Error"));
+        } else if (!state.visible) {
+            controlItem->setIcon(1, icon(QStringLiteral("fluent_eye_off.svg")));
+            controlItem->setToolTip(1, trs("Hidden"));
+        } else if (state.locked) {
+            controlItem->setIcon(1, icon(QStringLiteral("fluent_lock_closed.svg")));
+            controlItem->setToolTip(1, trs("Locked"));
+        }
+
+        const QVariantMap readBinding =
+            state.props.value(QStringLiteral("readDevice")).toMap();
+        addBindingItem(controlItem, widgetId, trs("Read Binding"),
+                       bindingAddressText(readBinding), QStringLiteral("readbinding"),
+                       QStringLiteral("input.svg"));
+
+        const QVariantMap writeBinding =
+            state.props.value(QStringLiteral("writeDevice")).toMap();
+        addBindingItem(controlItem, widgetId, trs("Write Binding"),
+                       hasBindingAddress(writeBinding)
+                           ? bindingAddressText(writeBinding) : QString(),
+                       QStringLiteral("writebinding"),
+                       QStringLiteral("fluent_edit.svg"));
+
+        for (const BindingRecord &binding : legacyBindings.values(widgetId)) {
+            addBindingItem(controlItem, widgetId,
+                           binding.propertyName.trimmed().isEmpty()
+                               ? trs("Property Binding")
+                               : binding.propertyName.trimmed(),
+                           binding.variableId.trimmed(), QStringLiteral("Data Binding"),
+                           QStringLiteral("link-2.svg"));
+        }
+
+        const auto addMultiBindings =
+            [controlItem, &widgetId](const QVariantList &entries,
+                                     const QString &label,
+                                     const QString &tabKey) {
+                for (const QVariant &entryValue : entries) {
+                    const QVariantMap entry = entryValue.toMap();
+                    QVariantMap binding = entry.value(QStringLiteral("binding")).toMap();
+                    if (binding.contains(QStringLiteral("readDevice"))) {
+                        binding = binding.value(QStringLiteral("readDevice")).toMap();
+                    }
+                    const QString id = entry.value(QStringLiteral("id")).toString().trimmed();
+                    const QString value = bindingAddressText(binding);
+                    addBindingItem(controlItem, widgetId,
+                                   id.isEmpty() ? label
+                                                : QStringLiteral("%1 %2").arg(label, id),
+                                   value, tabKey, QStringLiteral("data_object.svg"));
+                }
+            };
+        addMultiBindings(state.props.value(QStringLiteral("gridBindings")).toList(),
+                         trs("Grid Binding"), QStringLiteral("Data Binding"));
+        addMultiBindings(state.props.value(QStringLiteral("chartBindings")).toList(),
+                         trs("Chart Binding"), QStringLiteral("data"));
+
+        const WorkspaceAnimation::AnimationConfigMap animations =
+            WorkspaceAnimation::animationConfigsFromProps(state.props);
+        for (auto animationIt = animations.constBegin();
+             animationIt != animations.constEnd(); ++animationIt) {
+            const WorkspaceAnimation::AnimationItemConfig &config = animationIt.value();
+            if (!config.enabled) continue;
+            QString text = animationName(animationIt.key());
+            QStringList sourceParts = {
+                config.binding.deviceId.trimmed(),
+                config.binding.segment.trimmed(),
+                config.binding.address.trimmed()
+            };
+            sourceParts.removeAll(QString());
+            const QString source = sourceParts.join(QStringLiteral(" / "));
+            if (!source.isEmpty()) text += QStringLiteral(" ← ") + source;
+            QTreeWidgetItem *animationItem = addItem(
+                controlItem, OutlineNodeType::Animation, text,
+                QStringLiteral("autorenew.svg"));
+            animationItem->setData(0, kWidgetIdRole, widgetId);
+            animationItem->setData(0, kTabKeyRole, QStringLiteral("animation"));
+            animationItem->setData(0, kAnimationKeyRole, animationIt.key());
+        }
+
+        const QVariantMap interactions =
+            state.props.value(QStringLiteral("interactions")).toMap();
+        if (interactions.value(QStringLiteral("schemaVersion")).toInt() == 2) {
+            for (const QVariant &eventValue :
+                 interactions.value(QStringLiteral("events")).toList()) {
+                const QVariantMap event = eventValue.toMap();
+                const QString trigger = event.value(QStringLiteral("trigger")).toMap()
+                    .value(QStringLiteral("type")).toString().trimmed();
+                const QVariantList steps = event.value(QStringLiteral("steps")).toList();
+                if (trigger.isEmpty() || steps.isEmpty()) continue;
+                const QString eventKey = QStringLiteral("events.") + trigger;
+                QTreeWidgetItem *eventItem = addItem(
+                    controlItem, OutlineNodeType::Event, triggerName(trigger),
+                    trigger.contains(QStringLiteral("click"), Qt::CaseInsensitive)
+                        ? QStringLiteral("mouse-pointer-click.svg")
+                        : QStringLiteral("event_note.svg"));
+                eventItem->setData(0, kWidgetIdRole, widgetId);
+                eventItem->setData(0, kTabKeyRole, QStringLiteral("action"));
+                eventItem->setData(0, kEventKeyRole, eventKey);
+                addStepItems(eventItem, widgetId, eventKey, steps, registry);
+            }
+        }
+
+        controlItem->setExpanded(expandedIds.contains(widgetId));
+    }
+
+    syncSelectionFromEditor();
+}
+
+void ControlOutlinePanel::syncSelectionFromEditor()
+{
+    if (m_editor == nullptr || m_tree == nullptr || m_syncingSelection) return;
+    const QStringList selectedWidgetIds = m_editor->selectedWidgetIds();
+    const QSet<QString> selectedIds(selectedWidgetIds.cbegin(),
+                                    selectedWidgetIds.cend());
+    const QSignalBlocker blocker(m_tree);
+    m_syncingSelection = true;
+    for (QTreeWidgetItemIterator it(m_tree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        if (nodeType(item) == OutlineNodeType::Control) {
+            item->setSelected(selectedIds.contains(
+                item->data(0, kWidgetIdRole).toString()));
+        }
+    }
+    m_syncingSelection = false;
+}
+
+void ControlOutlinePanel::handleItemClicked(QTreeWidgetItem *item)
+{
+    if (m_editor == nullptr || item == nullptr || m_syncingSelection) return;
+    if (nodeType(item) == OutlineNodeType::Control) {
+        const QString group = item->data(0, kGroupRole).toString();
+        if (m_editor->designLayerState(group) != 2) {
+            m_editor->setDesignLayerState(group, 2);
+        }
+        const QString id = item->data(0, kWidgetIdRole).toString();
+        if (!id.isEmpty()) m_editor->selectAndFocusWidgetById(id);
+        return;
+    }
+    openItemEditor(item);
+}
+
+void ControlOutlinePanel::showContextMenu(const QPoint &position)
+{
+    if (m_editor == nullptr || m_tree == nullptr) return;
+    QTreeWidgetItem *item = m_tree->itemAt(position);
+    if (nodeType(item) != OutlineNodeType::Control) return;
+
+    QSet<QString> configuredEvents;
+    for (int index = 0; index < item->childCount(); ++index) {
+        QTreeWidgetItem *child = item->child(index);
+        if (nodeType(child) == OutlineNodeType::Event) {
+            configuredEvents.insert(child->data(0, kEventKeyRole).toString());
+        }
+    }
+
+    QMenu menu(this);
+    const QString widgetType = item->data(0, kWidgetTypeRole).toString();
+    const QString widgetId = item->data(0, kWidgetIdRole).toString();
+    for (const auto &entry :
+         ActionEventPropertyPage::supportedEventEntriesForWidgetType(widgetType)) {
+        const bool configured = configuredEvents.contains(entry.second);
+        QAction *action = menu.addAction(
+            icon(entry.second.contains(QStringLiteral("click"), Qt::CaseInsensitive)
+                     ? QStringLiteral("mouse-pointer-click.svg")
+                     : QStringLiteral("event_note.svg")),
+            configured ? entry.first : trs("Add %1").arg(entry.first));
+        connect(action, &QAction::triggered, &menu,
+                [this, widgetId, eventKey = entry.second]() {
+                    m_editor->editControlActionById(widgetId, eventKey);
+                });
+    }
+    if (!menu.isEmpty()) {
+        menu.exec(m_tree->viewport()->mapToGlobal(position));
+    }
+}
+
+void ControlOutlinePanel::openItemEditor(QTreeWidgetItem *item)
+{
+    if (m_editor == nullptr || item == nullptr) return;
+    const OutlineNodeType type = nodeType(item);
+    if (type != OutlineNodeType::Binding
+        && type != OutlineNodeType::Animation
+        && type != OutlineNodeType::Event
+        && type != OutlineNodeType::Action
+        && type != OutlineNodeType::Branch) {
+        return;
+    }
+    PageEditorWidget::ControlEditorLocation location;
+    if (type == OutlineNodeType::Event
+        || type == OutlineNodeType::Action
+        || type == OutlineNodeType::Branch) {
+        m_editor->editControlActionById(
+            item->data(0, kWidgetIdRole).toString(),
+            item->data(0, kEventKeyRole).toString(),
+            item->data(0, kStepIdRole).toString());
+        return;
+    }
+    location.tabKey = item->data(0, kTabKeyRole).toString();
+    location.eventKey = item->data(0, kEventKeyRole).toString();
+    location.animationKey = item->data(0, kAnimationKeyRole).toString();
+    location.stepId = item->data(0, kStepIdRole).toString();
+    m_editor->editControlById(item->data(0, kWidgetIdRole).toString(), location);
+}
+
+void ControlOutlinePanel::handleControlDrop(const QStringList &widgetIds,
+                                            const QString &targetGroup,
+                                            const QString &beforeWidgetId)
+{
+    if (m_editor == nullptr) return;
+    if (!m_editor->reorderControlsFromOutline(widgetIds, targetGroup, beforeWidgetId)) return;
+
+    // The document update is emitted while QTreeWidget is still handling its
+    // drop event.  Rebuild once that event has completed, so the tree always
+    // reflects the new layer/order instead of retaining its drag snapshot.
+    QTimer::singleShot(0, this, [this]() {
+        rebuild();
+        syncSelectionFromEditor();
+    });
+}

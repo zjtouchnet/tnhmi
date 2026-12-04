@@ -1,0 +1,245 @@
+#include "editor/lua/LuaEditorApis.h"
+
+#include "editor/lua/LuaApiCatalog.h"
+
+#include <Qsci/qscilexer.h>
+#include <Qsci/qsciscintilla.h>
+
+#include <algorithm>
+
+namespace {
+
+enum class CursorContext {
+    Code,
+    QuotedString,
+    Suppressed
+};
+
+QString scriptBeforeCursor(QsciLexer *lexer)
+{
+    QsciScintilla *editor = lexer != nullptr ? lexer->editor() : nullptr;
+    if (editor == nullptr) return {};
+
+    int cursorLine = 0;
+    int cursorIndex = 0;
+    editor->getCursorPosition(&cursorLine, &cursorIndex);
+    QString script;
+    for (int line = 0; line < cursorLine; ++line) script += editor->text(line);
+    script += editor->text(cursorLine).left(cursorIndex);
+    return script;
+}
+
+CursorContext cursorContext(const QString &script, QString *quotedPrefix = nullptr)
+{
+    enum class State { Code, SingleQuote, DoubleQuote, LineComment, LongText };
+    State state = State::Code;
+    bool escaped = false;
+    qsizetype contentStart = 0;
+    for (qsizetype index = 0; index < script.size(); ++index) {
+        const QChar current = script.at(index);
+        const QChar next = index + 1 < script.size() ? script.at(index + 1) : QChar();
+        if (state == State::LineComment) {
+            if (current == QLatin1Char('\n') || current == QLatin1Char('\r'))
+                state = State::Code;
+            continue;
+        }
+        if (state == State::LongText) {
+            if (current == QLatin1Char(']') && next == QLatin1Char(']')) {
+                ++index;
+                state = State::Code;
+            }
+            continue;
+        }
+        if (state == State::SingleQuote || state == State::DoubleQuote) {
+            if (escaped) {
+                escaped = false;
+            } else if (current == QLatin1Char('\\')) {
+                escaped = true;
+            } else if ((state == State::SingleQuote && current == QLatin1Char('\''))
+                       || (state == State::DoubleQuote && current == QLatin1Char('"'))) {
+                state = State::Code;
+            }
+            continue;
+        }
+        if (current == QLatin1Char('-') && next == QLatin1Char('-')) {
+            ++index;
+            if (index + 2 < script.size()
+                && script.at(index + 1) == QLatin1Char('[')
+                && script.at(index + 2) == QLatin1Char('[')) {
+                index += 2;
+                state = State::LongText;
+            } else {
+                state = State::LineComment;
+            }
+        } else if (current == QLatin1Char('[') && next == QLatin1Char('[')) {
+            ++index;
+            state = State::LongText;
+        } else if (current == QLatin1Char('\'')) {
+            contentStart = index + 1;
+            state = State::SingleQuote;
+        } else if (current == QLatin1Char('"')) {
+            contentStart = index + 1;
+            state = State::DoubleQuote;
+        }
+    }
+
+    if (state == State::SingleQuote || state == State::DoubleQuote) {
+        if (quotedPrefix != nullptr) *quotedPrefix = script.mid(contentStart);
+        return CursorContext::QuotedString;
+    }
+    if (state == State::LineComment || state == State::LongText)
+        return CursorContext::Suppressed;
+    return CursorContext::Code;
+}
+
+void sortAndDeduplicate(QStringList &items)
+{
+    std::sort(items.begin(), items.end(), [](const QString &left, const QString &right) {
+        const int folded = QString::compare(left, right, Qt::CaseInsensitive);
+        return folded == 0 ? left < right : folded < 0;
+    });
+    items.erase(std::unique(items.begin(), items.end()), items.end());
+}
+
+bool showCompletionList(QsciScintilla *editor, const QStringList &items,
+                        const QString &prefix)
+{
+    if (editor == nullptr) return false;
+    if (items.isEmpty()) {
+        editor->SendScintilla(QsciScintillaBase::SCI_AUTOCCANCEL);
+        return false;
+    }
+    const QByteArray list = items.join(QLatin1Char(' ')).toUtf8();
+    editor->SendScintilla(QsciScintillaBase::SCI_AUTOCSETSEPARATOR, ' ');
+    editor->SendScintilla(QsciScintillaBase::SCI_AUTOCSETIGNORECASE, 1);
+    editor->SendScintilla(QsciScintillaBase::SCI_AUTOCSETDROPRESTOFWORD, 1);
+    editor->SendScintilla(QsciScintillaBase::SCI_AUTOCSHOW,
+                          prefix.toUtf8().size(), list.constData());
+    return true;
+}
+
+} // namespace
+
+LuaEditorApis::LuaEditorApis(QsciLexer *lexer)
+    : QsciAbstractAPIs(lexer)
+{
+}
+
+void LuaEditorApis::setPageCompletions(const QStringList &controlIds,
+                                       const QStringList &eventHandlers)
+{
+    m_controlIds = controlIds;
+    m_eventHandlers = eventHandlers;
+    sortAndDeduplicate(m_controlIds);
+    sortAndDeduplicate(m_eventHandlers);
+}
+
+QStringList LuaEditorApis::completionItems(const QString &script,
+                                           const QString &owner,
+                                           const QString &prefix) const
+{
+    QString quotedPrefix;
+    const CursorContext position = cursorContext(script, &quotedPrefix);
+    QStringList result;
+    if (position == CursorContext::QuotedString) {
+        for (const QString &controlId : m_controlIds) {
+            if (controlId.startsWith(quotedPrefix, Qt::CaseInsensitive))
+                result.append(controlId);
+        }
+        return result;
+    }
+    if (position == CursorContext::Suppressed) return result;
+
+    result = LuaApiCatalog::queryScriptCompletions(script, owner, prefix);
+    if (owner.isEmpty()) {
+        for (const QString &handler : m_eventHandlers) {
+            if (handler.startsWith(prefix, Qt::CaseInsensitive)) result.append(handler);
+        }
+    }
+    sortAndDeduplicate(result);
+    return result;
+}
+
+bool LuaEditorApis::showManualCompletion()
+{
+    QsciScintilla *editor = lexer() != nullptr ? lexer()->editor() : nullptr;
+    if (editor == nullptr) return false;
+
+    const QString script = scriptBeforeCursor(lexer());
+    QString quotedPrefix;
+    const CursorContext position = cursorContext(script, &quotedPrefix);
+    if (position == CursorContext::Suppressed) return false;
+
+    QString owner;
+    QString prefix = quotedPrefix;
+    if (position == CursorContext::Code) {
+        qsizetype begin = script.size();
+        while (begin > 0) {
+            const QChar ch = script.at(begin - 1);
+            if (!ch.isLetterOrNumber() && ch != QLatin1Char('_')
+                && ch != QLatin1Char(':') && ch != QLatin1Char('.')) break;
+            --begin;
+        }
+        const QString expression = script.mid(begin);
+        const qsizetype separator = qMax(expression.lastIndexOf(QLatin1Char(':')),
+                                         expression.lastIndexOf(QLatin1Char('.')));
+        prefix = separator >= 0 ? expression.mid(separator + 1) : expression;
+        owner = separator >= 0 ? expression.left(separator) : QString();
+    }
+
+    return showCompletionList(editor, completionItems(script, owner, prefix), prefix);
+}
+
+bool LuaEditorApis::handleSpecialCompletion(int minimumPrefixLength)
+{
+    QsciScintilla *editor = lexer() != nullptr ? lexer()->editor() : nullptr;
+    if (editor == nullptr) return false;
+
+    const QString script = scriptBeforeCursor(lexer());
+    QString quotedPrefix;
+    const CursorContext position = cursorContext(script, &quotedPrefix);
+    if (position == CursorContext::Code) return false;
+    if (position == CursorContext::Suppressed
+        || quotedPrefix.size() < minimumPrefixLength) {
+        editor->SendScintilla(QsciScintillaBase::SCI_AUTOCCANCEL);
+        return true;
+    }
+    showCompletionList(editor, completionItems(script, QString(), quotedPrefix), quotedPrefix);
+    return true;
+}
+
+void LuaEditorApis::updateAutoCompletionList(const QStringList &context,
+                                             QStringList &list)
+{
+    if (context.isEmpty()) {
+        return;
+    }
+
+    const QString prefix = context.constLast();
+    const QString owner = context.size() >= 2
+        ? context.at(context.size() - 2)
+        : QString();
+    list.append(completionItems(scriptBeforeCursor(lexer()), owner, prefix));
+}
+
+QStringList LuaEditorApis::callTips(const QStringList &context,
+                                    int commas,
+                                    QsciScintilla::CallTipsStyle style,
+                                    QList<int> &shifts)
+{
+    Q_UNUSED(commas)
+    Q_UNUSED(style)
+
+    if (context.size() < 2) {
+        return {};
+    }
+
+    const QString name = context.at(context.size() - 2);
+    const QString owner = context.size() >= 3
+        ? context.at(context.size() - 3)
+        : QString();
+    const QStringList tips = LuaApiCatalog::queryScriptCallTips(
+        scriptBeforeCursor(lexer()), owner, name);
+    shifts.fill(0, tips.size());
+    return tips;
+}

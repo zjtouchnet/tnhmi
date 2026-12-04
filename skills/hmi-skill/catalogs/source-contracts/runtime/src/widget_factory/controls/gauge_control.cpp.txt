@@ -1,0 +1,1873 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "app/runtime_service_registry.h"
+#include "common/TranslationManager.h"
+#include "document/runtime_widget.h"
+#include "editor/bcg_chart_gauge/BCGChartGaugeCatalog.h"
+#include "runtime/runtime_action_dispatcher.h"
+#include "service/virtual_plc_service.h"
+#include "widget_factory/controls/write_algorithm_controller.h"
+#include "widget_factory/widget_factory.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/widget_style_utils.h"
+
+#include "BCGPStdAfx.h"
+#include "BCGPAnalogClock.h"
+#include "BCGPCircularGaugeImpl.h"
+#include "BCGPCircularProgressIndicator.h"
+#include "BCGPColorIndicatorImpl.h"
+#include "BCGPKnob.h"
+#include "BCGPLinearGaugeImpl.h"
+#include "BCGPNumericIndicatorImpl.h"
+#include "BCGPSwitchImpl.h"
+#include "BCGPVisualContainer.h"
+#include "BCGPVisualCtrl.h"
+
+#include <QColor>
+#include <QDynamicPropertyChangeEvent>
+#include <QElapsedTimer>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QTimer>
+#include <QVariantMap>
+#include <QWidget>
+#include <QtMath>
+
+#include <cfloat>
+#include <cmath>
+#include <functional>
+
+namespace {
+
+QVariant propValue(const QVariantMap& props, const QString& path)
+{
+    if (props.contains(path))
+    {
+        return props.value(path);
+    }
+
+    QVariant current(props);
+    const QStringList segments = path.split(QStringLiteral("."));
+    for (int index = 0; index < segments.size(); ++index)
+    {
+        const QVariantMap currentMap = current.toMap();
+        if (!currentMap.contains(segments.at(index)))
+        {
+            return QVariant();
+        }
+        current = currentMap.value(segments.at(index));
+    }
+
+    return current;
+}
+
+QString stringProp(const QVariantMap& props, const QString& path, const QString& fallback = QString())
+{
+    const QString value = propValue(props, path).toString().trimmed();
+    return value.isEmpty() ? fallback : value;
+}
+
+QString lowerProp(const QVariantMap& props, const QString& path, const QString& fallback = QString())
+{
+    return stringProp(props, path, fallback).toLower();
+}
+
+bool boolProp(const QVariantMap& props, const QString& path, bool fallback = false)
+{
+    const QVariant value = propValue(props, path);
+    return value.isValid() ? value.toBool() : fallback;
+}
+
+int intProp(const QVariantMap& props, const QString& path, int fallback = 0)
+{
+    const QVariant value = propValue(props, path);
+    return value.isValid() ? value.toInt() : fallback;
+}
+
+double doubleProp(const QVariantMap& props, const QString& path, double fallback = 0.0)
+{
+    const QVariant value = propValue(props, path);
+    if (!value.isValid())
+    {
+        return fallback;
+    }
+
+    if (value.canConvert<double>())
+    {
+        const double converted = value.toDouble();
+        if (!qIsNaN(converted))
+        {
+            return converted;
+        }
+    }
+
+    const QString text = value.toString().trimmed().toUpper();
+    if (text == QStringLiteral("DBL_MAX"))
+    {
+        return DBL_MAX;
+    }
+    if (text == QStringLiteral("INF") || text == QStringLiteral("+INF") || text == QStringLiteral("INFINITY"))
+    {
+        return std::numeric_limits<double>::infinity();
+    }
+    if (text == QStringLiteral("-INF") || text == QStringLiteral("-INFINITY"))
+    {
+        return -std::numeric_limits<double>::infinity();
+    }
+
+    bool ok = false;
+    const double converted = value.toString().toDouble(&ok);
+    return ok ? converted : fallback;
+}
+
+CString toCString(const QString& value)
+{
+    return CString(value);
+}
+
+QColor toQColor(const QVariant& value, const QColor& fallback = QColor())
+{
+    const QColor color(value.toString().trimmed());
+    return color.isValid() ? color : fallback;
+}
+
+CBCGPColor toBcgColor(const QColor& color)
+{
+    return CBCGPColor(color.redF(), color.greenF(), color.blueF(), color.alphaF());
+}
+
+QString gaugeCommandKeyForWidget(const CRuntimeWidget& widget)
+{
+    const QString commandKey = widget.prop(QStringLiteral("bcg.commandKey")).toString().trimmed();
+    if (!commandKey.isEmpty())
+    {
+        return commandKey;
+    }
+
+    const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed();
+    return widgetType.isEmpty() ? QStringLiteral("circular-gauge") : widgetType;
+}
+
+CVirtualPlcService* sharedVirtualPlcService()
+{
+    CRuntimeServiceRegistry* serviceRegistry = CWidgetFactory::sharedServiceRegistry();
+    if (serviceRegistry == NULL)
+    {
+        return NULL;
+    }
+
+    return static_cast<CVirtualPlcService*>(serviceRegistry->service("virtual_plc_service"));
+}
+
+bool variantAsBool(const QVariant& value)
+{
+    if (!value.isValid() || value.isNull())
+    {
+        return false;
+    }
+    if (value.type() == QVariant::Bool)
+    {
+        return value.toBool();
+    }
+
+    if (value.type() == QVariant::String)
+    {
+        return value.toString().trimmed() == QStringLiteral("1");
+    }
+
+    bool ok = false;
+    const int intValue = value.toInt(&ok);
+    return ok && intValue != 0;
+}
+
+QString writeSegmentFromDevice(const QVariantMap& writeDevice)
+{
+    QString segment = writeDevice.value(QStringLiteral("segment")).toString().trimmed();
+    const QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    if (segment.isEmpty())
+    {
+        int index = 0;
+        while (index < address.size() && address.at(index).isLetter())
+        {
+            ++index;
+        }
+        segment = address.left(index);
+    }
+    return segment;
+}
+
+QString writeAddressFromDevice(const QVariantMap& writeDevice, const QString& segment)
+{
+    QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    if (!segment.isEmpty() && address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = address.mid(segment.size()).trimmed();
+    }
+    if (address.startsWith(QLatin1Char(':')))
+    {
+        address.remove(0, 1);
+    }
+    return address.trimmed();
+}
+
+QVariant coerceValueForSegment(const QString& segment, const QVariant& value)
+{
+    if (segment == QStringLiteral("LB")
+        || segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT"))
+    {
+        return QVariant(variantAsBool(value));
+    }
+    if (segment == QStringLiteral("LW") || segment == QStringLiteral("RW"))
+    {
+        return value;
+    }
+    return value;
+}
+
+QVariantMap runtimeWriteDevice(const QObject* object, const CRuntimeWidget& widget)
+{
+    if (object != NULL)
+    {
+        const QVariant value = object->property("writeDevice");
+        if (value.isValid())
+        {
+            return value.toMap();
+        }
+    }
+    return widget.prop(QStringLiteral("writeDevice")).toMap();
+}
+
+bool gaugeWriteEnabled(const QObject* object, const CRuntimeWidget& widget)
+{
+    return runtimeWriteDevice(object, widget).value(QStringLiteral("enabled")).toBool();
+}
+
+bool gaugeReadOnly(const QObject* object, const CRuntimeWidget& widget)
+{
+    if (object != NULL)
+    {
+        const QVariant value = object->property("readOnly");
+        if (value.isValid())
+        {
+            return value.toBool() || object->property("tn_bound_read_only").toBool();
+        }
+    }
+    return widget.prop(QStringLiteral("readOnly")).toBool()
+        || (object != NULL && object->property("tn_bound_read_only").toBool());
+}
+
+bool writeGaugeValue(const QObject* object, const CRuntimeWidget& widget, const QVariant& value)
+{
+    const QVariantMap writeDevice = runtimeWriteDevice(object, widget);
+    if (!writeDevice.value(QStringLiteral("enabled")).toBool())
+    {
+        return false;
+    }
+
+    const QString segment = writeSegmentFromDevice(writeDevice);
+    const QString address = writeAddressFromDevice(writeDevice, segment);
+    if (segment.isEmpty() || address.isEmpty())
+    {
+        return false;
+    }
+
+    CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+    if (virtualPlcService == NULL)
+    {
+        return false;
+    }
+
+    return virtualPlcService->writeValue(
+        segment.toStdString(),
+        address.toStdString(),
+        coerceValueForSegment(segment, value));
+}
+
+void dispatchGaugeClickAction(const CRuntimeWidget& widget, QWidget* control)
+{
+    RuntimeActionDispatcher dispatcher;
+    dispatcher.dispatch(widget, QStringLiteral("click"), control);
+}
+
+bool isInteractiveGaugeCommand(const QString& commandKey)
+{
+    return commandKey == QStringLiteral("switch-gauge")
+        || commandKey == QStringLiteral("knob");
+}
+
+double normalizedDegrees(double value)
+{
+    double result = std::fmod(value, 360.0);
+    if (result < 0.0)
+    {
+        result += 360.0;
+    }
+    return result;
+}
+
+double clampedSweepOffset(double offset, double span)
+{
+    if (offset <= span)
+    {
+        return offset;
+    }
+
+    const double distanceToZero = 360.0 - offset;
+    const double distanceToSpan = offset - span;
+    return distanceToSpan < distanceToZero ? span : 0.0;
+}
+
+QVariantMap normalizedGaugeProps(const QString& commandKey, const QVariantMap& rawProps)
+{
+    // Keep runtime values on the exact same defaults, migration rules and
+    // BCG-domain limits as the designer.  This catalog is compiled from the
+    // designer source by the runtime project.
+    return BCGChartGaugeCatalog::normalizedGaugeProps(commandKey, rawProps);
+}
+
+bool isRealTimeGaugeCommand(const QString& commandKey)
+{
+    return commandKey == QStringLiteral("digital-clock")
+        || commandKey == QStringLiteral("analog-clock");
+}
+
+bool progressUsesMarquee(const QString& commandKey, const QVariantMap& props)
+{
+    return commandKey == QStringLiteral("circular-progress-indicator")
+        && boolProp(props, QStringLiteral("marqueeStyle"), false);
+}
+
+bool colorIndicatorUsesFlashing(const QString& commandKey, const QVariantMap& props)
+{
+    return commandKey == QStringLiteral("color-indicator")
+        && boolProp(props, QStringLiteral("flashing"), false)
+        && intProp(props, QStringLiteral("flashTimeMs"), 100) > 0;
+}
+
+int refreshIntervalMsForGauge(const QString& commandKey, const QVariantMap& props)
+{
+    if (commandKey == QStringLiteral("analog-clock"))
+    {
+        return boolProp(props, QStringLiteral("smoothSecondHand"), false) ? 100 : 1000;
+    }
+    if (commandKey == QStringLiteral("digital-clock"))
+    {
+        return 1000;
+    }
+    if (progressUsesMarquee(commandKey, props))
+    {
+        return 33;
+    }
+    if (colorIndicatorUsesFlashing(commandKey, props))
+    {
+        return (std::max)(1, intProp(props, QStringLiteral("flashTimeMs"), 100));
+    }
+    return 0;
+}
+
+double marqueePhaseForElapsed(const QVariantMap& props, qint64 elapsedMs)
+{
+    double cycleMs = 3000.0;
+    const double marqueeSpeed = doubleProp(props, QStringLiteral("marqueeSpeed"), 0.0);
+    if (marqueeSpeed > 0.0)
+    {
+        const double clampedSpeed = (std::max)(0.001, (std::min)(0.9999, marqueeSpeed));
+        cycleMs = (std::max)(200.0, (1.0 - clampedSpeed) * 10000.0);
+    }
+
+    const double boundedElapsedMs = (std::max)(0.0, double(elapsedMs));
+    return cycleMs <= 0.0 ? 0.0 : std::fmod(boundedElapsedMs, cycleMs) / cycleMs;
+}
+
+bool flashOffForElapsed(const QVariantMap& props, qint64 elapsedMs)
+{
+    const int flashTimeMs = (std::max)(1, intProp(props, QStringLiteral("flashTimeMs"), 100));
+    const int flashCount = (std::max)(0, intProp(props, QStringLiteral("flashCount"), 0));
+    const qint64 flashStep = elapsedMs / flashTimeMs;
+    if (flashCount > 0 && flashStep >= qint64(flashCount) * 2)
+    {
+        return false;
+    }
+
+    return (flashStep % 2) == 1;
+}
+
+QVariantMap runtimeGaugeProps(const QString& commandKey, const QVariantMap& props, qint64 elapsedMs)
+{
+    QVariantMap runtimeProps = props;
+    if (progressUsesMarquee(commandKey, props))
+    {
+        runtimeProps.insert(QStringLiteral("__runtime.marqueePhase"), marqueePhaseForElapsed(props, elapsedMs));
+    }
+    if (colorIndicatorUsesFlashing(commandKey, props))
+    {
+        runtimeProps.insert(QStringLiteral("__runtime.flashOff"), flashOffForElapsed(props, elapsedMs));
+    }
+    return runtimeProps;
+}
+
+QVariantMap mergedGaugeProps(
+    const QObject* object,
+    const CRuntimeWidget& widget,
+    const QString& commandKey,
+    const QVariantMap& baseProps,
+    qint64 elapsedMs)
+{
+    QVariantMap props = baseProps;
+    if (object != NULL)
+    {
+        const QList<QByteArray> dynamicNames = object->dynamicPropertyNames();
+        for (int index = 0; index < dynamicNames.size(); ++index)
+        {
+            const QByteArray& name = dynamicNames.at(index);
+            props.insert(QString::fromUtf8(name), object->property(name.constData()));
+        }
+    }
+
+    Q_UNUSED(widget);
+    return runtimeGaugeProps(commandKey, props, elapsedMs);
+}
+
+QPair<double, double> tickMarkSizesForProps(
+    const QVariantMap& props,
+    double minorFallback,
+    double majorFallback)
+{
+    double minorTickMarkSize = doubleProp(props, QStringLiteral("minorTickMarkSize"), minorFallback);
+    double majorTickMarkSize = doubleProp(props, QStringLiteral("majorTickMarkSize"), majorFallback);
+
+    const QString tickMarkSize = stringProp(props, QStringLiteral("tickMarkSize")).trimmed();
+    if (!tickMarkSize.isEmpty())
+    {
+        const QStringList parts = tickMarkSize.split(QStringLiteral("/"));
+        bool minorOk = false;
+        const double parsedMinor = parts.value(0).trimmed().toDouble(&minorOk);
+        if (minorOk)
+        {
+            minorTickMarkSize = parsedMinor;
+        }
+
+        if (parts.size() > 1)
+        {
+            bool majorOk = false;
+            const double parsedMajor = parts.value(1).trimmed().toDouble(&majorOk);
+            if (majorOk)
+            {
+                majorTickMarkSize = parsedMajor;
+            }
+        }
+        else if (minorOk)
+        {
+            majorTickMarkSize = parsedMinor;
+        }
+    }
+
+    return qMakePair(minorTickMarkSize, majorTickMarkSize);
+}
+
+CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_COLOR_THEME circularThemeForProps(const QVariantMap& props)
+{
+    const QString theme = lowerProp(props, QStringLiteral("theme"), QStringLiteral("blue"));
+    if (theme == QStringLiteral("silver")) return CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_SILVER;
+    if (theme == QStringLiteral("gold")) return CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_GOLD;
+    if (theme == QStringLiteral("black")) return CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_BLACK;
+    if (theme == QStringLiteral("white")) return CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_WHITE;
+    if (theme == QStringLiteral("visualmanager")) return CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_VISUAL_MANAGER;
+    return CBCGPCircularGaugeColors::BCGP_CIRCULAR_GAUGE_BLUE;
+}
+
+CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_COLOR_THEME linearThemeForProps(const QVariantMap& props)
+{
+    const QString theme = lowerProp(props, QStringLiteral("theme"), QStringLiteral("blue"));
+    if (theme == QStringLiteral("silver")) return CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_SILVER;
+    if (theme == QStringLiteral("gold")) return CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_GOLD;
+    if (theme == QStringLiteral("black")) return CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_BLACK;
+    if (theme == QStringLiteral("white")) return CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_WHITE;
+    if (theme == QStringLiteral("visualmanager")) return CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_VISUAL_MANAGER;
+    return CBCGPLinearGaugeColors::BCGP_LINEAR_GAUGE_BLUE;
+}
+
+void applyCircularGaugeColors(CBCGPCircularGaugeImpl* gauge, const QVariantMap& props)
+{
+    if (gauge == NULL)
+    {
+        return;
+    }
+
+    CBCGPCircularGaugeColors colors(circularThemeForProps(props), gauge);
+    const QColor pointerColor = toQColor(props.value(QStringLiteral("pointerColor")), QColor());
+    if (pointerColor.isValid())
+    {
+        colors.m_brPointerFill.SetColor(toBcgColor(pointerColor));
+        colors.m_brPointerOutline.SetColor(toBcgColor(pointerColor));
+    }
+    const QColor textColor = toQColor(props.value(QStringLiteral("gaugeTextColor")), QColor());
+    if (textColor.isValid())
+    {
+        colors.m_brText.SetColor(toBcgColor(textColor));
+    }
+    gauge->SetColors(colors);
+}
+
+void applyLinearGaugeColors(CBCGPLinearGaugeImpl* gauge, const QVariantMap& props)
+{
+    if (gauge == NULL)
+    {
+        return;
+    }
+
+    CBCGPLinearGaugeColors colors(linearThemeForProps(props));
+    const QColor pointerColor = toQColor(props.value(QStringLiteral("pointerColor")), QColor());
+    if (pointerColor.isValid())
+    {
+        colors.m_brPointerFill.SetColor(toBcgColor(pointerColor));
+        colors.m_brPointerOutline.SetColor(toBcgColor(pointerColor));
+    }
+    const QColor textColor = toQColor(props.value(QStringLiteral("gaugeTextColor")), QColor());
+    if (textColor.isValid())
+    {
+        colors.m_brText.SetColor(toBcgColor(textColor));
+    }
+    gauge->SetColors(colors);
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_STYLE dateTimeStyleForProps(const QVariantMap& props)
+{
+    const QString style = lowerProp(props, QStringLiteral("dateTimeStyle"), QStringLiteral("datetime"));
+    if (style == QStringLiteral("date")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_STYLE_DATE;
+    if (style == QStringLiteral("time")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_STYLE_TIME;
+    if (style == QStringLiteral("timedate")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_STYLE_TIME_DATE;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_STYLE_DATE_TIME;
+}
+
+BCGPDATETIME_DATE_FORMAT dateFormatForProps(const QVariantMap& props)
+{
+    const QString format = lowerProp(props, QStringLiteral("dateFormat"), QStringLiteral("system"));
+    if (format == QStringLiteral("monthdayyear")) return DATE_FORMAT_MONTH_DAY_YEAR;
+    if (format == QStringLiteral("daymonthyear")) return DATE_FORMAT_DAY_MONTH_YEAR;
+    if (format == QStringLiteral("yearmonthday")) return DATE_FORMAT_YEAR_MONTH_DAY;
+    return DATE_FORMAT_SYSTEM;
+}
+
+BCGPDATETIME_TIME_FORMAT timeFormatForProps(const QVariantMap& props)
+{
+    const QString format = lowerProp(props, QStringLiteral("timeFormat"), QStringLiteral("system"));
+    if (format == QStringLiteral("24")) return TIME_FORMAT_24;
+    if (format == QStringLiteral("12")) return TIME_FORMAT_12;
+    return TIME_FORMAT_SYSTEM;
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_PARTS timePartsForProps(const QVariantMap& props)
+{
+    const QString parts = lowerProp(props, QStringLiteral("timeParts"), QStringLiteral("hoursminutesseconds"));
+    if (parts == QStringLiteral("hoursminutes")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_PARTS_HOURS_MINUTES;
+    if (parts == QStringLiteral("minutesseconds")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_PARTS_MINUTES_SECONDS;
+    if (parts == QStringLiteral("hours")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_PARTS_HOURS;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_PARTS_HOURS_MINUTES_SECONDS;
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_PARTS datePartsForProps(const QVariantMap& props)
+{
+    const QString parts = lowerProp(props, QStringLiteral("dateParts"), QStringLiteral("yearmonthday"));
+    if (parts == QStringLiteral("yearmonth")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_PARTS_YEAR_MONTH;
+    if (parts == QStringLiteral("monthday")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_PARTS_MONTH_DAY;
+    if (parts == QStringLiteral("year")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_PARTS_YEAR;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_PARTS_YEAR_MONTH_DAY;
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_YEAR_DIGITS yearDigitsForProps(const QVariantMap& props)
+{
+    const QString digits = lowerProp(props, QStringLiteral("yearDigits"), QStringLiteral("system"));
+    if (digits == QStringLiteral("2")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_YEAR_DIGITS_2;
+    if (digits == QStringLiteral("4")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_YEAR_DIGITS_4;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATE_YEAR_DIGITS_SYSTEM;
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_LZEROS leadingZerosModeForProps(
+    const QVariantMap& props,
+    const QString& key)
+{
+    const QString defaultValue = boolProp(props, QStringLiteral("drawLeadingZeros"), true)
+        ? QStringLiteral("enable")
+        : QStringLiteral("disable");
+    const QString value = lowerProp(props, key, defaultValue);
+    if (value == QStringLiteral("disable")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_LZEROS_DISABLE;
+    if (value == QStringLiteral("enable")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_LZEROS_ENABLE;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_LZEROS_SYSTEM;
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR dateTimeSeparatorForProps(
+    const QVariantMap& props,
+    const QString& key,
+    const QString& defaultValue)
+{
+    const QString value = lowerProp(props, key, defaultValue);
+    if (value == QStringLiteral("space")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR_SPACE;
+    if (value == QStringLiteral("dot")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR_DOT;
+    if (value == QStringLiteral("colon")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR_COLON;
+    if (value == QStringLiteral("minus")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR_MINUS;
+    if (value == QStringLiteral("slash")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR_SLASH;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_DATETIME_SEPARATOR_NONE;
+}
+
+int estimatedNumericDateTimeCells(const QVariantMap& props)
+{
+    const QString style = lowerProp(props, QStringLiteral("dateTimeStyle"), QStringLiteral("datetime"));
+    const bool showsDate = style == QStringLiteral("date")
+        || style == QStringLiteral("datetime")
+        || style == QStringLiteral("timedate");
+    const bool showsTime = style == QStringLiteral("time")
+        || style == QStringLiteral("datetime")
+        || style == QStringLiteral("timedate");
+
+    int dateLength = 0;
+    if (showsDate)
+    {
+        const QString dateParts = lowerProp(props, QStringLiteral("dateParts"), QStringLiteral("yearmonthday"));
+        if (dateParts == QStringLiteral("year")) dateLength = 4;
+        else if (dateParts == QStringLiteral("yearmonth")) dateLength = 7;
+        else if (dateParts == QStringLiteral("monthday")) dateLength = 5;
+        else dateLength = 10;
+    }
+
+    int timeLength = 0;
+    if (showsTime)
+    {
+        const QString timeParts = lowerProp(props, QStringLiteral("timeParts"), QStringLiteral("hoursminutesseconds"));
+        if (timeParts == QStringLiteral("hours")) timeLength = 2;
+        else if (timeParts == QStringLiteral("hoursminutes") || timeParts == QStringLiteral("minutesseconds")) timeLength = 5;
+        else timeLength = 8;
+
+        if (lowerProp(props, QStringLiteral("timeFormat"), QStringLiteral("system")) == QStringLiteral("12")
+            && lowerProp(props, QStringLiteral("markerPosition"), QStringLiteral("system")) != QStringLiteral("none"))
+        {
+            timeLength += 3;
+        }
+    }
+
+    return (std::max)(1, dateLength + timeLength + ((showsDate && showsTime) ? 1 : 0));
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_POS markerPositionForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("markerPosition"), QStringLiteral("system"));
+    if (value == QStringLiteral("suffix")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_POS_SUFFIX;
+    if (value == QStringLiteral("prefix")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_POS_PREFIX;
+    if (value == QStringLiteral("none")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_POS_NONE;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_POS_SYSTEM;
+}
+
+CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_CELLTYPE markerCellTypeForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("markerCellType"), QStringLiteral("text"));
+    if (value == QStringLiteral("cell1")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_CELLTYPE_CELL_1;
+    if (value == QStringLiteral("cell2")) return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_CELLTYPE_CELL_2;
+    return CBCGPNumericDateTimeIndicatorImpl::BCGP_NUMERIC_TIME_MARKER_CELLTYPE_TEXT;
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericIndicatorVerticalAlign markerVerticalAlignForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("markerVerticalAlign"), QStringLiteral("center"));
+    if (value == QStringLiteral("top")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_VA_TOP;
+    if (value == QStringLiteral("bottom")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_VA_BOTTOM;
+    return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_VA_CENTER;
+}
+
+int timeOffsetSecondsForProps(const QVariantMap& props)
+{
+    return intProp(props, QStringLiteral("timeOffsetSeconds"), 8 * 3600);
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericIndicatorStyle numericStyleForProps(const QVariantMap& props)
+{
+    QString style = lowerProp(props, QStringLiteral("style"));
+    if (style.isEmpty())
+    {
+        style = lowerProp(props, QStringLiteral("digitStyle"), QStringLiteral("classic"));
+    }
+    return style == QStringLiteral("digital")
+        ? CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_DIGITAL
+        : CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_CLASSIC;
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericIndicatorFormat numericFormatForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("format"), QStringLiteral("standard"));
+    if (value == QStringLiteral("scientific")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_FORMAT_SCIENTIFIC;
+    if (value == QStringLiteral("hex")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_FORMAT_HEX;
+    if (value == QStringLiteral("hex64")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_FORMAT_HEX_64;
+    return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_FORMAT_STANDARD;
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericDigitType numericDigitTypeForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("digitType"), QStringLiteral("segments7"));
+    if (value == QStringLiteral("segments7dots")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_DIGIT_SEGMENTS_7_DOTS;
+    if (value == QStringLiteral("segments16")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_DIGIT_SEGMENTS_16;
+    return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_DIGIT_SEGMENTS_7;
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericIndicatorHorizontalAlign numericHorizontalAlignForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("horizontalAlign"), QStringLiteral("fit"));
+    if (value == QStringLiteral("left")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_HA_LEFT;
+    if (value == QStringLiteral("center")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_HA_CENTER;
+    if (value == QStringLiteral("right")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_HA_RIGHT;
+    return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_HA_FIT;
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericIndicatorVerticalAlign numericVerticalAlignForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("verticalAlign"), QStringLiteral("center"));
+    if (value == QStringLiteral("top")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_VA_TOP;
+    if (value == QStringLiteral("bottom")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_VA_BOTTOM;
+    return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_VA_CENTER;
+}
+
+CBCGPNumericIndicatorImpl::BCGPNumericIndicatorState numericStateForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("state"), QStringLiteral("normal"));
+    if (value == QStringLiteral("error")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_STATE_ERROR;
+    if (value == QStringLiteral("off")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_STATE_OFF;
+    if (value == QStringLiteral("notready")) return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_STATE_NOTREADY;
+    return CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_STATE_NORMAL;
+}
+
+CBCGPNumericIndicatorColors numericColorsForProps(const QVariantMap& props)
+{
+    const CBCGPNumericIndicatorImpl::BCGPNumericIndicatorStyle style = numericStyleForProps(props);
+    CBCGPNumericIndicatorColors colors(style == CBCGPNumericIndicatorImpl::BCGP_NUMERIC_INDICATOR_CLASSIC ? 0 : 1, FALSE);
+
+    const QColor fillColor = toQColor(props.value(QStringLiteral("fillColor")), QColor(QStringLiteral("#FFFFFF")));
+    const QColor gradientColor = toQColor(props.value(QStringLiteral("gradientColor")), QColor(QStringLiteral("#D3D3D3")));
+    const QColor outlineColor = toQColor(props.value(QStringLiteral("outlineColor")), QColor(QStringLiteral("#A9A9A9")));
+    const QColor digitColor = toQColor(props.value(QStringLiteral("digitColor")), QColor(QStringLiteral("#4682B4")));
+    const QColor decimalColor = toQColor(props.value(QStringLiteral("decimalColor")), QColor(QStringLiteral("#8B0000")));
+    const QColor dotColor = toQColor(props.value(QStringLiteral("dotColor")), digitColor);
+    const QColor separatorColor = toQColor(props.value(QStringLiteral("separatorColor")), QColor(QStringLiteral("#C0C0C0")));
+    const QColor signColor = toQColor(props.value(QStringLiteral("signColor")), digitColor);
+
+    colors.m_brFill.SetColors(toBcgColor(fillColor), toBcgColor(gradientColor), colors.m_brFill.GetGradientType());
+    colors.m_brOutline.SetColor(toBcgColor(outlineColor));
+    colors.m_brDigit.SetColor(toBcgColor(digitColor));
+    colors.m_brDecimal.SetColor(toBcgColor(decimalColor));
+    colors.m_brDot.SetColor(toBcgColor(dotColor));
+    colors.m_brSeparator.SetColor(toBcgColor(separatorColor));
+    colors.m_brSign.SetColor(toBcgColor(signColor));
+    return colors;
+}
+
+CBCGPSwitchImpl::BCGP_SWITCH_STYLE switchStyleForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("style"), QStringLiteral("rectangle"));
+    if (value == QStringLiteral("rectanglenarrowgutter")) return CBCGPSwitchImpl::BCGP_SWITCH_RECTANGLE_NARROW_GUTTER;
+    if (value == QStringLiteral("roundedrectangle")) return CBCGPSwitchImpl::BCGP_SWITCH_ROUNDED_RECTANGLE;
+    if (value == QStringLiteral("roundedrectanglenarrowgutter")) return CBCGPSwitchImpl::BCGP_SWITCH_ROUNDED_RECTANGLE_NARROW_GUTTER;
+    if (value == QStringLiteral("circle")) return CBCGPSwitchImpl::BCGP_SWITCH_CIRCLE;
+    if (value == QStringLiteral("circlenarrowgutter")) return CBCGPSwitchImpl::BCGP_SWITCH_CIRCLE_NARROW_GUTTER;
+    return CBCGPSwitchImpl::BCGP_SWITCH_RECTANGLE;
+}
+
+CBCGPSwitchColors switchColorsForProps(const QVariantMap& props, bool isVertical)
+{
+    const QString scheme = lowerProp(props, QStringLiteral("switchColorScheme"), QStringLiteral("default"));
+    const bool useVisualManagerTheme = boolProp(props, QStringLiteral("visualManagerTheme"), false) && scheme == QStringLiteral("default");
+    CBCGPSwitchColors colors(useVisualManagerTheme ? TRUE : FALSE, isVertical ? TRUE : FALSE, FALSE);
+
+    const auto makeBrush = [](const QColor& start, const QColor& end, CBCGPBrush::BCGP_GRADIENT_TYPE gradientType) {
+        return CBCGPBrush(toBcgColor(start), toBcgColor(end), gradientType);
+    };
+
+    colors.m_brFillThumb = makeBrush(
+        QColor(QStringLiteral("#D3D3D3")),
+        QColor(QStringLiteral("#FFFFFF")),
+        CBCGPBrush::BCGP_GRADIENT_RADIAL_TOP_LEFT);
+
+    if (scheme == QStringLiteral("demohorz") || scheme == QStringLiteral("demohorzlabel"))
+    {
+        colors.m_brFillOn = makeBrush(QColor(QStringLiteral("#87CEFA")), QColor(QStringLiteral("#1E90FF")), CBCGPBrush::BCGP_GRADIENT_HORIZONTAL);
+        colors.m_brFillOff = makeBrush(QColor(QStringLiteral("#DCDCDC")), QColor(QStringLiteral("#C0C0C0")), CBCGPBrush::BCGP_GRADIENT_HORIZONTAL);
+        if (scheme == QStringLiteral("demohorzlabel"))
+        {
+            colors.m_brLabelOff = CBCGPBrush(toBcgColor(QColor(QStringLiteral("#8B0000"))));
+        }
+        return colors;
+    }
+
+    if (scheme == QStringLiteral("demovert") || scheme == QStringLiteral("demovertlabel"))
+    {
+        colors.m_brFillOn = makeBrush(QColor(QStringLiteral("#008000")), QColor(QStringLiteral("#9ACD32")), CBCGPBrush::BCGP_GRADIENT_VERTICAL);
+        colors.m_brFillOff = makeBrush(QColor(QStringLiteral("#C0C0C0")), QColor(QStringLiteral("#DCDCDC")), CBCGPBrush::BCGP_GRADIENT_VERTICAL);
+        if (scheme == QStringLiteral("demovertlabel"))
+        {
+            colors.m_brFillOff = makeBrush(QColor(QStringLiteral("#8B0000")), QColor(QStringLiteral("#FF0000")), CBCGPBrush::BCGP_GRADIENT_VERTICAL);
+            colors.m_brLabelOff = CBCGPBrush(toBcgColor(QColor(QStringLiteral("#FFFFFF"))));
+        }
+    }
+
+    const QString overrideKeys[] = {
+        QStringLiteral("switch.fillColor"),
+        QStringLiteral("switch.outlineColor"),
+        QStringLiteral("switch.thumbFillColor"),
+        QStringLiteral("switch.thumbOutlineColor"),
+        QStringLiteral("switch.fillOnColor"),
+        QStringLiteral("switch.fillOffColor"),
+        QStringLiteral("switch.labelOnColor"),
+        QStringLiteral("switch.labelOffColor"),
+    };
+    CBCGPBrush* brushes[] = {
+        &colors.m_brFill,
+        &colors.m_brOutline,
+        &colors.m_brFillThumb,
+        &colors.m_brOutlineThumb,
+        &colors.m_brFillOn,
+        &colors.m_brFillOff,
+        &colors.m_brLabelOn,
+        &colors.m_brLabelOff,
+    };
+    for (int index = 0; index < 8; ++index)
+    {
+        const QString text = stringProp(props, overrideKeys[index]).trimmed();
+        if (text.isEmpty())
+        {
+            continue;
+        }
+        const QColor color(text);
+        if (color.isValid())
+        {
+            brushes[index]->SetColor(toBcgColor(color));
+        }
+    }
+
+    return colors;
+}
+
+CBCGPColorIndicatorImpl::BCGPColorIndicatorStyle colorIndicatorStyleForProps(const QVariantMap& props)
+{
+    return lowerProp(props, QStringLiteral("style"), QStringLiteral("ellipse")) == QStringLiteral("rectangle")
+        ? CBCGPColorIndicatorImpl::BCGP_COLOR_INDICATOR_RECTANGLE
+        : CBCGPColorIndicatorImpl::BCGP_COLOR_INDICATOR_ELLIPSE;
+}
+
+CBCGPCircularProgressIndicatorOptions::Shape progressShapeForProps(const QVariantMap& props)
+{
+    const QString value = lowerProp(props, QStringLiteral("shape"), QStringLiteral("arc"));
+    if (value == QStringLiteral("circle")) return CBCGPCircularProgressIndicatorOptions::BCGPCircularProgressIndicator_Circle;
+    if (value == QStringLiteral("line")) return CBCGPCircularProgressIndicatorOptions::BCGPCircularProgressIndicator_Line;
+    if (value == QStringLiteral("pie")) return CBCGPCircularProgressIndicatorOptions::BCGPCircularProgressIndicator_Pie;
+    if (value == QStringLiteral("gradient")) return CBCGPCircularProgressIndicatorOptions::BCGPCircularProgressIndicator_Gradient;
+    if (value == QStringLiteral("dots")) return CBCGPCircularProgressIndicatorOptions::BCGPCircularProgressIndicator_Dots;
+    return CBCGPCircularProgressIndicatorOptions::BCGPCircularProgressIndicator_Arc;
+}
+
+class OffscreenCompatHost : public CWnd
+{
+public:
+    OffscreenCompatHost()
+    {
+        CreateCompatWindow(CRect(0, 0, 1, 1), NULL, 0, WS_VISIBLE);
+    }
+
+    void syncSize(int width, int height)
+    {
+        SetWindowPos(NULL, 0, 0, (std::max)(1, width), (std::max)(1, height), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+};
+
+template <typename TCtrl>
+class OffscreenVisualCtrlHost : public OffscreenCompatHost
+{
+public:
+    OffscreenVisualCtrlHost()
+    {
+        m_ctrl.Create(CRect(0, 0, 1, 1), static_cast<CWnd*>(this), 100);
+    }
+
+    TCtrl& control()
+    {
+        return m_ctrl;
+    }
+
+private:
+    TCtrl m_ctrl;
+};
+
+void applyColoredRanges(CBCGPGaugeImpl* gauge, const QVariantMap& props)
+{
+    if (gauge == NULL)
+    {
+        return;
+    }
+
+    gauge->RemoveAllColoredRanges(FALSE);
+    const QVariantList ranges = props.value(QStringLiteral("coloredRanges")).toList();
+    for (int index = 0; index < ranges.size(); ++index)
+    {
+        const QVariantMap range = ranges.at(index).toMap();
+        const QColor color = toQColor(range.value(QStringLiteral("color")), QColor());
+        if (!color.isValid() || !range.contains(QStringLiteral("start")) || !range.contains(QStringLiteral("end")))
+        {
+            continue;
+        }
+        const QColor gradientStartColor = toQColor(range.value(QStringLiteral("gradientStartColor")), QColor());
+        const CBCGPBrush brush = gradientStartColor.isValid()
+            ? CBCGPBrush(toBcgColor(gradientStartColor), toBcgColor(color), CBCGPBrush::BCGP_GRADIENT_VERTICAL)
+            : CBCGPBrush(toBcgColor(color));
+        gauge->AddColoredRange(range.value(QStringLiteral("start")).toDouble(),
+                               range.value(QStringLiteral("end")).toDouble(),
+                               brush, CBCGPBrush(), range.value(QStringLiteral("scale"), 0).toInt());
+    }
+}
+
+void applyLevelBars(CBCGPGaugeImpl* gauge, const QVariantMap& props)
+{
+    if (gauge == NULL) return;
+    gauge->RemoveAllLevelBars(FALSE);
+    const QVariantList bars = props.value(QStringLiteral("levelBars")).toList();
+    for (int itemIndex = 0; itemIndex < bars.size(); ++itemIndex)
+    {
+        const QVariantMap bar = bars.at(itemIndex).toMap();
+        const QColor fill = toQColor(bar.value(QStringLiteral("fillColor")), QColor(QStringLiteral("#E5E7EB")));
+        const QColor valueFill = toQColor(bar.value(QStringLiteral("valueColor")), QColor(QStringLiteral("#2563EB")));
+        const QColor outline = toQColor(bar.value(QStringLiteral("outlineColor")), QColor());
+        CBCGPGaugeLevelBarObject::BCGP_GAUGE_LEVEL_OBJECT_STYLE style = CBCGPGaugeLevelBarObject::BCGP_GAUGE_LEVEL_OBJECT_RECT;
+        const QString styleName = bar.value(QStringLiteral("style"), QStringLiteral("rect")).toString().toLower();
+        if (styleName == QStringLiteral("roundedrect")) style = CBCGPGaugeLevelBarObject::BCGP_GAUGE_LEVEL_OBJECT_ROUNDED_RECT;
+        else if (styleName == QStringLiteral("thermometer")) style = CBCGPGaugeLevelBarObject::BCGP_GAUGE_LEVEL_OBJECT_THERMOMETER;
+        const int index = gauge->AddLevelBar(CBCGPBrush(toBcgColor(fill)), CBCGPBrush(toBcgColor(outline)), CBCGPBrush(toBcgColor(valueFill)),
+                                             bar.value(QStringLiteral("scale"), 0).toInt(), bar.value(QStringLiteral("width"), 0.0).toDouble(),
+                                             bar.value(QStringLiteral("offsetFromFrame"), 0.0).toDouble(), style, FALSE);
+        gauge->SetLevelBarValue(bar.value(QStringLiteral("value"), 0.0).toDouble(), index,
+                                UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))), FALSE);
+    }
+}
+
+void configureLegacyNumericIndicator(CBCGPCircularGaugeImpl* gauge, const QVariantMap& props)
+{
+    if (gauge == NULL)
+    {
+        return;
+    }
+
+    // Match CGDIChartEntity::Draw_Gauge: num_size enables a fixed numeric
+    // sub-gauge above the dial, while num_value is independent of the live
+    // circular-gauge pointer value.
+    gauge->RemoveAllSubGauges();
+    const QVariantMap numeric = props.value(QStringLiteral("legacyNumericIndicator")).toMap();
+    const int cells = numeric.value(QStringLiteral("cells")).toInt();
+    if (cells <= 0)
+    {
+        return;
+    }
+
+    CBCGPNumericIndicatorImpl* indicator = new CBCGPNumericIndicatorImpl;
+    indicator->SetCells(cells);
+    indicator->SetValue(numeric.value(QStringLiteral("value")).toDouble());
+    gauge->AddSubGauge(indicator,
+                        CBCGPGaugeImpl::BCGP_SUB_GAUGE_TOP,
+                        CBCGPSize(0, 0),
+                        CBCGPPoint(0, 20));
+}
+
+void configureCircularGauge(CBCGPCircularGaugeCtrl& control, const QVariantMap& props, int width, int height)
+{
+    CBCGPCircularGaugeImpl* gauge = control.GetGauge();
+    if (gauge == NULL)
+    {
+        return;
+    }
+
+    applyCircularGaugeColors(gauge, props);
+    gauge->SetFrameSize(doubleProp(props, QStringLiteral("frameSize"), 5.0));
+    gauge->SetCapSize(doubleProp(props, QStringLiteral("capSize"), 15.0));
+    gauge->SetRange(doubleProp(props, QStringLiteral("minValue"), 0.0), doubleProp(props, QStringLiteral("maxValue"), 100.0));
+    configureLegacyNumericIndicator(gauge, props);
+    gauge->EnableLabelsRotation(boolProp(props, QStringLiteral("rotateLabels"), false));
+    gauge->EnableEquidistantLabels(boolProp(props, QStringLiteral("equidistantLabels"), false));
+    gauge->EnableShapeByTicksArea(boolProp(props, QStringLiteral("shapeByTicksArea"), false) ? TRUE : FALSE);
+    gauge->SetStep(doubleProp(props, QStringLiteral("step"), 5.0));
+    gauge->SetMajorTickMarkStep(doubleProp(props, QStringLiteral("majorTickStep"), 2.0));
+    gauge->SetScaleOffsetFromFrame(doubleProp(props, QStringLiteral("scaleOffsetFromFrame"), 5.0));
+    gauge->SetTextLabelFormat(toCString(stringProp(props, QStringLiteral("textLabelFormat"), QStringLiteral("%.0f"))));
+
+    const auto tickMarkStyleFor = [](const QString& style) {
+        if (style == QStringLiteral("triangle")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_TRIANGLE;
+        if (style == QStringLiteral("box")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_BOX;
+        if (style == QStringLiteral("circle")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_CIRCLE;
+        if (style == QStringLiteral("triangleinv")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_TRIANGLE_INV;
+        return CBCGPGaugeScaleObject::BCGP_TICKMARK_LINE;
+    };
+    const QString tickStyle = lowerProp(props, QStringLiteral("tickMarkStyle"), QStringLiteral("line"));
+    gauge->SetTickMarkStyle(tickMarkStyleFor(lowerProp(props, QStringLiteral("minorTickMarkStyle"), tickStyle)), FALSE);
+    gauge->SetTickMarkStyle(tickMarkStyleFor(lowerProp(props, QStringLiteral("majorTickMarkStyle"), tickStyle)), TRUE);
+    const QPair<double, double> tickMarkSizes = tickMarkSizesForProps(props, 5.0, 10.0);
+    gauge->SetTickMarkSize(tickMarkSizes.first, FALSE);
+    gauge->SetTickMarkSize(tickMarkSizes.second, TRUE);
+
+    const double minValue = doubleProp(props, QStringLiteral("minValue"), 0.0);
+    const double maxValue = doubleProp(props, QStringLiteral("maxValue"), 100.0);
+    const double startAngle = doubleProp(props, QStringLiteral("startAngle"), 225.0);
+    const double finishAngle = doubleProp(props, QStringLiteral("finishAngle"), -45.0);
+    if (boolProp(props, QStringLiteral("closedRange"), false))
+    {
+        gauge->SetClosedRange(
+            minValue,
+            maxValue,
+            startAngle,
+            boolProp(props, QStringLiteral("drawLastTickMark"), true),
+            boolProp(props, QStringLiteral("animationThroughStart"), true));
+    }
+    else
+    {
+        gauge->SetTicksAreaAngles(startAngle, finishAngle);
+    }
+
+    const QVariantList scales = props.value(QStringLiteral("scales")).toList();
+    for (int scaleIndex = 1; scaleIndex < scales.size(); ++scaleIndex)
+    {
+        gauge->AddScale();
+    }
+    for (int scaleIndex = 0; scaleIndex < scales.size(); ++scaleIndex)
+    {
+        const QVariantMap scale = scales.at(scaleIndex).toMap();
+        gauge->SetRange(scale.value(QStringLiteral("minValue"), props.value(QStringLiteral("minValue"), 0.0)).toDouble(),
+                        scale.value(QStringLiteral("maxValue"), props.value(QStringLiteral("maxValue"), 100.0)).toDouble(), scaleIndex);
+        gauge->SetStep(scale.value(QStringLiteral("step"), props.value(QStringLiteral("step"), 5.0)).toDouble(), scaleIndex);
+        gauge->SetMajorTickMarkStep(scale.value(QStringLiteral("majorTickStep"), props.value(QStringLiteral("majorTickStep"), 2.0)).toDouble(), scaleIndex);
+        gauge->SetScaleOffsetFromFrame(scale.value(QStringLiteral("scaleOffsetFromFrame"), props.value(QStringLiteral("scaleOffsetFromFrame"), 5.0)).toDouble(), scaleIndex);
+        gauge->SetTextLabelFormat(toCString(scale.value(QStringLiteral("textLabelFormat"), props.value(QStringLiteral("textLabelFormat"), QStringLiteral("%.0f"))).toString()), scaleIndex);
+        const QString scaleTickStyle = scale.value(QStringLiteral("tickMarkStyle"), props.value(QStringLiteral("tickMarkStyle"), QStringLiteral("line"))).toString().toLower();
+        gauge->SetTickMarkStyle(tickMarkStyleFor(scaleTickStyle), FALSE, -1.0, scaleIndex);
+        gauge->SetTickMarkStyle(tickMarkStyleFor(scaleTickStyle), TRUE, -1.0, scaleIndex);
+        gauge->SetTickMarkSize(scale.value(QStringLiteral("minorTickMarkSize"), props.value(QStringLiteral("minorTickMarkSize"), 5.0)).toDouble(), FALSE, scaleIndex);
+        gauge->SetTickMarkSize(scale.value(QStringLiteral("majorTickMarkSize"), props.value(QStringLiteral("majorTickMarkSize"), 10.0)).toDouble(), TRUE, scaleIndex);
+        gauge->SetTicksAreaAngles(scale.value(QStringLiteral("startAngle"), startAngle).toDouble(), scale.value(QStringLiteral("finishAngle"), finishAngle).toDouble(), scaleIndex);
+    }
+    applyColoredRanges(gauge, props);
+    applyLevelBars(gauge, props);
+
+    const QVariantList pointers = props.value(QStringLiteral("pointers")).toList();
+    while (gauge->GetPointersCount() > 0)
+    {
+        gauge->RemovePointer(gauge->GetPointersCount() - 1, FALSE);
+    }
+    for (int index = 0; index < pointers.size(); ++index)
+    {
+        const QVariantMap pointer = pointers.at(index).toMap();
+        gauge->AddPointer(CBCGPCircularGaugePointer(), qBound(0, pointer.value(QStringLiteral("scale"), 0).toInt(), scales.size() - 1), FALSE);
+        CBCGPCircularGaugePointer::BCGP_GAUGE_POINTER_STYLE pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_NEEDLE_TRIANGLE;
+        const QString pointerStyleName = pointer.value(QStringLiteral("style"), props.value(QStringLiteral("pointerStyle"), QStringLiteral("needletriangle"))).toString().toLower();
+        if (pointerStyleName == QStringLiteral("needlerect")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_NEEDLE_RECT;
+        else if (pointerStyleName == QStringLiteral("needlearrow")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_NEEDLE_ARROW;
+        else if (pointerStyleName == QStringLiteral("needlearrowbase")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_NEEDLE_ARROW_BASE;
+        else if (pointerStyleName == QStringLiteral("markertriangle")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_MARKER_TRIANGLE;
+        else if (pointerStyleName == QStringLiteral("markerrect")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_MARKER_RECT;
+        else if (pointerStyleName == QStringLiteral("markercircle")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_MARKER_CIRCLE;
+        else if (pointerStyleName == QStringLiteral("markerdiamond")) pointerStyle = CBCGPCircularGaugePointer::BCGP_GAUGE_MARKER_DIAMOND;
+
+        gauge->ModifyPointer(
+            index,
+            CBCGPCircularGaugePointer(
+                pointerStyle,
+                pointer.value(QStringLiteral("length"), props.value(QStringLiteral("pointerLength"), 0.0)).toDouble(),
+                pointer.value(QStringLiteral("width"), props.value(QStringLiteral("pointerWidth"), 0.0)).toDouble()),
+            FALSE);
+        // The first pointer is the control's primary value and must follow the
+        // live top-level binding.  Normalized catalog defaults also carry a
+        // pointer-local sample value; letting that win leaves the gauge frozen
+        // at its design-time preview even though LOCAL HMI updates arrive.
+        const QVariant pointerValue = index == 0
+            ? props.value(QStringLiteral("value"), 68.0)
+            : pointer.value(QStringLiteral("value"), props.value(QStringLiteral("value"), 68.0));
+        gauge->SetValue(pointerValue.toDouble(), index,
+                        UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))), FALSE);
+    }
+    const double circularSide = (std::max)(2.0, (std::min)(double(width - 2), double(height - 2)));
+    const double circularLeft = (double(width) - circularSide) / 2.0;
+    const double circularTop = (double(height) - circularSide) / 2.0;
+    gauge->SetRect(CBCGPRect(circularLeft, circularTop, circularLeft + circularSide, circularTop + circularSide), FALSE);
+    gauge->SetDirty(TRUE, FALSE);
+}
+
+void configureLinearGauge(CBCGPLinearGaugeCtrl& control, const QVariantMap& props, int width, int height)
+{
+    CBCGPLinearGaugeImpl* gauge = control.GetGauge();
+    if (gauge == NULL)
+    {
+        return;
+    }
+
+    gauge->SetVerticalOrientation(lowerProp(props, QStringLiteral("orientation"), QStringLiteral("horizontal")) == QStringLiteral("vertical"));
+    applyLinearGaugeColors(gauge, props);
+    gauge->SetRange(doubleProp(props, QStringLiteral("minValue"), 0.0), doubleProp(props, QStringLiteral("maxValue"), 100.0));
+    gauge->SetFrameSize(intProp(props, QStringLiteral("frameSize"), 2));
+    gauge->SetStep(doubleProp(props, QStringLiteral("step"), 5.0));
+    gauge->SetMajorTickMarkStep(doubleProp(props, QStringLiteral("majorTickStep"), 2.0));
+    gauge->SetScaleOffsetFromFrame(doubleProp(props, QStringLiteral("scaleOffsetFromFrame"), 5.0));
+    gauge->SetTextLabelFormat(toCString(stringProp(props, QStringLiteral("textLabelFormat"), QStringLiteral("%.0f"))));
+
+    const auto tickMarkStyleFor = [](const QString& style) {
+        if (style == QStringLiteral("triangle")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_TRIANGLE;
+        if (style == QStringLiteral("box")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_BOX;
+        if (style == QStringLiteral("circle")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_CIRCLE;
+        if (style == QStringLiteral("triangleinv")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_TRIANGLE_INV;
+        return CBCGPGaugeScaleObject::BCGP_TICKMARK_LINE;
+    };
+    const QString tickStyle = lowerProp(props, QStringLiteral("tickMarkStyle"), QStringLiteral("line"));
+    gauge->SetTickMarkStyle(tickMarkStyleFor(lowerProp(props, QStringLiteral("minorTickMarkStyle"), tickStyle)), FALSE);
+    gauge->SetTickMarkStyle(tickMarkStyleFor(lowerProp(props, QStringLiteral("majorTickMarkStyle"), tickStyle)), TRUE);
+    const QPair<double, double> tickMarkSizes = tickMarkSizesForProps(props, 5.0, 10.0);
+    gauge->SetTickMarkSize(tickMarkSizes.first, FALSE);
+    gauge->SetTickMarkSize(tickMarkSizes.second, TRUE);
+
+    const QVariantList scales = props.value(QStringLiteral("scales")).toList();
+    for (int scaleIndex = 1; scaleIndex < scales.size(); ++scaleIndex)
+    {
+        gauge->AddScale();
+    }
+    for (int scaleIndex = 0; scaleIndex < scales.size(); ++scaleIndex)
+    {
+        const QVariantMap scale = scales.at(scaleIndex).toMap();
+        gauge->SetRange(scale.value(QStringLiteral("minValue"), props.value(QStringLiteral("minValue"), 0.0)).toDouble(),
+                        scale.value(QStringLiteral("maxValue"), props.value(QStringLiteral("maxValue"), 100.0)).toDouble(), scaleIndex);
+        gauge->SetStep(scale.value(QStringLiteral("step"), props.value(QStringLiteral("step"), 5.0)).toDouble(), scaleIndex);
+        gauge->SetMajorTickMarkStep(scale.value(QStringLiteral("majorTickStep"), props.value(QStringLiteral("majorTickStep"), 2.0)).toDouble(), scaleIndex);
+        gauge->SetScaleOffsetFromFrame(scale.value(QStringLiteral("scaleOffsetFromFrame"), props.value(QStringLiteral("scaleOffsetFromFrame"), 5.0)).toDouble(), scaleIndex);
+        gauge->SetTextLabelFormat(toCString(scale.value(QStringLiteral("textLabelFormat"), props.value(QStringLiteral("textLabelFormat"), QStringLiteral("%.0f"))).toString()), scaleIndex);
+        const QString scaleTickStyle = scale.value(QStringLiteral("tickMarkStyle"), props.value(QStringLiteral("tickMarkStyle"), QStringLiteral("line"))).toString().toLower();
+        gauge->SetTickMarkStyle(tickMarkStyleFor(scaleTickStyle), FALSE, -1.0, scaleIndex);
+        gauge->SetTickMarkStyle(tickMarkStyleFor(scaleTickStyle), TRUE, -1.0, scaleIndex);
+        gauge->SetTickMarkSize(scale.value(QStringLiteral("minorTickMarkSize"), props.value(QStringLiteral("minorTickMarkSize"), 5.0)).toDouble(), FALSE, scaleIndex);
+        gauge->SetTickMarkSize(scale.value(QStringLiteral("majorTickMarkSize"), props.value(QStringLiteral("majorTickMarkSize"), 10.0)).toDouble(), TRUE, scaleIndex);
+    }
+    applyColoredRanges(gauge, props);
+    applyLevelBars(gauge, props);
+
+    const QVariantList pointers = props.value(QStringLiteral("pointers")).toList();
+    while (gauge->GetPointersCount() > 0)
+    {
+        gauge->RemovePointer(gauge->GetPointersCount() - 1, FALSE);
+    }
+    for (int index = 0; index < pointers.size(); ++index)
+    {
+        const QVariantMap pointer = pointers.at(index).toMap();
+        gauge->AddPointer(CBCGPLinearGaugePointer(), qBound(0, pointer.value(QStringLiteral("scale"), 0).toInt(), scales.size() - 1), FALSE);
+        CBCGPLinearGaugePointer::BCGP_GAUGE_POINTER_STYLE pointerStyle = CBCGPLinearGaugePointer::BCGP_GAUGE_NEEDLE_TRIANGLE;
+        const QString pointerStyleName = pointer.value(QStringLiteral("style"), props.value(QStringLiteral("pointerStyle"), QStringLiteral("needletriangle"))).toString().toLower();
+    if (pointerStyleName == QStringLiteral("needlerect")) pointerStyle = CBCGPLinearGaugePointer::BCGP_GAUGE_NEEDLE_RECT;
+    else if (pointerStyleName == QStringLiteral("needlecircle")) pointerStyle = CBCGPLinearGaugePointer::BCGP_GAUGE_NEEDLE_CIRCLE;
+    else if (pointerStyleName == QStringLiteral("needlediamond")) pointerStyle = CBCGPLinearGaugePointer::BCGP_GAUGE_NEEDLE_DIAMOND;
+    else if (pointerStyleName == QStringLiteral("needletriangleinv")) pointerStyle = CBCGPLinearGaugePointer::BCGP_GAUGE_NEEDLE_TRIANGLE_INV;
+
+        CBCGPLinearGaugePointer::BCGP_GAUGE_POINTER_POSITION pointerPosition = CBCGPLinearGaugePointer::BCGP_GAUGE_POSITION_NEAR;
+        const QString pointerPositionName = pointer.value(QStringLiteral("position"), props.value(QStringLiteral("pointerPosition"), QStringLiteral("near"))).toString().toLower();
+    if (pointerPositionName == QStringLiteral("center")) pointerPosition = CBCGPLinearGaugePointer::BCGP_GAUGE_POSITION_CENTER;
+    else if (pointerPositionName == QStringLiteral("far")) pointerPosition = CBCGPLinearGaugePointer::BCGP_GAUGE_POSITION_FAR;
+
+        gauge->ModifyPointer(
+            index,
+            CBCGPLinearGaugePointer(
+                pointerStyle,
+                pointer.value(QStringLiteral("length"), props.value(QStringLiteral("pointerLength"), 0.0)).toDouble(),
+                pointer.value(QStringLiteral("width"), props.value(QStringLiteral("pointerWidth"), 0.0)).toDouble(),
+                pointerPosition),
+            FALSE);
+        // The first pointer is the primary bound control value.  A pointer-local
+        // preview value from the normalized catalog must not freeze it at the
+        // design-time sample when the runtime updates the top-level value.
+        const QVariant pointerValue = index == 0
+            ? props.value(QStringLiteral("value"), 68.0)
+            : pointer.value(QStringLiteral("value"), props.value(QStringLiteral("value"), 68.0));
+        gauge->SetValue(pointerValue.toDouble(), index,
+                        UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))), FALSE);
+    }
+    gauge->SetRect(CBCGPRect(2.0, 2.0, (std::max)(2, width - 2), (std::max)(2, height - 2)), FALSE);
+    gauge->SetDirty(TRUE, FALSE);
+}
+
+void configureKnob(CBCGPKnobCtrl& control, const QVariantMap& props, int width, int height)
+{
+    CBCGPKnob* knob = control.GetKnob();
+    if (knob == NULL)
+    {
+        return;
+    }
+
+    applyCircularGaugeColors(knob, props);
+    knob->SetRange(doubleProp(props, QStringLiteral("minValue"), 0.0), doubleProp(props, QStringLiteral("maxValue"), 100.0));
+    knob->SetStep(qMax(0.0001, doubleProp(props, QStringLiteral("step"), 1.0)));
+    knob->SetMajorTickMarkStep(qMax(0.0001, doubleProp(props, QStringLiteral("majorTickStep"), 10.0)));
+    knob->SetTickMarkSize(doubleProp(props, QStringLiteral("majorTickMarkSize"), 8.0), TRUE);
+    knob->SetTickMarkSize(doubleProp(props, QStringLiteral("minorTickMarkSize"), 4.0), FALSE);
+    const auto tickMarkStyleFor = [](const QString& style) {
+        if (style == QStringLiteral("triangle")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_TRIANGLE;
+        if (style == QStringLiteral("box")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_BOX;
+        if (style == QStringLiteral("circle")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_CIRCLE;
+        if (style == QStringLiteral("triangleinv")) return CBCGPGaugeScaleObject::BCGP_TICKMARK_TRIANGLE_INV;
+        return CBCGPGaugeScaleObject::BCGP_TICKMARK_LINE;
+    };
+    const QString tickStyle = lowerProp(props, QStringLiteral("tickMarkStyle"), QStringLiteral("line"));
+    knob->SetTickMarkStyle(tickMarkStyleFor(lowerProp(props, QStringLiteral("minorTickMarkStyle"), tickStyle)), FALSE);
+    knob->SetTickMarkStyle(tickMarkStyleFor(lowerProp(props, QStringLiteral("majorTickMarkStyle"), tickStyle)), TRUE);
+    knob->SetFrameSize(intProp(props, QStringLiteral("frameSize"), 5));
+    knob->SetCapSize(intProp(props, QStringLiteral("capSize"), 15));
+    const double startAngle = doubleProp(props, QStringLiteral("startAngle"), 225.0);
+    const double finishAngle = doubleProp(props, QStringLiteral("finishAngle"), -45.0);
+    if (finishAngle > startAngle)
+    {
+        knob->SetTicksAreaAngles(startAngle, finishAngle);
+    }
+    applyColoredRanges(knob, props);
+    const QString pointerStyleName = lowerProp(props, QStringLiteral("pointerStyle"), QStringLiteral("circle"));
+    knob->SetPointer(
+        CBCGPKnobPointer(
+            pointerStyleName == QStringLiteral("line")
+                ? CBCGPKnobPointer::BCGP_KNOB_POINTER_LINE
+                : (pointerStyleName == QStringLiteral("handle")
+                    ? CBCGPKnobPointer::BCGP_KNOB_POINTER_HANDLE
+                    : CBCGPKnobPointer::BCGP_KNOB_POINTER_CIRCLE),
+            doubleProp(props, QStringLiteral("pointerOffsetFromCenter"), 0.0),
+            doubleProp(props, QStringLiteral("pointerWidth"), 0.0)),
+        FALSE);
+    knob->SetValue(doubleProp(props, QStringLiteral("value"), 68.0), 0, UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))), FALSE);
+    const double knobSide = (std::max)(2.0, (std::min)(double(width - 2), double(height - 2)));
+    const double knobLeft = (double(width) - knobSide) / 2.0;
+    const double knobTop = (double(height) - knobSide) / 2.0;
+    knob->SetRect(CBCGPRect(knobLeft, knobTop, knobLeft + knobSide, knobTop + knobSide), FALSE);
+    knob->SetDirty(TRUE, FALSE);
+}
+
+void configureNumeric(CBCGPNumericIndicatorCtrl& control, const QVariantMap& props, int width, int height)
+{
+    if (CBCGPNumericIndicatorImpl* indicator = control.GetNumericIndicator())
+    {
+        indicator->SetStyle(numericStyleForProps(props), FALSE);
+        indicator->SetColors(numericColorsForProps(props));
+        indicator->SetCells(intProp(props, QStringLiteral("cells"), 7));
+        indicator->SetTextFormatAutoSize(TRUE);
+        indicator->SetValue(doubleProp(props, QStringLiteral("value"), 68.0), FALSE, UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))));
+        indicator->SetDecimals(intProp(props, QStringLiteral("decimals"), 0));
+        indicator->SetFormat(numericFormatForProps(props));
+        indicator->SetDigitType(numericDigitTypeForProps(props));
+        indicator->SetHorizontalAlign(numericHorizontalAlignForProps(props));
+        indicator->SetVerticalAlign(numericVerticalAlignForProps(props));
+        indicator->SetSeparatorWidth(intProp(props, QStringLiteral("separatorWidth"), 1));
+        indicator->SetDrawSign(boolProp(props, QStringLiteral("drawSign"), false));
+        indicator->SetDrawDecimalPoint(boolProp(props, QStringLiteral("drawDecimalPoint"), false));
+        indicator->SetDrawLeadingZeros(boolProp(props, QStringLiteral("drawLeadingZeros"), true));
+        indicator->SetDrawInvisibleSegments(boolProp(props, QStringLiteral("drawInvisibleSegments"), false));
+        indicator->SetInvisibleSegmentsOpacity(doubleProp(props, QStringLiteral("invisibleSegmentsOpacity"), 0.15));
+        indicator->SetState(numericStateForProps(props));
+        indicator->SetRect(CBCGPRect(2.0, 2.0, (std::max)(2, width - 2), (std::max)(2, height - 2)), FALSE);
+        indicator->SetDirty(TRUE, FALSE);
+    }
+}
+
+void configureNumericDateTime(CBCGPNumericDateTimeIndicatorCtrl& control, const QVariantMap& props, int width, int height)
+{
+    if (CBCGPNumericDateTimeIndicatorImpl* indicator = control.GetNumericDateTimeIndicator())
+    {
+        indicator->SetStyle(numericStyleForProps(props), FALSE);
+        indicator->SetColors(numericColorsForProps(props));
+        indicator->SetCells(intProp(props, QStringLiteral("cells"), estimatedNumericDateTimeCells(props)));
+        indicator->SetDigitType(numericDigitTypeForProps(props));
+        indicator->SetDateTimeStyle(dateTimeStyleForProps(props), FALSE);
+        indicator->SetDateFormat(dateFormatForProps(props), FALSE);
+        indicator->SetDateParts(datePartsForProps(props), FALSE);
+        indicator->SetYearDigits(yearDigitsForProps(props), FALSE);
+        indicator->SetMonthLeadingZeros(leadingZerosModeForProps(props, QStringLiteral("monthLeadingZeros")), FALSE);
+        indicator->SetDayLeadingZeros(leadingZerosModeForProps(props, QStringLiteral("dayLeadingZeros")), FALSE);
+        indicator->SetDateSeparator(dateTimeSeparatorForProps(props, QStringLiteral("dateSeparator"), QStringLiteral("slash")), FALSE);
+        indicator->SetTimeFormat(timeFormatForProps(props), FALSE);
+        indicator->SetTimeParts(timePartsForProps(props), FALSE);
+        indicator->SetHourLeadingZeros(leadingZerosModeForProps(props, QStringLiteral("hourLeadingZeros")), FALSE);
+        indicator->SetTimeSeparator(dateTimeSeparatorForProps(props, QStringLiteral("timeSeparator"), QStringLiteral("colon")), FALSE);
+        indicator->SetMarkerPosition(markerPositionForProps(props), FALSE);
+        indicator->SetMarkerCellType(markerCellTypeForProps(props), FALSE);
+        indicator->SetMarkerVerticalAlign(markerVerticalAlignForProps(props), FALSE);
+        indicator->SetMarkerSeparator(dateTimeSeparatorForProps(props, QStringLiteral("markerSeparator"), QStringLiteral("none")), FALSE);
+        indicator->SetDrawInvisibleSegments(boolProp(props, QStringLiteral("drawInvisibleSegments"), false));
+        indicator->SetInvisibleSegmentsOpacity(doubleProp(props, QStringLiteral("invisibleSegmentsOpacity"), 0.15));
+        indicator->SetValue(doubleProp(props, QStringLiteral("value"), 45658.6354166667), FALSE, UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))));
+        indicator->SetRect(CBCGPRect(2.0, 2.0, (std::max)(2, width - 2), (std::max)(2, height - 2)), FALSE);
+        indicator->SetDirty(TRUE, FALSE);
+    }
+}
+
+void configureDigitalClock(CBCGPDigitalClockCtrl& control, const QVariantMap& props, int width, int height)
+{
+    if (CBCGPDigitalClock* clock = control.GetClock())
+    {
+        clock->SetStyle(numericStyleForProps(props), FALSE);
+        clock->SetDigitType(numericDigitTypeForProps(props));
+        clock->SetDateTimeStyle(dateTimeStyleForProps(props), FALSE);
+        clock->SetDateFormat(dateFormatForProps(props), FALSE);
+        clock->SetDateParts(datePartsForProps(props), FALSE);
+        clock->SetYearDigits(yearDigitsForProps(props), FALSE);
+        clock->SetMonthLeadingZeros(leadingZerosModeForProps(props, QStringLiteral("monthLeadingZeros")), FALSE);
+        clock->SetDayLeadingZeros(leadingZerosModeForProps(props, QStringLiteral("dayLeadingZeros")), FALSE);
+        clock->SetDateSeparator(dateTimeSeparatorForProps(props, QStringLiteral("dateSeparator"), QStringLiteral("slash")), FALSE);
+        clock->SetTimeFormat(timeFormatForProps(props), FALSE);
+        clock->SetTimeParts(timePartsForProps(props), FALSE);
+        clock->SetHourLeadingZeros(leadingZerosModeForProps(props, QStringLiteral("hourLeadingZeros")), FALSE);
+        clock->SetTimeSeparator(dateTimeSeparatorForProps(props, QStringLiteral("timeSeparator"), QStringLiteral("colon")), FALSE);
+        clock->SetMarkerPosition(markerPositionForProps(props), FALSE);
+        clock->SetMarkerCellType(markerCellTypeForProps(props), FALSE);
+        clock->SetMarkerVerticalAlign(markerVerticalAlignForProps(props), FALSE);
+        clock->SetMarkerSeparator(dateTimeSeparatorForProps(props, QStringLiteral("markerSeparator"), QStringLiteral("none")), FALSE);
+        clock->SetDrawInvisibleSegments(boolProp(props, QStringLiteral("drawInvisibleSegments"), false));
+        clock->SetInvisibleSegmentsOpacity(doubleProp(props, QStringLiteral("invisibleSegmentsOpacity"), 0.15));
+        clock->SetChangeValueAnimationTime(UINT((std::max)(0, intProp(props, QStringLiteral("changeValueAnimationTime"), 0))));
+        clock->SetTimeOffset(COleDateTimeSpan(0, 0, 0, timeOffsetSecondsForProps(props)), FALSE);
+        clock->SetRect(CBCGPRect(2.0, 2.0, (std::max)(2, width - 2), (std::max)(2, height - 2)), FALSE);
+        clock->SetDirty(TRUE, TRUE);
+    }
+}
+
+void configureAnalogClock(CBCGPAnalogClockCtrl& control, const QVariantMap& props, int width, int height)
+{
+    if (CBCGPAnalogClock* clock = control.GetClock())
+    {
+        clock->SetColors(circularThemeForProps(props));
+        clock->EnableSecondHand(boolProp(props, QStringLiteral("showSecondHand"), true), boolProp(props, QStringLiteral("smoothSecondHand"), false), FALSE);
+        clock->EnableDate(boolProp(props, QStringLiteral("showDate"), false), CBCGPGaugeImpl::BCGP_SUB_GAUGE_BOTTOM, FALSE);
+        clock->SetTimeOffset(COleDateTimeSpan(0, 0, 0, timeOffsetSecondsForProps(props)), FALSE);
+        const double side = (std::max)(2.0, (std::min)(double(width - 2), double(height - 2)));
+        const double left = (double(width) - side) / 2.0;
+        const double top = (double(height) - side) / 2.0;
+        clock->SetRect(CBCGPRect(left, top, left + side, top + side), FALSE);
+        clock->SetDirty(TRUE, FALSE);
+    }
+}
+
+void configureProgress(CBCGPCircularProgressIndicatorCtrl& control, const QVariantMap& props, int width, int height)
+{
+    const double minValue = doubleProp(props, QStringLiteral("minValue"), 0.0);
+    const double maxValue = doubleProp(props, QStringLiteral("maxValue"), 100.0);
+    const bool marqueeStyle = boolProp(props, QStringLiteral("marqueeStyle"), false);
+    control.SetRange(minValue, maxValue);
+
+    if (CBCGPCircularProgressIndicatorImpl* progress = control.GetCircularProgressIndicator())
+    {
+        progress->SetStep(doubleProp(props, QStringLiteral("step"), 0.0));
+        CBCGPCircularProgressIndicatorOptions options = progress->GetOptions();
+        options.m_Shape = progressShapeForProps(props);
+        options.m_bMarqueeStyle = marqueeStyle ? TRUE : FALSE;
+        options.m_dblProgressWidth = doubleProp(props, QStringLiteral("progressWidth"), 0.0);
+        options.m_bFadeColor = boolProp(props, QStringLiteral("fadeColor"), true);
+        options.m_bFadeSize = boolProp(props, QStringLiteral("fadeSize"), false);
+        options.m_bClockwiseRotation = boolProp(props, QStringLiteral("clockwiseRotation"), true);
+        options.m_dblStartAngle = doubleProp(props, QStringLiteral("startAngle"), DBL_MAX);
+        options.m_dblAngleRange = doubleProp(props, QStringLiteral("angleRange"), 0.0);
+        options.m_strPercentageFormat = toCString(stringProp(props, QStringLiteral("percentageFormat"), QStringLiteral("%1.0f%%")));
+        progress->SetOptions(options);
+        // CBCGPCircularProgressIndicatorImpl::SetOptions resets the level
+        // bar to the range start.  Apply the bound value afterwards so the
+        // runtime matches the designer and the configured value is visible.
+        if (!marqueeStyle)
+        {
+            control.SetPos(doubleProp(props, QStringLiteral("value"), 68.0), UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))));
+        }
+
+        CBCGPCircularProgressIndicatorColors colors = progress->GetColors();
+        colors.m_brFill.SetColor(toBcgColor(toQColor(props.value(QStringLiteral("progress.fillColor")), QColor(QStringLiteral("#FFFFFF")))));
+        colors.m_brFrameOutline.SetColor(toBcgColor(toQColor(props.value(QStringLiteral("progress.frameOutlineColor")), QColor(QStringLiteral("#808080")))));
+        colors.m_brProgressLabel.SetColor(toBcgColor(toQColor(props.value(QStringLiteral("progress.labelColor")), QColor(QStringLiteral("#2E7DFF")))));
+        colors.m_brTextLabel.SetColor(toBcgColor(toQColor(props.value(QStringLiteral("progress.textLabelColor")), QColor(QStringLiteral("#404040")))));
+        colors.m_brProgressFill.SetColor(toBcgColor(toQColor(props.value(QStringLiteral("progress.barFillColor")), QColor(QStringLiteral("#2E7DFF")))));
+
+        const QColor progressOutlineColor = toQColor(props.value(QStringLiteral("progress.barOutlineColor")), QColor());
+        if (progressOutlineColor.isValid()) colors.m_brProgressOutline.SetColor(toBcgColor(progressOutlineColor));
+        else colors.m_brProgressOutline.Empty();
+
+        const QColor progressGradientColor = toQColor(props.value(QStringLiteral("progress.barFillGradientColor")), QColor());
+        if (progressGradientColor.isValid()) colors.m_brProgressFillGradient.SetColor(toBcgColor(progressGradientColor));
+        else colors.m_brProgressFillGradient.Empty();
+
+        const QColor nonCompleteFillColor = toQColor(props.value(QStringLiteral("progress.barFillNonCompleteColor")), QColor());
+        if (nonCompleteFillColor.isValid()) colors.m_brProgressFillNonComplete.SetColor(toBcgColor(nonCompleteFillColor));
+        else colors.m_brProgressFillNonComplete.Empty();
+
+        const QColor nonCompleteOutlineColor = toQColor(props.value(QStringLiteral("progress.barOutlineNonCompleteColor")), QColor());
+        if (nonCompleteOutlineColor.isValid()) colors.m_brProgressOutlineNonComplete.SetColor(toBcgColor(nonCompleteOutlineColor));
+        else colors.m_brProgressOutlineNonComplete.Empty();
+
+        progress->SetColors(colors);
+        progress->SetLabel(toCString(stringProp(props, QStringLiteral("label"))));
+        if (marqueeStyle)
+        {
+            progress->SetMarqueeValue(doubleProp(props, QStringLiteral("__runtime.marqueePhase"), 0.0));
+        }
+        else
+        {
+            progress->StartMarquee(FALSE, 0.0);
+        }
+        const double side = (std::max)(2.0, (std::min)(double(width - 2), double(height - 2)));
+        const double left = (double(width) - side) / 2.0;
+        const double top = (double(height) - side) / 2.0;
+        progress->SetRect(CBCGPRect(left, top, left + side, top + side), FALSE);
+        progress->SetDirty(TRUE, FALSE);
+    }
+}
+
+void configureSwitch(CBCGPSwitchCtrl& control, const QVariantMap& props, int width, int height)
+{
+    if (CBCGPSwitchImpl* switchCtrl = control.GetSwitch())
+    {
+        switchCtrl->SetStyle(switchStyleForProps(props), FALSE);
+        switchCtrl->SetVisualManagerTheme(boolProp(props, QStringLiteral("visualManagerTheme"), false), FALSE);
+        switchCtrl->SetColors(switchColorsForProps(props, height > width), FALSE);
+        switchCtrl->EnableOnOffLabels(boolProp(props, QStringLiteral("drawTextLabels"), false), FALSE);
+        switchCtrl->SetLabel(toCString(stringProp(props, QStringLiteral("onLabel"), trs("On"))), TRUE, FALSE);
+        switchCtrl->SetLabel(toCString(stringProp(props, QStringLiteral("offLabel"), trs("Off"))), FALSE, FALSE);
+        switchCtrl->SetAnimationTime(UINT((std::max)(0, intProp(props, QStringLiteral("animationTimeMs"), 0))));
+        switchCtrl->SetOn(doubleProp(props, QStringLiteral("value"), 1.0) > 0.5, FALSE, FALSE);
+        switchCtrl->SetRect(CBCGPRect(1.0, 1.0, (std::max)(1, width - 1), (std::max)(1, height - 1)), FALSE);
+        switchCtrl->SetDirty(TRUE, FALSE);
+    }
+}
+
+void configureColorIndicator(CBCGPVisualContainerCtrl& control, const QVariantMap& props, int width, int height)
+{
+    CBCGPVisualContainer* container = control.GetVisualContainer();
+    if (container == NULL)
+    {
+        return;
+    }
+
+    container->RemoveAll();
+    const QColor fillColor = toQColor(props.value(QStringLiteral("fillColor")), QColor(QStringLiteral("#22C55E")));
+    const QColor gradientColor = toQColor(props.value(QStringLiteral("gradientColor")), fillColor.lighter(135));
+    const QColor borderColor = toQColor(props.value(QStringLiteral("borderColor")), fillColor.darker(150));
+    CBCGPColorIndicatorImpl* indicator = new CBCGPColorIndicatorImpl(toBcgColor(fillColor), toBcgColor(gradientColor), toBcgColor(borderColor));
+    indicator->SetStyle(colorIndicatorStyleForProps(props));
+    indicator->SetStretched(boolProp(props, QStringLiteral("stretched"), false));
+    indicator->SetOpacity(doubleProp(props, QStringLiteral("opacity"), 1.0), FALSE);
+    indicator->StopFlashing();
+    if (boolProp(props, QStringLiteral("__runtime.flashOff"), false))
+    {
+        indicator->SetOpacity(0.0, FALSE);
+    }
+    indicator->SetRect(CBCGPRect(4.0, 4.0, (std::max)(4, width - 4), (std::max)(4, height - 4)), FALSE);
+    container->Add(indicator, TRUE);
+    container->SetRect(CBCGPRect(0.0, 0.0, width, height), TRUE, FALSE);
+    container->Redraw();
+}
+
+template <typename TCtrl, typename ConfigureFn>
+bool paintConfiguredGauge(const QSize& size, QPainter* painter, const ConfigureFn& configure)
+{
+    if (painter == NULL || !size.isValid() || size.isEmpty())
+    {
+        return false;
+    }
+
+    OffscreenVisualCtrlHost<TCtrl> host;
+    host.syncSize(size.width(), size.height());
+    TCtrl& control = host.control();
+    control.SetWindowPos(NULL, 0, 0, size.width(), size.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+    control.SetRect(CBCGPRect(0.0, 0.0, size.width(), size.height()), FALSE);
+    configure(control, size.width(), size.height());
+    CPaintDC dc(painter, &control);
+    control.DoPaint(&dc, CRect(0, 0, size.width(), size.height()));
+    return true;
+}
+
+bool paintGaugeWidget(const QString& commandKey, const QVariantMap& props, const QSize& size, QPainter* painter)
+{
+    if (commandKey == QStringLiteral("circular-gauge"))
+    {
+        return paintConfiguredGauge<CBCGPCircularGaugeCtrl>(size, painter, [&](CBCGPCircularGaugeCtrl& control, int width, int height) {
+            configureCircularGauge(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("linear-gauge"))
+    {
+        return paintConfiguredGauge<CBCGPLinearGaugeCtrl>(size, painter, [&](CBCGPLinearGaugeCtrl& control, int width, int height) {
+            configureLinearGauge(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("knob"))
+    {
+        return paintConfiguredGauge<CBCGPKnobCtrl>(size, painter, [&](CBCGPKnobCtrl& control, int width, int height) {
+            configureKnob(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("numeric-indicator"))
+    {
+        return paintConfiguredGauge<CBCGPNumericIndicatorCtrl>(size, painter, [&](CBCGPNumericIndicatorCtrl& control, int width, int height) {
+            configureNumeric(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("numeric-datetime-indicator"))
+    {
+        return paintConfiguredGauge<CBCGPNumericDateTimeIndicatorCtrl>(size, painter, [&](CBCGPNumericDateTimeIndicatorCtrl& control, int width, int height) {
+            configureNumericDateTime(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("digital-clock"))
+    {
+        return paintConfiguredGauge<CBCGPDigitalClockCtrl>(size, painter, [&](CBCGPDigitalClockCtrl& control, int width, int height) {
+            configureDigitalClock(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("analog-clock"))
+    {
+        return paintConfiguredGauge<CBCGPAnalogClockCtrl>(size, painter, [&](CBCGPAnalogClockCtrl& control, int width, int height) {
+            configureAnalogClock(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("circular-progress-indicator"))
+    {
+        return paintConfiguredGauge<CBCGPCircularProgressIndicatorCtrl>(size, painter, [&](CBCGPCircularProgressIndicatorCtrl& control, int width, int height) {
+            configureProgress(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("switch-gauge"))
+    {
+        return paintConfiguredGauge<CBCGPSwitchCtrl>(size, painter, [&](CBCGPSwitchCtrl& control, int width, int height) {
+            configureSwitch(control, props, width, height);
+        });
+    }
+    if (commandKey == QStringLiteral("color-indicator"))
+    {
+        return paintConfiguredGauge<CBCGPVisualContainerCtrl>(size, painter, [&](CBCGPVisualContainerCtrl& control, int width, int height) {
+            configureColorIndicator(control, props, width, height);
+        });
+    }
+
+    return false;
+}
+
+class CGaugeControlWidget : public QWidget
+{
+public:
+    explicit CGaugeControlWidget(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_widget(widget)
+        , m_commandKey(gaugeCommandKeyForWidget(widget))
+        , m_props(normalizedGaugeProps(m_commandKey, widget.props()))
+        , m_timer(NULL)
+        , m_pWriteController(NULL)
+    {
+        setAttribute(Qt::WA_OpaquePaintEvent, false);
+        setAutoFillBackground(false);
+        setMouseTracking(true);
+        if (m_commandKey == QStringLiteral("knob")
+            || m_commandKey == QStringLiteral("switch-gauge"))
+        {
+            m_pWriteController = new CWriteAlgorithmController(this);
+            m_pWriteController->setRuntimeWidget(m_widget);
+        }
+        m_elapsed.start();
+        updateRefreshTimer();
+        updateInteractionState();
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* propertyEvent = static_cast<QDynamicPropertyChangeEvent*>(event);
+            if (propertyEvent != NULL && QString::fromUtf8(propertyEvent->propertyName()) == QStringLiteral("value"))
+            {
+                setProperty("tn_waiting_bound_value", false);
+            }
+            if (propertyEvent != NULL && m_pWriteController != NULL)
+            {
+                const QString propertyName = QString::fromUtf8(propertyEvent->propertyName());
+                m_pWriteController->updateRuntimeProperty(propertyName, property(propertyEvent->propertyName()));
+            }
+            updateRefreshTimer();
+            updateInteractionState();
+            update();
+        }
+        return QWidget::event(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event == NULL || event->button() != Qt::LeftButton || !isInteractiveEnabled())
+        {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+
+        if (m_commandKey == QStringLiteral("knob"))
+        {
+            m_draggingKnob = true;
+            applyKnobPointerValue(event->pos());
+            event->accept();
+            return;
+        }
+
+        QWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (event != NULL && m_draggingKnob && isInteractiveEnabled())
+        {
+            applyKnobPointerValue(event->pos());
+            event->accept();
+            return;
+        }
+
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (event == NULL || event->button() != Qt::LeftButton)
+        {
+            QWidget::mouseReleaseEvent(event);
+            return;
+        }
+
+        if (m_commandKey == QStringLiteral("switch-gauge") && isInteractiveEnabled() && rect().contains(event->pos()))
+        {
+            toggleSwitchGauge();
+            event->accept();
+            return;
+        }
+
+        if (m_commandKey == QStringLiteral("knob") && m_draggingKnob)
+        {
+            m_draggingKnob = false;
+            applyKnobPointerValue(event->pos());
+            const QVariant finalValue = property("value");
+            if (m_pWriteController != NULL && gaugeWriteEnabled(this, m_widget))
+            {
+                // The knob commits one direct write after the drag settles.
+                m_pWriteController->writeInteractiveValue(
+                    finalValue,
+                    CWriteAlgorithmController::WriteOnClick);
+            }
+            else
+            {
+                writeGaugeValue(this, m_widget, finalValue);
+            }
+            dispatchGaugeClickAction(m_widget, this);
+            event->accept();
+            return;
+        }
+
+        QWidget::mouseReleaseEvent(event);
+    }
+
+    void paintEvent(QPaintEvent* event) override
+    {
+        Q_UNUSED(event);
+
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+        const QVariantMap runtimeProps = mergedGaugeProps(this, m_widget, m_commandKey, m_props, m_elapsed.elapsed());
+        if (m_commandKey != QStringLiteral("circular-gauge"))
+        {
+            const QColor backgroundColor = toQColor(
+                runtimeProps.value(QStringLiteral("backgroundColor")),
+                palette().color(QPalette::Window));
+            painter.fillRect(rect(), backgroundColor);
+        }
+
+        if (property("tn_waiting_bound_value").toBool())
+        {
+            return;
+        }
+
+        if (paintGaugeWidget(m_commandKey, runtimeProps, size(), &painter))
+        {
+            return;
+        }
+
+        painter.setPen(QColor(QStringLiteral("#6B7280")));
+        painter.setBrush(QColor(QStringLiteral("#F3F4F6")));
+        painter.drawRect(rect().adjusted(0, 0, -1, -1));
+        painter.drawText(rect(), Qt::AlignCenter, QStringLiteral("[BCG] %1").arg(m_commandKey));
+    }
+
+private:
+    bool isSwitchGaugeInteractive() const
+    {
+        return isEnabled()
+            && m_commandKey == QStringLiteral("switch-gauge")
+            && !gaugeReadOnly(this, m_widget);
+    }
+
+    bool isKnobInteractive() const
+    {
+        return isEnabled()
+            && m_commandKey == QStringLiteral("knob")
+            && !gaugeReadOnly(this, m_widget);
+    }
+
+    bool isInteractiveEnabled() const
+    {
+        return isSwitchGaugeInteractive() || isKnobInteractive();
+    }
+
+    QVariantMap currentRuntimeProps() const
+    {
+        return mergedGaugeProps(this, m_widget, m_commandKey, m_props, m_elapsed.elapsed());
+    }
+
+    void updateInteractionState()
+    {
+        setCursor(isInteractiveEnabled() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    }
+
+    void setRuntimeValue(const QVariant& value)
+    {
+        if (property("value") != value)
+        {
+            setProperty("value", value);
+        }
+        update();
+    }
+
+    void toggleSwitchGauge()
+    {
+        const QVariantMap runtimeProps = currentRuntimeProps();
+        const QVariantMap writeAlgorithm = m_widget.prop(QStringLiteral("write.algorithm")).toMap();
+        const QString writeMode = writeAlgorithm.value(QStringLiteral("type")).toString().trimmed();
+        QVariant nextValue;
+        if (writeMode == QStringLiteral("setOn"))
+        {
+            nextValue = QVariant(1);
+        }
+        else if (writeMode == QStringLiteral("setOff"))
+        {
+            nextValue = QVariant(0);
+        }
+        else if (writeMode.isEmpty()
+                 || writeMode == QStringLiteral("toggle")
+                 || writeMode == QStringLiteral("toggle2"))
+        {
+            const bool current = doubleProp(runtimeProps, QStringLiteral("value"), 0.0) > 0.5;
+            nextValue = current ? QVariant(0) : QVariant(1);
+        }
+
+        if (nextValue.isValid())
+        {
+            setRuntimeValue(nextValue);
+        }
+        if (m_pWriteController != NULL && gaugeWriteEnabled(this, m_widget))
+        {
+            const bool releaseOnUp = property("releaseOnUp").toBool();
+            m_pWriteController->writeInteractiveValue(
+                nextValue.isValid() ? nextValue : property("value"),
+                releaseOnUp
+                    ? CWriteAlgorithmController::WriteOnRelease
+                    : CWriteAlgorithmController::WriteOnClick);
+        }
+        else if (nextValue.isValid())
+        {
+            writeGaugeValue(this, m_widget, nextValue);
+        }
+        dispatchGaugeClickAction(m_widget, this);
+    }
+
+    double knobPointerAngle(const QPoint& point) const
+    {
+        const QPointF center = rect().center();
+        const double dx = point.x() - center.x();
+        const double dy = center.y() - point.y();
+        return normalizedDegrees(qRadiansToDegrees(std::atan2(dy, dx)));
+    }
+
+    void applyKnobPointerValue(const QPoint& point)
+    {
+        const QVariantMap runtimeProps = currentRuntimeProps();
+        const double minimum = runtimeProps.value(QStringLiteral("minValue"), 0.0).toDouble();
+        const double maximum = runtimeProps.value(QStringLiteral("maxValue"), 100.0).toDouble();
+        if (maximum <= minimum)
+        {
+            return;
+        }
+
+        // Mirror CBCGPKnob's fixed 270-degree clockwise range: 225 to -45.
+        const double startAngle = 225.0;
+        const double spanAngle = 270.0;
+        const double offset = clampedSweepOffset(
+            normalizedDegrees(startAngle - knobPointerAngle(point)), spanAngle);
+        double value = minimum + (maximum - minimum) * offset / spanAngle;
+        const double step = runtimeProps.value(QStringLiteral("step"), 0.0).toDouble();
+        if (step > 0.0)
+        {
+            value = minimum + std::round((value - minimum) / step) * step;
+        }
+        const QVariant nextValue(qBound(minimum, value, maximum));
+        if (property("value") == nextValue)
+        {
+            return;
+        }
+        setRuntimeValue(nextValue);
+    }
+
+    void updateRefreshTimer()
+    {
+        const QVariantMap props = mergedGaugeProps(this, m_widget, m_commandKey, m_props, m_elapsed.elapsed());
+        const int intervalMs = refreshIntervalMsForGauge(m_commandKey, props);
+        if (intervalMs <= 0)
+        {
+            if (m_timer != NULL)
+            {
+                m_timer->stop();
+                m_timer->deleteLater();
+                m_timer = NULL;
+            }
+            return;
+        }
+
+        if (m_timer == NULL)
+        {
+            m_timer = new QTimer(this);
+            QObject::connect(m_timer, &QTimer::timeout, this, [this]() { update(); });
+        }
+
+        if (m_timer->interval() != intervalMs)
+        {
+            m_timer->setInterval(intervalMs);
+        }
+        if (!m_timer->isActive())
+        {
+            m_timer->start();
+        }
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    QString m_commandKey;
+    QVariantMap m_props;
+    QElapsedTimer m_elapsed;
+    QTimer* m_timer;
+    CWriteAlgorithmController* m_pWriteController;
+    bool m_draggingKnob = false;
+};
+
+} // namespace
+
+QWidget* createGaugeControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    const bool waitingBoundValue = control_runtime_utils::waitingBoundValueEnabled(widget);
+    const CRuntimeWidget initialWidget = waitingBoundValue
+        ? control_runtime_utils::widgetWithoutInitialBoundValue(widget)
+        : widget;
+    CGaugeControlWidget* control = new CGaugeControlWidget(initialWidget, parent);
+    control->setProperty("tn_waiting_bound_value", waitingBoundValue);
+    if (!waitingBoundValue)
+    {
+        control->setProperty("value", widget.prop(QStringLiteral("value")));
+    }
+    control->setProperty("writeDevice", widget.prop(QStringLiteral("writeDevice")));
+    control->setProperty("write.algorithm", widget.prop(QStringLiteral("write.algorithm")));
+    control->setProperty("readOnly", widget.prop(QStringLiteral("readOnly")));
+    control->setProperty("releaseOnUp", widget.prop(QStringLiteral("releaseOnUp")));
+    applyCommonState(widget, control);
+    return control;
+}

@@ -1,49 +1,44 @@
-# TouchNet HMI AI 技术库
+# TouchNet HMI 工程技能
 
-用于 TouchNet 组态软件的 AI 编写技能。通过自然语言描述需求，辅助配置画面、PLC 点位、Lua 脚本、报警和历史记录。公开版从 TouchNet 的 `hmi-skill` v242 整理，包含可直接加载的技能、参考资料和原生示例工程。也可以从 [GitHub Releases](https://github.com/zjtouchnet/tnhmi/releases) 下载技能 ZIP。
+[下载 v242.1 完整技能 ZIP](https://github.com/zjtouchnet/tnhmi/releases/tag/v242.1)。v242.1 是完整发布版，内置技能版本仍为 242。发布包与设计器随附技能的完整文件清单一致，包括控件与设备目录、Lua API、工程模板、示例、开发脚本和校验工具。入口是 `hmi-skill/SKILL.md`。
 
-## 从 GitHub 导入技能
+## 导入 Agent
 
-在工程目录中执行以下命令。需要 Node.js 22.20 或更高版本。
+在要开发的工程目录里运行。`npx skills` 需要 Node.js 22.20 或更高版本。
 
 ```bash
-npx skills add zjtouchnet/tnhmi --skill hmi-skill --copy
+npx skills add zjtouchnet/tnhmi@v242.1 --skill hmi-skill --copy
 ```
 
-按提示选择客户端。也可以在命令末尾添加表里的 `-a` 参数来指定客户端，同时导入多个时重复传 `-a`。
+按提示选择客户端，或加 `-a` 指定客户端。手工安装时，把解压后的完整 `hmi-skill` 目录复制到下表所示的位置，保持 `SKILL.md`、`scripts`、`catalogs` 和 `assets` 的相对路径。
 
-| 客户端 | 安装参数 | 工程内的技能目录 |
-|---|---|---|
-| Codex | `-a codex` | `.agents/skills/hmi-skill/` |
+| 客户端 | 安装方式 | 工程内的技能目录 |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/skills) | `-a codex` | `.agents/skills/hmi-skill/` |
 | [Claude Code](https://code.claude.com/docs/en/skills) | `-a claude-code` | `.claude/skills/hmi-skill/` |
-| 独立 DeepSeek Harness（DSH） | `-a codex` | `.agents/skills/hmi-skill/` |
-| [OpenCode](https://opencode.ai/docs/skills) | `-a opencode` | `.agents/skills/hmi-skill/` |
+| [独立 DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/skill/skill-filesystem/README.md) | 使用 `-a codex` 安装到共享技能目录，也可手工复制 | `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/` |
+| [WorkBuddy](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market) | 桌面版「技能 → 添加技能 → 上传技能」，选完整 ZIP | 支持从 `.agents/skills/` 导入 |
+| [TRAE](https://docs.trae.cn/ide_skills) | `-a trae`，国内版 `-a trae-cn` | `.trae/skills/hmi-skill/`，也可用 `.agents/skills/hmi-skill/` |
+| [ZCode](https://zcode.z.ai/cn/docs/skill) | `-a zcode`，或在技能页面导入 | `.zcode/skills/hmi-skill/`，也可用 `.agents/skills/hmi-skill/` |
+| [OpenCode](https://opencode.ai/docs/skills/) | `-a opencode` | `.agents/skills/hmi-skill/` 或 `.opencode/skills/hmi-skill/` |
 | [Cursor](https://cursor.com/help/customization/skills) | `-a cursor` | `.agents/skills/hmi-skill/` |
 | [VS Code + GitHub Copilot](https://code.visualstudio.com/docs/agent-customization/agent-skills) | `-a github-copilot` | `.agents/skills/hmi-skill/` |
-| [TRAE](https://docs.trae.cn/ide_skills) | `-a trae` | `.trae/skills/hmi-skill/` |
-| [TRAE 国内版](https://docs.trae.cn/ide_skills) | `-a trae-cn` | `.trae/skills/hmi-skill/` |
-| [Cline](https://docs.cline.bot/customization/skills) | `-a cline` | `.agents/skills/hmi-skill/` |
-| [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/using-agent-skills.md) | `-a gemini-cli` | `.agents/skills/hmi-skill/` |
-| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/) | `-a qwen-code` | `.qwen/skills/hmi-skill/` |
-| [Kimi Code CLI](https://moonshotai.github.io/kimi-code/en/customization/skills) | `-a kimi-code-cli` | `.agents/skills/hmi-skill/` |
 
-安装后，从同一工程目录启动客户端并加载 `hmi-skill`。Codex 可用 `$hmi-skill`，Claude Code 可用 `/hmi-skill`。
+## 安装设计器并开发工程
 
-## 接入 TouchNet 组态软件
+1. [下载 TouchNet HMI Designer Windows 安装程序](http://app.zjtouchnet.com:9999/chfs/shared/%E5%AE%89%E8%A3%85%E7%A8%8B%E5%BA%8F/tn-hmi-design.exe?download=1)，按安装向导操作。导入技能和安装 Windows 软件各有独立入口。
+2. **设计器内开发**。打开 `.tnp` 后启动 AI 助手，随产品安装的 DSH 和 HMI 插件会绑定当前工程。通过工程工具查询图库、编辑画面和脚本、配置设备点位，并检查保存回执。
+3. **从外部 Agent 开发**。打开授权编辑的工程副本，加载 `hmi-skill`，使用 [外部文件模式](skills/hmi-skill/references/project/external-file-mode.md) 和随包脚本修改工程。按 [设计器验证指南](skills/hmi-skill/references/verification/designer-cli.md) 在 Windows 用 `hmi.py verify` 重新加载、渲染与编译。Python 支持辅助脚本，Lua 任务助手还需要可用的 Lua 解释器，具体条件见各任务文档。
 
-1. [下载 TouchNet HMI Designer 安装程序（Windows）](http://app.zjtouchnet.com:9999/chfs/shared/%E5%AE%89%E8%A3%85%E7%A8%8B%E5%BA%8F/tn-hmi-design.exe)，安装后在设计器中打开实际工程的 `.tnp`。
-2. 从该工程打开 **AI 助手**，进入设计器绑定的项目会话。设计器会加载内置 `hmi-skill` 并提供工程工具。
-3. 从下方示例选一条需求试用。让 AI 在项目会话完成修改和保存，再按需要运行仿真。读写权限和当前工程绑定由 TouchNet 宿主提供。
+外部 Agent 的原生写入由 TouchNet 宿主提供工程授权和可信会话。仅配置客户端的通用 MCP 入口，无法进入该宿主会话。需要当前工程绑定、原生图库搜索或在线运行验收时，从打开的工程进入设计器 AI 助手。图库资源随设计器产品提供，技能库提供查询方法和示例。
 
-导入 GitHub 技能是外部 AI 客户端的技能加载方式。需要执行工程写入时，使用设计器 AI 会话，或使用已经接入 TouchNet 宿主、确实提供相应工程工具的客户端。独立客户端可以先生成审核方案和 Lua 片段，再将明确的需求交给设计器 AI 助手执行。详情见 [TouchNet 接入指南](skills/hmi-skill/references/connection.md)。
+## 第一次试用
 
-## 示例与资料
+复制一个完整示例目录，再打开其中的 `project.tnp`。可以先用 Agent 查页面和按钮，要求在副本中改一段按钮文案，随后用设计器重新加载确认结果。
 
-- [SKILL.md](skills/hmi-skill/SKILL.md) — 可导入的技能入口。
-- [外部设备与点位](skills/hmi-skill/references/external-plc.md) — 设备选型、地址换算、控件绑定和改址核对。
-- [试用请求](skills/hmi-skill/assets/examples/prompts.md) — 可直接用来体验点表、按钮和本地监控工作流。
-- [Lua 按钮示例工程](skills/hmi-skill/assets/examples/validated-lua-click/project.tnp) — 验证按钮回调更新状态标签。
-- [本地压力监控示例工程](skills/hmi-skill/assets/examples/local-monitoring/project.tnp) — 演示仿真、报警和历史配置。
-- [Local HMI 批量建点与 Lua 保存实测](docs/ai-local-plc-lua-workflow.md) — 建点参数、回执和 Qwen27B 耗时对比。
+- [Lua 按钮示例](skills/hmi-skill/assets/examples/validated-lua-click/project.tnp)
+- [本地压力监控示例](skills/hmi-skill/assets/examples/local-monitoring/project.tnp)
+- [任务索引](skills/hmi-skill/catalogs/task-index.json)
+- [设计器连接模式](skills/hmi-skill/references/project/designer-connected.md)
 
-试用原生示例时复制完整示例目录，再用 TouchNet 打开其中的 `project.tnp`，使设计器同时获得配对页面、Lua 和设备文件。
+完整目录按任务分段读取。优先从 `SKILL.md` 找到当前任务的查询入口，再读取所需控件、驱动或 Lua 接口。

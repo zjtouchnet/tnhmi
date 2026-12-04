@@ -1,0 +1,2324 @@
+#include "DeviceVariableEditorDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/StableTableItemDelegate.h"
+#include "common/UiScaleHelper.h"
+#include "common/DialogButtonIconHelper.h"
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DeviceDefinition.h"
+#include "document/DeviceMember.h"
+#include "document/DevicePoint.h"
+#include "document/ProjectDocument.h"
+#include "document/ProjectStorage.h"
+#include "editor/SciScriptEditor.h"
+#include "workspace/ControlDcValueSelectDialog.h"
+#include "workspace/ControlDcBitFieldAddress.h"
+#include "workspace/DeviceVariableEditorUtils.h"
+#include "workspace/ModbusAddressPresentation.h"
+
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QDialogButtonBox>
+#include <QComboBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHash>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QSizePolicy>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStyledItemDelegate>
+#include <QStyle>
+#include <QStyleOptionButton>
+#include <QTableWidget>
+#include <QTextStream>
+#include <QVBoxLayout>
+#include <algorithm>
+#include <utility>
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#include <QStringConverter>
+#endif
+
+namespace {
+
+constexpr int kExistingNameColumn = 0;
+
+void sizePointCommandButtons(const QList<QPushButton *> &buttons)
+{
+    int commandHeight = 0;
+    for (QPushButton *button : buttons) {
+        if (button == nullptr) continue;
+        DialogButtonIconHelper::applyIconToButton(button);
+        button->ensurePolished();
+        QStyleOptionButton option;
+        option.initFrom(button);
+        option.text = button->text();
+        option.icon = button->icon();
+        option.iconSize = button->iconSize();
+        if (button->autoDefault()) option.features |= QStyleOptionButton::AutoDefaultButton;
+        const QFontMetrics metrics = button->fontMetrics();
+        int width = metrics.size(Qt::TextShowMnemonic, button->text()).width()
+            + metrics.horizontalAdvance(QStringLiteral("\u4E2D"));
+        int height = metrics.height();
+        if (!button->icon().isNull()) {
+            width += button->iconSize().width() + UiScale::px(4, button);
+            height = qMax(height, button->iconSize().height());
+        }
+        const QSize preferred = button->style()->sizeFromContents(QStyle::CT_PushButton, &option,
+            QSize(width, height + UiScale::px(4, button)), button).expandedTo(button->sizeHint());
+        button->setMinimumWidth(preferred.width());
+        button->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        button->setProperty("pointEditorCommand", true);
+        commandHeight = qMax(commandHeight,
+            qMax(preferred.height(), button->sizeHint().height() + UiScale::px(4, button)));
+    }
+    for (QPushButton *button : buttons)
+        if (button != nullptr) button->setMinimumHeight(commandHeight);
+}
+
+void setUtf8TextStreamEncoding(QTextStream &stream)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    stream.setEncoding(QStringConverter::Utf8);
+#else
+    stream.setCodec("UTF-8");
+#endif
+}
+constexpr int kExistingSegmentColumn = 1;
+constexpr int kExistingAddressColumn = 2;
+constexpr int kExistingTypeColumn = 3;
+constexpr int kExistingLengthColumn = 4;
+constexpr int kExistingSamplingColumn = 5;
+constexpr int kExistingReportingColumn = 6;
+constexpr int kExistingDescriptionColumn = 7;
+
+constexpr int kPreviewNameColumn = 0;
+constexpr int kPreviewSegmentColumn = 1;
+constexpr int kPreviewAddressColumn = 2;
+constexpr int kPreviewTypeColumn = 3;
+constexpr int kPreviewLengthColumn = 4;
+constexpr int kPreviewDescriptionColumn = 5;
+
+ProjectDocument *resolveProjectDocument(const QObject *start)
+{
+    const QObject *current = start;
+    while (current != nullptr) {
+        if (auto *project = qobject_cast<ProjectDocument *>(const_cast<QObject *>(current))) {
+            return project;
+        }
+        current = current->parent();
+    }
+    return nullptr;
+}
+
+void configurePointTable(QTableWidget *table)
+{
+    if (table == nullptr) return;
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::SelectedClicked);
+    table->setAlternatingRowColors(false);
+    table->setWordWrap(false);
+    table->verticalHeader()->setVisible(false);
+    table->horizontalHeader()->setStretchLastSection(false);
+}
+
+QString fieldText(const DevicePoint *point, const QString &key)
+{
+    return point != nullptr ? point->fieldValue(key).toString().trimmed() : QString();
+}
+
+QString opcNamespaceText(const DevicePoint *point)
+{
+    for (const QString &key : {QStringLiteral("opc_group"),
+                               QStringLiteral("dc_addr_map_name"),
+                               QStringLiteral("arg_1")}) {
+        const QString value = fieldText(point, key);
+        if (!value.isEmpty()) return value;
+    }
+    return {};
+}
+
+QString opcTagText(const DevicePoint *point)
+{
+    const QString tag = fieldText(point, QStringLiteral("opc_tags"));
+    return tag.isEmpty() ? fieldText(point, QStringLiteral("offset_addr")) : tag;
+}
+
+NormalizedOpcUaPointAddress storedOpcUaPointAddress(const DevicePoint *point)
+{
+    return normalizedOpcUaPointAddress(opcNamespaceText(point), opcTagText(point));
+}
+
+void setPointAddressFields(QVariantMap &fields, bool opcUa, bool opcDa,
+                           const QString &segment, const QString &address,
+                           const QString &displayAddress)
+{
+    fields.insert(QStringLiteral("dc_addr_map_name"), segment);
+    fields.insert(QStringLiteral("offset_addr"), address);
+    fields.insert(QStringLiteral("arg_4"), displayAddress);
+    if (opcUa) {
+        fields.insert(QStringLiteral("opc_group"), segment);
+        fields.insert(QStringLiteral("opc_tags"), address);
+        fields.insert(QStringLiteral("arg_1"), segment);
+    } else if (opcDa) {
+        fields.insert(QStringLiteral("opc_tags"), address);
+    }
+}
+
+QString addressWithBitField(const QString &address, int bitStart, int length)
+{
+    QString result = address.trimmed();
+    if (result.isEmpty() || bitStart < 0) return result;
+    result += QStringLiteral(".%1").arg(bitStart);
+    if (length > 1) {
+        result += QStringLiteral("-%1").arg(bitStart + length - 1);
+    }
+    return result;
+}
+
+QString millisecondsAsSecondsText(int milliseconds)
+{
+    QString text = QString::number(qMax(0, milliseconds) / 1000.0, 'f', 3);
+    while (text.contains(QLatin1Char('.')) && text.endsWith(QLatin1Char('0'))) {
+        text.chop(1);
+    }
+    if (text.endsWith(QLatin1Char('.'))) text.chop(1);
+    return text;
+}
+
+void addPeriodicReportingItems(QComboBox *combo)
+{
+    if (combo == nullptr) return;
+    combo->addItem(trs("No Reporting"), 0);
+    for (int milliseconds : {1, 10, 50, 100, 200, 500}) {
+        combo->addItem(trs("%1 ms").arg(milliseconds), milliseconds);
+    }
+    for (int seconds = 1; seconds <= 60; ++seconds) {
+        const int milliseconds = seconds * 1000;
+        combo->addItem(trs("%1 ms").arg(milliseconds), milliseconds);
+    }
+    const QList<int> extendedSeconds{
+        70, 80, 90, 100, 110, 120, 240, 360, 600, 1200, 2400, 3600
+    };
+    for (int seconds : extendedSeconds) {
+        const int milliseconds = seconds * 1000;
+        combo->addItem(trs("%1 ms").arg(milliseconds), milliseconds);
+    }
+}
+
+QString reportingText(const DevicePoint *point)
+{
+    if (point == nullptr) return trs("No Reporting");
+    const int reportCycle =
+        qMax(0, point->fieldValue(QStringLiteral("cycle_report_time"), 0).toInt());
+    const bool cycleReporting =
+        point->fieldValue(QStringLiteral("cycle_report_type"), 0).toInt() > 0
+        && reportCycle > 0;
+    const QVariant storedChangeReporting =
+        point->fieldValue(QStringLiteral("change_report_type"));
+    const bool changeReporting =
+        storedChangeReporting.isValid()
+        && !storedChangeReporting.isNull()
+        && !storedChangeReporting.toString().trimmed().isEmpty()
+        && storedChangeReporting.toInt() != 0;
+    const QString cycleText = cycleReporting
+        ? trs("%1 ms").arg(reportCycle) : QString();
+    if (changeReporting) {
+        return cycleText.isEmpty()
+            ? trs("Change")
+            : QStringLiteral("%1 + %2").arg(cycleText, trs("Change"));
+    }
+    return cycleText.isEmpty() ? trs("No Reporting") : cycleText;
+}
+
+QString normalizedKeyPart(const QString &value)
+{
+    return value.trimmed().toUpper();
+}
+
+void setLengthItemEditable(QTableWidgetItem *item, bool editable)
+{
+    if (item == nullptr) return;
+    Qt::ItemFlags flags = item->flags();
+    flags.setFlag(Qt::ItemIsEditable, editable);
+    item->setFlags(flags);
+    item->setToolTip(editable
+        ? trs("Length can be edited for String and Raw types.")
+        : trs("Length is fixed for this type."));
+}
+
+class DevicePointTableDelegate final : public StableTableItemDelegate
+{
+public:
+    DevicePointTableDelegate(const QVector<DeviceInterfaceSegment> &segments,
+                             bool opcUa, bool opcDa, QObject *parent)
+        : StableTableItemDelegate(parent)
+        , m_segments(segments)
+        , m_opcUa(opcUa)
+        , m_opcDa(opcDa)
+    {
+    }
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
+                          const QModelIndex &index) const override
+    {
+        const int column = index.column();
+        if (column == kExistingSegmentColumn && !m_opcUa && !m_opcDa) {
+            auto *combo = new QComboBox(parent);
+            for (const DeviceInterfaceSegment &segment : m_segments) {
+                const QString name = devicePointSegmentName(segment);
+                if (!name.isEmpty() && combo->findText(name, Qt::MatchFixedString) < 0)
+                    combo->addItem(name);
+            }
+            return combo;
+        }
+        if (column == kExistingTypeColumn) {
+            auto *combo = new QComboBox(parent);
+            const QString segment =
+                index.sibling(index.row(), kExistingSegmentColumn).data().toString();
+            combo->addItems(devicePointTypesForSegmentName(m_segments, segment));
+            return combo;
+        }
+        if (column == kExistingLengthColumn) {
+            const QString type =
+                index.sibling(index.row(), kExistingTypeColumn).data().toString();
+            if (!isVariableLengthDevicePointType(type)) return nullptr;
+            auto *spin = new QSpinBox(parent);
+            spin->setRange(1, 999999);
+            return spin;
+        }
+        if (column == kExistingSamplingColumn) {
+            auto *combo = new QComboBox(parent);
+            for (int milliseconds = 500; milliseconds <= 30000; milliseconds += 500)
+                combo->addItem(millisecondsAsSecondsText(milliseconds));
+            return combo;
+        }
+        if (column == kExistingReportingColumn) {
+            auto *combo = new QComboBox(parent);
+            combo->addItem(trs("No Reporting"));
+            combo->addItem(trs("Change"));
+            for (int seconds = 1; seconds <= 60; ++seconds) {
+                const QString cycle = QString::number(seconds * 1000);
+                const QString cycleText = trs("%1 ms").arg(cycle);
+                combo->addItem(cycleText);
+                combo->addItem(QStringLiteral("%1 + %2").arg(cycleText, trs("Change")));
+            }
+            return combo;
+        }
+        return StableTableItemDelegate::createEditor(parent, option, index);
+    }
+
+    void setEditorData(QWidget *editor, const QModelIndex &index) const override
+    {
+        const QString value = index.data(Qt::EditRole).toString();
+        if (auto *combo = qobject_cast<QComboBox *>(editor)) {
+            int row = combo->findText(value, Qt::MatchFixedString);
+            if (row < 0) {
+                combo->addItem(value);
+                row = combo->count() - 1;
+            }
+            combo->setCurrentIndex(row);
+            return;
+        }
+        if (auto *spin = qobject_cast<QSpinBox *>(editor)) {
+            spin->setValue(qMax(1, value.toInt()));
+            return;
+        }
+        StableTableItemDelegate::setEditorData(editor, index);
+    }
+
+    void setModelData(QWidget *editor, QAbstractItemModel *model,
+                      const QModelIndex &index) const override
+    {
+        if (auto *combo = qobject_cast<QComboBox *>(editor)) {
+            model->setData(index, combo->currentText(), Qt::EditRole);
+            return;
+        }
+        if (auto *spin = qobject_cast<QSpinBox *>(editor)) {
+            model->setData(index, spin->value(), Qt::EditRole);
+            return;
+        }
+        StableTableItemDelegate::setModelData(editor, model, index);
+    }
+
+private:
+    QVector<DeviceInterfaceSegment> m_segments;
+    bool m_opcUa = false;
+    bool m_opcDa = false;
+};
+
+} // namespace
+
+DeviceVariableEditorDialog::DeviceVariableEditorDialog(DeviceDefinition *device,
+                                                       const QVector<DeviceInterfaceSegment> &segments,
+                                                       QWidget *parent)
+    : QDialog(parent)
+    , m_device(device)
+    , m_segments(segments)
+{
+    setWindowTitle(trs("Add Points"));
+    setMinimumSize(UiScale::size(900, 540, this));
+    resize(UiScale::size(1100, 650, this));
+    captureOriginalState();
+    buildUi();
+    refreshExistingPoints();
+    regeneratePreview();
+}
+
+void DeviceVariableEditorDialog::buildUi()
+{
+    auto *rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                                   UiScale::px(8, this), UiScale::px(8, this));
+    rootLayout->setSpacing(UiScale::px(6, this));
+
+    auto *splitter = new QSplitter(Qt::Vertical, this);
+    splitter->setChildrenCollapsible(false);
+
+    auto *leftPanel = new QWidget(splitter);
+    auto *leftLayout = new QVBoxLayout(leftPanel);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+    leftLayout->setSpacing(UiScale::px(4, leftPanel));
+
+    auto *targetRow = new QHBoxLayout();
+    targetRow->setContentsMargins(0, 0, 0, 0);
+    targetRow->setSpacing(UiScale::px(6, leftPanel));
+    targetRow->addWidget(new QLabel(trs("Device"), leftPanel));
+    auto *deviceEdit = new QLineEdit(leftPanel);
+    const QString driverName = m_device != nullptr
+        ? m_device->driverName().trimmed() : QString();
+    const QString deviceName = m_device != nullptr
+        ? m_device->displayName().trimmed() : QString();
+    deviceEdit->setText(driverName.isEmpty()
+        ? deviceName
+        : (deviceName.isEmpty() ? driverName
+                                : QStringLiteral("%1/%2").arg(driverName, deviceName)));
+    deviceEdit->setReadOnly(true);
+    targetRow->addWidget(deviceEdit, 1);
+    leftLayout->addLayout(targetRow);
+
+    auto *filterRow = new QHBoxLayout();
+    filterRow->setContentsMargins(0, 0, 0, 0);
+    filterRow->setSpacing(UiScale::px(6, leftPanel));
+    m_searchEdit = new QLineEdit(leftPanel);
+    m_searchEdit->setPlaceholderText(trs("Search point name, address or description"));
+    m_searchEdit->setClearButtonEnabled(true);
+    filterRow->addWidget(m_searchEdit, 1);
+    m_segmentFilter = new QComboBox(leftPanel);
+    m_segmentFilter->addItem(trs("All Segments"), QString());
+    m_typeFilter = new QComboBox(leftPanel);
+    m_typeFilter->addItem(trs("All Types"), QString());
+    m_reportingFilter = new QComboBox(leftPanel);
+    m_reportingFilter->addItem(trs("All Reporting"), QString());
+    m_reportingFilter->addItem(trs("No Reporting"), QStringLiteral("none"));
+    m_reportingFilter->addItem(trs("Periodic"), QStringLiteral("periodic"));
+    m_reportingFilter->addItem(trs("Change"), QStringLiteral("change"));
+    filterRow->addWidget(m_segmentFilter);
+    filterRow->addWidget(m_typeFilter);
+    filterRow->addWidget(m_reportingFilter);
+    leftLayout->addLayout(filterRow);
+
+    auto *existingCommandRow = new QHBoxLayout();
+    existingCommandRow->setContentsMargins(0, 0, 0, 0);
+    existingCommandRow->setSpacing(UiScale::px(3, leftPanel));
+    m_addCurrentButton = new QPushButton(trs("Add One"), leftPanel);
+    m_addCurrentButton->setIcon(style()->standardIcon(QStyle::SP_FileIcon));
+    existingCommandRow->addWidget(m_addCurrentButton);
+    m_editSelectedButton = new QPushButton(trs("Edit Selected"), leftPanel);
+    m_editSelectedButton->setEnabled(false);
+    existingCommandRow->addWidget(m_editSelectedButton);
+    m_editAllReportingButton = new QPushButton(trs("Set All Reporting"), leftPanel);
+    m_editAllReportingButton->setEnabled(false);
+    existingCommandRow->addWidget(m_editAllReportingButton);
+    auto *copyButton = new QPushButton(trs("Copy"), leftPanel);
+    auto *pasteButton = new QPushButton(trs("Paste"), leftPanel);
+    existingCommandRow->addWidget(copyButton);
+    existingCommandRow->addWidget(pasteButton);
+    m_removeExistingButton = new QPushButton(leftPanel);
+    m_removeExistingButton->setText(trs("Delete Selected"));
+    m_removeExistingButton->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+    m_removeExistingButton->setEnabled(false);
+    existingCommandRow->addWidget(m_removeExistingButton);
+    m_exportPointsButton = new QPushButton(trs("Export Points"), leftPanel);
+    m_importPointsButton = new QPushButton(trs("Import Points"), leftPanel);
+    existingCommandRow->addWidget(m_importPointsButton);
+    existingCommandRow->addWidget(m_exportPointsButton);
+    existingCommandRow->addStretch(1);
+    leftLayout->addLayout(existingCommandRow);
+
+    m_existingTable = new QTableWidget(leftPanel);
+    const bool opcUa = isOpcUaDevice();
+    const bool opcDa = isOpcDaDevice();
+    QStringList existingHeaders{
+        trs("Existing Point"),
+        opcUa ? trs("Namespace Index") : trs("Segment"),
+        (opcUa || opcDa) ? trs("Tag") : trs("Address"),
+        trs("Type"),
+        trs("Length"),
+        trs("Sampling"),
+        trs("Reporting"),
+        trs("Description")
+    };
+    m_existingTable->setColumnCount(existingHeaders.size());
+    m_existingTable->setHorizontalHeaderLabels(existingHeaders);
+    configurePointTable(m_existingTable);
+    m_existingTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_existingTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_existingTable->setSortingEnabled(true);
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingNameColumn, QHeaderView::Interactive);
+    m_existingTable->setColumnWidth(kExistingNameColumn, UiScale::px(150, m_existingTable));
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingSegmentColumn, QHeaderView::ResizeToContents);
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingAddressColumn, QHeaderView::Interactive);
+    m_existingTable->setColumnWidth(kExistingAddressColumn, UiScale::px(130, m_existingTable));
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingTypeColumn, QHeaderView::ResizeToContents);
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingLengthColumn, QHeaderView::Fixed);
+    m_existingTable->setColumnWidth(kExistingLengthColumn, UiScale::px(58, m_existingTable));
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingSamplingColumn, QHeaderView::Fixed);
+    m_existingTable->setColumnWidth(kExistingSamplingColumn, UiScale::px(72, m_existingTable));
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingReportingColumn, QHeaderView::Fixed);
+    m_existingTable->setColumnWidth(kExistingReportingColumn, UiScale::px(100, m_existingTable));
+    m_existingTable->horizontalHeader()->setSectionResizeMode(kExistingDescriptionColumn, QHeaderView::Stretch);
+    m_existingTable->setColumnHidden(kExistingSegmentColumn, opcDa);
+    m_existingTable->setMinimumHeight(UiScale::px(300, m_existingTable));
+    m_existingTable->setItemDelegate(
+        new DevicePointTableDelegate(m_segments, opcUa, opcDa, m_existingTable));
+    leftLayout->addWidget(m_existingTable, 1);
+
+    m_batchGroup = new QGroupBox(trs("Batch Add Points"), splitter);
+    m_batchGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *rightPanel = m_batchGroup;
+    auto *batchRow = new QHBoxLayout(rightPanel);
+    batchRow->setContentsMargins(UiScale::px(6, rightPanel), UiScale::px(4, rightPanel),
+                                 UiScale::px(6, rightPanel), UiScale::px(4, rightPanel));
+    batchRow->setSpacing(UiScale::px(3, rightPanel));
+
+    if (opcUa || opcDa) {
+        auto *opcGroup = new QWidget(rightPanel);
+        auto *opcLayout = new QGridLayout(opcGroup);
+        opcLayout->setContentsMargins(0, 0, 0, 0);
+        opcLayout->setHorizontalSpacing(UiScale::px(3, opcGroup));
+        opcLayout->setVerticalSpacing(0);
+
+        int firstColumn = 0;
+        if (opcUa) {
+            auto *nsLabel = new QLabel(trs("Namespace Index"), opcGroup);
+            m_opcNamespaceSpin = new QSpinBox(opcGroup);
+            m_opcNamespaceSpin->setRange(0, 65535);
+            m_opcNamespaceSpin->setValue(2);
+            m_opcNamespaceSpin->setFixedWidth(UiScale::px(66, m_opcNamespaceSpin));
+            opcLayout->addWidget(nsLabel, 0, 0);
+            opcLayout->addWidget(m_opcNamespaceSpin, 0, 1);
+            firstColumn = 2;
+        }
+        auto *tagLabel = new QLabel(trs("Tag"), opcGroup);
+        m_opcTagEdit = new QLineEdit(opcGroup);
+        m_opcTagEdit->setPlaceholderText(opcUa ? trs("Node name or path") : trs("OPC Item ID"));
+        opcLayout->addWidget(tagLabel, 0, firstColumn);
+        opcLayout->addWidget(m_opcTagEdit, 0, firstColumn + 1);
+
+        auto *typeLabel = new QLabel(trs("Type"), opcGroup);
+        m_opcDataTypeCombo = new QComboBox(opcGroup);
+        m_opcDataTypeCombo->addItems({QStringLiteral("BOOL"), QStringLiteral("INT16"), QStringLiteral("UINT16"),
+                                      QStringLiteral("INT32"), QStringLiteral("UINT32"), QStringLiteral("FLOAT"),
+                                      QStringLiteral("DOUBLE"), QStringLiteral("String")});
+        m_opcDataTypeCombo->setFixedWidth(UiScale::px(100, m_opcDataTypeCombo));
+        opcLayout->addWidget(typeLabel, 0, firstColumn + 2);
+        opcLayout->addWidget(m_opcDataTypeCombo, 0, firstColumn + 3);
+        opcLayout->setColumnStretch(firstColumn + 1, 1);
+        batchRow->addWidget(opcGroup);
+    } else {
+        ControlDcValueSelection initialSelection;
+        initialSelection.deviceId = m_device != nullptr ? m_device->deviceId() : QString();
+        initialSelection.segment = preferredDevicePointSegment(m_segments);
+        initialSelection.address = QStringLiteral("0");
+        initialSelection.dataType = QStringLiteral("INT16");
+        initialSelection.length = 1;
+
+        m_addressSelector = new ControlDcValueSelectWidget(resolveProjectDocument(m_device), initialSelection, rightPanel);
+        m_addressSelector->setObjectName(QStringLiteral("pointBatchAddressSelector"));
+        m_addressSelector->setCompactMode(true);
+        m_addressSelector->setDeviceLocked(true);
+        m_addressSelector->setLabelWidth(UiScale::px(72, m_addressSelector));
+        m_addressSelector->setAddressLabelText(trs("Start Address"));
+        m_addressSelector->setDeviceRowVisible(false);
+        m_addressSelector->setAddressEditorWidth(UiScale::px(180, m_addressSelector));
+        batchRow->addWidget(m_addressSelector);
+    }
+
+    auto *countLabel = new QLabel(trs("Count"), rightPanel);
+    m_countSpin = new QSpinBox(rightPanel);
+    m_countSpin->setObjectName(QStringLiteral("pointBatchCount"));
+    m_countSpin->setRange(1, 500);
+    m_countSpin->setValue(1);
+    m_countSpin->setFixedWidth(UiScale::px(58, m_countSpin));
+
+    auto *stepLabel = new QLabel(trs("Step"), rightPanel);
+    m_stepSpin = new QSpinBox(rightPanel);
+    m_stepSpin->setObjectName(QStringLiteral("pointBatchStep"));
+    m_stepSpin->setRange(1, 65535);
+    m_stepSpin->setValue(1);
+    m_stepSpin->setFixedWidth(UiScale::px(58, m_stepSpin));
+
+    auto *prefixLabel = new QLabel(trs("Name Prefix"), rightPanel);
+    m_namePrefixEdit = new QLineEdit(rightPanel);
+    if (!opcUa && !opcDa) m_namePrefixEdit->setText(QStringLiteral("Point_"));
+    m_namePrefixEdit->setMaximumWidth(UiScale::px(120, m_namePrefixEdit));
+
+    auto *descriptionLabel = new QLabel(trs("Description"), rightPanel);
+    m_descriptionEdit = new QLineEdit(rightPanel);
+    m_descriptionEdit->setMaximumWidth(UiScale::px(150, m_descriptionEdit));
+
+    batchRow->addWidget(countLabel);
+    batchRow->addWidget(m_countSpin);
+    batchRow->addWidget(stepLabel);
+    batchRow->addWidget(m_stepSpin);
+    batchRow->addWidget(prefixLabel);
+    batchRow->addWidget(m_namePrefixEdit);
+    batchRow->addWidget(descriptionLabel);
+    batchRow->addWidget(m_descriptionEdit);
+    batchRow->addStretch(1);
+    m_addSelectedButton = new QPushButton(trs("Add Points"), rightPanel);
+    batchRow->addWidget(m_addSelectedButton);
+
+    splitter->addWidget(leftPanel);
+    splitter->addWidget(rightPanel);
+    splitter->setStretchFactor(0, 1);
+    splitter->setStretchFactor(1, 0);
+    splitter->setSizes({UiScale::px(650, splitter), rightPanel->sizeHint().height()});
+    rootLayout->addWidget(splitter, 1);
+
+    auto *statusRow = new QHBoxLayout();
+    statusRow->setContentsMargins(0, 0, 0, 0);
+    statusRow->setSpacing(UiScale::px(12, this));
+    m_statusLabel = new QLabel(this);
+    statusRow->addWidget(m_statusLabel);
+    m_segmentInfoLabel = new QLabel(this);
+    m_segmentInfoLabel->setObjectName(QStringLiteral("pointBatchSegmentInfo"));
+    m_segmentInfoLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_segmentInfoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_segmentInfoLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    statusRow->addWidget(m_segmentInfoLabel, 1);
+    rootLayout->addLayout(statusRow);
+    auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close, this);
+    auto *applyButton = buttonBox->button(QDialogButtonBox::Apply);
+    rootLayout->addWidget(buttonBox);
+    sizePointCommandButtons({m_addCurrentButton, m_editSelectedButton, m_editAllReportingButton,
+        copyButton, pasteButton, m_removeExistingButton, m_importPointsButton, m_exportPointsButton,
+        m_addSelectedButton, applyButton, buttonBox->button(QDialogButtonBox::Close)});
+
+    connect(buttonBox, &QDialogButtonBox::rejected, this, [this]() { reject(); });
+    connect(applyButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::accept);
+    if (!opcUa && !opcDa) {
+        connect(m_addressSelector, &ControlDcValueSelectWidget::selectionChanged,
+                this, [this](const ControlDcValueSelection &) { regeneratePreview(); });
+    } else {
+        connect(m_opcTagEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { regeneratePreview(); });
+        connect(m_opcDataTypeCombo, &QComboBox::currentTextChanged, this,
+                [this](const QString &) { regeneratePreview(); });
+        if (m_opcNamespaceSpin != nullptr) {
+            connect(m_opcNamespaceSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                    [this](int) { regeneratePreview(); });
+        }
+    }
+    connect(m_countSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int) { regeneratePreview(); });
+    connect(m_stepSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int) { regeneratePreview(); });
+    connect(m_namePrefixEdit, &QLineEdit::textChanged, this,
+            [this](const QString &) { regeneratePreview(); });
+    connect(m_descriptionEdit, &QLineEdit::textChanged, this,
+            [this](const QString &) { regeneratePreview(); });
+    connect(m_addSelectedButton, &QPushButton::clicked, this,
+            [this]() { appendSelectedPoints(); });
+    connect(m_addCurrentButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::addCurrentPoint);
+    connect(m_importPointsButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::importPoints);
+    connect(m_exportPointsButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::exportPoints);
+    connect(copyButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::copySelectedPoints);
+    connect(pasteButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::pastePoints);
+    connect(m_editSelectedButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::editSelectedPoints);
+    connect(m_editAllReportingButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::editAllReporting);
+    connect(m_removeExistingButton, &QPushButton::clicked,
+            this, &DeviceVariableEditorDialog::removeSelectedExistingPoint);
+    connect(m_searchEdit, &QLineEdit::textChanged,
+            this, &DeviceVariableEditorDialog::filterExistingPoints);
+    connect(m_segmentFilter, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { filterExistingPoints(); });
+    connect(m_typeFilter, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { filterExistingPoints(); });
+    connect(m_reportingFilter, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { filterExistingPoints(); });
+    connect(m_existingTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        const bool hasSelection =
+            m_existingTable != nullptr && !m_existingTable->selectedItems().isEmpty();
+        if (m_removeExistingButton != nullptr) {
+            m_removeExistingButton->setEnabled(hasSelection);
+        }
+        if (m_editSelectedButton != nullptr)
+            m_editSelectedButton->setEnabled(hasSelection);
+    });
+    connect(m_existingTable, &QTableWidget::itemChanged,
+            this, &DeviceVariableEditorDialog::updateExistingPoint);
+    connect(m_existingTable, &QTableWidget::cellDoubleClicked, this,
+            [this](int row, int) { editExistingPoint(row); });
+    if (m_previewTable != nullptr) connect(m_previewTable, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
+        if (m_refreshingPreview || item == nullptr) return;
+        const int row = item->row();
+        if (row < 0 || row >= m_previewPoints.size()) return;
+        PreviewPoint &point = m_previewPoints[row];
+        if (item->column() == kPreviewNameColumn) {
+            point.name = item->text().trimmed();
+        } else if (item->column() == kPreviewDescriptionColumn) {
+            point.description = item->text();
+        }
+    });
+}
+
+void DeviceVariableEditorDialog::captureOriginalState()
+{
+    m_originalPoints.clear();
+    m_originalMembers.clear();
+    if (m_device == nullptr) return;
+
+    const QVector<DevicePoint *> points = m_device->points();
+    m_originalPoints.reserve(points.size());
+    for (DevicePoint *point : points) {
+        if (point == nullptr) continue;
+        PointSnapshot snapshot;
+        snapshot.pointId = point->pointId();
+        snapshot.pointName = point->pointName();
+        snapshot.fields = point->fieldValues();
+        snapshot.currentValue = point->currentValue();
+        m_originalPoints.push_back(snapshot);
+    }
+
+    const QVector<DeviceMember *> members = m_device->members();
+    m_originalMembers.reserve(members.size());
+    for (DeviceMember *member : members) {
+        if (member == nullptr) continue;
+        m_originalMembers.push_back(
+            {member->memberId(), member->pointId(), member->status()});
+    }
+}
+
+void DeviceVariableEditorDialog::restoreOriginalState()
+{
+    if (m_device == nullptr || !m_hasChanges) return;
+
+    QSet<QString> originalPointIds;
+    for (const PointSnapshot &snapshot : std::as_const(m_originalPoints))
+        originalPointIds.insert(snapshot.pointId);
+
+    const QVector<DevicePoint *> currentPoints = m_device->points();
+    for (DevicePoint *point : currentPoints) {
+        if (point != nullptr && !originalPointIds.contains(point->pointId()))
+            m_device->removePoint(point);
+    }
+
+    for (const PointSnapshot &snapshot : std::as_const(m_originalPoints)) {
+        DevicePoint *point = m_device->findPoint(snapshot.pointId);
+        if (point == nullptr)
+            point = m_device->addPoint(snapshot.pointId, snapshot.pointName);
+        if (point == nullptr) continue;
+        point->setFieldValues(snapshot.fields);
+        point->setCurrentValue(snapshot.currentValue);
+    }
+
+    for (const MemberSnapshot &snapshot : std::as_const(m_originalMembers)) {
+        DeviceMember *member = m_device->findMember(snapshot.memberId);
+        if (member == nullptr) continue;
+        member->setPointId(snapshot.pointId);
+        member->setStatus(snapshot.status);
+    }
+    m_hasChanges = false;
+}
+
+void DeviceVariableEditorDialog::refreshExistingPoints()
+{
+    if (m_existingTable == nullptr) return;
+    m_refreshingExisting = true;
+    QSignalBlocker blocker(m_existingTable);
+    const bool sortingEnabled = m_existingTable->isSortingEnabled();
+    m_existingTable->setSortingEnabled(false);
+    m_existingTable->setRowCount(0);
+    if (m_device == nullptr) {
+        m_existingTable->setSortingEnabled(sortingEnabled);
+        m_refreshingExisting = false;
+        return;
+    }
+
+    const QVector<DevicePoint *> points = m_device->points();
+    QSet<QString> segmentValues;
+    QSet<QString> typeValues;
+    for (DevicePoint *point : points) {
+        if (point == nullptr) continue;
+        const int row = m_existingTable->rowCount();
+        m_existingTable->insertRow(row);
+        auto *nameItem = new QTableWidgetItem(point->pointName());
+        nameItem->setData(Qt::UserRole, point->pointId());
+        m_existingTable->setItem(row, kExistingNameColumn, nameItem);
+        QString segment = (isOpcUaDevice() || isOpcDaDevice())
+            ? opcNamespaceText(point)
+            : fieldText(point, QStringLiteral("dc_addr_map_name"));
+        QString address = (isOpcUaDevice() || isOpcDaDevice())
+            ? opcTagText(point)
+            : fieldText(point, QStringLiteral("offset_addr"));
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(segment, address);
+            segment = normalized.namespaceIndex;
+            address = normalized.identifier;
+        } else if (!isOpcDaDevice()) {
+            address = displayAddress(segment, address);
+        }
+        m_existingTable->setItem(row, kExistingSegmentColumn, new QTableWidgetItem(segment));
+        const int pointLength = qMax(
+            1, point->fieldValue(QStringLiteral("data_length"), 1).toInt());
+        m_existingTable->setItem(row, kExistingAddressColumn, new QTableWidgetItem(address));
+        auto *typeItem = new QTableWidgetItem(point->dataType());
+        m_existingTable->setItem(row, kExistingTypeColumn, typeItem);
+        auto *lengthItem = new QTableWidgetItem(QString::number(pointLength));
+        setLengthItemEditable(
+            lengthItem, isVariableLengthDevicePointType(point->dataType()));
+        m_existingTable->setItem(row, kExistingLengthColumn, lengthItem);
+        const int storedAcquisitionCycle = point->fieldValue(QStringLiteral("get_cycle"), 0).toInt();
+        const int acquisitionCycle = storedAcquisitionCycle > 0 ? storedAcquisitionCycle : 1000;
+        m_existingTable->setItem(row, kExistingSamplingColumn,
+                                 new QTableWidgetItem(millisecondsAsSecondsText(acquisitionCycle)));
+        m_existingTable->setItem(row, kExistingReportingColumn,
+                                 new QTableWidgetItem(reportingText(point)));
+        m_existingTable->setItem(
+            row, kExistingDescriptionColumn,
+            new QTableWidgetItem(point->description()));
+        for (int column = 0; column < m_existingTable->columnCount(); ++column) {
+            if (QTableWidgetItem *item = m_existingTable->item(row, column)) {
+                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+            }
+        }
+        if (!segment.isEmpty()) segmentValues.insert(segment);
+        if (!point->dataType().trimmed().isEmpty())
+            typeValues.insert(point->dataType().trimmed());
+    }
+    const auto updateFilter = [](QComboBox *combo, const QSet<QString> &values) {
+        if (combo == nullptr) return;
+        const QString selected = combo->currentData().toString();
+        QSignalBlocker blocker(combo);
+        while (combo->count() > 1) combo->removeItem(1);
+        QStringList sorted = values.values();
+        sorted.sort(Qt::CaseInsensitive);
+        for (const QString &value : std::as_const(sorted))
+            combo->addItem(value, value);
+        const int index = combo->findData(selected);
+        combo->setCurrentIndex(index >= 0 ? index : 0);
+    };
+    updateFilter(m_segmentFilter, segmentValues);
+    updateFilter(m_typeFilter, typeValues);
+    m_existingTable->setSortingEnabled(sortingEnabled);
+    m_refreshingExisting = false;
+    filterExistingPoints();
+    if (m_removeExistingButton != nullptr) m_removeExistingButton->setEnabled(false);
+    if (m_editSelectedButton != nullptr) m_editSelectedButton->setEnabled(false);
+    if (m_editAllReportingButton != nullptr)
+        m_editAllReportingButton->setEnabled(!points.isEmpty());
+}
+
+void DeviceVariableEditorDialog::filterExistingPoints()
+{
+    if (m_existingTable == nullptr) return;
+    const QString query = m_searchEdit != nullptr
+        ? m_searchEdit->text().trimmed() : QString();
+    const QString segment = m_segmentFilter != nullptr
+        ? m_segmentFilter->currentData().toString() : QString();
+    const QString type = m_typeFilter != nullptr
+        ? m_typeFilter->currentData().toString() : QString();
+    const QString reporting = m_reportingFilter != nullptr
+        ? m_reportingFilter->currentData().toString() : QString();
+    int visibleCount = 0;
+    for (int row = 0; row < m_existingTable->rowCount(); ++row) {
+        const auto textAt = [this, row](int column) {
+            QTableWidgetItem *item = m_existingTable->item(row, column);
+            return item != nullptr ? item->text() : QString();
+        };
+        const QString reportText = textAt(kExistingReportingColumn);
+        const bool queryMatch = query.isEmpty()
+            || textAt(kExistingNameColumn).contains(query, Qt::CaseInsensitive)
+            || textAt(kExistingAddressColumn).contains(query, Qt::CaseInsensitive)
+            || textAt(kExistingDescriptionColumn).contains(query, Qt::CaseInsensitive);
+        const bool segmentMatch = segment.isEmpty()
+            || textAt(kExistingSegmentColumn).compare(segment, Qt::CaseInsensitive) == 0;
+        const bool typeMatch = type.isEmpty()
+            || textAt(kExistingTypeColumn).compare(type, Qt::CaseInsensitive) == 0;
+        const bool reportingMatch = reporting.isEmpty()
+            || (reporting == QStringLiteral("none")
+                && reportText == trs("No Reporting"))
+            || (reporting == QStringLiteral("change")
+                && reportText.contains(trs("Change")))
+            || (reporting == QStringLiteral("periodic")
+                && reportText != trs("No Reporting")
+                && !reportText.contains(trs("Change")));
+        const bool visible =
+            queryMatch && segmentMatch && typeMatch && reportingMatch;
+        m_existingTable->setRowHidden(row, !visible);
+        if (visible) ++visibleCount;
+    }
+    if (m_statusLabel != nullptr) {
+        m_statusLabel->setText(
+            trs("%1 of %2 points shown")
+                .arg(visibleCount)
+                .arg(m_existingTable->rowCount()));
+    }
+}
+
+void DeviceVariableEditorDialog::updateExistingPoint(QTableWidgetItem *item)
+{
+    if (m_refreshingExisting || item == nullptr || m_device == nullptr
+        || m_existingTable == nullptr)
+        return;
+    QTableWidgetItem *nameItem =
+        m_existingTable->item(item->row(), kExistingNameColumn);
+    DevicePoint *point = nameItem != nullptr
+        ? m_device->findPoint(nameItem->data(Qt::UserRole).toString()) : nullptr;
+    if (point == nullptr) return;
+
+    const auto textAt = [this, item](int column) {
+        QTableWidgetItem *cell = m_existingTable->item(item->row(), column);
+        return cell != nullptr ? cell->text().trimmed() : QString();
+    };
+    const QString pointName = textAt(kExistingNameColumn);
+    QString segment = isOpcDaDevice()
+        ? QString() : textAt(kExistingSegmentColumn);
+    QString address = textAt(kExistingAddressColumn);
+    if (isOpcUaDevice()) {
+        const NormalizedOpcUaPointAddress normalized =
+            normalizedOpcUaPointAddress(segment, address);
+        segment = normalized.namespaceIndex;
+        address = normalized.identifier;
+    } else if (!isOpcDaDevice()) {
+        address = storageAddress(segment, address);
+    }
+    QString dataType = textAt(kExistingTypeColumn);
+    if (!isOpcUaDevice() && !isOpcDaDevice()) {
+        const QStringList allowedTypes =
+            devicePointTypesForSegmentName(m_segments, segment);
+        if (!allowedTypes.contains(dataType, Qt::CaseInsensitive)
+            && !allowedTypes.isEmpty())
+            dataType = allowedTypes.first();
+    }
+    bool lengthOk = false;
+    int length = textAt(kExistingLengthColumn).toInt(&lengthOk);
+    if (!isVariableLengthDevicePointType(dataType)) {
+        length = 1;
+        lengthOk = true;
+    }
+    bool samplingOk = false;
+    const double samplingSeconds =
+        textAt(kExistingSamplingColumn).toDouble(&samplingOk);
+    if (pointName.isEmpty() || address.isEmpty() || !lengthOk || length <= 0
+        || !samplingOk || samplingSeconds <= 0.0) {
+        QMessageBox::warning(
+            this, trs("Edit Point"),
+            trs("Point name, address, positive length and sampling are required."));
+        refreshExistingPoints();
+        return;
+    }
+    for (DevicePoint *other : m_device->points()) {
+        if (other == nullptr || other == point) continue;
+        const NormalizedOpcUaPointAddress otherOpcAddress =
+            storedOpcUaPointAddress(other);
+        if (other->pointName().compare(pointName, Qt::CaseInsensitive) == 0
+            || pointKey(
+                   isOpcUaDevice()
+                       ? otherOpcAddress.namespaceIndex
+                       : (isOpcDaDevice() ? QString()
+                                          : fieldText(other, QStringLiteral("dc_addr_map_name"))),
+                   isOpcUaDevice()
+                       ? otherOpcAddress.identifier
+                       : (isOpcDaDevice() ? opcTagText(other)
+                                          : fieldText(other, QStringLiteral("offset_addr"))),
+                   other->fieldValue(QStringLiteral("bit_start"), -1).toInt(),
+                   qMax(1, other->fieldValue(QStringLiteral("data_length"), 1).toInt()))
+                == pointKey(
+                    segment, address,
+                    point->fieldValue(QStringLiteral("bit_start"), -1).toInt(),
+                    length)) {
+            QMessageBox::warning(
+                this, trs("Edit Point"),
+                trs("Point name and device address must be unique."));
+            refreshExistingPoints();
+            return;
+        }
+    }
+
+    const QString reportText = textAt(kExistingReportingColumn);
+    const bool changeReporting = reportText.contains(trs("Change"));
+    const QRegularExpressionMatch reportNumber =
+        QRegularExpression(QStringLiteral("(\\d+(?:\\.\\d+)?)")).match(reportText);
+    const int reportCycle = reportNumber.hasMatch()
+        ? qRound(reportNumber.captured(1).toDouble()) : 0;
+    QVariantMap fields = point->fieldValues();
+    fields.insert(QStringLiteral("var_name"), pointName);
+    fields.insert(QStringLiteral("description"), textAt(kExistingDescriptionColumn));
+    setPointAddressFields(
+        fields, isOpcUaDevice(), isOpcDaDevice(), segment, address,
+        isOpcUaDevice()
+            ? normalizedOpcUaPointAddress(segment, address).displayAddress()
+            : (isOpcDaDevice() ? address : displayAddress(segment, address)));
+    fields.insert(QStringLiteral("data_type"), dataType);
+    fields.insert(QStringLiteral("data_type_name"), dataType);
+    fields.insert(QStringLiteral("data_length"), length);
+    fields.insert(QStringLiteral("data_len"), length);
+    fields.insert(QStringLiteral("get_cycle"),
+                  qMax(1, qRound(samplingSeconds * 1000.0)));
+    fields.insert(QStringLiteral("cycle_report_time"), reportCycle);
+    fields.insert(QStringLiteral("cycle_report_type"), reportCycle > 0 ? 1 : 0);
+    fields.insert(QStringLiteral("change_report_type"),
+                  changeReporting ? 1 : 0);
+    point->setFieldValues(fields);
+    m_hasChanges = true;
+
+    m_refreshingExisting = true;
+    {
+        QSignalBlocker blocker(m_existingTable);
+        QTableWidgetItem *reportItem =
+            m_existingTable->item(item->row(), kExistingReportingColumn);
+        if (reportItem != nullptr) reportItem->setText(reportingText(point));
+        QTableWidgetItem *typeItem =
+            m_existingTable->item(item->row(), kExistingTypeColumn);
+        if (typeItem != nullptr) typeItem->setText(dataType);
+        QTableWidgetItem *lengthItem =
+            m_existingTable->item(item->row(), kExistingLengthColumn);
+        if (lengthItem != nullptr) {
+            lengthItem->setText(QString::number(length));
+            setLengthItemEditable(
+                lengthItem, isVariableLengthDevicePointType(dataType));
+        }
+    }
+    m_refreshingExisting = false;
+    filterExistingPoints();
+}
+
+void DeviceVariableEditorDialog::regeneratePreview()
+{
+    refreshSegmentInfo();
+    m_previewPoints.clear();
+    if (m_device == nullptr) {
+        refreshPreviewTable();
+        return;
+    }
+
+    QString segment;
+    QString address;
+    QString dataType;
+    int length = 1;
+    int bitStart = -1;
+    if (isOpcUaDevice() || isOpcDaDevice()) {
+        if (m_opcTagEdit == nullptr || m_opcDataTypeCombo == nullptr) {
+            refreshPreviewTable();
+            return;
+        }
+        segment = isOpcUaDevice() && m_opcNamespaceSpin != nullptr
+            ? QString::number(m_opcNamespaceSpin->value()) : QString();
+        address = m_opcTagEdit->text().trimmed();
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(segment, address);
+            segment = normalized.namespaceIndex;
+            address = normalized.identifier;
+        }
+        dataType = m_opcDataTypeCombo->currentText();
+    } else if (m_addressSelector != nullptr) {
+        const ControlDcValueSelection selection = m_addressSelector->selection();
+        segment = selection.segment;
+        address = selection.address;
+        dataType = selection.dataType;
+        length = selection.length;
+        bitStart = selection.bitStart;
+    }
+    if (address.isEmpty() || ((!isOpcUaDevice() && !isOpcDaDevice()) && segment.isEmpty())) {
+        refreshPreviewTable();
+        return;
+    }
+
+    QSet<QString> usedKeys;
+    QSet<QString> usedNames;
+    for (DevicePoint *point : m_device->points()) {
+        if (point == nullptr) continue;
+        QString pointSegment = (isOpcUaDevice() || isOpcDaDevice())
+            ? opcNamespaceText(point)
+            : fieldText(point, QStringLiteral("dc_addr_map_name"));
+        QString offset = (isOpcUaDevice() || isOpcDaDevice())
+            ? opcTagText(point)
+            : fieldText(point, QStringLiteral("offset_addr"));
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(pointSegment, offset);
+            pointSegment = normalized.namespaceIndex;
+            offset = normalized.identifier;
+        }
+        if (offset.isEmpty() && !pointSegment.isEmpty()) {
+            const QString visibleAddress = point->addressText().trimmed();
+            if (visibleAddress.startsWith(pointSegment, Qt::CaseInsensitive)) {
+                offset = visibleAddress.mid(pointSegment.size()).trimmed();
+            }
+        }
+        if (!pointSegment.isEmpty() && !offset.isEmpty()) {
+            usedKeys.insert(pointKey(
+                pointSegment, offset,
+                point->fieldValue(QStringLiteral("bit_start"), -1).toInt(),
+                qMax(1, point->fieldValue(QStringLiteral("data_length"), 1).toInt())));
+        }
+        usedNames.insert(normalizedKeyPart(point->pointName()));
+    }
+
+    for (int row = 0; row < m_countSpin->value(); ++row) {
+        PreviewPoint point;
+        point.segment = segment;
+        point.address = nextAddress(address, row);
+        point.dataType = dataType;
+        point.length = length;
+        point.bitStart = bitStart;
+        point.displayAddress = isOpcUaDevice()
+            ? normalizedOpcUaPointAddress(point.segment, point.address).displayAddress()
+            : displayAddress(point.segment,
+                             addressWithBitField(point.address, point.bitStart, point.length));
+        point.name = defaultPointName(point.address, row);
+        point.description = m_descriptionEdit->text();
+
+        const bool addressConflict = usedKeys.contains(
+            pointKey(point.segment, point.address, point.bitStart, point.length));
+        const bool nameConflict = usedNames.contains(normalizedKeyPart(point.name));
+        if (addressConflict || nameConflict) continue;
+        usedKeys.insert(pointKey(point.segment, point.address, point.bitStart, point.length));
+        usedNames.insert(normalizedKeyPart(point.name));
+        m_previewPoints.append(point);
+    }
+    refreshPreviewTable();
+}
+
+void DeviceVariableEditorDialog::refreshSegmentInfo()
+{
+    if (m_segmentInfoLabel == nullptr) return;
+    if (m_addressSelector == nullptr) {
+        m_segmentInfoLabel->clear();
+        m_segmentInfoLabel->setVisible(false);
+        return;
+    }
+
+    m_segmentInfoLabel->setVisible(true);
+    const QString selectedName = m_addressSelector->selection().segment.trimmed();
+    const DeviceInterfaceSegment *segment =
+        devicePointSegmentForName(m_segments, selectedName);
+    if (segment == nullptr) {
+        m_segmentInfoLabel->clear();
+        m_segmentInfoLabel->setToolTip(QString());
+        return;
+    }
+
+    const DevicePointSegmentAddressRange range =
+        devicePointSegmentAddressRange(*segment);
+    const auto shownValue = [](const QString &value) {
+        return value.trimmed().isEmpty() ? QStringLiteral("--") : value.trimmed();
+    };
+    const QString startAddress = usesOneBasedModbusPresentation(selectedName)
+        ? QStringLiteral("1") : range.startAddress;
+    const QString endAddress = usesOneBasedModbusPresentation(selectedName)
+        ? QStringLiteral("65536") : range.endAddress;
+    const QString text = QStringLiteral("%1: %2    %3: %4    %5: %6    %7: %8")
+        .arg(trs("Segment"), shownValue(devicePointSegmentName(*segment)),
+             trs("Start Address"), shownValue(startAddress),
+             trs("End Address"), shownValue(endAddress),
+             trs("Type"), shownValue(segment->bitWord));
+    m_segmentInfoLabel->setText(text);
+    m_segmentInfoLabel->setToolTip(text);
+}
+
+void DeviceVariableEditorDialog::refreshPreviewTable()
+{
+    if (m_previewTable == nullptr) return;
+    m_refreshingPreview = true;
+    QSignalBlocker blocker(m_previewTable);
+    m_previewTable->setRowCount(0);
+    for (int row = 0; row < m_previewPoints.size(); ++row) {
+        const PreviewPoint &point = m_previewPoints.at(row);
+        m_previewTable->insertRow(row);
+        auto *nameItem = new QTableWidgetItem(point.name);
+        m_previewTable->setItem(row, kPreviewNameColumn, nameItem);
+        m_previewTable->setItem(row, kPreviewSegmentColumn, new QTableWidgetItem(point.segment));
+        m_previewTable->setItem(row, kPreviewAddressColumn,
+                                new QTableWidgetItem(point.displayAddress));
+        m_previewTable->setItem(row, kPreviewTypeColumn, new QTableWidgetItem(point.dataType));
+        m_previewTable->setItem(row, kPreviewLengthColumn, new QTableWidgetItem(QString::number(point.length)));
+        m_previewTable->setItem(row, kPreviewDescriptionColumn, new QTableWidgetItem(point.description));
+
+    }
+    m_refreshingPreview = false;
+}
+
+bool DeviceVariableEditorDialog::appendSelectedPoints()
+{
+    const QVector<PreviewPoint> pointsToAdd = m_previewPoints;
+    if (pointsToAdd.isEmpty()) {
+        QMessageBox::information(this, trs("Add Points"), trs("There are no new points to add."));
+        return false;
+    }
+    if (!appendPoints(pointsToAdd)) return false;
+
+    advanceStartAddress(pointsToAdd.size());
+    regeneratePreview();
+    return true;
+}
+
+bool DeviceVariableEditorDialog::appendPoints(const QVector<PreviewPoint> &pointsToAdd)
+{
+    if (pointsToAdd.isEmpty() || m_device == nullptr) return false;
+
+    ProjectDocument *projectDocument = resolveProjectDocument(m_device);
+    if (projectDocument == nullptr) {
+        QMessageBox::warning(this, trs("Add Points"), trs("Project document is unavailable."));
+        return false;
+    }
+
+    QSet<QString> usedKeys;
+    QSet<QString> usedNames;
+    for (DevicePoint *point : m_device->points()) {
+        if (point == nullptr) continue;
+        const NormalizedOpcUaPointAddress opcAddress =
+            storedOpcUaPointAddress(point);
+        usedKeys.insert(pointKey(
+            isOpcUaDevice()
+                ? opcAddress.namespaceIndex
+                : (isOpcDaDevice() ? QString()
+                                   : fieldText(point, QStringLiteral("dc_addr_map_name"))),
+            isOpcUaDevice()
+                ? opcAddress.identifier
+                : (isOpcDaDevice() ? opcTagText(point)
+                                   : fieldText(point, QStringLiteral("offset_addr"))),
+            point->fieldValue(QStringLiteral("bit_start"), -1).toInt(),
+            qMax(1, point->fieldValue(QStringLiteral("data_length"), 1).toInt())));
+        usedNames.insert(normalizedKeyPart(point->pointName()));
+    }
+    for (const PreviewPoint &point : pointsToAdd) {
+        if (usedKeys.contains(pointKey(
+                point.segment, point.address, point.bitStart, point.length))
+            || usedNames.contains(normalizedKeyPart(point.name))) {
+            QMessageBox::warning(this, trs("Add Points"), trs("A preview point conflicts with an existing point."));
+            return false;
+        }
+        usedKeys.insert(pointKey(
+            point.segment, point.address, point.bitStart, point.length));
+        usedNames.insert(normalizedKeyPart(point.name));
+    }
+
+    const QVariantMap reportingDefaults = reportingDefaultsForNewPoint();
+    QStringList pointIds;
+    pointIds.reserve(pointsToAdd.size());
+    QVector<DevicePoint *> addedPoints;
+    addedPoints.reserve(pointsToAdd.size());
+    const auto rollbackAddedPoints = [this, &addedPoints]() {
+        for (auto it = addedPoints.crbegin(); it != addedPoints.crend(); ++it) {
+            m_device->removePoint(*it);
+        }
+    };
+    for (int index = 0; index < pointsToAdd.size(); ++index) {
+        QString errorMessage;
+        const QString pointId = ProjectStorage::nextPointId(projectDocument, &errorMessage);
+        if (pointId.isEmpty()) {
+            rollbackAddedPoints();
+            QMessageBox::warning(this, trs("Add Points"), errorMessage.isEmpty() ? trs("Unable to allocate point ID.") : errorMessage);
+            return false;
+        }
+        pointIds.append(pointId);
+        const PreviewPoint &source = pointsToAdd.at(index);
+        DevicePoint *point = m_device->addPoint(pointId, source.name);
+        if (point == nullptr) {
+            rollbackAddedPoints();
+            QMessageBox::warning(
+                this,
+                trs("Add Points"),
+                trs("Unable to allocate point ID."));
+            return false;
+        }
+        addedPoints.push_back(point);
+
+        QVariantMap fields;
+        fields.insert(QStringLiteral("var_id"), pointId);
+        fields.insert(QStringLiteral("eqpt_id"), m_device->deviceId());
+        fields.insert(QStringLiteral("dc_dev_id"), m_device->deviceId());
+        fields.insert(QStringLiteral("dc_dev_code"), m_device->deviceCode());
+        fields.insert(QStringLiteral("dc_dev_var_code"), pointId);
+        fields.insert(QStringLiteral("var_name"), source.name);
+        fields.insert(QStringLiteral("description"), source.description.isEmpty() ? source.name : source.description);
+        setPointAddressFields(fields, isOpcUaDevice(), isOpcDaDevice(),
+                              source.segment, source.address,
+                              source.displayAddress);
+        fields.insert(QStringLiteral("data_type"), source.dataType);
+        fields.insert(QStringLiteral("data_type_name"), source.dataType);
+        fields.insert(QStringLiteral("data_length"), source.length);
+        fields.insert(QStringLiteral("data_len"), source.length);
+        fields.insert(QStringLiteral("bit_start"), source.bitStart);
+        fields.insert(QStringLiteral("read_write_type"), QStringLiteral("rw"));
+        fields.insert(QStringLiteral("get_cycle"), 0);
+        fields.insert(QStringLiteral("cycle_report_time"),
+                      reportingDefaults.value(QStringLiteral("cycle_report_time"), 0));
+        fields.insert(QStringLiteral("cycle_report_type"),
+                      reportingDefaults.value(QStringLiteral("cycle_report_type"), 0));
+        fields.insert(QStringLiteral("change_report_type"),
+                      reportingDefaults.value(QStringLiteral("change_report_type"), 0));
+        point->setFieldValues(fields);
+    }
+
+    refreshExistingPoints();
+    selectExistingPoint(pointIds.last());
+    m_hasChanges = true;
+    return true;
+}
+
+void DeviceVariableEditorDialog::addCurrentPoint()
+{
+    if (isOpcUaDevice() || isOpcDaDevice()) {
+        if (m_opcTagEdit == nullptr || m_opcDataTypeCombo == nullptr) return;
+        QString tag = m_opcTagEdit->text().trimmed();
+        PreviewPoint point;
+        point.segment = isOpcUaDevice() && m_opcNamespaceSpin != nullptr
+            ? QString::number(m_opcNamespaceSpin->value()) : QString();
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(point.segment, tag);
+            point.segment = normalized.namespaceIndex;
+            tag = normalized.identifier;
+        }
+        if (tag.isEmpty()) {
+            QMessageBox::warning(this, trs("Add Points"), trs("Tag is required."));
+            return;
+        }
+        point.address = tag;
+        point.displayAddress = isOpcUaDevice()
+            ? normalizedOpcUaPointAddress(point.segment, tag).displayAddress() : tag;
+        point.dataType = m_opcDataTypeCombo->currentText();
+        point.length = 1;
+        point.name = defaultPointName(point.address, 0);
+        point.description = m_descriptionEdit != nullptr ? m_descriptionEdit->text() : QString();
+        if (appendPoints({point})) {
+            advanceStartAddress(1);
+            m_opcTagEdit->setFocus();
+            regeneratePreview();
+        }
+        return;
+    }
+    if (m_addressSelector == nullptr) return;
+    const ControlDcValueSelection selection = m_addressSelector->selection();
+    if (selection.segment.isEmpty() || selection.address.isEmpty()) return;
+
+    PreviewPoint point;
+    point.segment = selection.segment;
+    point.address = selection.address;
+    point.dataType = selection.dataType;
+    point.length = selection.length;
+    point.bitStart = selection.bitStart;
+    point.displayAddress = displayAddress(
+        point.segment, addressWithBitField(point.address, point.bitStart, point.length));
+    point.name = defaultPointName(point.address, 0);
+    point.description = m_descriptionEdit != nullptr ? m_descriptionEdit->text() : QString();
+    if (appendPoints({point})) {
+        advanceStartAddress(1);
+        regeneratePreview();
+    }
+}
+
+void DeviceVariableEditorDialog::importPoints()
+{
+    if (m_device == nullptr) return;
+    const QString path = QFileDialog::getOpenFileName(
+        this, trs("Import Points"), QString(), trs("CSV Files (*.csv);;All Files (*.*)"));
+    if (path.isEmpty()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, trs("Import Points"), trs("Unable to open the selected file."));
+        return;
+    }
+    QTextStream stream(&file);
+    setUtf8TextStreamEncoding(stream);
+    QStringList lines;
+    while (!stream.atEnd()) lines.append(stream.readLine());
+    const DevicePointCsvHeaderInfo headerInfo = findDevicePointCsvHeader(lines);
+    const QChar delimiter = headerInfo.delimiter;
+    const QHash<QString, int> &columns = headerInfo.columns;
+    const int nameColumn = columns.value(QStringLiteral("pointname"), -1);
+    const int addressColumn = columns.value(QStringLiteral("address"), -1);
+    if (nameColumn < 0 || addressColumn < 0) {
+        QMessageBox::warning(this, trs("Import Points"),
+                             trs("The CSV file must contain Point Name and Address columns."));
+        return;
+    }
+
+    const int segmentColumn = columns.value(QStringLiteral("segment"), -1);
+    const int typeColumn = columns.value(QStringLiteral("type"), -1);
+    const int lengthColumn = columns.value(QStringLiteral("length"), -1);
+    const int bitStartColumn = columns.value(QStringLiteral("bitstart"), -1);
+    const int descriptionColumn = columns.value(QStringLiteral("description"), -1);
+    QVector<PreviewPoint> points;
+    for (int lineIndex = headerInfo.lineIndex + 1; lineIndex < lines.size(); ++lineIndex) {
+        const QString &line = lines.at(lineIndex);
+        if (line.trimmed().isEmpty()) continue;
+        const QStringList cells = parseDevicePointCsvLine(line, delimiter);
+        const auto valueAt = [&cells](int index) { return index >= 0 && index < cells.size() ? cells.at(index).trimmed() : QString(); };
+        PreviewPoint point;
+        point.name = valueAt(nameColumn);
+        point.segment = isOpcDaDevice() ? QString() : valueAt(segmentColumn);
+        point.address = valueAt(addressColumn);
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(point.segment, point.address);
+            point.segment = normalized.namespaceIndex;
+            point.address = normalized.identifier;
+        } else if (!isOpcDaDevice()) {
+            point.address = storageAddress(point.segment, point.address);
+        }
+        point.dataType = valueAt(typeColumn);
+        if (point.dataType.isEmpty()) point.dataType = QStringLiteral("INT16");
+        bool lengthOk = false;
+        point.length = valueAt(lengthColumn).toInt(&lengthOk);
+        if (!lengthOk || point.length <= 0) point.length = 1;
+        bool bitStartOk = false;
+        point.bitStart = valueAt(bitStartColumn).toInt(&bitStartOk);
+        if (!bitStartOk) point.bitStart = -1;
+        const int integerBits =
+            ControlDcBitFieldAddress::integerTypeBits(point.dataType);
+        if (isOpcUaDevice() || isOpcDaDevice() || (point.bitStart >= 0
+            && (integerBits <= 0 || point.bitStart >= integerBits
+                || point.length > integerBits - point.bitStart))) {
+            point.bitStart = -1;
+        }
+        point.description = valueAt(descriptionColumn);
+        point.displayAddress = isOpcUaDevice()
+            ? normalizedOpcUaPointAddress(point.segment, point.address).displayAddress()
+            : (isOpcDaDevice() ? point.address : displayAddress(point.segment, point.address));
+        if (!point.name.isEmpty() && !point.address.isEmpty()) points.append(point);
+    }
+    if (points.isEmpty()) {
+        QMessageBox::information(this, trs("Import Points"), trs("There are no valid points to import."));
+        return;
+    }
+    appendPoints(points);
+}
+
+void DeviceVariableEditorDialog::exportPoints() const
+{
+    if (m_device == nullptr) return;
+    const QString path = QFileDialog::getSaveFileName(
+        const_cast<DeviceVariableEditorDialog *>(this), trs("Export Points"),
+        QStringLiteral("points.csv"), trs("CSV Files (*.csv);;All Files (*.*)"));
+    if (path.isEmpty()) return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        QMessageBox::warning(const_cast<DeviceVariableEditorDialog *>(this), trs("Export Points"),
+                             trs("Unable to create the selected file."));
+        return;
+    }
+    // Write a real UTF-8 BOM. Streaming QChar::ByteOrderMark directly can
+    // serialize its decimal code point (65279) instead of EF BB BF.
+    file.write(QByteArray("\xEF\xBB\xBF", 3));
+    QTextStream stream(&file);
+    setUtf8TextStreamEncoding(stream);
+    const QStringList headers = devicePointCsvHeaders();
+    QStringList encodedHeaders;
+    encodedHeaders.reserve(headers.size());
+    for (const QString &header : headers) encodedHeaders.append(devicePointCsvCell(header));
+    stream << encodedHeaders.join(QLatin1Char(',')) << QLatin1Char('\n');
+    for (DevicePoint *point : m_device->points()) {
+        if (point == nullptr) continue;
+        const QStringList row = {
+            devicePointCsvCell(point->pointName()),
+            devicePointCsvCell(isOpcDaDevice() ? QString()
+                                    : ((isOpcUaDevice() || isOpcDaDevice())
+                                           ? opcNamespaceText(point)
+                                           : fieldText(point, QStringLiteral("dc_addr_map_name")))),
+            devicePointCsvCell((isOpcUaDevice() || isOpcDaDevice())
+                        ? opcTagText(point)
+                        : displayAddress(
+                              fieldText(point, QStringLiteral("dc_addr_map_name")),
+                              fieldText(point, QStringLiteral("offset_addr")))),
+            devicePointCsvCell(point->dataType()),
+            devicePointCsvCell(QString::number(point->fieldValue(QStringLiteral("data_length"), 1).toInt())),
+            devicePointCsvCell(QString::number(point->fieldValue(QStringLiteral("bit_start"), -1).toInt())),
+            devicePointCsvCell(point->description())
+        };
+        stream << row.join(QLatin1Char(',')) << QLatin1Char('\n');
+    }
+}
+
+void DeviceVariableEditorDialog::editExistingPoint(int row)
+{
+    if (m_device == nullptr || m_existingTable == nullptr || row < 0) return;
+    QTableWidgetItem *nameItem = m_existingTable->item(row, kExistingNameColumn);
+    DevicePoint *point = nameItem != nullptr
+        ? m_device->findPoint(nameItem->data(Qt::UserRole).toString()) : nullptr;
+    editPoint(point);
+}
+
+bool DeviceVariableEditorDialog::editPoint(DevicePoint *point)
+{
+    if (m_device == nullptr || point == nullptr
+        || m_device->findPoint(point->pointId()) != point) return false;
+
+    QDialog dialog(this);
+    const QString driverName = m_device->driverName().trimmed();
+    const QString deviceName = m_device->displayName().trimmed();
+    const QString deviceDisplay = driverName.isEmpty()
+        ? deviceName
+        : (deviceName.isEmpty() ? driverName
+                                : QStringLiteral("%1/%2").arg(driverName, deviceName));
+    dialog.setWindowTitle(deviceDisplay.isEmpty()
+        ? trs("Edit Point")
+        : QStringLiteral("%1 - %2").arg(trs("Edit Point"), deviceDisplay));
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setSpacing(UiScale::px(6, &dialog));
+
+    auto *basicGroup = new QGroupBox(trs("Basic Information"), &dialog);
+    auto *basicGrid = new QGridLayout(basicGroup);
+    basicGrid->setHorizontalSpacing(UiScale::px(6, basicGroup));
+    basicGrid->setVerticalSpacing(UiScale::px(4, basicGroup));
+
+    auto *varIdEdit = new QLineEdit(
+        fieldText(point, QStringLiteral("var_id")).isEmpty()
+            ? point->pointId()
+            : fieldText(point, QStringLiteral("var_id")),
+        &dialog);
+    varIdEdit->setReadOnly(true);
+    varIdEdit->setFocusPolicy(Qt::NoFocus);
+    auto *nameEdit = new QLineEdit(point->pointName(), &dialog);
+    const int firstColumnWidth = UiScale::px(100, &dialog);
+    varIdEdit->setFixedWidth(firstColumnWidth);
+    nameEdit->setFixedWidth(firstColumnWidth);
+    int pointFieldWidth = firstColumnWidth;
+
+    QLineEdit *segmentEdit = nullptr;
+    QLineEdit *addressEdit = nullptr;
+    QComboBox *typeCombo = nullptr;
+    QSpinBox *lengthSpin = nullptr;
+    ControlDcValueSelectWidget *addressSelector = nullptr;
+    const int storedLength = qMax(
+        1,
+        point->fieldValue(
+            QStringLiteral("data_length"),
+            point->fieldValue(QStringLiteral("data_len"), 1)).toInt());
+    if (isOpcUaDevice() || isOpcDaDevice()) {
+        QString opcNamespace = opcNamespaceText(point);
+        QString opcTag = opcTagText(point);
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(opcNamespace, opcTag);
+            opcNamespace = normalized.namespaceIndex;
+            opcTag = normalized.identifier;
+        }
+        segmentEdit = new QLineEdit(opcNamespace, &dialog);
+        addressEdit = new QLineEdit(opcTag, &dialog);
+        typeCombo = new QComboBox(&dialog);
+        typeCombo->addItems({QStringLiteral("BOOL"), QStringLiteral("INT16"), QStringLiteral("UINT16"),
+                             QStringLiteral("INT32"), QStringLiteral("UINT32"), QStringLiteral("FLOAT"),
+                             QStringLiteral("DOUBLE"), QStringLiteral("String")});
+        const int dataTypeIndex = typeCombo->findText(point->dataType());
+        if (dataTypeIndex >= 0) typeCombo->setCurrentIndex(dataTypeIndex);
+        else typeCombo->setCurrentText(point->dataType());
+        lengthSpin = new QSpinBox(&dialog);
+        lengthSpin->setRange(1, 999999);
+        lengthSpin->setValue(storedLength);
+        lengthSpin->setFixedWidth(UiScale::px(72, lengthSpin));
+        const auto updateLengthState = [typeCombo, lengthSpin](const QString &type) {
+            const bool variableLength = type.compare(QStringLiteral("String"), Qt::CaseInsensitive) == 0
+                || type.compare(QStringLiteral("Raw"), Qt::CaseInsensitive) == 0;
+            if (!variableLength) lengthSpin->setValue(1);
+            lengthSpin->setEnabled(variableLength);
+        };
+        connect(typeCombo, &QComboBox::currentTextChanged, &dialog, updateLengthState);
+        updateLengthState(typeCombo->currentText());
+    } else {
+        ControlDcValueSelection initialSelection;
+        initialSelection.deviceId = m_device->deviceId();
+        initialSelection.segment = fieldText(point, QStringLiteral("dc_addr_map_name"));
+        initialSelection.address = fieldText(point, QStringLiteral("offset_addr"));
+        initialSelection.dataType = point->dataType();
+        initialSelection.length = storedLength;
+        initialSelection.bitStart = point->fieldValue(QStringLiteral("bit_start"), -1).toInt();
+        addressSelector = new ControlDcValueSelectWidget(
+            resolveProjectDocument(m_device), initialSelection, &dialog);
+        addressSelector->setObjectName(QStringLiteral("pointAddressSelector"));
+        addressSelector->setCompactMode(true);
+        addressSelector->setDeviceLocked(true);
+        addressSelector->setDeviceRowVisible(false);
+        addressSelector->setAddressLabelVisible(false);
+        pointFieldWidth = qMax(firstColumnWidth, addressSelector->sizeHint().width());
+        addressSelector->setFixedWidth(pointFieldWidth);
+        nameEdit->setFixedWidth(pointFieldWidth);
+    }
+    auto *descriptionEdit = new QLineEdit(point->description(), &dialog);
+    descriptionEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *acquisitionCycleCombo = new QComboBox(&dialog);
+    for (int milliseconds = 500; milliseconds <= 30000; milliseconds += 500) {
+        acquisitionCycleCombo->addItem(
+            trs("%1 s").arg(millisecondsAsSecondsText(milliseconds)),
+            milliseconds);
+    }
+    for (int seconds = 31; seconds <= 120; ++seconds) {
+        acquisitionCycleCombo->addItem(trs("%1 s").arg(seconds), seconds * 1000);
+    }
+    const int storedAcquisitionCycle =
+        point->fieldValue(QStringLiteral("get_cycle"), 0).toInt();
+    const int effectiveAcquisitionCycle =
+        storedAcquisitionCycle > 0 ? storedAcquisitionCycle : 1000;
+    int acquisitionCycleIndex = acquisitionCycleCombo->findData(effectiveAcquisitionCycle);
+    if (acquisitionCycleIndex < 0) {
+        acquisitionCycleCombo->addItem(
+            trs("%1 s").arg(millisecondsAsSecondsText(effectiveAcquisitionCycle)),
+            effectiveAcquisitionCycle);
+        acquisitionCycleIndex = acquisitionCycleCombo->count() - 1;
+    }
+    acquisitionCycleCombo->setCurrentIndex(acquisitionCycleIndex);
+    acquisitionCycleCombo->setFixedWidth(firstColumnWidth);
+    acquisitionCycleCombo->setToolTip(
+        trs("Displayed in seconds and stored in milliseconds. Empty or 0 uses a 1-second sampling cycle."));
+    auto *reportCycleCombo = new QComboBox(&dialog);
+    addPeriodicReportingItems(reportCycleCombo);
+    const int storedReportCycle =
+        point->fieldValue(QStringLiteral("cycle_report_type"), 0).toInt() > 0
+        ? qMax(0, point->fieldValue(QStringLiteral("cycle_report_time"), 0).toInt())
+        : 0;
+    int reportCycleIndex = reportCycleCombo->findData(storedReportCycle);
+    if (reportCycleIndex < 0 && storedReportCycle > 0) {
+        reportCycleCombo->addItem(
+            trs("%1 ms").arg(storedReportCycle),
+            storedReportCycle);
+        reportCycleIndex = reportCycleCombo->count() - 1;
+    }
+    reportCycleCombo->setCurrentIndex(qMax(0, reportCycleIndex));
+    reportCycleCombo->setFixedWidth(firstColumnWidth);
+    reportCycleCombo->setToolTip(
+        trs("Periodic reporting interval in milliseconds. No Reporting disables periodic reporting."));
+    auto *changeReportingCheck = new QCheckBox(trs("Change Reporting"), &dialog);
+    changeReportingCheck->setToolTip(
+        trs("Report only when the value changes. It can be combined with periodic reporting."));
+    const QVariant storedChangeReporting =
+        point->fieldValue(QStringLiteral("change_report_type"));
+    changeReportingCheck->setChecked(
+        storedChangeReporting.isValid()
+        && !storedChangeReporting.isNull()
+        && !storedChangeReporting.toString().trimmed().isEmpty()
+        && storedChangeReporting.toInt() != 0);
+    auto *byteOrderCombo = new QComboBox(&dialog);
+    byteOrderCombo->setFixedWidth(UiScale::px(132, byteOrderCombo));
+
+    const auto refreshByteOrder = [byteOrderCombo](const QString &dataType) {
+        const QString oldValue = byteOrderCombo->currentData().toString();
+        const int byteCount = devicePointByteOrderWidth(dataType);
+        byteOrderCombo->clear();
+        byteOrderCombo->addItem(trs("Default"), QString());
+        for (const QString &order : devicePointByteOrders(byteCount)) {
+            byteOrderCombo->addItem(formatDevicePointByteOrder(order), order);
+        }
+        byteOrderCombo->setEnabled(byteCount >= 4);
+        const QString normalized = normalizedDevicePointByteOrder(oldValue, byteCount);
+        const int index = byteOrderCombo->findData(normalized);
+        byteOrderCombo->setCurrentIndex(index >= 0 ? index : 0);
+    };
+    const QString storedByteOrder = point->fieldValue(QStringLiteral("byte_code")).toString();
+    byteOrderCombo->addItem(QString(), storedByteOrder);
+    if (addressSelector != nullptr) {
+        connect(addressSelector, &ControlDcValueSelectWidget::selectionChanged,
+                &dialog, [refreshByteOrder](const ControlDcValueSelection &selection) {
+                    refreshByteOrder(selection.dataType);
+                });
+        refreshByteOrder(addressSelector->selection().dataType);
+    } else {
+        connect(typeCombo, &QComboBox::currentTextChanged, &dialog, refreshByteOrder);
+        refreshByteOrder(typeCombo->currentText());
+    }
+
+    auto *enableLuaCheck = new QCheckBox(trs("Enable"), &dialog);
+    enableLuaCheck->setChecked(
+        point->fieldValue(QStringLiteral("enable_lua"), 0).toInt() != 0);
+    auto *scriptEditor = new SciScriptEditor(&dialog);
+    scriptEditor->setLanguage(QStringLiteral("lua"));
+    scriptEditor->setDisplayMode(SciScriptEditor::DisplayMode::CompactScript);
+    scriptEditor->setPlainText(point->fieldValue(QStringLiteral("lua_str")).toString());
+    scriptEditor->setMinimumHeight(UiScale::px(140, scriptEditor));
+    scriptEditor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+    auto *scriptGroup = new QGroupBox(trs("Lua Script"), &dialog);
+    auto *scriptLayout = new QVBoxLayout(scriptGroup);
+    scriptLayout->setContentsMargins(UiScale::px(8, scriptGroup), UiScale::px(6, scriptGroup),
+                                     UiScale::px(8, scriptGroup), UiScale::px(8, scriptGroup));
+    auto *scriptHelp = new QLabel(
+        QStringLiteral("%1: value    %2: return value    %3 %4: ui:readByID('var_id')")
+            .arg(trs("Current Value"), trs("Result"), trs("Read"),
+                 QStringLiteral("%1 %2").arg(trs("Other"), trs("Point"))),
+        scriptGroup);
+    auto *scriptCommands = new QHBoxLayout();
+    scriptCommands->setContentsMargins(0, 0, 0, 0);
+    scriptCommands->setSpacing(UiScale::px(6, scriptGroup));
+    auto *exampleButton = new QPushButton(trs("Insert Lua Example"), scriptGroup);
+    auto *selectPointButton = new QPushButton(
+        QStringLiteral("%1 %2").arg(trs("Select"), trs("Point")), scriptGroup);
+    auto *pointMenu = new QMenu(selectPointButton);
+    selectPointButton->setMenu(pointMenu);
+    scriptCommands->addWidget(exampleButton);
+    scriptCommands->addWidget(selectPointButton);
+    scriptCommands->addStretch(1);
+    scriptLayout->addWidget(scriptHelp);
+    scriptLayout->addLayout(scriptCommands);
+    scriptLayout->addWidget(scriptEditor, 1);
+    scriptGroup->setVisible(enableLuaCheck->isChecked());
+
+    const auto insertAtCursor = [scriptEditor](const QString &text) {
+        int line = 0;
+        int column = 0;
+        scriptEditor->getCursorPosition(&line, &column);
+        scriptEditor->insertAt(text, line, column);
+        scriptEditor->setCursorPosition(line, column + text.size());
+        scriptEditor->setFocus();
+    };
+    connect(exampleButton, &QPushButton::clicked, &dialog, [scriptEditor]() {
+        const QString example = QStringLiteral(
+            "local otherValue = %1\n"
+            "return value\n").arg(devicePointLuaReadExpression(QStringLiteral("1004")));
+        if (scriptEditor->text().trimmed().isEmpty()) {
+            scriptEditor->setText(example);
+            scriptEditor->setCursorPosition(0, 0);
+        } else {
+            QString block = example;
+            if (!scriptEditor->text().endsWith(QLatin1Char('\n'))) block.prepend(QLatin1Char('\n'));
+            scriptEditor->append(block);
+        }
+        scriptEditor->setFocus();
+    });
+
+    const auto addDevicePointMenu = [pointMenu, point, insertAtCursor](DeviceDefinition *device) {
+        if (device == nullptr) return;
+        auto *deviceMenu = new QMenu(
+            device->displayName().trimmed().isEmpty() ? device->deviceId() : device->displayName(),
+            pointMenu);
+        int pointCount = 0;
+        for (DevicePoint *candidate : device->points()) {
+            if (candidate == nullptr || candidate == point) continue;
+            const QString variableId = fieldText(candidate, QStringLiteral("var_id"));
+            if (variableId.isEmpty()) continue;
+            const QString pointName = candidate->pointName().trimmed().isEmpty()
+                ? candidate->pointId() : candidate->pointName();
+            QAction *action = deviceMenu->addAction(
+                QStringLiteral("%1 [%2]").arg(pointName, variableId));
+            connect(action, &QAction::triggered, pointMenu,
+                    [insertAtCursor, variableId]() {
+                        insertAtCursor(devicePointLuaReadExpression(variableId));
+                    });
+            ++pointCount;
+        }
+        if (pointCount > 0) pointMenu->addMenu(deviceMenu);
+        else delete deviceMenu;
+    };
+    ProjectDocument *projectDocument = resolveProjectDocument(m_device);
+    AcquisitionDocument *acquisitionDocument = projectDocument != nullptr
+        ? projectDocument->acquisitionDocument() : nullptr;
+    if (acquisitionDocument != nullptr) {
+        addDevicePointMenu(acquisitionDocument->localHmiDevice());
+        for (AcquisitionLocation *location : acquisitionDocument->locations()) {
+            if (location == nullptr) continue;
+            for (DeviceDefinition *device : location->devices()) addDevicePointMenu(device);
+        }
+    }
+    selectPointButton->setEnabled(!pointMenu->isEmpty());
+
+    const auto rightLabel = [](QLabel *label) {
+        label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        return label;
+    };
+    basicGrid->addWidget(rightLabel(new QLabel(trs("var_id"), basicGroup)), 0, 0);
+    basicGrid->addWidget(varIdEdit, 0, 1);
+    basicGrid->addWidget(rightLabel(new QLabel(trs("Point Name"), basicGroup)), 0, 2);
+    basicGrid->addWidget(nameEdit, 0, 3, 1, 3);
+    if (addressSelector != nullptr) {
+        basicGrid->addWidget(rightLabel(new QLabel(trs("Address"), basicGroup)), 1, 0);
+        basicGrid->addWidget(addressSelector, 1, 1, 1, 5);
+    } else {
+        int column = 0;
+        if (!isOpcDaDevice()) {
+            basicGrid->addWidget(rightLabel(new QLabel(
+                isOpcUaDevice() ? trs("Namespace Index") : trs("Segment"), basicGroup)), 1, column++);
+            basicGrid->addWidget(segmentEdit, 1, column++);
+        }
+        basicGrid->addWidget(rightLabel(new QLabel(
+            (isOpcUaDevice() || isOpcDaDevice()) ? trs("Tag") : trs("Address"), basicGroup)), 1, column++);
+        basicGrid->addWidget(addressEdit, 1, column++);
+        basicGrid->addWidget(rightLabel(new QLabel(trs("Type"), basicGroup)), 1, column++);
+        basicGrid->addWidget(typeCombo, 1, column++);
+        basicGrid->addWidget(rightLabel(new QLabel(trs("Length"), basicGroup)), 2, 0);
+        basicGrid->addWidget(lengthSpin, 2, 1);
+    }
+    const int descriptionRow = addressSelector != nullptr ? 2 : 3;
+    basicGrid->addWidget(rightLabel(new QLabel(trs("Description"), basicGroup)), descriptionRow, 0);
+    basicGrid->addWidget(descriptionEdit, descriptionRow, 1, 1, 5);
+    basicGrid->setColumnStretch(isOpcDaDevice() ? 1 : 3, 1);
+    layout->addWidget(basicGroup);
+
+    auto *acquisitionGroup = new QGroupBox(trs("Acquisition"), &dialog);
+    auto *acquisitionGrid = new QGridLayout(acquisitionGroup);
+    acquisitionGrid->setHorizontalSpacing(UiScale::px(6, acquisitionGroup));
+    acquisitionGrid->setVerticalSpacing(UiScale::px(4, acquisitionGroup));
+    acquisitionGrid->addWidget(rightLabel(new QLabel(trs("Sampling"), acquisitionGroup)), 0, 0);
+    acquisitionGrid->addWidget(acquisitionCycleCombo, 0, 1);
+    acquisitionGrid->addWidget(rightLabel(new QLabel(trs("Periodic Reporting"), acquisitionGroup)), 0, 2);
+    acquisitionGrid->addWidget(reportCycleCombo, 0, 3);
+    acquisitionGrid->addWidget(changeReportingCheck, 0, 4, 1, 2);
+    acquisitionGrid->addWidget(rightLabel(new QLabel(trs("Byte Order"), acquisitionGroup)), 1, 0);
+    acquisitionGrid->addWidget(byteOrderCombo, 1, 1);
+    acquisitionGrid->addWidget(rightLabel(new QLabel(trs("Lua Script"), acquisitionGroup)), 1, 2);
+    acquisitionGrid->addWidget(enableLuaCheck, 1, 3);
+    acquisitionGrid->setColumnStretch(5, 1);
+    auto *reportingHint = new QLabel(
+        QStringLiteral("%1\n%2")
+            .arg(
+                trs("Periodic reporting sends data at the configured interval. "
+                    "Change Reporting sends data immediately when the value changes. "
+                    "They work independently: No Reporting with Change Reporting sends "
+                    "only on value changes; a configured interval with Change Reporting "
+                    "sends when either condition is met."))
+            .arg(trs("Sampling controls how often the device is read; reporting controls "
+                     "how often data is sent.")),
+        &dialog);
+    reportingHint->setWordWrap(true);
+    reportingHint->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    QPalette hintPalette = reportingHint->palette();
+    hintPalette.setColor(QPalette::WindowText, hintPalette.color(QPalette::Mid));
+    reportingHint->setPalette(hintPalette);
+    acquisitionGrid->addWidget(reportingHint, 2, 0, 1, 6);
+    layout->addWidget(acquisitionGroup);
+    layout->addWidget(scriptGroup, 1);
+
+    connect(enableLuaCheck, &QCheckBox::toggled, &dialog,
+            [scriptGroup, &dialog](bool enabled) {
+                scriptGroup->setVisible(enabled);
+                dialog.adjustSize();
+                if (enabled) {
+                    dialog.resize(dialog.width(),
+                                  qMax(dialog.height(), UiScale::px(560, &dialog)));
+                }
+            });
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.resize(UiScale::size(720, enableLuaCheck->isChecked() ? 560 : 390, &dialog));
+    if (dialog.exec() != QDialog::Accepted) return false;
+
+    const QString pointName = nameEdit->text().trimmed();
+    QString segment;
+    QString address;
+    QString dataType;
+    int length = storedLength;
+    int bitStart = -1;
+    if (addressSelector != nullptr) {
+        const ControlDcValueSelection selection = addressSelector->selection();
+        if (!selection.isValid() || !addressSelector->hasValidAddress()) {
+            QMessageBox::warning(
+                this, trs("Edit Point"),
+                trs("Select a valid configured device address."));
+            return false;
+        }
+        segment = selection.segment.trimmed();
+        address = selection.address.trimmed();
+        dataType = selection.dataType.trimmed();
+        length = qMax(1, selection.length);
+        bitStart = selection.bitStart;
+    } else {
+        segment = isOpcDaDevice() ? QString() : segmentEdit->text().trimmed();
+        address = addressEdit->text().trimmed();
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(segment, address);
+            segment = normalized.namespaceIndex;
+            address = normalized.identifier;
+        }
+        dataType = typeCombo->currentText().trimmed();
+        length = qMax(1, lengthSpin->value());
+    }
+    if (pointName.isEmpty() || address.isEmpty() || dataType.isEmpty()
+        || (!isOpcDaDevice() && segment.isEmpty())) {
+        QMessageBox::warning(this, trs("Edit Point"), trs("Point name and address are required."));
+        return false;
+    }
+    QVariantMap fields = point->fieldValues();
+    fields.insert(QStringLiteral("var_name"), pointName);
+    fields.insert(QStringLiteral("description"), descriptionEdit->text().trimmed());
+    fields.insert(QStringLiteral("data_type"), dataType);
+    fields.insert(QStringLiteral("data_type_name"), dataType);
+    fields.insert(QStringLiteral("data_length"), length);
+    fields.insert(QStringLiteral("data_len"), length);
+    fields.insert(QStringLiteral("bit_start"), bitStart);
+    fields.insert(QStringLiteral("get_cycle"), acquisitionCycleCombo->currentData().toInt());
+    const int reportCycleMs = reportCycleCombo->currentData().toInt();
+    fields.insert(QStringLiteral("cycle_report_time"), reportCycleMs);
+    fields.insert(QStringLiteral("cycle_report_type"), reportCycleMs > 0 ? 1 : 0);
+    fields.insert(QStringLiteral("change_report_type"), changeReportingCheck->isChecked() ? 1 : 0);
+    fields.insert(QStringLiteral("byte_code"), byteOrderCombo->currentData().toString());
+    fields.insert(QStringLiteral("enable_lua"), enableLuaCheck->isChecked() ? 1 : 0);
+    fields.insert(QStringLiteral("lua_str"), scriptEditor->toPlainText());
+    setPointAddressFields(
+        fields, isOpcUaDevice(), isOpcDaDevice(), segment, address,
+        isOpcUaDevice()
+            ? normalizedOpcUaPointAddress(segment, address).displayAddress()
+            : (isOpcDaDevice()
+                   ? address
+                   : displayAddress(segment,
+                                    addressWithBitField(address, bitStart, length))));
+    point->setFieldValues(fields);
+    m_hasChanges = true;
+    refreshExistingPoints();
+    selectExistingPoint(point->pointId());
+    regeneratePreview();
+    return true;
+}
+
+void DeviceVariableEditorDialog::editSelectedPoints()
+{
+    if (m_existingTable == nullptr || m_device == nullptr) return;
+    QSet<int> rows;
+    for (const QTableWidgetSelectionRange &range : m_existingTable->selectedRanges()) {
+        for (int row = range.topRow(); row <= range.bottomRow(); ++row)
+            rows.insert(row);
+    }
+    if (rows.isEmpty()) return;
+    if (rows.size() == 1) {
+        editExistingPoint(*rows.constBegin());
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(trs("Edit Selected Points"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout();
+    form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    form->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+
+    auto *samplingCheck = new QCheckBox(trs("Set Sampling"), &dialog);
+    auto *samplingCombo = new QComboBox(&dialog);
+    for (int milliseconds = 500; milliseconds <= 30000; milliseconds += 500) {
+        samplingCombo->addItem(
+            trs("%1 s").arg(millisecondsAsSecondsText(milliseconds)),
+            milliseconds);
+    }
+    samplingCombo->setCurrentIndex(samplingCombo->findData(1000));
+    auto *samplingRow = new QWidget(&dialog);
+    auto *samplingLayout = new QHBoxLayout(samplingRow);
+    samplingLayout->setContentsMargins(0, 0, 0, 0);
+    samplingLayout->addWidget(samplingCheck);
+    samplingLayout->addWidget(samplingCombo);
+    samplingLayout->addStretch(1);
+
+    auto *reportingCheck = new QCheckBox(trs("Set Reporting"), &dialog);
+    auto *reportingCombo = new QComboBox(&dialog);
+    addPeriodicReportingItems(reportingCombo);
+    reportingCombo->setToolTip(
+        trs("Periodic reporting interval in milliseconds. No Reporting disables periodic reporting."));
+    auto *changeCheck = new QCheckBox(trs("Change Reporting"), &dialog);
+    changeCheck->setChecked(false);
+    changeCheck->setToolTip(
+        trs("Report only when the value changes. It can be combined with periodic reporting."));
+    auto *reportingRow = new QWidget(&dialog);
+    auto *reportingLayout = new QHBoxLayout(reportingRow);
+    reportingLayout->setContentsMargins(0, 0, 0, 0);
+    reportingLayout->addWidget(reportingCheck);
+    reportingLayout->addWidget(reportingCombo);
+    reportingLayout->addWidget(changeCheck);
+    reportingLayout->addStretch(1);
+
+    form->addRow(trs("Sampling"), samplingRow);
+    form->addRow(trs("Periodic Reporting"), reportingRow);
+    layout->addLayout(form);
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted) return;
+    if (!samplingCheck->isChecked() && !reportingCheck->isChecked()
+        && !changeCheck->isChecked()) return;
+
+    for (int row : std::as_const(rows)) {
+        QTableWidgetItem *nameItem =
+            m_existingTable->item(row, kExistingNameColumn);
+        DevicePoint *point = nameItem != nullptr
+            ? m_device->findPoint(nameItem->data(Qt::UserRole).toString()) : nullptr;
+        if (point == nullptr) continue;
+        QVariantMap fields = point->fieldValues();
+        if (samplingCheck->isChecked())
+            fields.insert(QStringLiteral("get_cycle"), samplingCombo->currentData().toInt());
+        if (reportingCheck->isChecked()) {
+            const int reportCycleMs = reportingCombo->currentData().toInt();
+            fields.insert(QStringLiteral("cycle_report_time"),
+                          reportCycleMs);
+            fields.insert(QStringLiteral("cycle_report_type"),
+                          reportCycleMs > 0 ? 1 : 0);
+        }
+        if (reportingCheck->isChecked() || changeCheck->isChecked())
+            fields.insert(QStringLiteral("change_report_type"),
+                          changeCheck->isChecked() ? 1 : 0);
+        point->setFieldValues(fields);
+    }
+    m_hasChanges = true;
+    refreshExistingPoints();
+}
+
+QVariantMap DeviceVariableEditorDialog::reportingDefaultsForNewPoint() const
+{
+    QVariantMap defaults{
+        {QStringLiteral("cycle_report_time"), 0},
+        {QStringLiteral("cycle_report_type"), 0},
+        {QStringLiteral("change_report_type"), 0}
+    };
+    if (m_device == nullptr) return defaults;
+
+    DevicePoint *sourcePoint = nullptr;
+    if (m_existingTable != nullptr && m_existingTable->selectionModel() != nullptr) {
+        const QModelIndexList selectedRows =
+            m_existingTable->selectionModel()->selectedRows(kExistingNameColumn);
+        if (!selectedRows.isEmpty()) {
+            QTableWidgetItem *nameItem =
+                m_existingTable->item(selectedRows.first().row(), kExistingNameColumn);
+            if (nameItem != nullptr) {
+                sourcePoint = m_device->findPoint(
+                    nameItem->data(Qt::UserRole).toString());
+            }
+        }
+    }
+    if (sourcePoint == nullptr) {
+        const QVector<DevicePoint *> points = m_device->points();
+        for (auto it = points.crbegin(); it != points.crend(); ++it) {
+            if (*it != nullptr) {
+                sourcePoint = *it;
+                break;
+            }
+        }
+    }
+    if (sourcePoint == nullptr) return defaults;
+
+    const int cycleMs = qMax(
+        0, sourcePoint->fieldValue(QStringLiteral("cycle_report_time"), 0).toInt());
+    const bool cycleEnabled =
+        sourcePoint->fieldValue(QStringLiteral("cycle_report_type"), 0).toInt() > 0
+        && cycleMs > 0;
+    defaults.insert(QStringLiteral("cycle_report_time"), cycleEnabled ? cycleMs : 0);
+    defaults.insert(QStringLiteral("cycle_report_type"), cycleEnabled ? 1 : 0);
+    defaults.insert(
+        QStringLiteral("change_report_type"),
+        sourcePoint->fieldValue(QStringLiteral("change_report_type"), 0).toInt() != 0
+            ? 1 : 0);
+    return defaults;
+}
+
+void DeviceVariableEditorDialog::editAllReporting()
+{
+    if (m_device == nullptr) return;
+    const QVector<DevicePoint *> points = m_device->points();
+    int pointCount = 0;
+    for (DevicePoint *point : points) {
+        if (point != nullptr) ++pointCount;
+    }
+    if (pointCount == 0) return;
+
+    const QVariantMap defaults = reportingDefaultsForNewPoint();
+    QDialog dialog(this);
+    dialog.setWindowTitle(trs("Set Reporting for All Points"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *scopeLabel = new QLabel(
+        trs("The settings below will be applied to all %1 points.").arg(pointCount),
+        &dialog);
+    layout->addWidget(scopeLabel);
+
+    auto *form = new QFormLayout();
+    form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    form->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    auto *reportingCombo = new QComboBox(&dialog);
+    addPeriodicReportingItems(reportingCombo);
+    const int currentCycle = defaults.value(QStringLiteral("cycle_report_time")).toInt();
+    int reportingIndex = reportingCombo->findData(currentCycle);
+    if (reportingIndex < 0 && currentCycle > 0) {
+        reportingCombo->addItem(
+            trs("%1 ms").arg(currentCycle), currentCycle);
+        reportingIndex = reportingCombo->count() - 1;
+    }
+    reportingCombo->setCurrentIndex(qMax(0, reportingIndex));
+    reportingCombo->setToolTip(
+        trs("Periodic reporting interval in milliseconds. No Reporting disables periodic reporting."));
+    auto *changeCheck = new QCheckBox(trs("Change Reporting"), &dialog);
+    changeCheck->setChecked(
+        defaults.value(QStringLiteral("change_report_type")).toInt() != 0);
+    changeCheck->setToolTip(
+        trs("Report only when the value changes. It can be combined with periodic reporting."));
+    form->addRow(trs("Periodic Reporting"), reportingCombo);
+    form->addRow(QString(), changeCheck);
+    layout->addLayout(form);
+
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.setFixedWidth(UiScale::px(420, &dialog));
+    if (dialog.exec() != QDialog::Accepted) return;
+
+    const int reportCycleMs = reportingCombo->currentData().toInt();
+    for (DevicePoint *point : points) {
+        if (point == nullptr) continue;
+        QVariantMap fields = point->fieldValues();
+        fields.insert(QStringLiteral("cycle_report_time"), reportCycleMs);
+        fields.insert(QStringLiteral("cycle_report_type"), reportCycleMs > 0 ? 1 : 0);
+        fields.insert(QStringLiteral("change_report_type"),
+                      changeCheck->isChecked() ? 1 : 0);
+        point->setFieldValues(fields);
+    }
+    m_hasChanges = true;
+    refreshExistingPoints();
+}
+
+void DeviceVariableEditorDialog::copySelectedPoints() const
+{
+    if (m_existingTable == nullptr) return;
+    QSet<int> rows;
+    for (const QTableWidgetSelectionRange &range : m_existingTable->selectedRanges()) {
+        for (int row = range.topRow(); row <= range.bottomRow(); ++row)
+            rows.insert(row);
+    }
+    QList<int> sortedRows = rows.values();
+    std::sort(sortedRows.begin(), sortedRows.end());
+    QStringList lines;
+    for (int row : std::as_const(sortedRows)) {
+        QStringList cells;
+        for (int column : {kExistingNameColumn, kExistingSegmentColumn,
+                           kExistingAddressColumn, kExistingTypeColumn,
+                           kExistingLengthColumn, kExistingDescriptionColumn}) {
+            QTableWidgetItem *item = m_existingTable->item(row, column);
+            cells.append(item != nullptr ? item->text() : QString());
+        }
+        lines.append(cells.join(QLatin1Char('\t')));
+    }
+    if (!lines.isEmpty())
+        QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+}
+
+void DeviceVariableEditorDialog::pastePoints()
+{
+    const QString text = QApplication::clipboard()->text();
+    if (text.trimmed().isEmpty()) return;
+    QVector<PreviewPoint> pastedPoints;
+    const QStringList lines = text.split(
+        QRegularExpression(QStringLiteral("\\r?\\n")), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const QStringList cells = line.contains(QLatin1Char('\t'))
+            ? line.split(QLatin1Char('\t')) : parseDevicePointCsvLine(line);
+        if (cells.size() < 4) continue;
+        PreviewPoint point;
+        point.name = cells.at(0).trimmed();
+        point.segment = isOpcDaDevice() ? QString() : cells.at(1).trimmed();
+        point.address = cells.at(2).trimmed();
+        if (isOpcUaDevice()) {
+            const NormalizedOpcUaPointAddress normalized =
+                normalizedOpcUaPointAddress(point.segment, point.address);
+            point.segment = normalized.namespaceIndex;
+            point.address = normalized.identifier;
+        } else if (!isOpcDaDevice()) {
+            point.address = storageAddress(point.segment, point.address);
+        }
+        point.dataType = cells.at(3).trimmed();
+        bool lengthOk = false;
+        point.length = cells.value(4).trimmed().toInt(&lengthOk);
+        if (!lengthOk || point.length <= 0) point.length = 1;
+        point.description = cells.value(5);
+        point.displayAddress = isOpcUaDevice()
+            ? normalizedOpcUaPointAddress(point.segment, point.address).displayAddress()
+            : (isOpcDaDevice() ? point.address
+                               : displayAddress(point.segment, point.address));
+        if (!point.name.isEmpty() && !point.address.isEmpty()
+            && !point.dataType.isEmpty())
+            pastedPoints.append(point);
+    }
+    if (pastedPoints.isEmpty()) {
+        QMessageBox::information(
+            this, trs("Paste Points"),
+            trs("Clipboard data must contain name, segment, address and type columns."));
+        return;
+    }
+    if (appendPoints(pastedPoints)) regeneratePreview();
+}
+
+void DeviceVariableEditorDialog::selectExistingPoint(const QString &pointId)
+{
+    if (m_existingTable == nullptr || pointId.isEmpty()) return;
+    for (int row = 0; row < m_existingTable->rowCount(); ++row) {
+        QTableWidgetItem *item = m_existingTable->item(row, kExistingNameColumn);
+        if (item == nullptr || item->data(Qt::UserRole).toString() != pointId) continue;
+        m_existingTable->clearSelection();
+        m_existingTable->selectRow(row);
+        m_existingTable->setCurrentCell(row, kExistingNameColumn);
+        m_existingTable->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+        return;
+    }
+}
+
+bool DeviceVariableEditorDialog::isOpcUaDevice() const
+{
+    return m_device != nullptr
+        && m_device->driverName().compare(QStringLiteral("opc_ua_client"), Qt::CaseInsensitive) == 0;
+}
+
+bool DeviceVariableEditorDialog::isOpcDaDevice() const
+{
+    return m_device != nullptr
+        && m_device->driverName().compare(QStringLiteral("opc_da_client"), Qt::CaseInsensitive) == 0;
+}
+
+bool DeviceVariableEditorDialog::usesOneBasedModbusPresentation(
+    const QString &segment) const
+{
+    if (m_device == nullptr
+        || m_device->extProperties().value(QStringLiteral("address_base"), 0).toInt() != 0
+        || !ModbusAddressPresentation::isAreaSegment(segment)) {
+        return false;
+    }
+    const QString identity = QStringLiteral("%1 %2 %3 %4")
+        .arg(m_device->interfaceId(), m_device->driverName(),
+             m_device->driverCode(), m_device->driverFile());
+    return identity.contains(QStringLiteral("modbus"), Qt::CaseInsensitive);
+}
+
+void DeviceVariableEditorDialog::removeSelectedExistingPoint()
+{
+    if (m_device == nullptr || m_existingTable == nullptr) return;
+    const QList<QTableWidgetSelectionRange> ranges = m_existingTable->selectedRanges();
+    QSet<int> rows;
+    for (const QTableWidgetSelectionRange &range : ranges) {
+        for (int row = range.topRow(); row <= range.bottomRow(); ++row) rows.insert(row);
+    }
+    if (rows.isEmpty()) return;
+
+    const QMessageBox::StandardButton choice = QMessageBox::question(
+        this,
+        trs("Delete Point"),
+        trs("Delete %1 selected points?").arg(rows.size()),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (choice != QMessageBox::Yes) return;
+
+    bool removedAny = false;
+    for (int row : std::as_const(rows)) {
+        QTableWidgetItem *nameItem = m_existingTable->item(row, kExistingNameColumn);
+        DevicePoint *point = nameItem != nullptr
+            ? m_device->findPoint(nameItem->data(Qt::UserRole).toString()) : nullptr;
+        removedAny = (point != nullptr && m_device->removePoint(point)) || removedAny;
+    }
+    if (!removedAny) return;
+    m_hasChanges = true;
+    refreshExistingPoints();
+    regeneratePreview();
+}
+
+void DeviceVariableEditorDialog::clearCurrentPreview()
+{
+    m_previewPoints.clear();
+    refreshPreviewTable();
+}
+
+QString DeviceVariableEditorDialog::nextAddress(const QString &startAddress, int row) const
+{
+    return advancedDevicePointAddress(
+        startAddress, row, m_stepSpin != nullptr ? m_stepSpin->value() : 1);
+}
+
+QString DeviceVariableEditorDialog::defaultPointName(const QString &address, int row) const
+{
+    const QString prefix = m_namePrefixEdit->text().trimmed();
+    if ((isOpcUaDevice() || isOpcDaDevice()) && prefix.isEmpty()) {
+        const QString lastPathPart = address.section(QRegularExpression(QStringLiteral("[./]")), -1);
+        return lastPathPart.isEmpty() ? QStringLiteral("Point_%1").arg(row + 1) : lastPathPart;
+    }
+    const QString segment = m_addressSelector != nullptr
+        ? m_addressSelector->selection().segment : QString();
+    const QString shownAddress = displayAddress(segment, address);
+    return prefix.isEmpty() ? QStringLiteral("Point_%1").arg(row + 1)
+                            : prefix + shownAddress;
+}
+
+QString DeviceVariableEditorDialog::displayAddress(const QString &segment, const QString &address) const
+{
+    return usesOneBasedModbusPresentation(segment)
+        ? ModbusAddressPresentation::toDisplayAddress(address)
+        : address.trimmed();
+}
+
+QString DeviceVariableEditorDialog::storageAddress(const QString &segment,
+                                                    const QString &address) const
+{
+    return usesOneBasedModbusPresentation(segment)
+        ? ModbusAddressPresentation::toStoredOffset(address)
+        : address.trimmed();
+}
+
+QString DeviceVariableEditorDialog::pointKey(
+    const QString &segment, const QString &address, int bitStart, int length) const
+{
+    return normalizedKeyPart(segment) + QLatin1Char('|') + normalizedKeyPart(address)
+        + QLatin1Char('|') + QString::number(bitStart)
+        + QLatin1Char('|') + QString::number(qMax(1, length));
+}
+
+void DeviceVariableEditorDialog::advanceStartAddress(int rowOffset)
+{
+    if ((isOpcUaDevice() || isOpcDaDevice()) && m_opcTagEdit != nullptr) {
+        m_opcTagEdit->setText(nextAddress(m_opcTagEdit->text(), rowOffset));
+        return;
+    }
+    if (m_addressSelector == nullptr) return;
+    ControlDcValueSelection selection = m_addressSelector->selection();
+    selection.address = nextAddress(selection.address, rowOffset);
+    m_addressSelector->setSelection(selection);
+}
+
+void DeviceVariableEditorDialog::accept()
+{
+    QDialog::accept();
+}
+
+void DeviceVariableEditorDialog::reject()
+{
+    restoreOriginalState();
+    QDialog::reject();
+}

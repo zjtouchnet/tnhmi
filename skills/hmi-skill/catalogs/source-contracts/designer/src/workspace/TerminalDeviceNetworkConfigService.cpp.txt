@@ -1,0 +1,195 @@
+#pragma warning(push)
+#pragma warning(disable: 4828)
+#include "eutils_arm_v3.h"
+#pragma warning(pop)
+
+#include "workspace/TerminalDeviceNetworkConfigService.h"
+
+#include "workspace/TerminalDeviceDiscoveryLog.h"
+#include "workspace/TerminalDeviceDiscoveryUtils.h"
+
+#include <QElapsedTimer>
+#include <QHostAddress>
+#include <QNetworkInterface>
+#include <QUdpSocket>
+#include <QUuid>
+
+namespace {
+
+QList<QNetworkInterface> multicastInterfaces()
+{
+    QList<QNetworkInterface> result;
+    const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &iface : interfaces) {
+        const auto flags = iface.flags();
+        if (!flags.testFlag(QNetworkInterface::IsUp)
+            || !flags.testFlag(QNetworkInterface::IsRunning)
+            || flags.testFlag(QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+
+        bool hasIpv4 = false;
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol && !entry.ip().isLoopback()) {
+                hasIpv4 = true;
+                break;
+            }
+        }
+        if (hasIpv4) {
+            result.append(iface);
+        }
+    }
+    return result;
+}
+
+QByteArray buildRequestPayload(const TerminalDeviceNetworkConfig &config, const QString &requestId)
+{
+    CIntent requestIntent;
+    requestIntent.set("id", requestId.toStdString());
+    requestIntent.set("cmd", config.fields.value(QStringLiteral("cmd")).toStdString());
+
+    for (auto it = config.fields.cbegin(); it != config.fields.cend(); ++it) {
+        if (it.key() == QStringLiteral("cmd")) {
+            continue;
+        }
+        requestIntent.set(it.key().toStdString(), it.value().toStdString());
+    }
+    return QByteArray::fromStdString(requestIntent.toString());
+}
+
+} // namespace
+
+bool TerminalDeviceNetworkConfigService::applyConfiguration(const TerminalDeviceNetworkConfig &config,
+                                                            QMap<QString, QString> *responseFields,
+                                                            QString *errorMessage) const
+{
+    if (responseFields != nullptr) {
+        responseFields->clear();
+    }
+
+    const QString targetIp = config.targetIp.trimmed();
+    if (targetIp.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Target IP is empty.");
+        }
+        return false;
+    }
+
+    const QString command = config.fields.value(QStringLiteral("cmd")).trimmed();
+    if (command.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Command is empty.");
+        }
+        return false;
+    }
+
+    QUdpSocket responseSocket;
+    if (!responseSocket.bind(QHostAddress::AnyIPv4,
+                             responsePort(),
+                             QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = responseSocket.errorString();
+        }
+        return false;
+    }
+
+    const QHostAddress multicastAddress(QStringLiteral("239.255.255.255"));
+    for (const QNetworkInterface &iface : multicastInterfaces()) {
+        if (!responseSocket.joinMulticastGroup(multicastAddress, iface)) {
+            TerminalDeviceDiscoveryLog::appendLogLine(
+                QStringLiteral("[network_config][join_multicast] iface=%1 failed=%2")
+                    .arg(iface.humanReadableName(), responseSocket.errorString()));
+        } else {
+            TerminalDeviceDiscoveryLog::appendLogLine(
+                QStringLiteral("[network_config][join_multicast] iface=%1 group=%2:%3")
+                    .arg(iface.humanReadableName())
+                    .arg(multicastAddress.toString())
+                    .arg(responsePort()));
+        }
+    }
+
+    QUdpSocket requestSocket;
+    if (!requestSocket.bind(QHostAddress::AnyIPv4, 0, QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = requestSocket.errorString();
+        }
+        return false;
+    }
+
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QByteArray payload = buildRequestPayload(config, requestId);
+    TerminalDeviceDiscoveryLog::appendLogLine(
+        QStringLiteral("[network_config][send] target=%1:%2 response_port=%3 payload=%4")
+            .arg(targetIp)
+            .arg(commandPort())
+            .arg(responsePort())
+            .arg(QString::fromUtf8(payload)));
+    if (requestSocket.writeDatagram(payload, QHostAddress(targetIp), commandPort()) < 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = requestSocket.errorString();
+        }
+        return false;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    QString lastReceivedPayload;
+    while (timer.elapsed() < responseTimeoutMs()) {
+        const int remaining = responseTimeoutMs() - static_cast<int>(timer.elapsed());
+        if (!responseSocket.waitForReadyRead(qMax(1, remaining))) {
+            break;
+        }
+
+        while (responseSocket.hasPendingDatagrams()) {
+            QByteArray datagram;
+            datagram.resize(static_cast<int>(responseSocket.pendingDatagramSize()));
+            QHostAddress sender;
+            quint16 senderPort = 0;
+            responseSocket.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort);
+            lastReceivedPayload = QString::fromUtf8(datagram);
+
+            TerminalDeviceDiscoveryLog::appendLogLine(
+                QStringLiteral("[network_config][recv] from=%1:%2 payload=%3")
+                    .arg(sender.toString())
+                    .arg(senderPort)
+                    .arg(lastReceivedPayload));
+
+            const QMap<QString, QString> fields = TerminalDeviceDiscoveryUtils::parsePayloadFields(datagram);
+            if (fields.value(QStringLiteral("cmd")).trimmed() != QStringLiteral("respone_device_network")) {
+                continue;
+            }
+
+            if (responseFields != nullptr) {
+                *responseFields = fields;
+            }
+
+            const QString responseRequestCommand = fields.value(QStringLiteral("request_cmd")).trimmed();
+            if (!responseRequestCommand.isEmpty() && responseRequestCommand != command) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = QStringLiteral("Received UDP response for request_cmd=%1: %2")
+                                        .arg(responseRequestCommand,
+                                             fields.value(QStringLiteral("error")).trimmed().isEmpty()
+                                                 ? lastReceivedPayload
+                                                 : fields.value(QStringLiteral("error")).trimmed());
+                }
+                return false;
+            }
+
+            const QString responseError = fields.value(QStringLiteral("error")).trimmed();
+            const bool success = responseError.compare(QStringLiteral("success"), Qt::CaseInsensitive) == 0;
+            if (!success && errorMessage != nullptr) {
+                *errorMessage = responseError.isEmpty() ? lastReceivedPayload : responseError;
+            }
+            return success;
+        }
+    }
+
+    if (errorMessage != nullptr) {
+        *errorMessage = lastReceivedPayload.isEmpty()
+            ? QStringLiteral("Timed out waiting for UDP response after %1 seconds.")
+                  .arg(responseTimeoutMs() / 1000)
+            : QStringLiteral("Timed out waiting for matching UDP response. Last received packet: %1")
+                  .arg(lastReceivedPayload);
+    }
+    return false;
+}

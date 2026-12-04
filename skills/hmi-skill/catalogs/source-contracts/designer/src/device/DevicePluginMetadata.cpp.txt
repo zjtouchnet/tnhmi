@@ -1,0 +1,604 @@
+#include "device/DevicePluginMetadata.h"
+
+#include <QCryptographicHash>
+#include <QRegularExpression>
+#include <QSet>
+
+namespace {
+
+QStringList splitCsvLine(const QString &line)
+{
+    QStringList columns;
+    QString current;
+    bool inQuotes = false;
+
+    for (int i = 0; i < line.size(); ++i) {
+        const QChar ch = line.at(i);
+        if (ch == QLatin1Char('"')) {
+            if (inQuotes && i + 1 < line.size() && line.at(i + 1) == QLatin1Char('"')) {
+                current += QLatin1Char('"');
+                ++i;
+            } else {
+                inQuotes = !inQuotes;
+            }
+            continue;
+        }
+        if (ch == QLatin1Char(',') && !inQuotes) {
+            columns.push_back(current);
+            current.clear();
+            continue;
+        }
+        current += ch;
+    }
+
+    columns.push_back(current);
+    return columns;
+}
+
+QStringList splitOptionValues(const QString &text)
+{
+    QStringList values;
+    for (const QString &part : text.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        const QString trimmed = part.trimmed();
+        if (!trimmed.isEmpty() && !values.contains(trimmed)) {
+            values.push_back(trimmed);
+        }
+    }
+    return values;
+}
+
+QStringList splitProtocolValues(const QString &text)
+{
+    QStringList values;
+    const QStringList parts = text.split(QRegularExpression(QStringLiteral("[;,]")),
+                                         Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const QString normalized = normalizePluginProtocolToken(part);
+        if (!normalized.isEmpty() && !values.contains(normalized)) {
+            values.push_back(normalized);
+        }
+    }
+    return values;
+}
+
+QString normalizedPluginSegmentValueType(const QString &valueType)
+{
+    return valueType.trimmed().toLower();
+}
+
+QString legacyBitWordText(const QString &valueType)
+{
+    const QString normalized = normalizedPluginSegmentValueType(valueType);
+    if (normalized == QStringLiteral("bit")) {
+        return QStringLiteral("Bit");
+    }
+    if (normalized == QStringLiteral("byte")) {
+        return QStringLiteral("Byte");
+    }
+    if (normalized == QStringLiteral("word")) {
+        return QStringLiteral("Word");
+    }
+    if (normalized == QStringLiteral("dword")) {
+        return QStringLiteral("DW");
+    }
+    if (normalized == QStringLiteral("qword")) {
+        return QStringLiteral("QW");
+    }
+    if (normalized == QStringLiteral("string")) {
+        return QStringLiteral("String");
+    }
+    return valueType.trimmed();
+}
+
+QString rangeText(const QString &startAddress, const QString &endAddress)
+{
+    const QString start = startAddress.trimmed();
+    const QString end = endAddress.trimmed();
+    if (start.isEmpty()) {
+        return end;
+    }
+    if (end.isEmpty() || start == end) {
+        return start;
+    }
+    return start + QStringLiteral("-") + end;
+}
+
+QString segmentMemoText(const DevicePluginSegmentDefinition &definition)
+{
+    QStringList lines;
+    if (!definition.dotRange.trimmed().isEmpty()) {
+        lines.push_back(QStringLiteral("Dot Range: %1").arg(definition.dotRange.trimmed()));
+    }
+    if (!definition.rwMode.trimmed().isEmpty()) {
+        lines.push_back(QStringLiteral("Access: %1").arg(definition.rwMode.trimmed()));
+    }
+    return lines.join(QStringLiteral("\n"));
+}
+
+QString protocolKeyFromMetaText(const QString &protocol)
+{
+    return normalizePluginProtocolToken(protocol);
+}
+
+QString modelProtocolKey(const QString &modelCode, const QString &protocol)
+{
+    return modelCode.trimmed().toLower() + QStringLiteral("\n") + protocolKeyFromMetaText(protocol);
+}
+
+QString segmentGrammarKey(const QString &setName, const QString &segmentName)
+{
+    return setName.trimmed().toLower() + QStringLiteral("\n")
+        + segmentName.trimmed().toLower();
+}
+
+bool parseAddressGrammarOptions(const QString &text, QMap<QString, QString> *options)
+{
+    if (options == nullptr) return false;
+    options->clear();
+    for (const QString &part : text.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        const int separator = part.indexOf(QLatin1Char('='));
+        if (separator <= 0) return false;
+        const QString key = part.left(separator).trimmed();
+        const QString value = part.mid(separator + 1).trimmed();
+        if (key.isEmpty() || value.isEmpty() || options->contains(key)) return false;
+        options->insert(key, value);
+    }
+    return true;
+}
+
+bool isValidAddressGrammar(const DevicePluginSegmentDefinition &segment)
+{
+    const QString kind = segment.addressGrammarKind;
+    const QStringList commonOptions{QStringLiteral("minLength"), QStringLiteral("maxLength"),
+                                    QStringLiteral("allowArray")};
+    QStringList allowedOptions = commonOptions;
+    if (kind == QStringLiteral("numeric_tuple"))
+        allowedOptions.append({QStringLiteral("radix"), QStringLiteral("separator"),
+                               QStringLiteral("componentMins"), QStringLiteral("componentMaxs"),
+                               QStringLiteral("prefix")});
+    for (auto it = segment.addressGrammarOptions.constBegin();
+         it != segment.addressGrammarOptions.constEnd(); ++it) {
+        const bool parameterCaseOption = kind == QStringLiteral("numeric_by_parameter")
+            && (it.key() == QStringLiteral("parameter")
+                || QRegularExpression(QStringLiteral(R"(^case\.[^.]+\.(radix|min|max|prefix)$)"))
+                       .match(it.key()).hasMatch());
+        if (!allowedOptions.contains(it.key()) && !parameterCaseOption) return false;
+    }
+    if (segment.addressGrammarOptions.contains(QStringLiteral("allowArray"))) {
+        const QString value = segment.addressGrammarOptions.value(QStringLiteral("allowArray")).toLower();
+        if (value != QStringLiteral("true") && value != QStringLiteral("false")
+            && value != QStringLiteral("1") && value != QStringLiteral("0")) return false;
+    }
+    bool minOk = false;
+    bool maxOk = false;
+    const int minLength = segment.addressGrammarOptions
+        .value(QStringLiteral("minLength"), QStringLiteral("0")).toInt(&minOk);
+    const int maxLength = segment.addressGrammarOptions
+        .value(QStringLiteral("maxLength"), QStringLiteral("128")).toInt(&maxOk);
+    if (!minOk || !maxOk || minLength < 0 || maxLength < minLength) return false;
+    if (kind == QStringLiteral("regex")) {
+        if (!segment.addressGrammarExpression.startsWith(QLatin1Char('^'))
+            || !segment.addressGrammarExpression.endsWith(QLatin1Char('$'))) return false;
+        return QRegularExpression(segment.addressGrammarExpression).isValid();
+    }
+    if (kind == QStringLiteral("enum"))
+        return !segment.addressGrammarExpression.split(QLatin1Char('|'), Qt::SkipEmptyParts).isEmpty();
+    if (kind == QStringLiteral("numeric_tuple")) {
+        if (!segment.addressGrammarExpression.isEmpty()) return false;
+        if (!segment.addressGrammarOptions.contains(QStringLiteral("radix"))) return false;
+        bool radixOk = false;
+        const int radix = segment.addressGrammarOptions.value(QStringLiteral("radix"),
+                                                               QStringLiteral("10")).toInt(&radixOk);
+        const QStringList minimums = segment.addressGrammarOptions
+            .value(QStringLiteral("componentMins")).split(QLatin1Char('|'), Qt::KeepEmptyParts);
+        const QStringList maximums = segment.addressGrammarOptions
+            .value(QStringLiteral("componentMaxs")).split(QLatin1Char('|'), Qt::KeepEmptyParts);
+        if (!radixOk || (radix != 8 && radix != 10 && radix != 16) || minimums.isEmpty()
+            || minimums.size() != maximums.size()) return false;
+        if (minimums.size() > 1
+            && segment.addressGrammarOptions.value(QStringLiteral("separator")).isEmpty()) return false;
+        for (int index = 0; index < minimums.size(); ++index) {
+            bool minimumOk = false;
+            bool maximumOk = false;
+            const qulonglong minimum = minimums.at(index).toULongLong(&minimumOk, radix);
+            const qulonglong maximum = maximums.at(index).toULongLong(&maximumOk, radix);
+            if (!minimumOk || !maximumOk || minimum > maximum) return false;
+        }
+        return true;
+    }
+    if (kind == QStringLiteral("numeric_by_parameter")) {
+        if (!segment.addressGrammarExpression.isEmpty()
+            || segment.addressGrammarOptions.value(QStringLiteral("parameter")).isEmpty()) return false;
+        QSet<QString> caseIds;
+        const QRegularExpression caseKey(QStringLiteral(R"(^case\.([^.]+)\.(radix|min|max|prefix)$)"));
+        for (auto it = segment.addressGrammarOptions.constBegin();
+             it != segment.addressGrammarOptions.constEnd(); ++it) {
+            const QRegularExpressionMatch match = caseKey.match(it.key());
+            if (match.hasMatch()) caseIds.insert(match.captured(1));
+        }
+        if (caseIds.isEmpty()) return false;
+        for (const QString &caseId : caseIds) {
+            const QString base = QStringLiteral("case.%1.").arg(caseId);
+            bool radixOk = false;
+            const int radix = segment.addressGrammarOptions.value(base + QStringLiteral("radix"))
+                                  .toInt(&radixOk);
+            bool minimumOk = false;
+            bool maximumOk = false;
+            const qulonglong minimum = segment.addressGrammarOptions.value(base + QStringLiteral("min"))
+                                           .toULongLong(&minimumOk, radix);
+            const qulonglong maximum = segment.addressGrammarOptions.value(base + QStringLiteral("max"))
+                                           .toULongLong(&maximumOk, radix);
+            if (!radixOk || (radix != 8 && radix != 10 && radix != 16)
+                || !minimumOk || !maximumOk || minimum > maximum) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+}
+
+QString normalizePluginProtocolToken(const QString &protocol)
+{
+    const QString normalized = protocol.trimmed().toLower();
+    if (normalized == QStringLiteral("serial")
+        || normalized == QStringLiteral("rs232")
+        || normalized == QStringLiteral("com")) {
+        return QStringLiteral("com");
+    }
+    if (normalized == QStringLiteral("ethernet")
+        || normalized == QStringLiteral("tcp")) {
+        return QStringLiteral("tcp");
+    }
+    return normalized;
+}
+
+QString pluginProtocolDisplayText(const QString &protocol)
+{
+    const QString normalized = normalizePluginProtocolToken(protocol);
+    if (normalized == QStringLiteral("tcp")) {
+        return QStringLiteral("Ethernet");
+    }
+    if (normalized == QStringLiteral("com")) {
+        return QStringLiteral("Serial");
+    }
+    return protocol.trimmed().isEmpty() ? normalized.toUpper() : protocol.trimmed();
+}
+
+QString pluginProtocolListDisplayText(const QStringList &protocols)
+{
+    QStringList labels;
+    for (const QString &protocol : protocols) {
+        const QString label = pluginProtocolDisplayText(protocol);
+        if (!label.isEmpty() && !labels.contains(label)) {
+            labels.push_back(label);
+        }
+    }
+    return labels.join(QStringLiteral("/"));
+}
+
+QStringList parsePluginProtocolList(const QString &text)
+{
+    return splitProtocolValues(text);
+}
+
+QVector<DevicePluginParamDefinition> parsePluginParamDefinitions(const QString &text)
+{
+    QVector<DevicePluginParamDefinition> definitions;
+    QString normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const QStringList columns = splitCsvLine(line);
+        DevicePluginParamDefinition definition;
+        definition.name = columns.value(0).trimmed();
+        if (columns.size() >= 4) {
+            definition.displayName = columns.value(1).trimmed();
+            definition.defaultValue = columns.value(2).trimmed();
+            definition.options = splitOptionValues(columns.value(3).trimmed());
+            definition.description = columns.value(4).trimmed();
+        } else {
+            definition.displayName = definition.name;
+            definition.defaultValue = columns.value(1).trimmed();
+            definition.options = splitOptionValues(columns.value(2).trimmed());
+        }
+        if (!definition.name.isEmpty()) {
+            definitions.push_back(definition);
+        }
+    }
+    return definitions;
+}
+
+QVector<DevicePluginSegmentDefinition> parsePluginSegmentDefinitions(const QString &text)
+{
+    QVector<DevicePluginSegmentDefinition> definitions;
+    QString normalized = text.trimmed();
+    if (normalized.compare(QStringLiteral("all"), Qt::CaseInsensitive) == 0) {
+        return definitions;
+    }
+
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const QStringList columns = splitCsvLine(line);
+        if (columns.size() < 6) {
+            continue;
+        }
+
+        DevicePluginSegmentDefinition definition;
+        definition.name = columns.value(0).trimmed();
+        definition.valueType = normalizedPluginSegmentValueType(columns.value(1));
+        definition.startAddress = columns.value(2).trimmed();
+        definition.endAddress = columns.value(3).trimmed();
+        definition.dotRange = columns.value(4).trimmed();
+        definition.rwMode = columns.value(5).trimmed().toLower();
+        if (!definition.name.isEmpty() && !definition.valueType.isEmpty()) {
+            definitions.push_back(definition);
+        }
+    }
+    return definitions;
+}
+
+QVariantMap parsePluginDefaultComm(const QString &text)
+{
+    QVariantMap values;
+    QString normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const int separatorIndex = line.indexOf(QLatin1Char(','));
+        if (separatorIndex <= 0) {
+            continue;
+        }
+
+        const QString key = line.left(separatorIndex).trimmed();
+        const QString value = line.mid(separatorIndex + 1).trimmed();
+        if (!key.isEmpty()) {
+            values.insert(key, value);
+        }
+    }
+    return values;
+}
+
+bool parsePluginMetaDefinition(const QString &text, DevicePluginMetaDefinition *definition)
+{
+    if (definition == nullptr) {
+        return false;
+    }
+    *definition = DevicePluginMetaDefinition();
+
+    QString normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+
+    QString section;
+    bool valid = true;
+    QMap<QString, QString> segmentSetByModelProtocol;
+    QMap<QString, QVector<DevicePluginSegmentDefinition>> segmentsBySet;
+    QMap<QString, DevicePluginSegmentDefinition> grammarsBySetSegment;
+
+    const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &rawLine : lines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty()) {
+            continue;
+        }
+        if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+            section = line.mid(1, line.size() - 2).trimmed().toLower();
+            continue;
+        }
+
+        const QStringList columns = splitCsvLine(line);
+        if (section.isEmpty()) {
+            const QString key = columns.value(0).trimmed().toLower();
+            if (key == QStringLiteral("version")) {
+                definition->version = columns.value(1).trimmed();
+            } else if (key == QStringLiteral("company")) {
+                if (columns.size() < 4) {
+                    valid = false;
+                    continue;
+                }
+                definition->companyCode = columns.value(1).trimmed();
+                definition->companyName = columns.value(2).trimmed();
+                definition->implementationName = columns.value(3).trimmed();
+            }
+            continue;
+        }
+
+        if (section == QStringLiteral("models")) {
+            if (columns.size() < 4 || columns.value(0).trimmed().compare(QStringLiteral("model"), Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            DevicePluginMetaModelDefinition model;
+            model.code = columns.value(1).trimmed();
+            model.displayName = columns.value(2).trimmed();
+            for (int i = 3; i < columns.size(); ++i) {
+                for (const QString &protocol : splitProtocolValues(columns.value(i))) {
+                    if (!model.protocols.contains(protocol)) {
+                        model.protocols.push_back(protocol);
+                    }
+                }
+            }
+            if (!model.code.isEmpty()) {
+                definition->models.push_back(model);
+            }
+            continue;
+        }
+
+        if (section == QStringLiteral("defaults")) {
+            if (columns.size() < 4) {
+                continue;
+            }
+            const QString model = columns.value(0).trimmed();
+            const QString protocol = protocolKeyFromMetaText(columns.value(1));
+            const QString key = columns.value(2).trimmed();
+            const QString value = columns.value(3).trimmed();
+            if (!model.isEmpty() && !protocol.isEmpty() && !key.isEmpty()) {
+                definition->defaultCommByModelProtocol[model][protocol].insert(key, value);
+            }
+            continue;
+        }
+
+        if (section == QStringLiteral("params")) {
+            if (columns.size() < 5) {
+                valid = false;
+                continue;
+            }
+            DevicePluginParamDefinition parameter;
+            parameter.name = columns.value(0).trimmed();
+            if (columns.size() >= 4) {
+                parameter.displayName = columns.value(1).trimmed();
+                parameter.defaultValue = columns.value(2).trimmed();
+                parameter.options = splitOptionValues(columns.value(3).trimmed());
+                parameter.description = columns.value(4).trimmed();
+            } else {
+                parameter.displayName = parameter.name;
+                parameter.defaultValue = columns.value(1).trimmed();
+                parameter.options = splitOptionValues(columns.value(2).trimmed());
+            }
+            if (!parameter.name.isEmpty()) {
+                definition->parameters.push_back(parameter);
+            }
+            continue;
+        }
+
+        if (section == QStringLiteral("model_segment_sets")) {
+            if (columns.size() < 4
+                || columns.value(0).trimmed().compare(QStringLiteral("model_segment_set"), Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            const QString model = columns.value(1).trimmed();
+            const QString protocol = protocolKeyFromMetaText(columns.value(2));
+            const QString setName = columns.value(3).trimmed();
+            if (!model.isEmpty() && !protocol.isEmpty() && !setName.isEmpty()) {
+                segmentSetByModelProtocol.insert(modelProtocolKey(model, protocol), setName);
+                DevicePluginTransferLimits limits;
+                limits.maxReadBytes = qMax(0, columns.value(4).trimmed().toInt());
+                limits.maxWriteBytes = qMax(0, columns.value(5).trimmed().toInt());
+                definition->transferLimitsByModelProtocol[model][protocol] = limits;
+            }
+            continue;
+        }
+
+        if (section == QStringLiteral("segments")) {
+            if (columns.size() < 7) {
+                continue;
+            }
+            DevicePluginSegmentDefinition segment;
+            const QString setName = columns.value(0).trimmed();
+            segment.name = columns.value(1).trimmed();
+            segment.valueType = normalizedPluginSegmentValueType(columns.value(2));
+            segment.startAddress = columns.value(3).trimmed();
+            segment.endAddress = columns.value(4).trimmed();
+            segment.dotRange = columns.value(5).trimmed();
+            segment.rwMode = columns.value(6).trimmed().toLower();
+            if (!setName.isEmpty() && !segment.name.isEmpty() && !segment.valueType.isEmpty()) {
+                segmentsBySet[setName].push_back(segment);
+            }
+            continue;
+        }
+
+        if (section == QStringLiteral("address_grammars")) {
+            if (columns.size() != 5) {
+                valid = false;
+                continue;
+            }
+            const QString setName = columns.value(0).trimmed();
+            DevicePluginSegmentDefinition grammar;
+            grammar.name = columns.value(1).trimmed();
+            grammar.addressGrammarKind = columns.value(2).trimmed().toLower();
+            grammar.addressGrammarExpression = columns.value(3).trimmed();
+            if (setName.isEmpty() || grammar.name.isEmpty()
+                || !parseAddressGrammarOptions(columns.value(4), &grammar.addressGrammarOptions)
+                || !isValidAddressGrammar(grammar)) {
+                valid = false;
+                continue;
+            }
+            const QString key = segmentGrammarKey(setName, grammar.name);
+            if (grammarsBySetSegment.contains(key)) {
+                valid = false;
+                continue;
+            }
+            grammarsBySetSegment.insert(key, grammar);
+        }
+    }
+
+    for (auto setIt = segmentsBySet.begin(); setIt != segmentsBySet.end(); ++setIt) {
+        QVector<DevicePluginSegmentDefinition> &segments = setIt.value();
+        for (DevicePluginSegmentDefinition &segment : segments) {
+            const QString key = segmentGrammarKey(setIt.key(), segment.name);
+            const auto grammarIt = grammarsBySetSegment.constFind(key);
+            if (grammarIt == grammarsBySetSegment.constEnd()) continue;
+            segment.addressGrammarKind = grammarIt->addressGrammarKind;
+            segment.addressGrammarExpression = grammarIt->addressGrammarExpression;
+            segment.addressGrammarOptions = grammarIt->addressGrammarOptions;
+            grammarsBySetSegment.remove(key);
+        }
+    }
+    if (!grammarsBySetSegment.isEmpty()) valid = false;
+
+    for (const DevicePluginMetaModelDefinition &model : definition->models) {
+        for (const QString &protocol : model.protocols) {
+            const QString setName = segmentSetByModelProtocol.value(modelProtocolKey(model.code, protocol));
+            if (!setName.isEmpty()) {
+                definition->segmentsByModelProtocol[model.code][protocol] = segmentsBySet.value(setName);
+            }
+        }
+    }
+
+    return valid && !definition->models.isEmpty() && !definition->companyCode.isEmpty();
+}
+
+DeviceInterfaceSegment toDeviceInterfaceSegment(const DevicePluginSegmentDefinition &definition,
+                                                const QString &interfaceId)
+{
+    DeviceInterfaceSegment segment;
+    const QByteArray digest = QCryptographicHash::hash(
+        QStringLiteral("%1|%2|%3|%4|%5|%6|%7")
+            .arg(interfaceId.trimmed().toLower(), definition.name.trimmed().toLower(),
+                 definition.valueType.trimmed().toLower(), definition.startAddress.trimmed(),
+                 definition.endAddress.trimmed(), definition.dotRange.trimmed(),
+                 definition.rwMode.trimmed().toLower()).toUtf8(),
+        QCryptographicHash::Sha256);
+    const quint32 stableId = (static_cast<quint32>(static_cast<unsigned char>(digest.at(0))) << 24)
+        | (static_cast<quint32>(static_cast<unsigned char>(digest.at(1))) << 16)
+        | (static_cast<quint32>(static_cast<unsigned char>(digest.at(2))) << 8)
+        | static_cast<quint32>(static_cast<unsigned char>(digest.at(3)));
+    segment.id = static_cast<int>(stableId & 0x7fffffffU);
+    if (segment.id == 0) segment.id = 1;
+    segment.interfaceId = interfaceId.trimmed();
+    segment.bitWord = legacyBitWordText(definition.valueType);
+    segment.deviceType = definition.name.trimmed();
+    segment.formatStr = definition.valueType.trimmed();
+    segment.addrRange = rangeText(definition.startAddress, definition.endAddress);
+    segment.dotRange = definition.dotRange.trimmed();
+    segment.addressGrammarKind = definition.addressGrammarKind;
+    segment.addressGrammarExpression = definition.addressGrammarExpression;
+    segment.addressGrammarOptions = definition.addressGrammarOptions;
+    segment.rwMode = definition.rwMode.trimmed().toLower();
+    segment.memo = segmentMemoText(definition);
+    return segment;
+}
+
+QVector<DeviceInterfaceSegment> toDeviceInterfaceSegments(const QVector<DevicePluginSegmentDefinition> &definitions,
+                                                         const QString &interfaceId)
+{
+    QVector<DeviceInterfaceSegment> segments;
+    segments.reserve(definitions.size());
+    for (const DevicePluginSegmentDefinition &definition : definitions) {
+        segments.push_back(toDeviceInterfaceSegment(definition, interfaceId));
+    }
+    return segments;
+}
+
+QString resolveDefaultTcpIp(const QVariantMap &defaultComm)
+{
+    const QString ip = defaultComm.value(QStringLiteral("tcp_ip")).toString().trimmed();
+    if (!ip.isEmpty()) {
+        return ip;
+    }
+    return QStringLiteral("127.0.0.1");
+}

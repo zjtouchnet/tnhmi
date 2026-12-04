@@ -1,0 +1,511 @@
+"""Query packaged device, control, setting and interaction-action catalogs without TN software."""
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import io
+from contextlib import redirect_stdout
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+SKILL = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True  # Read-only consumer queries must not create skill cache files.
+sys.path.insert(0, str(SKILL / "scripts"))  # Packaged siblings only; also supports Python -I.
+CATALOGS = SKILL / "catalogs"
+CONTROL_POLICY = CATALOGS / "controls/generation-policy.json"
+ACTION_CATALOG = CATALOGS / "config/interaction_actions_v2.json"
+PARAMETER_VALUE_CATALOG = CATALOGS / "config/interaction_parameter_values_v2.json"
+ACTION_COMMON_ROUTES = (
+    ("references/logic/actions.md", "动作参数与业务操作"),
+    ("references/logic/interactions.md", "控件交互与触发器"),
+)
+ACTION_SPECIFIC_ROUTES = {
+    "recipe.manage": (("references/logic/recipes.md", "配方定义、记录与 PLC 目标"),),
+    "variable.write": (("references/devices/bindings-and-value-sources.md", "写入目标"),),
+    "records.export_csv": (("references/logic/actions.md", "记录 CSV 的真实结构"),),
+    "control.update": (
+        ("references/logic/actions.md", "修改控件属性的完整步骤"),
+        ("references/pages/property-semantics.md", "按任务选读"),
+    ),
+}
+ALIASES = {
+    "controls": {
+        "复选框": ["checkbox"], "单选框": ["radiobutton"], "下拉框": ["combobox"],
+        "列表框": ["listbox"], "按钮": ["button"], "文本": ["label", "edit"],
+        "多行文本框": ["mult_edit"], "多行输入框": ["mult_edit"],
+        "多行编辑框": ["mult_edit"], "多行文本": ["mult_edit"],
+        "multiline text input": ["mult_edit"], "multi-line text input": ["mult_edit"],
+        "multiline text box": ["mult_edit"], "multi-line text box": ["mult_edit"],
+        "multiline input": ["mult_edit"], "multi-line input": ["mult_edit"],
+        "数码管": ["lcd"], "进度条": ["progress", "prograss"], "图表": ["chart"],
+        "仪表": ["gauge"], "图片": ["picture"], "管道": ["pipe"]
+    },
+    "settings": {
+        "上报": ["report"], "报警": ["alarm"], "历史": ["history"],
+        "语言": ["language"], "时区": ["timezone"], "时间": ["time"],
+        "屏保": ["screensaver"], "网络": ["network"], "数据库": ["database"],
+        "数据存储": ["data_storage_enabled", "data_storage_commit_seconds"],
+        "存储目录": ["data_save_directory"], "保留策略": ["data_retention_days"],
+        "用户": ["user"], "权限": ["permission"], "配方": ["recipe"]
+    }
+}
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def write_external_json(path_argument, value):
+    """Create one full UTF-8 JSON result without overwriting or writing into the skill."""
+    requested = Path(path_argument).expanduser()
+    if requested.is_symlink():
+        raise ValueError("--output must not be a symbolic link")
+    if requested.suffix.casefold() != ".json":
+        raise ValueError("--output must use a .json extension")
+    try:
+        parent = requested.parent.resolve(strict=True)
+    except OSError as error:
+        raise ValueError("--output parent directory must already exist") from error
+    if not parent.is_dir():
+        raise ValueError("--output parent must be a directory")
+    target = parent / requested.name
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(SKILL.resolve())
+    except ValueError:
+        pass
+    else:
+        raise ValueError("--output must be outside the read-only HMI skill directory")
+    if target.exists():
+        raise ValueError("--output already exists; refusing to overwrite it")
+
+    raw = (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        descriptor = os.open(str(target), flags, 0o600)
+    except FileExistsError as error:
+        raise ValueError("--output appeared during the write; refusing to overwrite it") from error
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return {
+        "output": str(target.resolve()),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+def contains(value, query):
+    return query.casefold() in str(value).casefold()
+
+
+def query_terms(domain, query):
+    terms = [query]
+    if domain == "controls":
+        # A specific control phrase owns its characters. Do not expand the
+        # nested generic "文本" in "多行文本框" to unrelated label/edit types.
+        # Separate phrases (e.g. "多行文本框和按钮") still expand independently.
+        remaining = query.casefold()
+        for key, values in sorted(ALIASES[domain].items(), key=lambda item: -len(item[0])):
+            if key.casefold() in remaining:
+                terms.extend(values)
+                remaining = remaining.replace(key.casefold(), " ")
+        return list(dict.fromkeys(terms))
+    for key, values in ALIASES.get(domain, {}).items():
+        if key in query:
+            terms.extend(values)
+    return list(dict.fromkeys(terms))
+
+
+def parse_meta(path):
+    result = {"header": [], "sections": {}}
+    section = "header"
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            result["sections"].setdefault(section, [])
+            continue
+        row = next(csv.reader([raw]))
+        if section == "header":
+            result["header"].append(row)
+        else:
+            result["sections"].setdefault(section, []).append(row)
+    return result
+
+
+def device_summary(driver_id, file_name, driver_file=None):
+    parsed = parse_meta(CATALOGS / "devices" / file_name)
+    company = next((r[1:] for r in parsed["header"] if r and r[0] == "company"), [])
+    models = []
+    for row in parsed["sections"].get("models", []):
+        if row and row[0] == "model":
+            models.append({"values": row[1:-1], "interfaces": row[-1].split(";") if len(row) > 1 else []})
+    return {"driverId": driver_id, "file": file_name, "metadataFile": file_name,
+            "driverFile": driver_file, "company": company, "models": models,
+            "fileMapping": "file/metadataFile are knowledge inputs only; persist driver.file from driverFile, never from a .meta.txt filename"}
+
+
+def devices(args):
+    draft_mode = getattr(args, "draft_mode", None)
+    if draft_mode and args.action == "show":
+        from device_defaults import create_defaults
+        try:
+            draft = create_defaults(SKILL, args.driver_id, args.model, args.interface, draft_mode)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError, IndexError) as error:
+            emit({"success": False, "error": str(error), "draftMode": draft_mode})
+            return 1
+        emit({"success": True, "createDefaultsDraft": draft,
+              "reference": "references/devices/drivers-and-connections.md"})
+        return 0
+    if args.action == "show" and args.driver_id.casefold() == "local_hmi":
+        if args.model or args.interface:
+            emit({"success": False, "driverId": "local_hmi",
+                  "error": "Built-in Local HMI has no plugin model/interface selection; omit --model/--interface and use device 0 template."})
+            return 1
+        emit({"success": True, "driverId": "local_hmi", "kind": "builtin-local-device",
+              "deviceTemplate": load(SKILL / "assets/starter/device/local_hmi.json"),
+              "reference": "references/devices/local-hmi.md",
+              "warning": "Built-in device 0, not a plugin metadata driver. Edit the copied local point list for the requested task; never use it as PLC identity or acquisition proof."})
+        return 0
+    index = load(CATALOGS / "devices/index.json")
+    entries = index["drivers"]
+    if args.action == "search":
+        matches = []
+        for entry in entries:
+            summary = device_summary(entry["driverId"], entry["file"], entry.get("driverFile"))
+            if contains(summary, args.query):
+                matches.append(summary)
+        emit({"success": bool(matches), "query": args.query, "count": len(matches), "results": matches[:args.limit],
+              "truncated": len(matches) > args.limit,
+              "warning": "A metadata match is a configuration candidate, not discovered-device identity or live communication proof."})
+        return 0 if matches else 1
+    entry = next((e for e in entries if e["driverId"].casefold() == args.driver_id.casefold()), None)
+    if not entry:
+        emit({"success": False, "error": "Unknown driverId", "driverId": args.driver_id})
+        return 1
+    parsed = parse_meta(CATALOGS / "devices" / entry["file"])
+    output = device_summary(entry["driverId"], entry["file"], entry.get("driverFile"))
+    output["availableDraftModes"] = ["wizardInitial", "metadataPreset"]
+    if args.raw:
+        output["rawSections"] = parsed["sections"]
+    selection_valid = True
+    if args.model or args.interface:
+        model = args.model or ""
+        interface = args.interface or ""
+        model_row = next((r for r in parsed["sections"].get("models", [])
+                          if len(r) > 3 and r[0] == "model"
+                          and any(model.casefold() == value.casefold() for value in r[1:-1])), None)
+        model_names = set(model_row[1:-1]) if model_row else set()
+        interface_valid = bool(model_row and any(interface.casefold() == value.casefold()
+                                                 for value in model_row[-1].split(";")))
+        selected_sets = [r for r in parsed["sections"].get("model_segment_sets", [])
+                         if len(r) > 3
+                         and (not model or any(r[1].casefold() == value.casefold() for value in model_names))
+                         and (not interface or r[2].casefold() == interface.casefold())]
+        set_names = {r[3] for r in selected_sets}
+        selection_valid = bool(model_row and interface_valid and selected_sets)
+        output["selection"] = {
+            "model": args.model, "interface": args.interface,
+            "valid": selection_valid,
+            "matchedModelValues": sorted(model_names, key=str.casefold),
+            "defaults": [r for r in parsed["sections"].get("defaults", [])
+                         if (not model or r and any(r[0].casefold() == value.casefold() for value in model_names))
+                         and (not interface or len(r) > 1 and r[1].casefold() == interface.casefold())],
+            "modelSegmentSets": selected_sets,
+            "segments": [r for r in parsed["sections"].get("segments", []) if r and r[0] in set_names],
+            "params": parsed["sections"].get("params", []),
+            "exactMatchRequired": True,
+            "authoringGuidance": {
+                "scope": "Raw selected metadata; request an explicit typed projection with --draft-mode. Neither is an existing-file deletion allowlist or live-device evidence",
+                "typedDefaults": {
+                    "option": "--draft-mode",
+                    "wizardInitial": "Actual initial wizard serialization, including global parameter precedence; advanced dialog not confirmed",
+                    "metadataPreset": "Exact model/interface metadata precedence; absent values and semantic conflicts remain explicit",
+                    "knownSelectionFastPath": "When driver/model/interface are already known, call show with --draft-mode directly; a preliminary raw show is not required",
+                    "businessFieldsAssigned": False,
+                    "communicationValidated": False,
+                },
+                "reference": "references/devices/drivers-and-connections.md",
+                "fixedConnectionKeys": ["tcp_ip", "tcp_port", "com_port", "baud_rate", "data_bits", "stop_bits", "parity"],
+                "fixedConnectionDestination": "connection; do not mechanically copy defaults into new extProperties",
+                "advancedKeys": "Keys containing timeout plus integer max_read/max_write limits",
+                "comPortSaveRange": [1, 256],
+                "comPortZeroDefaultProjection": 1,
+                "comPortProjectionIsNotHardwarePresence": True,
+                "stationFields": "connection.stationNumber and driver-specific station_no may be independent; do not synchronize by name",
+                "existingAliases": "Preserve existing valid typed aliases; when a connection is intentionally edited, keep existing overriding aliases consistent",
+                "runtimeOrCommunicationValidated": False,
+            }
+        }
+    output["success"] = selection_valid
+    emit(output)
+    return 0 if selection_valid else 1
+
+
+def controls(args):
+    if args.action == "show-many":
+        names = list(dict.fromkeys(args.types))
+        if not 1 <= len(names) <= 20:
+            raise ValueError("show-many requires 1..20 exact control types")
+        results = []
+        for name in names:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = controls(argparse.Namespace(
+                    action="show",
+                    control_type=name,
+                    property=None,
+                    compact=not bool(args.output),
+                ))
+            results.append({"requestedType": name, "exitCode": code, **json.loads(output.getvalue())})
+        success = all(item["success"] for item in results)
+        if args.output:
+            if not success:
+                emit({"success": False, "count": len(results),
+                      "error": "One or more control queries failed; no output file was written",
+                      "queryErrors": [{key: value for key, value in item.items()
+                                       if key in ("requestedType", "error", "controlType", "replacement", "suggestedControlType")}
+                                      for item in results if not item["success"]]})
+                return 1
+            saved = write_external_json(args.output, {"success": True, "results": results})
+            emit({"success": True, "count": len(results), **saved})
+        else:
+            emit({"success": success, "results": results})
+        return 0 if success else 1
+    policy = load(CONTROL_POLICY)
+    forbidden = policy.get("forbiddenWidgetTypes", {})
+    requested = (args.query if args.action == "search" else args.control_type).casefold()
+    if requested in forbidden:
+        rule = forbidden[requested]
+        emit({"success": False,
+              "error": "Forbidden legacy control type; use the replacement control",
+              "controlType": requested,
+              "replacement": rule.get("replacement", "pipe"),
+              "replacementProperties": rule.get("replacementProperties", {}),
+              "reason": rule.get("reason", "")})
+        return 1
+    index = load(CATALOGS / "controls/authoritative-index.json")["controls"]
+    coverage_file = CATALOGS / "controls/semantic-coverage.json"
+    coverage = load(coverage_file).get("controls", []) if coverage_file.is_file() else []
+    if args.action == "search":
+        terms = query_terms("controls", args.query)
+        matches = [e for e in index
+                   if e.get("requestedType", "").casefold() not in forbidden
+                   and e.get("widgetType", "").casefold() not in forbidden
+                   and any(contains(e, term) for term in terms)]
+        emit({"success": bool(matches), "query": args.query, "interpretedTerms": terms,
+              "count": len(matches), "results": matches[:args.limit],
+              "truncated": len(matches) > args.limit})
+        return 0 if matches else 1
+    entry = next((e for e in index if e["requestedType"].casefold() == args.control_type.casefold()), None)
+    if not entry:
+        failure = {"success": False, "error": "Unknown requested control type", "controlType": args.control_type}
+        if args.control_type.casefold() == "table" and any(e["requestedType"] == "grid" for e in index):
+            failure["suggestedControlType"] = "grid"
+        emit(failure)
+        return 1
+    base = CATALOGS / "controls"
+    semantic = next((e for e in coverage if e["widgetType"].casefold() == entry["widgetType"].casefold()), None)
+    defaults = load(base / entry["defaults"])
+    # Native type hints are maintenance evidence; fields already expose their
+    # resolved types. Avoid duplicating the entire hint list in model context.
+    defaults.pop("defaultPropertyTypes", None)
+    fields = load(base / entry["fields"])
+    if args.property:
+        query = args.property.casefold()
+        matched = []
+        for field in fields.get("fields", []):
+            components = [str(value) for value in field.get("pathComponents", [])]
+            joined = ".".join(components)
+            if query == joined.casefold() or query == (components[-1].casefold() if components else ""):
+                matched.append(field)
+        result = {"success": bool(matched), "catalogEntry": entry, "propertyQuery": args.property,
+                  "fields": matched, "semanticCoverage": semantic,
+                  "warning": "pathComponents are authoritative; a component containing a dot is one literal key."}
+        if not matched:
+            # These files describe native defaults, not every dialog/runtime
+            # property. Keep a miss unsuccessful, without denying the feature
+            # or inventing a default for fields absent from the snapshot.
+            result["lookupStatus"] = "not-in-default-snapshot"
+            result["supportConclusion"] = "undetermined"
+            result["nextRead"] = (semantic or {}).get("semanticReference")
+            result["nextAction"] = "Read nextRead for this property's contract; do not repeat the full catalog or guess unsupported CLI flags."
+        emit(result)
+        return 0 if matched else 1
+    emit({"success": True, "catalogEntry": entry, "defaults": defaults,
+          "fields": None if args.compact else fields, "semanticCoverage": semantic,
+          "fractionalValuePaths": [field["pathComponents"] for field in fields.get("fields", [])
+                                   if field.get("type") == "number" and type(field.get("default")) is int],
+          "warning": "Defaults and field presence do not prove behavior. Read the linked semantic reference before changing nontrivial properties."})
+    return 0
+
+
+def settings(args):
+    fields = load(CATALOGS / "site-settings.json")["fields"]
+    if args.action == "search":
+        terms = query_terms("settings", args.query)
+        matches = [e for e in fields if any(contains(e, term) for term in terms)]
+        emit({"success": bool(matches), "query": args.query, "interpretedTerms": terms,
+              "count": len(matches), "results": matches[:args.limit],
+              "truncated": len(matches) > args.limit})
+        return 0 if matches else 1
+    entry = next((e for e in fields if e["setName"].casefold() == args.set_name.casefold()), None)
+    if not entry:
+        emit({"success": False, "error": "Unknown setting setName", "setName": args.set_name})
+        return 1
+    emit({"success": True, "setting": entry})
+    return 0
+
+
+def semantic_routes_for_action(action_id):
+    """Return only existing public semantic routes relevant to one action."""
+    route_specs = list(ACTION_COMMON_ROUTES)
+    route_specs.extend(ACTION_SPECIFIC_ROUTES.get(action_id, ()))
+    routes = {}
+    for relative, section in route_specs:
+        path = (SKILL / relative).resolve()
+        if not path.is_relative_to(SKILL.resolve()) or not path.is_file():
+            raise ValueError("Missing packaged action reference: " + relative)
+        if section not in path.read_text(encoding="utf-8-sig"):
+            raise ValueError("Missing action-reference section: " + relative + " / " + section)
+        route = routes.setdefault(relative, {"path": relative, "sections": []})
+        if section not in route["sections"]:
+            route["sections"].append(section)
+    return list(routes.values())
+
+
+def interaction_actions(args):
+    if args.action != "show-many":
+        raise ValueError("Unsupported interaction-action query")
+    requested = list(dict.fromkeys(args.ids))
+    if not 1 <= len(requested) <= 20:
+        raise ValueError("show-many requires 1..20 exact action IDs")
+
+    action_catalog = load(ACTION_CATALOG)
+    parameter_catalog = load(PARAMETER_VALUE_CATALOG)
+    definitions = action_catalog.get("actions", [])
+    by_id = {item["id"]: item for item in definitions if isinstance(item, dict) and item.get("id")}
+    parameter_types = parameter_catalog.get("types", {})
+    action_key_rules = parameter_catalog.get("actionKeyRules", {})
+    action_authoring = action_catalog.get("authoringContract", {})
+    authoring_types = action_authoring.get("parameterTypes", {})
+    runtime_effects = action_authoring.get("runtimeEffectsByActionId", {})
+
+    results = []
+    query_errors = []
+    for action_id in requested:
+        definition = by_id.get(action_id)
+        if definition is None:
+            query_errors.append({"requestedActionId": action_id, "error": "Unknown exact action ID"})
+            continue
+        referenced_types = list(dict.fromkeys(
+            parameter.get("type") for parameter in definition.get("parameters", [])
+            if isinstance(parameter, dict) and isinstance(parameter.get("type"), str)
+        ))
+        missing_contracts = [name for name in referenced_types
+                             if name not in parameter_types or name not in authoring_types]
+        if missing_contracts:
+            query_errors.append({"requestedActionId": action_id,
+                                 "error": "Missing referenced parameter-type contract",
+                                 "parameterTypes": missing_contracts})
+            continue
+        results.append({
+            "requestedActionId": action_id,
+            "actionDefinition": definition,
+            "parameterTypeContracts": {name: parameter_types[name] for name in referenced_types},
+            "parameterTypeAuthoring": {name: authoring_types[name] for name in referenced_types},
+            "actionKeyRules": {key: value for key, value in action_key_rules.items()
+                               if key == action_id or key.startswith(action_id + ".")},
+            "runtimeEffects": runtime_effects.get(action_id, []),
+            "semanticRoutes": semantic_routes_for_action(action_id),
+        })
+
+    if query_errors:
+        emit({"success": False, "count": len(requested),
+              "error": "One or more exact action queries failed; no output file was written",
+              "queryErrors": query_errors})
+        return 1
+
+    document = {
+        "success": True,
+        "requestedIds": requested,
+        "sourceCatalogs": {
+            "actions": {"path": "catalogs/config/interaction_actions_v2.json",
+                        "schemaVersion": action_catalog.get("schemaVersion")},
+            "parameterValueContracts": {
+                "path": "catalogs/config/interaction_parameter_values_v2.json",
+                "schemaVersion": parameter_catalog.get("schemaVersion"),
+                "authority": parameter_catalog.get("authority"),
+                "parameterMetadata": parameter_catalog.get("parameterMetadata"),
+            },
+        },
+        "count": len(results),
+        "results": results,
+    }
+    if args.output:
+        saved = write_external_json(args.output, document)
+        emit({"success": True, "count": len(results), **saved})
+    else:
+        emit(document)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    domains = parser.add_subparsers(dest="domain", required=True)
+    for domain in ("devices", "controls", "settings"):
+        sub = domains.add_parser(domain)
+        actions = sub.add_subparsers(dest="action", required=True)
+        search = actions.add_parser("search")
+        search.add_argument("query")
+        search.add_argument("--limit", type=int, default=10)
+        show = actions.add_parser("show")
+        if domain == "devices":
+            show.add_argument("driver_id")
+            show.add_argument("--model")
+            show.add_argument("--interface")
+            show.add_argument("--raw", action="store_true", help="Include every unfiltered metadata row")
+            show.add_argument("--draft-mode", choices=("wizardInitial", "metadataPreset"),
+                              help="Return typed new-device defaults for one exact model/interface; never assign ID/location/enabled")
+        elif domain == "controls":
+            show.add_argument("control_type")
+            show.add_argument("--property", help="Return exact fields matching a final key or full path")
+            show.add_argument("--compact", action="store_true", help="Omit the complete field list")
+            many = actions.add_parser("show-many", help="Return typed defaults and semantic routes for multiple exact types")
+            many.add_argument("types", nargs="+")
+            many.add_argument("--output", type=Path,
+                              help="Write the full UTF-8 result to a new JSON file outside the skill directory")
+        else:
+            show.add_argument("set_name")
+    action_domain = domains.add_parser("actions", help="Query exact interaction action definitions and referenced contracts")
+    action_commands = action_domain.add_subparsers(dest="action", required=True)
+    action_many = action_commands.add_parser("show-many", help="Return full definitions and contracts for exact action IDs")
+    action_many.add_argument("ids", nargs="+")
+    action_many.add_argument("--output", type=Path,
+                             help="Write the full UTF-8 result to a new JSON file outside the skill directory")
+    args = parser.parse_args()
+    if getattr(args, "limit", 1) < 1:
+        emit({"success": False, "error": "--limit must be positive"})
+        return 1
+    return {"devices": devices, "controls": controls, "settings": settings,
+            "actions": interaction_actions}[args.domain](args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        emit({"success": False, "error": type(error).__name__ + ": " + str(error)})
+        sys.exit(1)

@@ -1,0 +1,541 @@
+#include "runtime/runtime_alarm_presentation.h"
+#include "runtime/runtime_audio_service.h"
+
+#include "common/TranslationManager.h"
+
+#include <QEvent>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPixmap>
+#include <QPolygon>
+#include <QPushButton>
+#include <QSizePolicy>
+#include <QToolButton>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace {
+QString compactTime(const QString& isoTime)
+{
+    const int split = isoTime.indexOf(QLatin1Char('T'));
+    return split >= 0 ? isoTime.mid(split + 1, 8) : isoTime;
+}
+
+QString alarmText(const RuntimeEventLogRecord& record)
+{
+    return record.eventName.trimmed().isEmpty()
+        ? record.subEventTypeId : record.eventName;
+}
+
+QString alarmDetailText(const RuntimeEventLogRecord& record)
+{
+    // The non-modal prompt is operator-facing.  Address/expression details
+    // belong in the event center and made configured alarms show PLC variable
+    // names instead of their alarm names.
+    return compactTime(record.eventTime);
+}
+
+QPixmap alarmIconPixmap(const QColor& color, int size, qreal devicePixelRatio = 1.0)
+{
+    const int physicalSize = qMax(1, qRound(size * devicePixelRatio));
+    QPixmap pixmap(physicalSize, physicalSize);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    const int inset = qMax(1, physicalSize / 12);
+    const int bottom = physicalSize - inset;
+    QPolygon triangle;
+    triangle << QPoint(physicalSize / 2, inset) << QPoint(inset, bottom) << QPoint(physicalSize - inset, bottom);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(color);
+    painter.drawPolygon(triangle);
+    QFont font = painter.font();
+    font.setBold(true);
+    font.setPixelSize(qMax(9, physicalSize * 11 / 20));
+    painter.setFont(font);
+    painter.setPen(Qt::white);
+    painter.drawText(QRect(0, physicalSize * 3 / 10, physicalSize, physicalSize * 6 / 10), Qt::AlignHCenter | Qt::AlignTop,
+                     QStringLiteral("!"));
+    pixmap.setDevicePixelRatio(devicePixelRatio);
+    return pixmap;
+}
+
+class AlarmCardFrame final : public QFrame
+{
+public:
+    explicit AlarmCardFrame(QWidget* parent, std::function<void()> clickHandler)
+        : QFrame(parent)
+        , m_clickHandler(std::move(clickHandler))
+    {
+        setCursor(Qt::PointingHandCursor);
+    }
+
+protected:
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        QFrame::mouseReleaseEvent(event);
+        if (event != nullptr && event->button() == Qt::LeftButton && m_clickHandler)
+        {
+            m_clickHandler();
+        }
+    }
+
+private:
+    std::function<void()> m_clickHandler;
+};
+
+class AlarmIconWidget final : public QWidget
+{
+public:
+    explicit AlarmIconWidget(const QColor& color, QWidget* parent = nullptr)
+        : QWidget(parent)
+        , m_color(color)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setStyleSheet(QStringLiteral("background:transparent; border:0;"));
+        setFixedSize(22, 22);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const int inset = 1;
+        QPolygon triangle;
+        triangle << QPoint(width() / 2, inset) << QPoint(inset, height() - inset)
+                 << QPoint(width() - inset, height() - inset);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(m_color);
+        painter.drawPolygon(triangle);
+        QFont font = painter.font();
+        font.setBold(true);
+        font.setPixelSize(12);
+        painter.setFont(font);
+        painter.setPen(Qt::white);
+        painter.drawText(rect().adjusted(0, 5, 0, -1), Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("!"));
+    }
+
+private:
+    QColor m_color;
+};
+
+void clearAlarmLayout(QLayout* layout)
+{
+    if (layout == nullptr)
+    {
+        return;
+    }
+    while (QLayoutItem* item = layout->takeAt(0))
+    {
+        if (QLayout* childLayout = item->layout())
+        {
+            clearAlarmLayout(childLayout);
+        }
+        if (QWidget* childWidget = item->widget())
+        {
+            delete childWidget;
+        }
+        delete item;
+    }
+}
+}
+
+CRuntimeAlarmPresentation::CRuntimeAlarmPresentation(QWidget* host)
+    : QObject(host)
+    , m_host(host)
+    , m_panel(new QFrame(host))
+    , m_drawerTab(new QToolButton(host))
+    , m_titleTrigger(new QToolButton(host))
+    , m_rotationTimer(new QTimer(this))
+    , m_layout(new QVBoxLayout(m_panel))
+{
+    m_panel->setObjectName(QStringLiteral("runtimeAlarmPresentation"));
+    m_panel->setFrameShape(QFrame::StyledPanel);
+    m_layout->setContentsMargins(10, 8, 10, 8);
+    m_layout->setSpacing(5);
+
+    for (QToolButton* trigger : {m_drawerTab, m_titleTrigger}) {
+        trigger->setAutoRaise(false);
+        trigger->setIcon(QIcon(alarmIconPixmap(QColor(211, 47, 47), 22, trigger->devicePixelRatioF())));
+        trigger->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        trigger->setFixedHeight(36);
+        trigger->hide();
+    }
+    m_drawerTab->setObjectName(QStringLiteral("runtimeAlarmDrawerTab"));
+    m_drawerTab->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_drawerTab->setFixedSize(34, 80);
+    m_drawerTab->setToolTip(trs("Alarm"));
+    m_titleTrigger->setObjectName(QStringLiteral("runtimeAlarmTitleTrigger"));
+    m_titleTrigger->setFixedWidth(74);
+    m_titleTrigger->setToolTip(trs("Alarm"));
+    connect(m_drawerTab, &QToolButton::clicked, this, [this]() { openEventCenter(); });
+    connect(m_titleTrigger, &QToolButton::clicked, this, [this]() { openEventCenter(); });
+    m_rotationTimer->setInterval(3000);
+    connect(m_rotationTimer, &QTimer::timeout, this, [this]() {
+        if (m_records.size() <= 1 || isCollectionStyle())
+            return;
+        m_rotationIndex = (m_rotationIndex + 1) % m_records.size();
+        rebuild();
+    });
+
+    m_panel->hide();
+    host->installEventFilter(this);
+}
+
+void CRuntimeAlarmPresentation::setEventService(CEventRuntimeService* service)
+{
+    if (m_service == service) return;
+    if (m_service != nullptr) disconnect(m_service, nullptr, this, nullptr);
+    m_service = service;
+    if (m_service != nullptr) {
+        connect(m_service, &CEventRuntimeService::eventRaised, this,
+                [this](const RuntimeEventLogRecord& record) { handleRaised(record); });
+        connect(m_service, &CEventRuntimeService::eventLogsChanged, this,
+                [this]() { syncCurrentRecords(); });
+        syncCurrentRecords();
+    }
+}
+
+void CRuntimeAlarmPresentation::setConfiguration(bool enabled, const QString& style)
+{
+    m_enabled = enabled;
+    const QString normalized = style.trimmed().toLower();
+    m_style = normalized.isEmpty() ? QStringLiteral("bottom_banner") : normalized;
+    if (!m_enabled) {
+        m_records.clear();
+        m_rotationIndex = 0;
+        m_panel->hide();
+        updateRotationTimer();
+        updateTriggers();
+        return;
+    }
+    syncCurrentRecords();
+}
+
+void CRuntimeAlarmPresentation::setEventTypeFilter(int eventTypeId)
+{
+    if (m_eventTypeFilter == eventTypeId) return;
+    m_eventTypeFilter = eventTypeId;
+    syncCurrentRecords();
+}
+
+void CRuntimeAlarmPresentation::setOpenEventCenterHandler(std::function<void()> handler)
+{
+    m_openEventCenterHandler = std::move(handler);
+}
+
+bool CRuntimeAlarmPresentation::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == m_host && event != nullptr
+        && (event->type() == QEvent::Resize || event->type() == QEvent::Move || event->type() == QEvent::Show)) {
+        reposition();
+    }
+    return QObject::eventFilter(watched, event);
+}
+
+void CRuntimeAlarmPresentation::handleRaised(const RuntimeEventLogRecord& record)
+{
+    if (m_eventTypeFilter >= 0 && record.eventTypeId != m_eventTypeFilter)
+        return;
+    RuntimeAudioService::playAlarmTone();
+    if (!m_enabled) return;
+    syncCurrentRecords();
+}
+
+void CRuntimeAlarmPresentation::syncCurrentRecords()
+{
+    if (m_service == nullptr || !m_enabled)
+    {
+        return;
+    }
+
+    const std::vector<RuntimeEventLogRecord> activeRecords =
+        m_service->queryDisplayLogs(true, m_eventTypeFilter, 0);
+    m_records = activeRecords;
+    m_rotationIndex = 0;
+    rebuild();
+}
+
+QColor CRuntimeAlarmPresentation::levelColor(const RuntimeEventLogRecord& record) const
+{
+    // Alarm presentation is intentionally red-led.  The project event level
+    // is frequently left at its default (0), which must not turn an active
+    // alarm into a blue informational notification.
+    if (record.level >= 2) return QColor(190, 40, 40);
+    if (record.level == 1) return QColor(239, 127, 26);
+    return QColor(211, 47, 47);
+}
+
+bool CRuntimeAlarmPresentation::isDrawerStyle() const
+{
+    return m_style == QStringLiteral("side_drawer");
+}
+
+bool CRuntimeAlarmPresentation::isTitleDropDownStyle() const
+{
+    return m_style == QStringLiteral("titlebar_drop_down");
+}
+
+bool CRuntimeAlarmPresentation::isCollectionStyle() const
+{
+    return m_style == QStringLiteral("right_rail")
+        || isDrawerStyle() || isTitleDropDownStyle();
+}
+
+void CRuntimeAlarmPresentation::updateRotationTimer()
+{
+    const bool shouldRotate = m_enabled && m_records.size() > 1
+        && !isCollectionStyle();
+    if (shouldRotate && !m_rotationTimer->isActive())
+        m_rotationTimer->start();
+    else if (!shouldRotate)
+        m_rotationTimer->stop();
+}
+
+void CRuntimeAlarmPresentation::rebuild()
+{
+    // Alarm styles contain nested header and text layouts.  Deleting only the
+    // outer QLayoutItem leaves their QLabel children on the panel, which is
+    // why obsolete "Alarm N" labels appeared after a refresh.
+    clearAlarmLayout(m_layout);
+    if (m_records.empty()) {
+        m_panel->hide();
+        m_rotationIndex = 0;
+        updateRotationTimer();
+        updateTriggers();
+        return;
+    }
+
+    if (m_rotationIndex >= m_records.size())
+        m_rotationIndex = 0;
+    const RuntimeEventLogRecord& primary = m_records[m_rotationIndex];
+    const QColor accent = levelColor(primary);
+    const QString accentName = accent.name();
+    m_drawerTab->setIcon(QIcon(alarmIconPixmap(accent, 22, m_drawerTab->devicePixelRatioF())));
+    m_panel->setStyleSheet(QStringLiteral(
+        "QFrame#runtimeAlarmPresentation { background:#ffffff; border:1px solid #d5dce7; border-radius:7px; }"
+        "QPushButton { min-height:24px; padding:0 10px; }"
+        "QToolButton#runtimeAlarmDrawerTab { background:%1; color:white; border:0; border-radius:5px 0 0 5px; }"
+        "QToolButton#runtimeAlarmTitleTrigger { background:%1; color:white; border:0; border-radius:4px; }")
+        .arg(accentName));
+    m_drawerTab->setStyleSheet(QStringLiteral("background:%1; color:white; border:0; border-radius:5px 0 0 5px;")
+                                   .arg(accentName));
+    if (isTitleDropDownStyle())
+    {
+        const QColor titleBarAlarmColor(211, 47, 47);
+        m_panel->setStyleSheet(QStringLiteral(
+            "QFrame#runtimeAlarmPresentation { background:transparent; border:0; border-radius:0; }"));
+        m_titleTrigger->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        m_titleTrigger->setFixedSize(36, 36);
+        m_titleTrigger->setStyleSheet(QStringLiteral("QToolButton { background:%1; color:#FFFFFF; border:0; border-radius:18px; font-weight:600; }")
+                                          .arg(titleBarAlarmColor.name()));
+    }
+    else
+    {
+        m_titleTrigger->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_titleTrigger->setFixedSize(74, 36);
+        m_titleTrigger->setStyleSheet(QStringLiteral("background:%1; color:white; border:0; border-radius:4px;")
+                                          .arg(accentName));
+    }
+
+    const bool collection = m_style == QStringLiteral("right_rail") || isDrawerStyle();
+    if (isTitleDropDownStyle()) {
+        m_layout->setContentsMargins(0, 0, 0, 0);
+        m_layout->setSpacing(7);
+        const size_t visibleCount = qMin<size_t>(3, m_records.size());
+        for (size_t recordIndex = 0; recordIndex < visibleCount; ++recordIndex) {
+            const RuntimeEventLogRecord& record = m_records[recordIndex];
+            // A title-bar alarm is a global warning indicator.  Its color
+            // must stay red regardless of the event's informational level.
+            const QColor rowAccent(211, 47, 47);
+            auto* row = new AlarmCardFrame(m_panel, [this]() { openEventCenter(); });
+            row->setFixedHeight(52);
+            row->setStyleSheet(QStringLiteral("QFrame { background:#ffffff; border:1px solid #d5dce7; border-radius:6px; }"));
+            auto* line = new QHBoxLayout(row);
+            line->setContentsMargins(0, 4, 8, 4);
+            line->setSpacing(8);
+            auto* marker = new QFrame(row);
+            marker->setFixedSize(6, 50);
+            marker->setStyleSheet(QStringLiteral("background:%1; border:0; border-radius:0;").arg(rowAccent.name()));
+            marker->setAttribute(Qt::WA_TransparentForMouseEvents);
+            auto* icon = new AlarmIconWidget(rowAccent, row);
+            icon->setFixedSize(20, 20);
+            auto* textColumn = new QVBoxLayout();
+            textColumn->setContentsMargins(0, 0, 0, 0);
+            textColumn->setSpacing(1);
+            auto* title = new QLabel(alarmText(record), row);
+            title->setStyleSheet(QStringLiteral("font-weight:600; color:%1; border:0;").arg(rowAccent.name()));
+            title->setAttribute(Qt::WA_TransparentForMouseEvents);
+            auto* detail = new QLabel(alarmDetailText(record), row);
+            detail->setStyleSheet(QStringLiteral("color:#566170; border:0;"));
+            detail->setAttribute(Qt::WA_TransparentForMouseEvents);
+            textColumn->addWidget(title);
+            textColumn->addWidget(detail);
+            line->addWidget(marker);
+            line->addWidget(icon);
+            line->addLayout(textColumn, 1);
+            m_layout->addWidget(row);
+        }
+    } else if (collection) {
+        m_layout->setContentsMargins(10, 8, 10, 8);
+        m_layout->setSpacing(5);
+        auto* header = new QHBoxLayout();
+        header->setContentsMargins(0, 0, 0, 0);
+        auto* title = new QLabel(trs("Alarm"), m_panel);
+        title->setStyleSheet(QStringLiteral("font-weight:600; color:%1;").arg(accentName));
+        title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        auto* count = new QLabel(QString::number(m_records.size()), m_panel);
+        count->setAlignment(Qt::AlignCenter);
+        count->setFixedSize(28, 28);
+        count->setStyleSheet(QStringLiteral(
+            "background:%1; color:#ffffff; border:0; border-radius:14px; font-weight:600;")
+                                 .arg(accentName));
+        header->addWidget(title);
+        header->addStretch(1);
+        header->addWidget(count);
+        m_layout->addLayout(header);
+        const size_t visibleCount = qMin<size_t>(3, m_records.size());
+        for (size_t recordIndex = 0; recordIndex < visibleCount; ++recordIndex) {
+            const RuntimeEventLogRecord& record = m_records[recordIndex];
+            auto* row = new AlarmCardFrame(m_panel, [this]() { openEventCenter(); });
+            row->setObjectName(QStringLiteral("runtimeAlarmCollectionRow"));
+            row->setFixedHeight(46);
+            row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            row->setStyleSheet(QStringLiteral(
+                "QFrame#runtimeAlarmCollectionRow { background:transparent; border:0; border-radius:4px; }"
+                "QFrame#runtimeAlarmCollectionRow:hover { background:#f4f7fb; }"));
+            auto* line = new QHBoxLayout(row);
+            line->setContentsMargins(0, 0, 6, 0);
+            line->setSpacing(7);
+            auto* marker = new QFrame(row);
+            marker->setFixedSize(5, 46);
+            marker->setStyleSheet(QStringLiteral("background:%1;").arg(levelColor(record).name()));
+            marker->setAttribute(Qt::WA_TransparentForMouseEvents);
+            auto* icon = new AlarmIconWidget(levelColor(record), row);
+            icon->setFixedSize(20, 20);
+            auto* textColumn = new QVBoxLayout();
+            textColumn->setContentsMargins(0, 0, 0, 0);
+            textColumn->setSpacing(1);
+            auto* title = new QLabel(alarmText(record), row);
+            title->setStyleSheet(QStringLiteral("font-weight:600; color:%1;").arg(levelColor(record).name()));
+            title->setAttribute(Qt::WA_TransparentForMouseEvents);
+            auto* detail = new QLabel(alarmDetailText(record), row);
+            detail->setStyleSheet(QStringLiteral("color:#566170;"));
+            detail->setAttribute(Qt::WA_TransparentForMouseEvents);
+            textColumn->addWidget(title);
+            textColumn->addWidget(detail);
+            line->addWidget(marker);
+            line->addWidget(icon);
+            line->addLayout(textColumn, 1);
+            m_layout->addWidget(row);
+        }
+        m_layout->addStretch(1);
+    } else {
+        m_layout->setContentsMargins(10, 8, 10, 8);
+        m_layout->setSpacing(5);
+        const bool pill = m_style == QStringLiteral("bottom_pill");
+        const bool strip = m_style == QStringLiteral("top_strip");
+        const bool shelf = m_style == QStringLiteral("bottom_shelf");
+        auto* card = new AlarmCardFrame(m_panel, [this]() { openEventCenter(); });
+        card->setObjectName(QStringLiteral("runtimeAlarmSummaryCard"));
+        card->setStyleSheet(QStringLiteral(
+            "QFrame#runtimeAlarmSummaryCard { background:transparent; border:0; border-radius:4px; }"
+            "QFrame#runtimeAlarmSummaryCard:hover { background:#f4f7fb; }"));
+        auto* line = new QHBoxLayout(card);
+        line->setContentsMargins(0, 0, 0, 0);
+        line->setSpacing(8);
+        if (strip) {
+            auto* marker = new QFrame(card);
+            marker->setFixedSize(7, 28);
+            marker->setStyleSheet(QStringLiteral("background:%1; border-radius:3px;").arg(accentName));
+            marker->setAttribute(Qt::WA_TransparentForMouseEvents);
+            line->addWidget(marker);
+        }
+        auto* icon = new AlarmIconWidget(accent, card);
+        line->addWidget(icon);
+        auto* title = new QLabel(alarmText(primary), card);
+        title->setStyleSheet(QStringLiteral("font-weight:600; color:%1;").arg(accentName));
+        title->setAttribute(Qt::WA_TransparentForMouseEvents);
+        line->addWidget(title);
+        auto* detail = new QLabel(alarmDetailText(primary), card);
+        detail->setStyleSheet(QStringLiteral("color:#566170;"));
+        detail->setAttribute(Qt::WA_TransparentForMouseEvents);
+        line->addWidget(detail, 1);
+        if (m_records.size() > 1) {
+            auto* count = new QLabel(QString::number(m_records.size()), card);
+            count->setStyleSheet(QStringLiteral("color:%1; font-weight:600;").arg(accentName));
+            count->setAttribute(Qt::WA_TransparentForMouseEvents);
+            line->addWidget(count);
+        }
+        m_layout->addWidget(card);
+        if (pill) m_panel->setStyleSheet(m_panel->styleSheet() + QStringLiteral("QFrame#runtimeAlarmPresentation { border:1px solid %1; border-radius:23px; }").arg(accentName));
+        if (shelf) m_panel->setStyleSheet(m_panel->styleSheet() + QStringLiteral("QFrame#runtimeAlarmPresentation { border-radius:5px 5px 0 0; }") );
+    }
+
+    reposition();
+    m_panel->raise();
+    m_panel->show();
+    updateRotationTimer();
+    updateTriggers();
+}
+
+void CRuntimeAlarmPresentation::reposition()
+{
+    if (m_host == nullptr) return;
+    const QRect area = m_host->rect().adjusted(12, 52, -12, -12);
+    QSize size;
+    QPoint point;
+    if (m_style == QStringLiteral("right_rail")) {
+        size = QSize(qMin(308, area.width()), qMin(266, area.height()));
+        point = QPoint(area.right() - size.width() + 1, area.top() + 8);
+    } else if (m_style == QStringLiteral("top_strip")) {
+        size = QSize(area.width(), 44);
+        point = area.topLeft();
+    } else if (m_style == QStringLiteral("top_toast")) {
+        size = QSize(qMin(344, area.width()), 64);
+        point = QPoint(area.right() - size.width() + 1, area.top() + 12);
+    } else if (m_style == QStringLiteral("bottom_pill")) {
+        size = QSize(qMin(370, area.width()), 46);
+        point = QPoint(area.left() + 8, area.bottom() - size.height() + 1);
+    } else if (isDrawerStyle()) {
+        size = QSize(qMin(292, area.width()), qMin(200, area.height()));
+        point = QPoint(area.right() - size.width() - 40, area.bottom() - size.height() + 1);
+    } else if (m_style == QStringLiteral("bottom_shelf")) {
+        size = QSize(qMin(430, area.width()), 42);
+        point = QPoint(area.right() - size.width() + 1, area.bottom() - size.height() + 1);
+    } else if (isTitleDropDownStyle()) {
+        const int rowCount = qMin(3, static_cast<int>(m_records.size()));
+        size = QSize(qMin(292, area.width()), qMin(16 + rowCount * 59, area.height()));
+        point = QPoint(area.right() - size.width() + 1, area.top());
+    } else {
+        size = QSize(qMin(560, area.width()), 66);
+        point = QPoint(area.center().x() - size.width() / 2, area.bottom() - size.height() + 1);
+    }
+    m_panel->setGeometry(QRect(point, size));
+    if (m_drawerTab->isVisible()) m_drawerTab->setGeometry(area.right() - 33, area.center().y() - 40, 34, 80);
+    if (m_titleTrigger->isVisible()) m_titleTrigger->setGeometry(area.right() - 38, 8, 36, 36);
+}
+
+void CRuntimeAlarmPresentation::updateTriggers()
+{
+    const bool active = m_enabled && !m_records.empty();
+    m_drawerTab->setVisible(active && isDrawerStyle());
+    m_titleTrigger->setVisible(active && isTitleDropDownStyle());
+    const QString count = QString::number(m_records.size());
+    m_drawerTab->setText(count);
+    m_titleTrigger->setText(isTitleDropDownStyle() ? count : trs("Alarm") + QStringLiteral(" ") + count);
+    reposition();
+}
+
+void CRuntimeAlarmPresentation::openEventCenter()
+{
+    m_panel->hide();
+    if (m_openEventCenterHandler)
+    {
+        m_openEventCenterHandler();
+    }
+}

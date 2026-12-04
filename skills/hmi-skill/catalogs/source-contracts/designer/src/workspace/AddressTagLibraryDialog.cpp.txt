@@ -1,0 +1,589 @@
+#include "workspace/AddressTagLibraryDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DeviceDefinition.h"
+#include "document/DevicePoint.h"
+#include "document/ProjectDocument.h"
+#include "document/ProjectStorage.h"
+#include "workspace/DevicePointEditorDialog.h"
+#include "workspace/SystemVariableCatalog.h"
+
+#include <QAbstractItemView>
+#include <QDialogButtonBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QSignalBlocker>
+#include <QStringConverter>
+#include <QTextStream>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QTreeWidgetItemIterator>
+#include <QVariantMap>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kSelectionRole = Qt::UserRole + 110;
+constexpr int kDeviceIdRole = Qt::UserRole + 111;
+constexpr int kPointIdRole = Qt::UserRole + 112;
+constexpr int kKindRole = Qt::UserRole + 113;
+
+QString effectiveDeviceName(const DeviceDefinition *device)
+{
+    if (device == nullptr) return QString();
+    const QString display = device->displayName().trimmed();
+    return display.isEmpty() ? device->deviceId().trimmed() : display;
+}
+
+QString pointSegment(const DevicePoint *point)
+{
+    return point == nullptr ? QString()
+        : point->fieldValue(QStringLiteral("dc_addr_map_name")).toString().trimmed();
+}
+
+QString pointAddress(const DevicePoint *point)
+{
+    if (point == nullptr) return QString();
+    const QString stored = point->fieldValue(QStringLiteral("offset_addr"),
+                                              point->addressText()).toString().trimmed();
+    return stored;
+}
+
+int pointBitStart(const DevicePoint *point)
+{
+    return point == nullptr
+        ? -1 : point->fieldValue(QStringLiteral("bit_start"), -1).toInt();
+}
+
+QString pointAddressDisplay(const DevicePoint *point)
+{
+    QString address = pointAddress(point);
+    const int bitStart = pointBitStart(point);
+    const int length = point == nullptr ? 1
+        : qMax(1, point->fieldValue(QStringLiteral("data_length"), 1).toInt());
+    if (!address.isEmpty() && bitStart >= 0) {
+        address += QStringLiteral(".%1").arg(bitStart);
+        if (length > 1) {
+            address += QStringLiteral("-%1").arg(bitStart + length - 1);
+        }
+    }
+    return address;
+}
+
+QString pointAccess(const DevicePoint *point)
+{
+    return point == nullptr ? QString() : point->accessMode().trimmed();
+}
+
+bool accessAllowed(const QString &access, ControlDcValueSelectWidget::AccessMode mode)
+{
+    const QString normalized = access.trimmed().toUpper();
+    // Older dc_dev_var rows may not have a read/write marker.  Keep those
+    // legacy user tags visible instead of silently dropping them from the
+    // project-wide library; the common selector will still validate the
+    // selected address before it is applied.
+    if (normalized.isEmpty()) return true;
+    const bool read = normalized == QStringLiteral("R")
+        || normalized == QStringLiteral("RW")
+        || normalized == QStringLiteral("WR")
+        || normalized.contains(QStringLiteral("READ"));
+    const bool write = normalized == QStringLiteral("W")
+        || normalized == QStringLiteral("RW")
+        || normalized == QStringLiteral("WR")
+        || normalized.contains(QStringLiteral("WRITE"));
+    return mode == ControlDcValueSelectWidget::AccessMode::Write ? write : read;
+}
+
+QString bindingTypeForSystemVariable(const QString &dataType)
+{
+    const QString normalized = dataType.trimmed().toLower();
+    if (normalized == QStringLiteral("bool")) return QStringLiteral("BOOL");
+    if (normalized == QStringLiteral("int32")) return QStringLiteral("INT32");
+    if (normalized == QStringLiteral("uint64")) return QStringLiteral("UINT64");
+    if (normalized == QStringLiteral("double")) return QStringLiteral("REAL64");
+    if (normalized == QStringLiteral("string") || normalized == QStringLiteral("datetime"))
+        return QStringLiteral("String");
+    return QStringLiteral("Raw");
+}
+
+void configureTree(QTreeWidget *tree)
+{
+    tree->setColumnCount(7);
+    tree->setHeaderLabels({trs("Name"), trs("Device"), trs("Segment"), trs("Address"),
+                           trs("Type"), trs("Length"), trs("Access / Description")});
+    tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    tree->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tree->setAlternatingRowColors(false);
+    tree->setUniformRowHeights(true);
+    tree->setRootIsDecorated(true);
+    tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tree->header()->setStretchLastSection(true);
+    tree->header()->setSectionResizeMode(0, QHeaderView::Interactive);
+    tree->header()->setSectionResizeMode(1, QHeaderView::Interactive);
+    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    tree->header()->setSectionResizeMode(3, QHeaderView::Interactive);
+    tree->header()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    tree->header()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
+    tree->setColumnWidth(0, UiScale::px(150, tree));
+    tree->setColumnWidth(1, UiScale::px(130, tree));
+    tree->setColumnWidth(3, UiScale::px(120, tree));
+}
+
+} // namespace
+
+AddressTagLibraryDialog::AddressTagLibraryDialog(
+    ProjectDocument *projectDocument,
+    const ControlDcValueSelection &currentSelection,
+    ControlDcValueSelectWidget::AccessMode accessMode,
+    QWidget *parent)
+    : QDialog(parent)
+    , m_projectDocument(projectDocument)
+    , m_currentSelection(currentSelection)
+    , m_selection(currentSelection)
+    , m_accessMode(accessMode)
+{
+    setWindowTitle(trs("Address Tag Library"));
+    resize(UiScale::size(980, 620, this));
+    buildUi();
+    populate();
+}
+
+void AddressTagLibraryDialog::buildUi()
+{
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                             UiScale::px(8, this), UiScale::px(8, this));
+    root->setSpacing(UiScale::px(5, this));
+
+    auto *toolbar = new QHBoxLayout();
+    toolbar->setSpacing(UiScale::px(4, this));
+    m_userTagsButton = new QPushButton(trs("User Tags"), this);
+    m_systemVariablesButton = new QPushButton(trs("System Variables"), this);
+    m_userTagsButton->setCheckable(true);
+    m_systemVariablesButton->setCheckable(true);
+    m_userTagsButton->setChecked(true);
+    toolbar->addWidget(m_userTagsButton);
+    toolbar->addWidget(m_systemVariablesButton);
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setPlaceholderText(trs("Search"));
+    toolbar->addWidget(m_searchEdit, 1);
+    root->addLayout(toolbar);
+
+    m_tree = new QTreeWidget(this);
+    configureTree(m_tree);
+    root->addWidget(m_tree, 1);
+
+    auto *manageRow = new QHBoxLayout();
+    manageRow->setSpacing(UiScale::px(4, this));
+    m_addButton = new QPushButton(trs("Add"), this);
+    m_editButton = new QPushButton(trs("Edit"), this);
+    m_deleteButton = new QPushButton(trs("Delete"), this);
+    m_importButton = new QPushButton(trs("Import"), this);
+    manageRow->addWidget(m_addButton);
+    manageRow->addWidget(m_editButton);
+    manageRow->addWidget(m_deleteButton);
+    manageRow->addWidget(m_importButton);
+    manageRow->addStretch(1);
+    root->addLayout(manageRow);
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    root->addWidget(m_buttonBox);
+
+    connect(m_userTagsButton, &QPushButton::clicked, this, [this]() {
+        m_mode = Mode::UserTags;
+        m_userTagsButton->setChecked(true);
+        m_systemVariablesButton->setChecked(false);
+        populate();
+    });
+    connect(m_systemVariablesButton, &QPushButton::clicked, this, [this]() {
+        m_mode = Mode::SystemVariables;
+        m_userTagsButton->setChecked(false);
+        m_systemVariablesButton->setChecked(true);
+        populate();
+    });
+    connect(m_searchEdit, &QLineEdit::textChanged, this,
+            &AddressTagLibraryDialog::applyFilter);
+    connect(m_tree, &QTreeWidget::itemSelectionChanged, this,
+            &AddressTagLibraryDialog::updateAcceptState);
+    connect(m_tree, &QTreeWidget::itemDoubleClicked, this,
+            [this](QTreeWidgetItem *, int) { acceptCurrent(); });
+    connect(m_buttonBox, &QDialogButtonBox::accepted, this,
+            &AddressTagLibraryDialog::acceptCurrent);
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_addButton, &QPushButton::clicked, this,
+            &AddressTagLibraryDialog::addPoint);
+    connect(m_importButton, &QPushButton::clicked, this,
+            &AddressTagLibraryDialog::importPoints);
+    connect(m_editButton, &QPushButton::clicked, this,
+            &AddressTagLibraryDialog::editSelectedPoint);
+    connect(m_deleteButton, &QPushButton::clicked, this,
+            &AddressTagLibraryDialog::removeSelectedPoint);
+}
+
+void AddressTagLibraryDialog::populate()
+{
+    if (m_tree == nullptr) return;
+    m_tree->clear();
+    if (m_mode == Mode::UserTags) populateUserTags();
+    else populateSystemVariables();
+    selectCurrentSelection();
+    applyFilter(m_searchEdit != nullptr ? m_searchEdit->text() : QString());
+    updateAcceptState();
+}
+
+void AddressTagLibraryDialog::populateUserTags()
+{
+    if (m_projectDocument == nullptr || m_projectDocument->acquisitionDocument() == nullptr) return;
+    const auto addDevice = [this](DeviceDefinition *device) {
+        if (device == nullptr) return;
+        auto *deviceItem = new QTreeWidgetItem(m_tree);
+        deviceItem->setText(0, effectiveDeviceName(device));
+        deviceItem->setText(1, device->deviceId().trimmed() == QStringLiteral("0")
+            ? trs("Local HMI") : effectiveDeviceName(device));
+        deviceItem->setData(0, kDeviceIdRole, device->deviceId());
+        deviceItem->setData(0, kKindRole, QStringLiteral("device"));
+        deviceItem->setExpanded(true);
+        for (DevicePoint *point : device->points()) {
+            if (point == nullptr || !accessAllowed(pointAccess(point), m_accessMode)) continue;
+            const QString segment = pointSegment(point);
+            const QString address = pointAddress(point);
+            if (segment.isEmpty() || address.isEmpty()) continue;
+            auto *item = new QTreeWidgetItem(deviceItem);
+            item->setText(0, point->displayName().trimmed().isEmpty()
+                ? point->pointName() : point->displayName());
+            item->setText(1, effectiveDeviceName(device));
+            item->setText(2, segment);
+            item->setText(3, pointAddressDisplay(point));
+            item->setText(4, point->dataType());
+            item->setText(5, QString::number(qMax(1, point->fieldValue(QStringLiteral("data_length"), 1).toInt())));
+            item->setText(6, pointAccess(point) + QStringLiteral(" / ") + point->description());
+            item->setData(0, kDeviceIdRole, device->deviceId());
+            item->setData(0, kPointIdRole, point->pointId());
+            item->setData(0, kKindRole, QStringLiteral("point"));
+            item->setData(0, kSelectionRole, QVariantMap{
+                {QStringLiteral("deviceId"), device->deviceId()},
+                {QStringLiteral("segment"), segment},
+                {QStringLiteral("address"), address},
+                {QStringLiteral("type"), point->dataType()},
+                {QStringLiteral("length"), qMax(1, point->fieldValue(QStringLiteral("data_length"), 1).toInt())},
+                {QStringLiteral("bitStart"), pointBitStart(point)},
+            });
+        }
+    };
+    addDevice(m_projectDocument->acquisitionDocument()->localHmiDevice());
+    for (AcquisitionLocation *location : m_projectDocument->acquisitionDocument()->locations()) {
+        if (location == nullptr) continue;
+        for (DeviceDefinition *device : location->devices()) addDevice(device);
+    }
+}
+
+void AddressTagLibraryDialog::populateSystemVariables()
+{
+    SystemVariableCatalog catalog;
+    if (!catalog.loadFromJsonFile(QStringLiteral(":/app/catalog/system_register_catalog.json"))) return;
+    for (const SystemVariableGroup &group : catalog.groups()) {
+        auto *groupItem = new QTreeWidgetItem(m_tree);
+        groupItem->setText(0, group.displayName);
+        groupItem->setData(0, kKindRole, QStringLiteral("group"));
+        groupItem->setExpanded(true);
+        for (const SystemVariableEntry &entry : catalog.entriesForGroup(group.key)) {
+            if (!SystemVariableCatalog::isSelectableBindingEntry(
+                    entry,
+                    m_accessMode != ControlDcValueSelectWidget::AccessMode::Write,
+                    m_accessMode == ControlDcValueSelectWidget::AccessMode::Write)) {
+                continue;
+            }
+            auto *item = new QTreeWidgetItem(groupItem);
+            item->setText(0, entry.displayName.isEmpty() ? entry.sysVar : entry.displayName);
+            item->setText(2, QStringLiteral("LSYSVAR"));
+            item->setText(3, entry.sysVar);
+            item->setText(4, bindingTypeForSystemVariable(entry.dataType));
+            item->setText(5, QStringLiteral("1"));
+            item->setText(6, entry.access + QStringLiteral(" / ") + entry.sysVarInfo);
+            item->setData(0, kKindRole, QStringLiteral("system"));
+            item->setData(0, kSelectionRole, QVariantMap{
+                {QStringLiteral("deviceId"), QStringLiteral("0")},
+                {QStringLiteral("segment"), QStringLiteral("LSYSVAR")},
+                {QStringLiteral("address"), entry.sysVar},
+                {QStringLiteral("type"), bindingTypeForSystemVariable(entry.dataType)},
+                {QStringLiteral("length"), 1},
+            });
+        }
+    }
+}
+
+void AddressTagLibraryDialog::applyFilter(const QString &keyword)
+{
+    const QString filter = keyword.trimmed().toCaseFolded();
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem *root = m_tree->topLevelItem(i);
+        bool rootVisible = filter.isEmpty() || root->text(0).toCaseFolded().contains(filter);
+        for (int j = 0; j < root->childCount(); ++j) {
+            QTreeWidgetItem *child = root->child(j);
+            const bool match = filter.isEmpty() || rootVisible
+                || child->text(0).toCaseFolded().contains(filter)
+                || child->text(1).toCaseFolded().contains(filter)
+                || child->text(2).toCaseFolded().contains(filter)
+                || child->text(3).toCaseFolded().contains(filter)
+                || child->text(6).toCaseFolded().contains(filter);
+            child->setHidden(!match);
+            rootVisible = rootVisible || match;
+        }
+        root->setHidden(!rootVisible);
+        if (!filter.isEmpty() && rootVisible) {
+            root->setExpanded(true);
+        }
+    }
+}
+
+QTreeWidgetItem *AddressTagLibraryDialog::selectedItem() const
+{
+    return m_tree != nullptr ? m_tree->currentItem() : nullptr;
+}
+
+QString AddressTagLibraryDialog::itemDeviceId(QTreeWidgetItem *item) const
+{
+    while (item != nullptr && item->data(0, kDeviceIdRole).toString().trimmed().isEmpty())
+        item = item->parent();
+    return item != nullptr ? item->data(0, kDeviceIdRole).toString() : QString();
+}
+
+QVariantMap AddressTagLibraryDialog::itemSelection(QTreeWidgetItem *item) const
+{
+    return item != nullptr ? item->data(0, kSelectionRole).toMap() : QVariantMap();
+}
+
+void AddressTagLibraryDialog::selectCurrentSelection()
+{
+    if (m_tree == nullptr || m_currentSelection.deviceId.trimmed().isEmpty()) return;
+    for (QTreeWidgetItemIterator it(m_tree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        const QVariantMap value = itemSelection(item);
+        if (value.value(QStringLiteral("deviceId")).toString().compare(m_currentSelection.deviceId, Qt::CaseInsensitive) == 0
+            && value.value(QStringLiteral("segment")).toString().compare(m_currentSelection.segment, Qt::CaseInsensitive) == 0
+            && value.value(QStringLiteral("address")).toString().compare(m_currentSelection.address, Qt::CaseInsensitive) == 0
+            && value.value(QStringLiteral("bitStart"), -1).toInt() == m_currentSelection.bitStart
+            && qMax(1, value.value(QStringLiteral("length"), 1).toInt()) == m_currentSelection.length) {
+            m_tree->setCurrentItem(item);
+            item->parent()->setExpanded(true);
+            return;
+        }
+    }
+}
+
+void AddressTagLibraryDialog::updateAcceptState()
+{
+    const QVariantMap value = itemSelection(selectedItem());
+    const bool valid = !value.isEmpty();
+    m_selection = valid ? ControlDcValueSelection{
+        value.value(QStringLiteral("deviceId")).toString(),
+        value.value(QStringLiteral("segment")).toString(),
+        value.value(QStringLiteral("address")).toString(),
+        value.value(QStringLiteral("type")).toString(),
+        qMax(1, value.value(QStringLiteral("length"), 1).toInt()),
+        value.value(QStringLiteral("bitStart"), -1).toInt()} : ControlDcValueSelection();
+    if (m_buttonBox != nullptr && m_buttonBox->button(QDialogButtonBox::Ok) != nullptr)
+        m_buttonBox->button(QDialogButtonBox::Ok)->setEnabled(valid);
+    const bool point = selectedItem() != nullptr
+        && selectedItem()->data(0, kKindRole).toString() == QStringLiteral("point");
+    if (m_editButton) m_editButton->setEnabled(point);
+    if (m_deleteButton) m_deleteButton->setEnabled(point);
+    if (m_addButton) m_addButton->setEnabled(m_mode == Mode::UserTags);
+    if (m_importButton) m_importButton->setEnabled(m_mode == Mode::UserTags);
+}
+
+void AddressTagLibraryDialog::acceptCurrent()
+{
+    updateAcceptState();
+    if (!m_selection.isValid()) return;
+    accept();
+}
+
+DeviceDefinition *AddressTagLibraryDialog::selectedDevice(bool allowChoice)
+{
+    if (m_mode != Mode::UserTags || m_projectDocument == nullptr
+        || m_projectDocument->acquisitionDocument() == nullptr) return nullptr;
+    QTreeWidgetItem *item = selectedItem();
+    QString deviceId = itemDeviceId(item);
+    if (deviceId.trimmed().isEmpty()) deviceId = m_currentSelection.deviceId.trimmed();
+    if (deviceId.trimmed().isEmpty() && allowChoice) {
+        QStringList deviceIds;
+        QStringList deviceNames;
+        const auto addDeviceChoice = [&deviceIds, &deviceNames](DeviceDefinition *device) {
+            if (device == nullptr || deviceIds.contains(device->deviceId())) return;
+            deviceIds.append(device->deviceId());
+            QString displayName = effectiveDeviceName(device);
+            if (deviceNames.contains(displayName))
+                displayName += QStringLiteral(" [%1]").arg(device->deviceId());
+            deviceNames.append(displayName);
+        };
+        addDeviceChoice(m_projectDocument->acquisitionDocument()->localHmiDevice());
+        for (AcquisitionLocation *location : m_projectDocument->acquisitionDocument()->locations()) {
+            if (location == nullptr) continue;
+            for (DeviceDefinition *device : location->devices()) addDeviceChoice(device);
+        }
+        if (deviceNames.isEmpty()) return nullptr;
+        bool accepted = false;
+        const QString selectedName = QInputDialog::getItem(
+            this, trs("Select Device"), trs("Device"), deviceNames, 0, false, &accepted);
+        if (!accepted) return nullptr;
+        const int selectedIndex = deviceNames.indexOf(selectedName);
+        if (selectedIndex < 0 || selectedIndex >= deviceIds.size()) return nullptr;
+        deviceId = deviceIds.at(selectedIndex);
+    }
+    return m_projectDocument->acquisitionDocument()->findDevice(deviceId);
+}
+
+void AddressTagLibraryDialog::addPoint()
+{
+    if (m_mode != Mode::UserTags || m_projectDocument == nullptr) return;
+    DeviceDefinition *device = selectedDevice(true);
+    if (device == nullptr) return;
+    DevicePointEditorDialog editor(m_projectDocument, nullptr, this, device->deviceId());
+    if (editor.exec() == QDialog::Accepted) populate();
+}
+
+void AddressTagLibraryDialog::importPoints()
+{
+    DeviceDefinition *device = selectedDevice(true);
+    if (device == nullptr) return;
+    const QString fileName = QFileDialog::getOpenFileName(
+        this, trs("Import Points"), QString(), trs("CSV Files (*.csv);;All Files (*.*)"));
+    if (fileName.isEmpty()) return;
+    QFile file(fileName);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, trs("Import Points"), trs("Cannot open the selected file."));
+        return;
+    }
+    QTextStream stream(&file);
+    stream.setEncoding(QStringConverter::Utf8);
+    if (!stream.atEnd()) stream.readLine(); // Existing exported CSV header.
+    int added = 0;
+    int skipped = 0;
+    while (!stream.atEnd()) {
+        QString line = stream.readLine().trimmed();
+        if (line.isEmpty()) continue;
+        QStringList values;
+        QString cell;
+        bool quoted = false;
+        for (int i = 0; i < line.size(); ++i) {
+            const QChar ch = line.at(i);
+            if (ch == QLatin1Char('"')) quoted = !quoted;
+            else if (ch == QLatin1Char(',') && !quoted) {
+                values.append(cell.trimmed());
+                cell.clear();
+            } else cell += ch;
+        }
+        values.append(cell.trimmed());
+        if (values.size() < 5 || values.at(0).isEmpty() || values.at(1).isEmpty()
+            || values.at(2).isEmpty() || values.at(3).isEmpty()) {
+            ++skipped;
+            continue;
+        }
+        bool duplicate = false;
+        for (DevicePoint *candidate : device->points()) {
+            if (candidate == nullptr) continue;
+            duplicate = candidate->pointName().compare(values.at(0), Qt::CaseInsensitive) == 0
+                || (candidate->fieldValue(QStringLiteral("dc_addr_map_name")).toString()
+                        .compare(values.at(1), Qt::CaseInsensitive) == 0
+                    && candidate->fieldValue(QStringLiteral("offset_addr")).toString()
+                        .compare(values.at(2), Qt::CaseInsensitive) == 0);
+            if (duplicate) break;
+        }
+        QString error;
+        const QString pointId = duplicate ? QString()
+            : ProjectStorage::nextPointId(m_projectDocument, &error);
+        DevicePoint *point = pointId.isEmpty() ? nullptr
+            : device->addPoint(pointId, values.at(0));
+        if (point == nullptr) {
+            ++skipped;
+            continue;
+        }
+        bool lengthOk = false;
+        const int length = values.at(4).toInt(&lengthOk);
+        point->setFieldValues({
+            {QStringLiteral("var_id"), pointId},
+            {QStringLiteral("var_name"), values.at(0)},
+            {QStringLiteral("description"), values.value(5)},
+            {QStringLiteral("eqpt_id"), device->deviceId()},
+            {QStringLiteral("dc_dev_id"), device->deviceId()},
+            {QStringLiteral("dc_dev_code"), device->deviceCode()},
+            {QStringLiteral("dc_dev_var_code"), pointId},
+            {QStringLiteral("dc_addr_map_name"), values.at(1)},
+            {QStringLiteral("offset_addr"), values.at(2)},
+            {QStringLiteral("arg_4"), QStringLiteral("%1:%2").arg(values.at(1), values.at(2))},
+            {QStringLiteral("data_type"), values.at(3)},
+            {QStringLiteral("data_type_name"), values.at(3)},
+            {QStringLiteral("data_length"), lengthOk ? qMax(1, length) : 1},
+            {QStringLiteral("data_len"), lengthOk ? qMax(1, length) : 1},
+            {QStringLiteral("read_write_type"), 6},
+            {QStringLiteral("byte_code"), 0},
+            {QStringLiteral("enable_lua"), 0},
+            {QStringLiteral("lua_str"), QString()},
+            {QStringLiteral("cycle_report_time"), 0},
+            {QStringLiteral("cycle_report_type"), 0},
+            {QStringLiteral("change_report_type"), 0},
+            {QStringLiteral("pick_order"), device->points().size()},
+        });
+        ++added;
+    }
+    m_projectDocument->acquisitionDocument()->setDirty(true);
+    populate();
+    QMessageBox::information(this, trs("Import Points"),
+                             trs("Imported %1 point(s), skipped %2 row(s).")
+                                 .arg(added).arg(skipped));
+}
+
+void AddressTagLibraryDialog::editSelectedPoint()
+{
+    QTreeWidgetItem *item = selectedItem();
+    if (item == nullptr || item->data(0, kKindRole).toString() != QStringLiteral("point")) return;
+    DeviceDefinition *device = selectedDevice(false);
+    DevicePoint *point = device != nullptr
+        ? device->findPoint(item->data(0, kPointIdRole).toString()) : nullptr;
+    if (point == nullptr) return;
+    DevicePointEditorDialog editor(m_projectDocument, point, this);
+    if (editor.exec() == QDialog::Accepted) populate();
+}
+
+void AddressTagLibraryDialog::removeSelectedPoint()
+{
+    QTreeWidgetItem *item = selectedItem();
+    if (item == nullptr || item->data(0, kKindRole).toString() != QStringLiteral("point")
+        || m_projectDocument == nullptr || m_projectDocument->acquisitionDocument() == nullptr) return;
+    const QString deviceId = item->data(0, kDeviceIdRole).toString();
+    DeviceDefinition *device = m_projectDocument->acquisitionDocument()->findDevice(deviceId);
+    DevicePoint *point = device != nullptr
+        ? device->findPoint(item->data(0, kPointIdRole).toString()) : nullptr;
+    if (point == nullptr) return;
+    if (QMessageBox::question(this, trs("Delete Point"),
+                              trs("Delete the selected user tag?")) != QMessageBox::Yes) return;
+    device->removePoint(point);
+    m_projectDocument->acquisitionDocument()->setDirty(true);
+    populate();
+}
+
+ControlDcValueSelection AddressTagLibraryDialog::selection() const
+{
+    return m_selection;
+}
+
+ControlDcValueSelection AddressTagLibraryDialog::chooseSelection(
+    QWidget *parent,
+    ProjectDocument *projectDocument,
+    const ControlDcValueSelection &currentSelection,
+    ControlDcValueSelectWidget::AccessMode accessMode)
+{
+    AddressTagLibraryDialog dialog(projectDocument, currentSelection, accessMode, parent);
+    return dialog.exec() == QDialog::Accepted ? dialog.selection() : ControlDcValueSelection();
+}

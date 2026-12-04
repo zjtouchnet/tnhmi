@@ -1,0 +1,1558 @@
+#include "workspace/ControlDcValueSelectDialog.h"
+#include "workspace/ControlDcBitFieldAddress.h"
+#include "workspace/ModbusAddressPresentation.h"
+#include "workspace/AddressBindingPayloadUtils.h"
+#include "workspace/FanucFocasAddressPicker.h"
+
+#include "workspace/AddressTagLibraryDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "device/DevicePluginCatalogService.h"
+#include "device/S7DbAddressUtils.h"
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DeviceDefinition.h"
+#include "document/DevicePoint.h"
+#include "document/ProjectDocument.h"
+#include "document/RecipeModels.h"
+#include "workspace/BindingSegmentUtils.h"
+#include "workspace/SystemVariableBindingUtils.h"
+#include "workspace/SystemVariableCatalog.h"
+
+#include "../../../dc_serv/dc_tn_v2/tndas_interface.h"
+
+#include <QApplication>
+#include <QAbstractItemView>
+#include <QAbstractSpinBox>
+#include <climits>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDrag>
+#include <QDialogButtonBox>
+#include <QEvent>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QIntValidator>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QRegularExpression>
+#include <QRegularExpressionValidator>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QTableWidget>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+#include <QSet>
+
+namespace {
+
+constexpr int kSegmentBitWordRole = Qt::UserRole + 1;
+constexpr int kSegmentRangeRole = Qt::UserRole + 2;
+constexpr int kSegmentTypesRole = Qt::UserRole + 3;
+constexpr int kSegmentFormatRole = Qt::UserRole + 4;
+constexpr int kSegmentGrammarKindRole = Qt::UserRole + 5;
+constexpr int kSelectionRole = Qt::UserRole + 10;
+constexpr auto kLocalHmiBindingDeviceId = "0";
+constexpr auto kLocalHmiInterfaceId = "__local_hmi__";
+constexpr auto kAddressBindingMimeType = "application/x-tn-address-binding";
+constexpr int kQueryAddressRole = Qt::UserRole + 20;
+constexpr int kQueryTypeRole = Qt::UserRole + 21;
+constexpr int kQueryLengthRole = Qt::UserRole + 22;
+
+class AddressQueryTreeWidget final : public QTreeWidget
+{
+public:
+    explicit AddressQueryTreeWidget(QWidget *parent = nullptr)
+        : QTreeWidget(parent)
+    {
+        setDragEnabled(true);
+        setSelectionMode(QAbstractItemView::SingleSelection);
+        setHeaderHidden(true);
+    }
+
+protected:
+    void startDrag(Qt::DropActions) override
+    {
+        startAddressDrag(false);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::RightButton) {
+            m_rightDragStart = event->pos();
+            m_rightDragItem = itemAt(event->pos());
+            if (m_rightDragItem != nullptr) setCurrentItem(m_rightDragItem);
+            event->accept();
+            return;
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if ((event->buttons() & Qt::RightButton) && m_rightDragItem != nullptr
+            && (event->pos() - m_rightDragStart).manhattanLength() >= QApplication::startDragDistance()) {
+            setCurrentItem(m_rightDragItem);
+            startAddressDrag(true);
+            m_rightDragItem = nullptr;
+            event->accept();
+            return;
+        }
+        QTreeWidget::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::RightButton) {
+            m_rightDragItem = nullptr;
+            event->accept();
+            return;
+        }
+        QTreeWidget::mouseReleaseEvent(event);
+    }
+
+private:
+    void startAddressDrag(bool openWriteBinding)
+    {
+        QTreeWidgetItem *item = currentItem();
+        if (item == nullptr) return;
+        const QVariantMap source = item->data(0, kQueryAddressRole).toMap();
+        if (source.value(QStringLiteral("address")).toString().trimmed().isEmpty()) return;
+        QJsonObject payload = QJsonObject::fromVariantMap(source);
+        payload.insert(QStringLiteral("openWriteBinding"), openWriteBinding);
+        auto *mime = new QMimeData();
+        mime->setData(QString::fromLatin1(kAddressBindingMimeType),
+                      QJsonDocument(payload).toJson(QJsonDocument::Compact));
+        auto *drag = new QDrag(this);
+        drag->setMimeData(mime);
+        drag->exec(Qt::CopyAction);
+    }
+
+    QPoint m_rightDragStart;
+    QTreeWidgetItem *m_rightDragItem = nullptr;
+};
+
+QString effectiveDeviceName(const DeviceDefinition *device)
+{
+    if (device == nullptr) return QString();
+    if (!device->displayName().trimmed().isEmpty()) return device->displayName().trimmed();
+    if (!device->deviceCode().trimmed().isEmpty()) return device->deviceCode().trimmed();
+    return device->deviceId().trimmed();
+}
+
+QString deviceDisplayText(const DeviceDefinition *device)
+{
+    if (device == nullptr) return QString();
+    const QString deviceType = device->driverName().trimmed().isEmpty()
+        ? effectiveDeviceName(device)
+        : device->driverName().trimmed();
+    const QString deviceCode = device->deviceCode().trimmed();
+    if (!deviceType.isEmpty() && !deviceCode.isEmpty())
+        return deviceType + QStringLiteral("/") + deviceCode;
+    if (!deviceCode.isEmpty()) return deviceCode;
+    return deviceType;
+}
+
+QString protocolToken(const DeviceDefinition *device)
+{
+    if (device == nullptr) return QString();
+    return QStringLiteral("%1 %2 %3 %4")
+        .arg(device->interfaceId(), device->driverName(), device->driverFile(), effectiveDeviceName(device))
+        .toLower();
+}
+
+QStringList allBindingTypes()
+{
+    return {QStringLiteral("BOOL"), QStringLiteral("INT8"), QStringLiteral("INT16"),
+            QStringLiteral("INT32"), QStringLiteral("INT64"), QStringLiteral("UINT8"),
+            QStringLiteral("UINT16"), QStringLiteral("UINT32"), QStringLiteral("UINT64"),
+            QStringLiteral("BCD16"), QStringLiteral("BCD32"), QStringLiteral("BCD64"),
+            QStringLiteral("REAL32"), QStringLiteral("REAL64"), QStringLiteral("String"),
+            QStringLiteral("Raw")};
+}
+
+QStringList typesForSegment(const DeviceInterfaceSegment &segment)
+{
+    const QString area = bindingSegmentName(segment).trimmed().toUpper();
+    if (area == QStringLiteral("RECIPE") || area == QStringLiteral("LSYSVAR")
+        || segment.formatStr.compare(QStringLiteral("TagName"), Qt::CaseInsensitive) == 0)
+        return allBindingTypes();
+    return addressBindingTypesForSegmentBitWord(segment.bitWord);
+}
+
+QVector<DeviceInterfaceSegment> localSegments()
+{
+    const auto make = [](const QString &name,
+                         const QString &kind,
+                         const QString &format,
+                         const QString &range) {
+        DeviceInterfaceSegment segment;
+        segment.interfaceId = QString::fromLatin1(kLocalHmiInterfaceId);
+        segment.deviceType = name;
+        segment.bitWord = kind;
+        segment.formatStr = format;
+        segment.addrRange = range;
+        segment.rwMode = QStringLiteral("rw");
+        return segment;
+    };
+    return {make(QStringLiteral("LB"), QStringLiteral("Bit"), QStringLiteral("LB<Offset>"), QStringLiteral("0-1048575")),
+            make(QStringLiteral("LW"), QStringLiteral("Word"), QStringLiteral("LW<Offset>"), QStringLiteral("0-524287")),
+            make(QStringLiteral("LW_Bit"), QStringLiteral("Bit"), QStringLiteral("LW_Bit<word>.<bit>"), QStringLiteral("0-524287")),
+            make(QStringLiteral("RW"), QStringLiteral("Word"), QStringLiteral("RW<Offset>"), QStringLiteral("0-524287")),
+            make(QStringLiteral("RW_Bit"), QStringLiteral("Bit"), QStringLiteral("RW_Bit<word>.<bit>"), QStringLiteral("0-524287")),
+            make(QStringLiteral("LSYSVAR"), QStringLiteral("Word"), QStringLiteral("LSYSVAR.<sys_var>"), QStringLiteral("-")),
+            make(QStringLiteral("RECIPE"), QStringLiteral("Word"), QStringLiteral("RECIPE.<recipeId>.current.<field>"), QStringLiteral("-")),
+            };
+}
+
+bool isLocal(const QString &deviceId)
+{
+    return deviceId.trimmed() == QString::fromLatin1(kLocalHmiBindingDeviceId);
+}
+
+DeviceDefinition *findDevice(ProjectDocument *project, const QString &deviceId)
+{
+    if (project == nullptr || isLocal(deviceId) || project->acquisitionDocument() == nullptr) return nullptr;
+    return project->acquisitionDocument()->findDevice(deviceId.trimmed());
+}
+
+int transferLimit(const DeviceDefinition *device, ControlDcValueSelectWidget::AccessMode mode)
+{
+    if (device == nullptr) return 0;
+    const QString key = mode == ControlDcValueSelectWidget::AccessMode::Write
+        ? QStringLiteral("max_write") : QStringLiteral("max_read");
+    bool ok = false;
+    const int value = device->extProperties().value(key).toString().trimmed().toInt(&ok);
+    return ok && value > 0 ? value : 0;
+}
+
+QVector<DeviceInterfaceSegment> loadSegments(ProjectDocument *project, const QString &deviceId)
+{
+    if (isLocal(deviceId)) return localSegments();
+    DeviceDefinition *device = findDevice(project, deviceId);
+    if (device == nullptr || device->interfaceId().trimmed().isEmpty()) return {};
+    DevicePluginCatalogService service;
+    QString error;
+    return service.loadSegmentsForDevice(*device, &error);
+}
+
+bool isOpcDevice(const DeviceDefinition *device)
+{
+    return device != nullptr && protocolToken(device).contains(QStringLiteral("opc"));
+}
+
+bool usesZeroBasedModbusAddress(const DeviceDefinition *device)
+{
+    if (device == nullptr || !protocolToken(device).contains(QStringLiteral("modbus"))) {
+        return false;
+    }
+    return device->extProperties().value(QStringLiteral("address_base"), 0).toInt() == 0;
+}
+
+bool usesOneBasedModbusPresentation(const DeviceDefinition *device,
+                                    const QString &segment)
+{
+    return usesZeroBasedModbusAddress(device)
+        && ModbusAddressPresentation::isAreaSegment(segment);
+}
+
+bool configureScanClient(CDCPluginClient *client, const DeviceDefinition &device, QString *errorMessage)
+{
+    if (client == nullptr) return false;
+    DevicePluginCatalogService catalog;
+    DevicePluginCatalogEntry entry;
+    QString error;
+    if (!catalog.loadEntryForDevice(device, &entry, &error) || entry.pluginPath.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = error;
+        return false;
+    }
+    if (client->load(entry.pluginPath.toLocal8Bit().constData()) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = QString::fromLocal8Bit(client->getLastErrorText());
+        return false;
+    }
+    const QVariantMap properties = device.extProperties();
+    for (const DevicePluginParamDefinition &parameter : entry.parameters) {
+        const QString key = parameter.name.trimmed();
+        if (key.isEmpty() || !properties.contains(key)) continue;
+        const QByteArray keyBytes = key.toLocal8Bit();
+        const QByteArray valueBytes = properties.value(key).toString().toLocal8Bit();
+        if (client->setProperty(keyBytes.constData(), valueBytes.constData()) != TNDAS_OK) {
+            if (errorMessage != nullptr) *errorMessage = QString::fromLocal8Bit(client->getLastErrorText());
+            return false;
+        }
+    }
+    const int timeout = properties.value(QStringLiteral("timeout"), 3000).toInt();
+    if (timeout > 0 && client->setTimeout(timeout) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = QString::fromLocal8Bit(client->getLastErrorText());
+        return false;
+    }
+    const QByteArray host = device.ipAddress().trimmed().toLocal8Bit();
+    if (client->setTcp(host.constData(), device.port()) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = QString::fromLocal8Bit(client->getLastErrorText());
+        return false;
+    }
+    return true;
+}
+
+QVariantMap queryAddressPayload(const QString &deviceId, const QString &segment,
+                                const QString &address, const QString &type)
+{
+    return QVariantMap{{QStringLiteral("deviceId"), deviceId},
+                       {QStringLiteral("segment"), segment},
+                       {QStringLiteral("address"), address},
+                       {QStringLiteral("fullAddress"), address},
+                       {QStringLiteral("type"), type.isEmpty() ? QStringLiteral("UINT16") : type},
+                       {QStringLiteral("length"), 1},
+                       {QStringLiteral("bitBindable"), false}};
+}
+
+QString defaultOffset(const QString &range)
+{
+    const QString trimmed = range.trimmed();
+    if (trimmed.isEmpty()) return QString();
+    const int separator = trimmed.indexOf(QLatin1Char('-'));
+    const QString firstAddress = separator < 0
+        ? trimmed : trimmed.left(separator).trimmed();
+    return firstAddress.isEmpty() ? QStringLiteral("0") : firstAddress;
+}
+
+bool isS7DbRange(const QString &range)
+{
+    static const QRegularExpression prefixedPattern(QStringLiteral(
+        R"(^\s*DB\d+\.DB[XBWD]\d+(?:\.\d+)?\s*-\s*DB\d+\.DB[XBWD]\d+(?:\.\d+)?\s*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression tuplePattern(
+        QStringLiteral(R"(^\s*\d+\.\d+\s*-\s*\d+\.\d+\s*$)"));
+    return prefixedPattern.match(range).hasMatch()
+        || tuplePattern.match(range).hasMatch();
+}
+
+QString selectionAddressFromPoint(DevicePoint *point)
+{
+    if (point == nullptr) return QString();
+    const QString preview = point->fieldValue(QStringLiteral("arg_4")).toString().trimmed();
+    return preview.isEmpty() ? point->addressText().trimmed() : preview;
+}
+
+void configureTable(QTableWidget *table)
+{
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setAlternatingRowColors(false);
+    table->verticalHeader()->setVisible(false);
+    table->horizontalHeader()->setStretchLastSection(true);
+}
+
+} // namespace
+
+QVector<DeviceInterfaceSegment> controlDcValueSegments(
+    ProjectDocument *projectDocument, const QString &deviceId)
+{
+    return loadSegments(projectDocument, deviceId.trimmed());
+}
+
+ControlDcValueSelectWidget::ControlDcValueSelectWidget(
+    ProjectDocument *projectDocument, const ControlDcValueSelection &currentSelection, QWidget *parent)
+    : QWidget(parent)
+    , m_projectDocument(projectDocument)
+    , m_currentSelection(currentSelection)
+{
+    buildUi();
+    populateDevices();
+}
+
+void ControlDcValueSelectWidget::buildUi()
+{
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(0, UiScale::px(2, this), 0, UiScale::px(2, this));
+    root->setSpacing(UiScale::px(4, this));
+    root->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+
+    const int labelWidth = qMax(fontMetrics().horizontalAdvance(trs("Device")),
+                                fontMetrics().horizontalAdvance(trs("Address")))
+        + UiScale::px(2, this);
+
+    auto *deviceRow = new QHBoxLayout();
+    deviceRow->setContentsMargins(0, 0, 0, 0);
+    deviceRow->setSpacing(UiScale::px(3, this));
+    m_deviceLabel = new QLabel(trs("Device"), this);
+    m_deviceLabel->setFixedWidth(labelWidth);
+    m_deviceLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    deviceRow->addWidget(m_deviceLabel);
+    m_deviceCombo = new QComboBox(this);
+    // Device display text is project data and may be arbitrarily long.  Do
+    // not let one item determine the minimum width of every property page
+    // containing this reusable selector (the selector lives in hidden tabs
+    // too).  The popup still exposes the full text when opened.
+    m_deviceCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_deviceCombo->setMinimumContentsLength(14);
+    m_deviceCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    deviceRow->addWidget(m_deviceCombo, 1);
+    m_configuredButton = new QPushButton(this);
+    m_configuredButton->setIcon(QIcon(QStringLiteral(":/app/icons/button/btn_search.svg")));
+    m_configuredButton->setToolTip(trs("Address Tag Library"));
+    m_configuredButton->setAccessibleName(trs("Address Tag Library"));
+    m_configuredButton->setFixedSize(UiScale::size(24, 24, this));
+    m_configuredButton->setVisible(false);
+    deviceRow->addWidget(m_configuredButton);
+    root->addLayout(deviceRow);
+
+    auto *addressRow = new QWidget(this);
+    m_addressLayout = new QHBoxLayout(addressRow);
+    m_addressLayout->setContentsMargins(0, 0, 0, 0);
+    m_addressLayout->setSpacing(UiScale::px(3, this));
+    m_addressLabel = new QLabel(trs("Address"), addressRow);
+    m_addressLabel->setFixedWidth(labelWidth);
+    m_addressLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_addressLayout->addWidget(m_addressLabel);
+    m_segmentCombo = new QComboBox(addressRow);
+    m_addressEdit = new QLineEdit(addressRow);
+    m_fanucAddressPicker = new FanucFocasUi::AddressPicker(addressRow);
+    m_fanucAddressPicker->hide();
+    m_fanucAddressPicker->setOnChanged([this](const QString &address) {
+        if (!m_loading) m_addressEdit->setText(address);
+    });
+    m_addressEdit->installEventFilter(this);
+    m_addressValidator = new QIntValidator(0, 999999999, m_addressEdit);
+    m_bitAddressValidator = new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("^\\d+\\.(?:[0-9]|1[0-5])$")),
+        m_addressEdit);
+    m_addressEdit->setValidator(m_addressValidator);
+    m_typeCombo = new QComboBox(addressRow);
+    m_segmentCombo->setFixedWidth(UiScale::px(100, this));
+    m_addressEdit->setMinimumWidth(UiScale::px(100, this));
+    // Leave room for the longest built-in type and the native combo arrow.
+    // 72 px clips UINT16/UINT32 with some fonts and DPI/language settings.
+    m_typeCombo->setFixedWidth(UiScale::px(88, this));
+    m_lengthSpin = new QSpinBox(addressRow);
+    m_lengthSpin->setRange(1, 999999);
+    m_lengthSpin->setValue(1);
+    // The length is a compact numeric field, not an increment/decrement
+    // control.  At 44 px the native spin buttons consume the edit area on
+    // scaled Windows styles, so the current value is clipped completely.
+    m_lengthSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    m_lengthSpin->setFixedWidth(UiScale::px(64, this));
+    m_addressLayout->addWidget(m_segmentCombo);
+    m_addressLayout->addWidget(m_addressEdit, 1);
+    m_addressLayout->addWidget(m_fanucAddressPicker, 1);
+    m_addressLayout->addWidget(m_typeCombo);
+    m_addressLayout->addWidget(m_lengthSpin);
+    root->addWidget(addressRow);
+
+    auto *queryRow = new QHBoxLayout();
+    queryRow->setContentsMargins(0, 0, 0, 0);
+    queryRow->setSpacing(UiScale::px(3, this));
+    auto *querySpacer = new QWidget(this);
+    querySpacer->setFixedWidth(labelWidth);
+    queryRow->addWidget(querySpacer);
+    m_queryButton = new QPushButton(trs("Query"), this);
+    m_queryButton->setVisible(false);
+    queryRow->addWidget(m_queryButton);
+    queryRow->addStretch(1);
+    root->addLayout(queryRow);
+
+    auto *detail = new QGroupBox(trs("Variable"), this);
+    m_detailPanel = detail;
+    auto *detailLayout = new QVBoxLayout(detail);
+    detailLayout->setContentsMargins(UiScale::px(5, this), UiScale::px(5, this),
+                                     UiScale::px(5, this), UiScale::px(5, this));
+    m_detailStack = new QStackedWidget(detail);
+    detailLayout->addWidget(m_detailStack);
+
+    auto *configuredPage = new QWidget(m_detailStack);
+    auto *configuredLayout = new QVBoxLayout(configuredPage);
+    configuredLayout->setContentsMargins(0, 0, 0, 0);
+    configuredLayout->setSpacing(UiScale::px(4, this));
+    m_configuredTable = new QTableWidget(configuredPage);
+    m_configuredTable->setColumnCount(2);
+    m_configuredTable->setHorizontalHeaderLabels({trs("Description"), trs("Type")});
+    configureTable(m_configuredTable);
+    m_configuredTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_configuredTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    configuredLayout->addWidget(m_configuredTable, 1);
+    m_queryTree = new AddressQueryTreeWidget(configuredPage);
+    m_queryTree->setVisible(false);
+    m_queryTree->setMinimumHeight(UiScale::px(130, this));
+    m_queryTree->setToolTip(trs("Drag a point to create a read binding. Right-drag to create a write binding."));
+    configuredLayout->addWidget(m_queryTree, 2);
+    m_detailStack->addWidget(configuredPage);
+
+    auto *systemPage = new QWidget(m_detailStack);
+    auto *systemLayout = new QHBoxLayout(systemPage);
+    systemLayout->setContentsMargins(0, 0, 0, 0);
+    systemLayout->setSpacing(UiScale::px(5, this));
+    m_systemGroupList = new QListWidget(systemPage);
+    m_systemGroupList->setMinimumWidth(UiScale::px(135, this));
+    m_systemVariableTable = new QTableWidget(systemPage);
+    m_systemVariableTable->setColumnCount(2);
+    m_systemVariableTable->setHorizontalHeaderLabels({trs("System Variable"), trs("Description")});
+    configureTable(m_systemVariableTable);
+    systemLayout->addWidget(m_systemGroupList, 2);
+    systemLayout->addWidget(m_systemVariableTable, 5);
+    m_detailStack->addWidget(systemPage);
+
+    auto *recipePage = new QWidget(m_detailStack);
+    auto *recipeLayout = new QHBoxLayout(recipePage);
+    recipeLayout->setContentsMargins(0, 0, 0, 0);
+    recipeLayout->setSpacing(UiScale::px(5, this));
+    m_recipeRecordList = new QListWidget(recipePage);
+    m_recipeRecordList->setMinimumWidth(UiScale::px(160, this));
+    m_recipeFieldTable = new QTableWidget(recipePage);
+    m_recipeFieldTable->setColumnCount(3);
+    m_recipeFieldTable->setHorizontalHeaderLabels({trs("Field"), trs("Type"), trs("Description")});
+    configureTable(m_recipeFieldTable);
+    recipeLayout->addWidget(m_recipeRecordList, 2);
+    recipeLayout->addWidget(m_recipeFieldTable, 5);
+    m_detailStack->addWidget(recipePage);
+
+    root->addWidget(detail, 1);
+
+    connect(m_deviceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) { if (!m_loading) refreshSegments(); });
+    connect(m_segmentCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) { if (!m_loading) { refreshTypes(); refreshDetailPage(); } });
+    connect(m_segmentCombo, &QComboBox::currentTextChanged, this,
+            [this](const QString &) { if (!m_loading && m_segmentEditable) { refreshTypes(); refreshDetailPage(); } });
+    connect(m_addressEdit, &QLineEdit::textChanged, this,
+            [this](const QString &text) {
+        if (m_loading) return;
+        int bitStart = -1;
+        int bitLength = 1;
+        if (m_bitFieldEnabled
+            && ControlDcBitFieldAddress::integerTypeBits(currentStorageType()) > 0
+            && currentSegmentSupportsBitField()
+            && ControlDcBitFieldAddress::parse(
+                text, ControlDcBitFieldAddress::integerTypeBits(currentStorageType()),
+                                    nullptr, &bitStart, &bitLength)) {
+            m_loading = true;
+            m_lengthSpin->setValue(bitStart >= 0 ? bitLength : 1);
+            m_loading = false;
+        }
+        refreshSingleBitBoolType();
+        notifySelectionChanged();
+    });
+    connect(m_typeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) {
+        if (!m_loading) refreshSingleBitBoolType();
+        updateLengthState();
+        if (!m_loading) notifySelectionChanged();
+    });
+    connect(m_lengthSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int) { if (!m_loading) notifySelectionChanged(); });
+    connect(m_configuredButton, &QPushButton::clicked,
+            this, &ControlDcValueSelectWidget::openAddressTagLibrary);
+    connect(m_queryButton, &QPushButton::clicked,
+            this, &ControlDcValueSelectWidget::queryDevicePoints);
+    connect(m_configuredTable, &QTableWidget::cellClicked, this,
+            [this](int row, int) { applyConfiguredAddressRow(row); });
+    connect(m_queryTree, &QTreeWidget::itemClicked, this,
+            [this](QTreeWidgetItem *, int) { applyQueryItem(); });
+    connect(m_queryTree, &QTreeWidget::itemDoubleClicked, this,
+            [this](QTreeWidgetItem *, int) { applyQueryItem(); });
+    connect(m_systemGroupList, &QListWidget::currentRowChanged, this,
+            [this](int) { populateSystemVariables(); });
+    connect(m_systemVariableTable, &QTableWidget::cellClicked, this,
+            [this](int row, int) { applySystemVariableRow(row); });
+    connect(m_systemVariableTable, &QTableWidget::cellDoubleClicked, this,
+            [this](int row, int) {
+        applySystemVariableRow(row);
+        const ControlDcValueSelection value = selection();
+        if (value.isValid()) emit selectionAccepted(value);
+    });
+    connect(m_recipeRecordList, &QListWidget::currentRowChanged, this,
+            [this](int) { populateRecipeAddresses(); });
+    connect(m_recipeFieldTable, &QTableWidget::cellClicked, this,
+            [this](int row, int) { applyRecipeFieldRow(row); });
+    connect(m_recipeFieldTable, &QTableWidget::cellDoubleClicked, this,
+            [this](int row, int) {
+        applyRecipeFieldRow(row);
+        const ControlDcValueSelection value = selection();
+        if (value.isValid()) emit selectionAccepted(value);
+    });
+}
+
+void ControlDcValueSelectWidget::populateDevices()
+{
+    m_loading = true;
+    m_deviceCombo->clear();
+    // Keep the stored device id empty for an unbound address, while exposing
+    // the same explicit text used by the other data-binding property pages.
+    m_deviceCombo->addItem(QStringLiteral("未绑定"), QString());
+    m_deviceCombo->setItemData(0, trs("Leave the address unbound."), Qt::ToolTipRole);
+    m_deviceCombo->addItem(trs("Local HMI"), QStringLiteral("0"));
+    if (m_projectDocument != nullptr && m_projectDocument->acquisitionDocument() != nullptr) {
+        for (AcquisitionLocation *location : m_projectDocument->acquisitionDocument()->locations()) {
+            if (location == nullptr) continue;
+            for (DeviceDefinition *device : location->devices()) {
+                if (device == nullptr || device->deviceId().trimmed().isEmpty()) continue;
+                m_deviceCombo->addItem(deviceDisplayText(device), device->deviceId().trimmed());
+            }
+        }
+    }
+    int index = m_deviceCombo->findData(m_currentSelection.deviceId.trimmed());
+    m_deviceCombo->setCurrentIndex(index >= 0 ? index : 0);
+    m_loading = false;
+    refreshSegments();
+}
+
+void ControlDcValueSelectWidget::refreshSegments()
+{
+    m_loading = true;
+    m_lengthSpin->setMaximum(999999);
+    const QString deviceId = m_deviceCombo->currentData().toString().trimmed();
+    const bool hasDevice = !deviceId.isEmpty();
+    m_segmentCombo->setEnabled(hasDevice);
+    m_addressEdit->setEnabled(hasDevice);
+    m_typeCombo->setEnabled(hasDevice);
+    m_lengthSpin->setEnabled(hasDevice);
+    if (m_configuredButton != nullptr) {
+        // The library is project-scoped, not device-scoped.  Keep it usable
+        // with an empty binding so the user can choose the target device in
+        // the tree; only a missing project disables the entry point.
+        const bool hasProject = m_projectDocument != nullptr;
+        m_configuredButton->setEnabled(hasProject);
+        m_configuredButton->setVisible(m_deviceRowVisible && hasProject);
+    }
+    if (m_queryButton != nullptr) m_queryButton->setEnabled(hasDevice);
+    if (!hasDevice) {
+        m_fanucFocas = false;
+        m_fanucAddressPicker->hide();
+        m_addressEdit->show();
+        m_segmentEditable = false;
+        m_segmentCombo->clear();
+        m_typeCombo->clear();
+        m_addressEdit->clear();
+        m_loading = false;
+        refreshDetailPage();
+        notifySelectionChanged();
+        return;
+    }
+    DeviceDefinition *device = findDevice(m_projectDocument, deviceId);
+    m_fanucFocas = device != nullptr
+        && FanucFocasUi::isDriver(device->driverName(), device->driverFile());
+    m_segmentCombo->setFixedWidth(UiScale::px(m_fanucFocas ? 195 : 100, this));
+    m_segmentCombo->view()->setMinimumWidth(UiScale::px(m_fanucFocas ? 240 : 0, this));
+    m_fanucAddressPicker->setVisible(m_fanucFocas);
+    m_addressEdit->setVisible(!m_fanucFocas);
+    m_segmentEditable = device != nullptr && protocolToken(device).contains(QStringLiteral("opc"));
+    m_segmentCombo->clear();
+    m_segmentCombo->setEditable(m_segmentEditable);
+    const QVector<DeviceInterfaceSegment> segments = loadSegments(m_projectDocument, deviceId);
+    for (const DeviceInterfaceSegment &segment : segments) {
+        if (!addressBindingSegmentAllowsAccess(
+                segment.rwMode, m_accessMode == AccessMode::Write))
+            continue;
+        if (m_bitSegmentsOnly
+            && segment.bitWord.trimmed().compare(QStringLiteral("BIT"), Qt::CaseInsensitive) != 0)
+            continue;
+        const QString name = bindingSegmentName(segment);
+        if (name.isEmpty()) continue;
+        m_segmentCombo->addItem(m_fanucFocas
+            ? FanucFocasUi::segmentLabel(name, segment.formatStr) : name, name);
+        const int row = m_segmentCombo->count() - 1;
+        if (m_fanucFocas)
+            m_segmentCombo->setItemData(row, m_segmentCombo->itemText(row), Qt::ToolTipRole);
+        m_segmentCombo->setItemData(row, segment.bitWord, kSegmentBitWordRole);
+        m_segmentCombo->setItemData(row, segment.addrRange, kSegmentRangeRole);
+        m_segmentCombo->setItemData(row, typesForSegment(segment), kSegmentTypesRole);
+        m_segmentCombo->setItemData(row, segment.formatStr, kSegmentFormatRole);
+        m_segmentCombo->setItemData(row, segment.addressGrammarKind, kSegmentGrammarKindRole);
+    }
+    if (m_segmentEditable && m_segmentCombo->count() == 0) {
+        const QString defaultSegment = m_currentSelection.segment.trimmed().isEmpty()
+            ? QStringLiteral("0") : m_currentSelection.segment.trimmed();
+        m_segmentCombo->addItem(defaultSegment, defaultSegment);
+    }
+    int index = deviceId == m_currentSelection.deviceId.trimmed()
+        ? m_segmentCombo->findData(m_currentSelection.segment.trimmed()) : -1;
+    m_segmentCombo->setCurrentIndex(index >= 0 ? index : (m_segmentCombo->count() > 0 ? 0 : -1));
+    if (m_segmentEditable && deviceId == m_currentSelection.deviceId.trimmed())
+        m_segmentCombo->setEditText(m_currentSelection.segment.trimmed());
+    if (m_segmentEditable && m_segmentCombo->currentText().trimmed().isEmpty())
+        m_segmentCombo->setEditText(QStringLiteral("0"));
+    m_loading = false;
+    refreshTypes();
+    refreshDetailPage();
+}
+
+void ControlDcValueSelectWidget::refreshTypes()
+{
+    m_loading = true;
+    QStringList types = m_segmentCombo->currentData(kSegmentTypesRole).toStringList();
+    // Only symbolic/OPC segments are intentionally free-form.  A physical
+    // segment with missing or unknown width metadata must not guess types.
+    if (types.isEmpty() && m_segmentEditable) types = allBindingTypes();
+    m_typeCombo->clear();
+    for (const QString &type : types) m_typeCombo->addItem(type, type);
+    int index = m_typeCombo->findData(m_currentSelection.dataType.trimmed(), Qt::UserRole,
+                                      Qt::MatchFixedString);
+    m_typeCombo->setCurrentIndex(index >= 0 ? index : 0);
+    QString address;
+    if (m_deviceCombo->currentData().toString() == m_currentSelection.deviceId) {
+        address = m_currentSelection.address.trimmed();
+        const QString segment = currentSegment();
+        if (m_fanucFocas && segment.compare(m_currentSelection.segment,
+                                            Qt::CaseInsensitive) != 0)
+            address.clear();
+        if (!segment.isEmpty() && segment != QStringLiteral("RECIPE") && segment != QStringLiteral("LSYSVAR")
+            && address.startsWith(segment, Qt::CaseInsensitive))
+            address = address.mid(segment.size());
+        DeviceDefinition *device = findDevice(
+            m_projectDocument, m_deviceCombo->currentData().toString());
+        if (usesOneBasedModbusPresentation(device, segment))
+            address = ModbusAddressPresentation::toDisplayAddress(address);
+    }
+    if (m_bitFieldEnabled && !address.isEmpty() && m_currentSelection.bitStart >= 0) {
+        const int end = m_currentSelection.bitStart + qMax(1, m_currentSelection.length) - 1;
+        address += QStringLiteral(".%1").arg(m_currentSelection.bitStart);
+        if (end != m_currentSelection.bitStart)
+            address += QStringLiteral("-%1").arg(end);
+    }
+    if (address.isEmpty() && currentSegment() != QStringLiteral("RECIPE")
+        && currentSegment() != QStringLiteral("LSYSVAR")) {
+        DeviceDefinition *device = findDevice(
+            m_projectDocument, m_deviceCombo->currentData().toString());
+        address = usesOneBasedModbusPresentation(device, currentSegment())
+            ? QStringLiteral("1")
+            : defaultOffset(m_segmentCombo->currentData(kSegmentRangeRole).toString());
+    }
+    address = canonicalS7DbAuxAddress(currentSegment(), address);
+    m_addressEdit->setText(address);
+    if (m_fanucFocas) {
+        m_fanucAddressPicker->configure(
+            currentSegment(), m_segmentCombo->currentData(kSegmentRangeRole).toString(),
+            m_segmentCombo->currentData(kSegmentFormatRole).toString(), address);
+        m_addressEdit->setText(m_fanucAddressPicker->address());
+    }
+    m_lengthSpin->setValue(qBound(1, m_currentSelection.length, 999999));
+    m_loading = false;
+    refreshSingleBitBoolType(m_currentSelection.bitStart >= 0
+                             && m_currentSelection.length == 1);
+    refreshAddressUi();
+    updateLengthState();
+    notifySelectionChanged();
+}
+
+void ControlDcValueSelectWidget::refreshAddressUi()
+{
+    const bool hasDevice = !m_deviceCombo->currentData().toString().trimmed().isEmpty();
+    const QString segment = currentSegment().toUpper();
+    const bool selectedFromDetail = segment == QStringLiteral("LSYSVAR") || segment == QStringLiteral("RECIPE");
+    const bool recipeMetadata = segment == QStringLiteral("RECIPE");
+    m_addressEdit->setReadOnly(selectedFromDetail || !hasDevice);
+    m_addressEdit->setEnabled(hasDevice);
+    m_addressEdit->setPlaceholderText(selectedFromDetail ? trs("Select an item on the right") : trs("Address"));
+    m_typeCombo->setEnabled(hasDevice && !recipeMetadata);
+    if (m_queryButton != nullptr) {
+        const bool supportsQuery = isOpcDevice(findDevice(m_projectDocument,
+                                                           m_deviceCombo->currentData().toString()));
+        m_queryButton->setVisible(supportsQuery);
+    }
+    const bool bitViewAddress = segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT");
+    const bool numericAddress = !m_segmentEditable
+        && segment != QStringLiteral("RECIPE")
+        && segment != QStringLiteral("LSYSVAR")
+        && !bitViewAddress;
+    int minimum = 0;
+    int maximum = 0;
+    const bool bitFieldAddress = m_bitFieldEnabled && numericAddress
+        && currentSegmentSupportsBitField()
+        && ControlDcBitFieldAddress::integerTypeBits(currentStorageType()) > 0
+        ;
+    if (bitViewAddress) {
+        m_addressEdit->setValidator(m_bitAddressValidator);
+        m_addressEdit->setToolTip(
+            trs("Address Range: %1, bit 0-15")
+                .arg(m_segmentCombo->currentData(kSegmentRangeRole).toString()));
+    } else if (bitFieldAddress && currentAddressRange(&minimum, &maximum)) {
+        m_addressEdit->setValidator(nullptr);
+        m_addressEdit->setToolTip(trs("Address Range: %1").arg(m_segmentCombo->currentData(kSegmentRangeRole).toString()));
+    } else if (numericAddress && currentAddressRange(&minimum, &maximum)) {
+        DeviceDefinition *device = findDevice(
+            m_projectDocument, m_deviceCombo->currentData().toString());
+        if (usesOneBasedModbusPresentation(device, currentSegment())) {
+            m_addressValidator->setRange(minimum, maximum);
+            m_addressEdit->setToolTip(
+                trs("Address Range: %1-%2").arg(minimum).arg(maximum));
+        } else {
+            m_addressValidator->setRange(0, 999999999);
+            m_addressEdit->setToolTip({});
+        }
+        m_addressEdit->setValidator(m_addressValidator);
+    } else {
+        m_addressEdit->setValidator(nullptr);
+        m_addressEdit->setToolTip({});
+    }
+}
+
+void ControlDcValueSelectWidget::refreshDetailPage()
+{
+    refreshAddressUi();
+    const QString segment = currentSegment().toUpper();
+    if (segment == QStringLiteral("LSYSVAR") && isLocal(m_deviceCombo->currentData().toString())) {
+        m_detailStack->setCurrentIndex(1);
+        if (m_systemGroupList->count() == 0) populateSystemVariables();
+    } else if (segment == QStringLiteral("RECIPE")) {
+        m_detailStack->setCurrentIndex(2);
+        populateRecipeAddresses();
+    } else {
+        m_detailStack->setCurrentIndex(0);
+        populateConfiguredAddresses();
+    }
+    const bool showDetail = !m_compactMode || (m_queryTree != nullptr && m_queryTree->isVisible());
+    if (m_detailPanel != nullptr)
+        m_detailPanel->setVisible(showDetail);
+}
+
+void ControlDcValueSelectWidget::populateConfiguredAddresses()
+{
+    m_configuredTable->setRowCount(0);
+    const QString deviceId = m_deviceCombo->currentData().toString().trimmed();
+    const QString segment = currentSegment();
+    QSet<QString> keys;
+    const auto add = [this, &keys, deviceId, segment](const QString &name, const QString &address,
+                                                      const QString &type, int length, const QString &usage) {
+        if (address.trimmed().isEmpty()) return;
+        const QString key = canonicalS7DbAuxAddress(segment, address).toUpper()
+            + QLatin1Char('|') + type.toUpper();
+        if (keys.contains(key)) return;
+        keys.insert(key);
+        const int row = m_configuredTable->rowCount();
+        m_configuredTable->insertRow(row);
+        QString addressInput = address.trimmed();
+        if (!m_segmentEditable && addressInput.startsWith(segment, Qt::CaseInsensitive))
+            addressInput = addressInput.mid(segment.size());
+        DeviceDefinition *device = findDevice(m_projectDocument, deviceId);
+        const QString shownAddress = usesOneBasedModbusPresentation(device, segment)
+            ? ModbusAddressPresentation::toDisplayAddress(addressInput)
+            : canonicalS7DbAuxAddress(segment, addressInput);
+        const QString effectiveType = type.isEmpty() ? QStringLiteral("UINT16") : type;
+        QString description = m_segmentEditable || !s7DbAuxAreaForSegment(segment).isEmpty()
+            ? shownAddress : segment + shownAddress;
+        if (effectiveType.compare(QStringLiteral("String"), Qt::CaseInsensitive) == 0)
+            description += QStringLiteral("/%1").arg(qMax(1, length));
+        auto *descriptionItem = new QTableWidgetItem(description);
+        descriptionItem->setToolTip(QStringList{name, usage}.filter(QRegularExpression(QStringLiteral("\\S"))).join(QStringLiteral("\n")));
+        descriptionItem->setData(kSelectionRole, QVariantMap{{QStringLiteral("deviceId"), deviceId},
+            {QStringLiteral("segment"), segment}, {QStringLiteral("address"), address},
+            {QStringLiteral("type"), effectiveType},
+            {QStringLiteral("length"), qMax(1, length)}});
+        m_configuredTable->setItem(row, 0, descriptionItem);
+        m_configuredTable->setItem(row, 1, new QTableWidgetItem(effectiveType));
+    };
+    if (m_projectDocument != nullptr) {
+        const AddressUsageRecordList records = m_projectDocument->addressCatalogRecords(deviceId, segment);
+        for (const AddressUsageRecord &record : records) {
+            const QString owner = (record.sourceFlags & AddressCatalogSourceManualPoint) != 0
+                ? (record.manualPointName.trimmed().isEmpty() ? record.manualPointId : record.manualPointName)
+                : (record.controlName.trimmed().isEmpty() ? record.controlId : record.controlName);
+            add(owner, record.address, record.dataType, record.dataLength,
+                (record.sourceFlags & AddressCatalogSourceManualPoint) != 0
+                    ? record.manualPointDescription
+                    : (record.pageName.trimmed().isEmpty() ? record.pageId : record.pageName));
+        }
+    }
+}
+
+void ControlDcValueSelectWidget::populateSystemVariables()
+{
+    SystemVariableCatalog catalog;
+    if (!catalog.loadFromJsonFile(QStringLiteral(":/app/catalog/system_register_catalog.json"))) {
+        m_systemGroupList->clear();
+        m_systemVariableTable->setRowCount(0);
+        return;
+    }
+    if (m_systemGroupList->count() == 0) {
+        const QSignalBlocker blocker(m_systemGroupList);
+        for (const SystemVariableGroup &group : catalog.groups()) {
+            auto *item = new QListWidgetItem(group.displayName, m_systemGroupList);
+            item->setData(Qt::UserRole, group.key);
+        }
+        if (m_systemGroupList->count() > 0) m_systemGroupList->setCurrentRow(0);
+    }
+    m_systemVariableTable->setRowCount(0);
+    const QString groupKey = m_systemGroupList->currentItem() != nullptr
+        ? m_systemGroupList->currentItem()->data(Qt::UserRole).toString() : QString();
+    const auto bindingTypeFor = [](const QString &dataType) {
+        const QString normalized = dataType.trimmed().toLower();
+        if (normalized == QStringLiteral("bool")) return QStringLiteral("BOOL");
+        if (normalized == QStringLiteral("int32")) return QStringLiteral("INT32");
+        if (normalized == QStringLiteral("uint64")) return QStringLiteral("UINT64");
+        if (normalized == QStringLiteral("double")) return QStringLiteral("REAL64");
+        if (normalized == QStringLiteral("string") || normalized == QStringLiteral("datetime"))
+            return QStringLiteral("String");
+        return QStringLiteral("Raw");
+    };
+    for (const SystemVariableEntry &entry : catalog.entriesForGroup(groupKey)) {
+        if (!SystemVariableCatalog::isSelectableBindingEntry(
+                entry,
+                m_accessMode != AccessMode::Write,
+                m_accessMode == AccessMode::Write)) {
+            continue;
+        }
+        const int row = m_systemVariableTable->rowCount();
+        m_systemVariableTable->insertRow(row);
+        auto *item = new QTableWidgetItem(entry.sysVar);
+        item->setData(kSelectionRole, QVariantMap{{QStringLiteral("address"), entry.sysVar},
+                                                   {QStringLiteral("type"), bindingTypeFor(entry.dataType)},
+                                                   {QStringLiteral("length"), 1}});
+        m_systemVariableTable->setItem(row, 0, item);
+        m_systemVariableTable->setItem(row, 1, new QTableWidgetItem(entry.sysVarInfo));
+    }
+}
+
+void ControlDcValueSelectWidget::populateRecipeAddresses()
+{
+    if (m_projectDocument == nullptr) return;
+    if (m_recipeRecordList->count() == 0) {
+        const QSignalBlocker blocker(m_recipeRecordList);
+        for (const RecipeDefinitionRecord &definition : m_projectDocument->recipeDefinitions()) {
+            if (definition.recipeId.trimmed().isEmpty()) continue;
+            auto *item = new QListWidgetItem(definition.recipeId, m_recipeRecordList);
+            item->setData(Qt::UserRole, definition.recipeId);
+        }
+        if (m_recipeRecordList->count() > 0) m_recipeRecordList->setCurrentRow(0);
+    }
+    m_recipeFieldTable->setRowCount(0);
+    QListWidgetItem *recipeItem = m_recipeRecordList->currentItem();
+    if (recipeItem == nullptr) return;
+    const QString recipeId = recipeItem->data(Qt::UserRole).toString();
+    const auto appendField = [this, &recipeId](const QString &fieldName,
+                                               const QString &address,
+                                               const QString &dataType,
+                                               int length,
+                                               const QString &description) {
+        const int row = m_recipeFieldTable->rowCount();
+        m_recipeFieldTable->insertRow(row);
+        auto *item = new QTableWidgetItem(fieldName);
+        item->setData(kSelectionRole, QVariantMap{
+            {QStringLiteral("address"), address},
+            {QStringLiteral("type"), dataType},
+            {QStringLiteral("length"), qMax(1, length)}});
+        m_recipeFieldTable->setItem(row, 0, item);
+        m_recipeFieldTable->setItem(row, 1, new QTableWidgetItem(dataType));
+        m_recipeFieldTable->setItem(row, 2, new QTableWidgetItem(description));
+    };
+    for (const RecipeBuiltinFieldRecord &builtin : defaultRecipeBuiltinFields()) {
+        appendField(builtin.fieldName,
+                    QStringLiteral("RECIPE.%1.sys.%2").arg(recipeId, builtin.fieldName),
+                    builtin.dataType, 1, builtin.description);
+    }
+    for (const RecipeParameterRecord &parameter : m_projectDocument->recipeParameters()) {
+        if (parameter.recipeId != recipeId || parameter.fieldName.trimmed().isEmpty()) continue;
+        appendField(parameter.fieldName,
+                    QStringLiteral("RECIPE.%1.current.%2").arg(recipeId, parameter.fieldName),
+                    parameter.dataType.trimmed().isEmpty() ? QStringLiteral("INT16") : parameter.dataType,
+                    parameter.dataLength, parameter.description);
+    }
+}
+
+void ControlDcValueSelectWidget::queryDevicePoints()
+{
+    DeviceDefinition *device = findDevice(m_projectDocument,
+                                          m_deviceCombo->currentData().toString());
+    if (!isOpcDevice(device)) return;
+
+    CDCPluginClient client;
+    QString error;
+    if (!configureScanClient(&client, *device, &error)) {
+        QMessageBox::warning(this, trs("Query"),
+                             error.isEmpty() ? trs("Unable to configure the device query.") : error);
+        return;
+    }
+
+    char *jsonBuffer = nullptr;
+    unsigned long long jsonSize = 0;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const int result = client.scan(&jsonBuffer, &jsonSize);
+    QApplication::restoreOverrideCursor();
+    QByteArray json;
+    if (result == TNDAS_OK && jsonBuffer != nullptr && jsonSize > 0) {
+        json = QByteArray(jsonBuffer, static_cast<int>(qMin<unsigned long long>(jsonSize, INT_MAX)));
+    }
+    if (jsonBuffer != nullptr) client.freeScanResult(jsonBuffer);
+    if (result != TNDAS_OK) {
+        const QString message = QString::fromLocal8Bit(client.getLastErrorText()).trimmed();
+        QMessageBox::warning(this, trs("Query"),
+                             message.isEmpty() ? trs("Point query failed.") : message);
+        return;
+    }
+    populateQueryTree(json);
+}
+
+void ControlDcValueSelectWidget::populateQueryTree(const QByteArray &json)
+{
+    if (m_queryTree == nullptr) return;
+    const QJsonDocument document = QJsonDocument::fromJson(json);
+    const QJsonArray entries = document.isObject()
+        ? document.object().value(QStringLiteral("tree")).toArray() : QJsonArray();
+    m_queryTree->clear();
+    if (entries.isEmpty()) {
+        m_queryTree->setVisible(false);
+        return;
+    }
+
+    const QString deviceId = m_deviceCombo->currentData().toString().trimmed();
+    QList<QTreeWidgetItem *> parents;
+    for (const QJsonValue &value : entries) {
+        if (!value.isObject()) continue;
+        const QJsonObject entry = value.toObject();
+        const bool isLeaf = entry.value(QStringLiteral("kind")).toString().compare(QStringLiteral("item"), Qt::CaseInsensitive) == 0;
+        const int depth = qMax(0, entry.value(QStringLiteral("depth")).toInt(0));
+        while (parents.size() > depth) parents.removeLast();
+        auto *item = new QTreeWidgetItem();
+        const QString title = entry.value(QStringLiteral("name")).toString().trimmed();
+        item->setText(0, title.isEmpty() ? trs("Unnamed") : title);
+        item->setIcon(0, QIcon(isLeaf
+            ? QStringLiteral(":/app/icons/ribbon/fluent_variable_view.svg")
+            : QStringLiteral(":/app/icons/ribbon/folder_open.svg")));
+
+        if (!parents.isEmpty()) parents.last()->addChild(item);
+        else m_queryTree->addTopLevelItem(item);
+
+        if (isLeaf) {
+            QString segment;
+            QString address;
+            const QString nodeId = entry.value(QStringLiteral("nodeId")).toString().trimmed();
+            const QRegularExpression nodeIdPattern(QStringLiteral("^ns=(\\d+);(.*)$"),
+                                                   QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch nodeMatch = nodeIdPattern.match(nodeId);
+            if (nodeMatch.hasMatch()) {
+                segment = nodeMatch.captured(1);
+                address = nodeMatch.captured(2);
+            } else {
+                segment = currentSegment();
+                address = entry.value(QStringLiteral("itemId")).toString().trimmed();
+            }
+            if (segment.isEmpty()) segment = QStringLiteral("0");
+            if (!address.isEmpty()) {
+                item->setData(0, kQueryAddressRole,
+                              queryAddressPayload(deviceId, segment, address,
+                                                  entry.value(QStringLiteral("type")).toString()));
+                item->setToolTip(0, QStringLiteral("%1 / %2").arg(segment, address));
+            }
+        } else {
+            parents.push_back(item);
+        }
+    }
+    m_queryTree->expandToDepth(1);
+    m_queryTree->setVisible(m_queryTree->topLevelItemCount() > 0);
+    if (m_detailPanel != nullptr) m_detailPanel->setVisible(m_queryTree->isVisible() || !m_compactMode);
+}
+
+void ControlDcValueSelectWidget::applyQueryItem()
+{
+    if (m_queryTree == nullptr || m_queryTree->currentItem() == nullptr) return;
+    const QVariantMap value = m_queryTree->currentItem()->data(0, kQueryAddressRole).toMap();
+    if (value.isEmpty()) return;
+    m_loading = true;
+    const QString segment = value.value(QStringLiteral("segment")).toString();
+    if (m_segmentEditable) m_segmentCombo->setEditText(segment);
+    m_addressEdit->setText(canonicalS7DbAuxAddress(
+        currentSegment(), value.value(QStringLiteral("address")).toString()));
+    const int typeIndex = m_typeCombo->findData(value.value(QStringLiteral("type")).toString(), Qt::UserRole,
+                                                Qt::MatchFixedString);
+    if (typeIndex >= 0) m_typeCombo->setCurrentIndex(typeIndex);
+    m_lengthSpin->setValue(qBound(1, value.value(QStringLiteral("length"), 1).toInt(), 999999));
+    m_loading = false;
+    updateLengthState();
+    notifySelectionChanged();
+}
+
+void ControlDcValueSelectWidget::applyConfiguredAddressRow(int row)
+{
+    if (QTableWidgetItem *item = m_configuredTable->item(row, 0)) {
+        const QVariantMap value = item->data(kSelectionRole).toMap();
+        m_loading = true;
+        QString address = value.value(QStringLiteral("address")).toString();
+        if (address.startsWith(currentSegment(), Qt::CaseInsensitive)) address = address.mid(currentSegment().size());
+        DeviceDefinition *device = findDevice(
+            m_projectDocument, m_deviceCombo->currentData().toString());
+        m_addressEdit->setText(usesOneBasedModbusPresentation(device, currentSegment())
+                                   ? ModbusAddressPresentation::toDisplayAddress(address)
+                                   : canonicalS7DbAuxAddress(currentSegment(), address));
+        int index = m_typeCombo->findData(value.value(QStringLiteral("type")).toString(), Qt::UserRole,
+                                          Qt::MatchFixedString);
+        if (index >= 0) m_typeCombo->setCurrentIndex(index);
+        m_lengthSpin->setValue(qBound(1, value.value(QStringLiteral("length"), 1).toInt(), 999999));
+        m_loading = false;
+        updateLengthState();
+        notifySelectionChanged();
+    }
+}
+
+void ControlDcValueSelectWidget::applySystemVariableRow(int row)
+{
+    if (QTableWidgetItem *item = m_systemVariableTable->item(row, 0)) {
+        const QVariantMap value = item->data(kSelectionRole).toMap();
+        m_loading = true;
+        m_addressEdit->setText(value.value(QStringLiteral("address")).toString());
+        int index = m_typeCombo->findData(value.value(QStringLiteral("type")).toString(), Qt::UserRole,
+                                          Qt::MatchFixedString);
+        if (index >= 0) m_typeCombo->setCurrentIndex(index);
+        m_lengthSpin->setValue(1);
+        m_loading = false;
+        updateLengthState();
+        notifySelectionChanged();
+    }
+}
+
+void ControlDcValueSelectWidget::applyRecipeFieldRow(int row)
+{
+    if (QTableWidgetItem *item = m_recipeFieldTable->item(row, 0)) {
+        const QVariantMap value = item->data(kSelectionRole).toMap();
+        m_loading = true;
+        m_addressEdit->setText(value.value(QStringLiteral("address")).toString());
+        const QString type = value.value(QStringLiteral("type")).toString();
+        int index = m_typeCombo->findData(type, Qt::UserRole, Qt::MatchFixedString);
+        if (index < 0) { m_typeCombo->addItem(type); index = m_typeCombo->count() - 1; }
+        m_typeCombo->setCurrentIndex(index);
+        m_lengthSpin->setValue(qBound(1, value.value(QStringLiteral("length"), 1).toInt(), 999999));
+        m_loading = false;
+        updateLengthState();
+        notifySelectionChanged();
+    }
+}
+
+void ControlDcValueSelectWidget::updateLengthState()
+{
+    const QString type = currentStorageType();
+    int parsedBitStart = -1;
+    int parsedBitLength = 1;
+    const bool bitField = m_bitFieldEnabled
+        && currentSegmentSupportsBitField()
+        && ControlDcBitFieldAddress::parse(
+            m_addressEdit->text(), ControlDcBitFieldAddress::integerTypeBits(type), nullptr,
+                                &parsedBitStart, &parsedBitLength)
+        && parsedBitStart >= 0;
+    const bool variableLength = type.compare(QStringLiteral("String"), Qt::CaseInsensitive) == 0
+        || type.compare(QStringLiteral("Raw"), Qt::CaseInsensitive) == 0;
+    if (bitField) m_lengthSpin->setValue(parsedBitLength);
+    else if (!variableLength) m_lengthSpin->setValue(1);
+    const bool recipeMetadata = currentSegment().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0;
+    const int limit = transferLimit(findDevice(m_projectDocument,
+                                                m_deviceCombo->currentData().toString()),
+                                    m_accessMode);
+    m_lengthSpin->setMaximum(limit > 0 ? limit : 999999);
+    if (limit > 0 && m_lengthSpin->value() > limit) {
+        m_lengthSpin->setValue(limit);
+    }
+    m_lengthSpin->setEnabled(variableLength && !recipeMetadata && !bitField);
+}
+
+void ControlDcValueSelectWidget::refreshSingleBitBoolType(bool preferBool)
+{
+    if (m_typeCombo == nullptr || m_addressEdit == nullptr) return;
+    if (!currentSegmentSupportsBitField()) return;
+    const int boolIndex = m_typeCombo->findText(QStringLiteral("BOOL"), Qt::MatchFixedString);
+    const bool boolSelected = boolIndex >= 0 && m_typeCombo->currentIndex() == boolIndex;
+    const QString storageType = currentStorageType();
+    const int storageBits = ControlDcBitFieldAddress::integerTypeBits(storageType);
+    const bool singleBit = m_bitFieldEnabled && currentSegmentSupportsBitField()
+        && storageBits > 0
+        && ControlDcBitFieldAddress::isSingleBit(m_addressEdit->text(), storageBits);
+
+    const QSignalBlocker blocker(m_typeCombo);
+    if (!singleBit) {
+        if (boolIndex >= 0) {
+            m_typeCombo->removeItem(boolIndex);
+            const int storageIndex = m_typeCombo->findData(storageType, Qt::UserRole,
+                                                           Qt::MatchFixedString);
+            if (storageIndex >= 0) m_typeCombo->setCurrentIndex(storageIndex);
+        }
+        return;
+    }
+    int aliasIndex = boolIndex;
+    if (aliasIndex < 0) {
+        m_typeCombo->addItem(QStringLiteral("BOOL"), storageType);
+        aliasIndex = m_typeCombo->count() - 1;
+    }
+    if (preferBool || boolSelected) m_typeCombo->setCurrentIndex(aliasIndex);
+}
+
+QString ControlDcValueSelectWidget::currentSegment() const
+{
+    return m_segmentEditable ? m_segmentCombo->currentText().trimmed()
+                             : m_segmentCombo->currentData().toString().trimmed();
+}
+
+QString ControlDcValueSelectWidget::currentStorageType() const
+{
+    if (m_typeCombo == nullptr) return QString();
+    const QString storageType = m_typeCombo->currentData(Qt::UserRole).toString().trimmed();
+    return storageType.isEmpty() ? m_typeCombo->currentText().trimmed() : storageType;
+}
+
+QString ControlDcValueSelectWidget::canonicalAddress() const
+{
+    if (m_fanucFocas)
+        return m_fanucAddressPicker != nullptr ? m_fanucAddressPicker->address() : QString();
+    const QString segment = currentSegment();
+    DeviceDefinition *device = findDevice(
+        m_projectDocument, m_deviceCombo->currentData().toString());
+    const bool oneBasedModbus = usesOneBasedModbusPresentation(device, segment);
+    QString address = normalizedBindingAddressWithDefault(
+        m_addressEdit->text(),
+        oneBasedModbus
+            ? QStringLiteral("1")
+            : defaultOffset(m_segmentCombo->currentData(kSegmentRangeRole).toString()));
+    if (oneBasedModbus)
+        address = ModbusAddressPresentation::toStoredOffset(address);
+    if (segment.compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0
+        && !address.isEmpty()
+        && !address.startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive))
+        return QStringLiteral("RECIPE.%1").arg(address);
+    return canonicalS7DbAuxAddress(segment, address);
+}
+
+ControlDcValueSelection ControlDcValueSelectWidget::selection() const
+{
+    ControlDcValueSelection result;
+    result.deviceId = m_deviceCombo->currentData().toString().trimmed();
+    if (result.deviceId.isEmpty()) {
+        return result;
+    }
+    result.segment = currentSegment();
+    result.address = canonicalAddress();
+    result.dataType = currentStorageType();
+    result.length = qMax(1, m_lengthSpin->value());
+    if (m_bitFieldEnabled
+        && currentSegmentSupportsBitField()) {
+        QString baseAddress;
+        int bitLength = result.length;
+        if (ControlDcBitFieldAddress::parse(
+                result.address, ControlDcBitFieldAddress::integerTypeBits(result.dataType),
+                                 &baseAddress, &result.bitStart, &bitLength)) {
+            result.address = baseAddress;
+            if (result.bitStart >= 0) result.length = bitLength;
+        }
+    }
+    return result;
+}
+
+void ControlDcValueSelectWidget::setSelection(const ControlDcValueSelection &value)
+{
+    m_currentSelection = value;
+    populateDevices();
+}
+
+void ControlDcValueSelectWidget::setCompactMode(bool compact)
+{
+    m_compactMode = compact;
+    setMinimumHeight(compact ? 0 : UiScale::px(430, this));
+    QSizePolicy policy = sizePolicy();
+    policy.setHorizontalPolicy(QSizePolicy::Expanding);
+    policy.setVerticalPolicy(compact ? QSizePolicy::Maximum : QSizePolicy::Preferred);
+    setSizePolicy(policy);
+    refreshDetailPage();
+}
+
+void ControlDcValueSelectWidget::addAddressRowWidget(QWidget *widget)
+{
+    if (widget == nullptr || m_addressLayout == nullptr) return;
+    m_addressLayout->addWidget(widget);
+}
+
+void ControlDcValueSelectWidget::setLabelWidth(int width)
+{
+    if (m_deviceLabel != nullptr) m_deviceLabel->setFixedWidth(width);
+    if (m_addressLabel != nullptr) m_addressLabel->setFixedWidth(width);
+}
+
+void ControlDcValueSelectWidget::setAddressLabelText(const QString &text)
+{
+    if (m_addressLabel != nullptr && !text.trimmed().isEmpty()) {
+        m_addressLabel->setText(text.trimmed());
+    }
+}
+
+void ControlDcValueSelectWidget::setAddressLabelVisible(bool visible)
+{
+    if (m_addressLabel != nullptr) m_addressLabel->setVisible(visible);
+}
+
+void ControlDcValueSelectWidget::setDeviceRowVisible(bool visible)
+{
+    m_deviceRowVisible = visible;
+    if (m_deviceLabel != nullptr) m_deviceLabel->setVisible(visible);
+    if (m_deviceCombo != nullptr) m_deviceCombo->setVisible(visible);
+    if (m_configuredButton != nullptr) {
+        m_configuredButton->setVisible(visible
+            && m_projectDocument != nullptr);
+    }
+}
+
+void ControlDcValueSelectWidget::setAddressEditorWidth(int width)
+{
+    if (m_addressEdit == nullptr || width <= 0) return;
+    m_addressEdit->setFixedWidth(width);
+    QSizePolicy policy = sizePolicy();
+    policy.setHorizontalPolicy(QSizePolicy::Fixed);
+    setSizePolicy(policy);
+}
+
+void ControlDcValueSelectWidget::setDeviceLocked(bool locked)
+{
+    if (m_deviceCombo != nullptr) m_deviceCombo->setEnabled(!locked);
+}
+
+void ControlDcValueSelectWidget::setAccessMode(AccessMode mode)
+{
+    if (m_accessMode == mode) return;
+    m_accessMode = mode;
+    refreshSegments();
+    // The system-variable page is filtered by access mode.  Refresh it when
+    // callers switch a reusable selector from read to write (or vice versa)
+    // after construction; otherwise the visible list would retain the old
+    // mode until the user changed groups or segments.
+    if (m_detailStack != nullptr && m_detailStack->currentIndex() == 1)
+        populateSystemVariables();
+}
+
+void ControlDcValueSelectWidget::setBitSegmentsOnly(bool enabled)
+{
+    if (m_bitSegmentsOnly == enabled) return;
+    m_bitSegmentsOnly = enabled;
+    refreshSegments();
+}
+
+void ControlDcValueSelectWidget::setBitFieldEnabled(bool enabled)
+{
+    if (m_bitFieldEnabled == enabled) return;
+    m_bitFieldEnabled = enabled;
+    refreshAddressUi();
+    updateLengthState();
+}
+
+bool ControlDcValueSelectWidget::isBitSegment() const
+{
+    return m_segmentCombo != nullptr
+        && m_segmentCombo->currentData(kSegmentBitWordRole).toString().compare(QStringLiteral("BIT"), Qt::CaseInsensitive) == 0;
+}
+
+int ControlDcValueSelectWidget::addressUnitBits() const
+{
+    if (m_segmentCombo == nullptr) return 0;
+    return addressBindingSegmentUnitBits(
+        m_segmentCombo->currentData(kSegmentBitWordRole).toString());
+}
+
+bool ControlDcValueSelectWidget::hasValidAddress() const
+{
+    if (m_fanucFocas && (m_fanucAddressPicker == nullptr
+                          || !m_fanucAddressPicker->isValid())) return false;
+    if (m_addressEdit == nullptr || canonicalAddress().isEmpty()) return false;
+    DeviceDefinition *device = findDevice(
+        m_projectDocument, m_deviceCombo->currentData().toString());
+    const bool oneBasedModbus = usesOneBasedModbusPresentation(device, currentSegment());
+    const QString validationAddress = oneBasedModbus
+        ? m_addressEdit->text().trimmed() : canonicalAddress();
+    if (const QValidator *validator = m_addressEdit->validator()) {
+        QString input = validationAddress;
+        int position = 0;
+        if (validator->validate(input, position) != QValidator::Acceptable) return false;
+    }
+    const QString segment = currentSegment().trimmed().toUpper();
+    if (m_bitFieldEnabled
+        && currentSegmentSupportsBitField()
+        && ControlDcBitFieldAddress::integerTypeBits(currentStorageType()) > 0) {
+        QString baseAddress;
+        if (!ControlDcBitFieldAddress::parse(
+                validationAddress,
+                ControlDcBitFieldAddress::integerTypeBits(currentStorageType()),
+                                  &baseAddress, nullptr, nullptr)) return false;
+        bool addressOk = false;
+        const int address = baseAddress.toInt(&addressOk);
+        int minimum = 0;
+        int maximum = 0;
+        const int typeBits = ControlDcBitFieldAddress::integerTypeBits(currentStorageType());
+        const int units = qMax(1, (typeBits + addressUnitBits() - 1) / addressUnitBits());
+        if (!addressOk || !currentAddressRange(&minimum, &maximum)
+            || address < minimum || address > maximum - (units - 1)) return false;
+    }
+    if (segment == QStringLiteral("LW_BIT") || segment == QStringLiteral("RW_BIT")) {
+        const QStringList parts = canonicalAddress().split(QLatin1Char('.'));
+        int minimum = 0;
+        int maximum = 0;
+        bool wordOk = false;
+        const int word = parts.value(0).toInt(&wordOk);
+        if (!wordOk || !currentAddressRange(&minimum, &maximum)
+            || word < minimum || word > maximum) {
+            return false;
+        }
+    }
+    const QString deviceId = m_deviceCombo != nullptr
+        ? m_deviceCombo->currentData().toString().trimmed() : QString();
+    const QString publishedRange = m_segmentCombo != nullptr
+        ? m_segmentCombo->currentData(kSegmentRangeRole).toString().trimmed() : QString();
+    DeviceDefinition *capabilityDevice = findDevice(m_projectDocument, deviceId);
+    const bool s7Device = capabilityDevice != nullptr
+        && (protocolToken(capabilityDevice).contains(QStringLiteral("s7"))
+            || protocolToken(capabilityDevice).contains(QStringLiteral("siemens")));
+    if (!isLocal(deviceId)
+        && ((s7Device && isS7DbRange(publishedRange)) || m_fanucFocas)) {
+        DevicePluginCatalogService service;
+        DevicePluginCatalogEntry entry;
+        QString errorMessage;
+        if (!service.loadEntryForDevice(*capabilityDevice, &entry, &errorMessage)) return false;
+        QString protocol = normalizePluginProtocolToken(
+            capabilityDevice->extProperties().value(QStringLiteral("protocol")).toString());
+        if (protocol.isEmpty()) {
+            protocol = capabilityDevice->interfaceMode() == 2 || capabilityDevice->interfaceCode() == 3
+                ? QStringLiteral("tcp") : QStringLiteral("com");
+        }
+        const QJsonObject point{
+            {QStringLiteral("segment"), currentSegment()},
+            {QStringLiteral("address"), canonicalAddress()},
+            {QStringLiteral("dataType"), currentStorageType()},
+            {QStringLiteral("accessMode"),
+             m_accessMode == AccessMode::Write ? QStringLiteral("write") : QStringLiteral("read")},
+            {QStringLiteral("length"), m_lengthSpin != nullptr ? m_lengthSpin->value() : 1}};
+        if (!DevicePluginCatalogService::validatePointCapability(
+                entry, protocol, point,
+                QJsonObject::fromVariantMap(capabilityDevice->extProperties()), &errorMessage)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ControlDcValueSelectWidget::currentAddressRange(int *minimum, int *maximum) const
+{
+    if (m_segmentCombo == nullptr || minimum == nullptr || maximum == nullptr) return false;
+    DeviceDefinition *device = findDevice(
+        m_projectDocument, m_deviceCombo->currentData().toString());
+    if (usesOneBasedModbusPresentation(device, currentSegment())) {
+        *minimum = 1;
+        *maximum = 65536;
+        return true;
+    }
+    const QString range = m_segmentCombo->currentData(kSegmentRangeRole).toString().trimmed();
+    static const QRegularExpression rangePattern(QStringLiteral("^\\s*(\\d+)\\s*(?:-|~|–)\\s*(\\d+)\\s*$"));
+    const QRegularExpressionMatch match = rangePattern.match(range);
+    if (!match.hasMatch()) return false;
+    bool minimumOk = false;
+    bool maximumOk = false;
+    const qlonglong parsedMinimum = match.captured(1).toLongLong(&minimumOk);
+    const qlonglong parsedMaximum = match.captured(2).toLongLong(&maximumOk);
+    if (!minimumOk || !maximumOk || parsedMinimum < 0 || parsedMaximum < parsedMinimum
+        || parsedMaximum > INT_MAX) {
+        return false;
+    }
+    *minimum = static_cast<int>(parsedMinimum);
+    *maximum = static_cast<int>(parsedMaximum);
+    return true;
+}
+
+bool ControlDcValueSelectWidget::currentSegmentSupportsBitField() const
+{
+    if (m_segmentCombo == nullptr || m_segmentEditable) return false;
+    const int unitBits = addressUnitBits();
+    if (unitBits != 8 && unitBits != 16 && unitBits != 32 && unitBits != 64) return false;
+    const QString segment = currentSegment().trimmed().toUpper();
+    if (segment == QStringLiteral("RECIPE") || segment == QStringLiteral("LSYSVAR")) return false;
+    if (m_segmentCombo->currentData(kSegmentBitWordRole).toString().compare(
+            QStringLiteral("BIT"), Qt::CaseInsensitive) == 0) return false;
+    if (m_segmentCombo->currentData(kSegmentFormatRole).toString().compare(
+            QStringLiteral("TagName"), Qt::CaseInsensitive) == 0) return false;
+    const QString grammar = m_segmentCombo->currentData(kSegmentGrammarKindRole)
+                                .toString().trimmed().toLower();
+    if (!grammar.isEmpty() && grammar != QStringLiteral("numeric_by_parameter")) return false;
+    int minimum = 0;
+    int maximum = 0;
+    return currentAddressRange(&minimum, &maximum);
+}
+
+bool ControlDcValueSelectWidget::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_addressEdit && m_compactMode
+        && event->type() == QEvent::MouseButtonRelease) {
+        const QString segment = currentSegment().toUpper();
+        const bool requiresSelector = segment == QStringLiteral("RECIPE")
+            || (segment == QStringLiteral("LSYSVAR")
+                && isLocal(m_deviceCombo->currentData().toString()));
+        if (requiresSelector) {
+            openSelectionDialog();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void ControlDcValueSelectWidget::openSelectionDialog()
+{
+    const ControlDcValueSelection selected = ControlDcValueSelectDialog::chooseValue(
+        this, m_projectDocument, selection());
+    if (!selected.isValid()) return;
+    setSelection(selected);
+}
+
+void ControlDcValueSelectWidget::openAddressTagLibrary()
+{
+    const ControlDcValueSelection selected = AddressTagLibraryDialog::chooseSelection(
+        this, m_projectDocument, selection(), m_accessMode);
+    if (!selected.isValid()) return;
+    setSelection(selected);
+}
+
+void ControlDcValueSelectWidget::notifySelectionChanged()
+{
+    if (!m_loading) emit selectionChanged(selection());
+}
+
+ControlDcValueSelectDialog::ControlDcValueSelectDialog(
+    ProjectDocument *projectDocument, const ControlDcValueSelection &currentSelection, QWidget *parent)
+    : QDialog(parent)
+{
+    setWindowTitle(trs("Select Device Address"));
+    resize(UiScale::size(500, 600, this));
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                               UiScale::px(8, this), UiScale::px(8, this));
+    m_selector = new ControlDcValueSelectWidget(projectDocument, currentSelection, this);
+    layout->addWidget(m_selector, 1);
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    layout->addWidget(m_buttonBox);
+    connect(m_buttonBox, &QDialogButtonBox::accepted, this, [this]() {
+        if (m_selector->selection().isValid() && m_selector->hasValidAddress()) accept();
+    });
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_selector, &ControlDcValueSelectWidget::selectionChanged, this,
+            [this](const ControlDcValueSelection &value) {
+        if (QPushButton *button = m_buttonBox->button(QDialogButtonBox::Ok))
+            button->setEnabled(value.isValid() && m_selector->hasValidAddress());
+    });
+    connect(m_selector, &ControlDcValueSelectWidget::selectionAccepted,
+            this, [this](const ControlDcValueSelection &value) {
+        if (value.isValid() && m_selector->hasValidAddress()) accept();
+    });
+}
+
+ControlDcValueSelection ControlDcValueSelectDialog::selection() const
+{
+    return m_selector != nullptr ? m_selector->selection() : ControlDcValueSelection{};
+}
+
+ControlDcValueSelection ControlDcValueSelectDialog::chooseValue(
+    QWidget *parent, ProjectDocument *projectDocument,
+    const ControlDcValueSelection &currentSelection, bool bitFieldEnabled)
+{
+    ControlDcValueSelectDialog dialog(projectDocument, currentSelection, parent);
+    dialog.m_selector->setBitFieldEnabled(bitFieldEnabled);
+    return dialog.exec() == QDialog::Accepted ? dialog.selection() : ControlDcValueSelection{};
+}

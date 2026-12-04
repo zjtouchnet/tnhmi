@@ -1,0 +1,714 @@
+#include "workspace/OpcDaServerDiscoveryDialog.h"
+
+#include "common/TranslationManager.h"
+#include "document/DeviceDefinition.h"
+#include "workspace/CUtilPingBridge.h"
+#include "workspace/DeviceDialogState.h"
+#include "../../../dc_serv/dc_tn_v2/tndas_interface.h"
+
+#include <QAbstractItemView>
+#include <QComboBox>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QMetaObject>
+#include <QNetworkInterface>
+#include <QNetworkProxy>
+#include <QPointer>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QStyle>
+#include <QTableWidget>
+#include <QTcpSocket>
+#include <QThread>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <limits>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr int kResultIndexRole = Qt::UserRole + 451;
+constexpr int kNetworkPrefixRole = Qt::UserRole + 452;
+constexpr int kMaximumAddressCount = 4096;
+constexpr int kAddressDiscoveryConcurrency = 90;
+constexpr int kMaximumProbeTimeoutMs = 2000;
+constexpr int kRpcPrefilterTimeoutMs = 250;
+constexpr quint16 kRpcEndpointMapperPort = 135;
+
+template<typename Function>
+void runParallel(int itemCount,
+                 int concurrency,
+                 const std::shared_ptr<std::atomic_bool> &cancelToken,
+                 Function function)
+{
+    if (itemCount <= 0 || cancelToken->load()) return;
+    std::atomic_int nextIndex{0};
+    const int workerCount = (std::min)(concurrency, itemCount);
+    std::vector<std::thread> workers;
+    workers.reserve(size_t(workerCount));
+    for (int worker = 0; worker < workerCount; ++worker) {
+        workers.emplace_back([&]() {
+            while (!cancelToken->load()) {
+                const int index = nextIndex.fetch_add(1);
+                if (index >= itemCount) break;
+                function(index);
+            }
+        });
+    }
+    for (std::thread &worker : workers) worker.join();
+}
+
+QString normalized(const QString &value)
+{
+    return value.trimmed().toCaseFolded();
+}
+
+bool isUsablePhysicalNetworkInterface(const QNetworkInterface &networkInterface)
+{
+    const QNetworkInterface::InterfaceFlags flags = networkInterface.flags();
+    if (!flags.testFlag(QNetworkInterface::IsUp)
+        || !flags.testFlag(QNetworkInterface::IsRunning)
+        || flags.testFlag(QNetworkInterface::IsLoopBack)
+        || networkInterface.type() == QNetworkInterface::Loopback
+        || networkInterface.type() == QNetworkInterface::Virtual) {
+        return false;
+    }
+
+    const QString identity = QStringLiteral("%1 %2")
+                                 .arg(networkInterface.name(),
+                                      networkInterface.humanReadableName())
+                                 .toLower();
+    const QStringList virtualMarkers = {
+        QStringLiteral("vmware"), QStringLiteral("virtualbox"),
+        QStringLiteral("hyper-v"), QStringLiteral("vethernet"),
+        QStringLiteral("loopback"), QStringLiteral(" tap"),
+        QStringLiteral("tun"), QStringLiteral("vpn")
+    };
+    for (const QString &marker : virtualMarkers) {
+        if (identity.contains(marker)) return false;
+    }
+    return true;
+}
+
+bool isRpcEndpointMapperReachable(const QString &host,
+                                  int timeoutMs,
+                                  quint32 interfaceAddress)
+{
+    QTcpSocket socket;
+    socket.setProxy(QNetworkProxy::NoProxy);
+    if (interfaceAddress != 0
+        && !socket.bind(QHostAddress(interfaceAddress), 0)) {
+        return false;
+    }
+    socket.connectToHost(host, kRpcEndpointMapperPort);
+    return socket.waitForConnected(timeoutMs);
+}
+
+QString serverCodeBase(const OpcDaDiscoveredServer &server)
+{
+    QString result;
+    const QString source = server.progId.trimmed().isEmpty()
+        ? QStringLiteral("OPCDA") : server.progId;
+    for (const QChar character : source.toUpper()) {
+        if (character.isLetterOrNumber()) result.append(character);
+    }
+    return result.isEmpty() ? QStringLiteral("OPCDA") : result.left(24);
+}
+
+QString pluginError(const CDCPluginClient &client)
+{
+    const QString error = QString::fromLocal8Bit(client.getLastErrorText()).trimmed();
+    return error.isEmpty() ? QStringLiteral("OPC DA discovery failed") : error;
+}
+
+bool configureOpcDaDiscoveryClient(CDCPluginClient *client,
+                                   const DevicePluginCatalogEntry &entry,
+                                   const QString &host,
+                                   QString *errorMessage)
+{
+    if (client == nullptr) return false;
+    if (client->load(entry.pluginPath.toLocal8Bit().constData()) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = pluginError(*client);
+        return false;
+    }
+    if (client->setProperty("model", entry.modelName.toUtf8().constData()) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = pluginError(*client);
+        return false;
+    }
+    const QVariantMap discoveryProperties = opcDaDiscoveryProperties(entry.defaultComm);
+    for (auto it = discoveryProperties.constBegin(); it != discoveryProperties.constEnd(); ++it) {
+        const QByteArray value = it.value().toString().toUtf8();
+        if (client->setProperty(it.key().toUtf8().constData(), value.constData()) != TNDAS_OK) {
+            if (errorMessage != nullptr) *errorMessage = pluginError(*client);
+            return false;
+        }
+    }
+    const int timeout = qMax(1, entry.defaultComm.value(QStringLiteral("timeout"), 3000).toInt());
+    if (client->setTimeout(timeout) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = pluginError(*client);
+        return false;
+    }
+    // setTcp supplies the OPC host to the plugin. The port is retained only by
+    // the common plugin ABI; OPCEnum/DCOM discovery does not probe this port.
+    const int abiPort = qBound(1, entry.defaultComm.value(QStringLiteral("tcp_port"), 135).toInt(), 65535);
+    if (client->setTcp(host.toUtf8().constData(), abiPort) != TNDAS_OK) {
+        if (errorMessage != nullptr) *errorMessage = pluginError(*client);
+        return false;
+    }
+    return true;
+}
+
+void setDetail(QTableWidget *table, int row, const QString &name, const QString &value)
+{
+    auto *nameItem = new QTableWidgetItem(name);
+    auto *valueItem = new QTableWidgetItem(value);
+    nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
+    valueItem->setFlags(valueItem->flags() & ~Qt::ItemIsEditable);
+    table->setItem(row, 0, nameItem);
+    table->setItem(row, 1, valueItem);
+}
+
+} // namespace
+
+QVariantMap opcDaDiscoveryProperties(const QVariantMap &defaultComm)
+{
+    // Discovery only needs DCOM/bridge settings. Copying every OPC runtime
+    // setting exceeds the common plugin ABI's 16-property capacity before
+    // Scan is invoked and produces TNDAS_ERR_PROPERTY_OVERFLOW.
+    static const QStringList discoveryKeys = {
+        QStringLiteral("dcom_auth_level"),
+        QStringLiteral("dcom_imp_level"),
+        QStringLiteral("server_bitness"),
+        QStringLiteral("bridge_path"),
+        QStringLiteral("dcom_username"),
+        QStringLiteral("dcom_password"),
+        QStringLiteral("dcom_domain")
+    };
+    QVariantMap result;
+    for (const QString &key : discoveryKeys) {
+        const QVariant value = defaultComm.value(key);
+        if (value.isValid() && !value.toString().trimmed().isEmpty()) {
+            result.insert(key, value);
+        }
+    }
+    return result;
+}
+
+QVector<OpcDaDiscoveredServer> parseOpcDaServerDiscoveryResult(
+    const QByteArray &json, QString *errorMessage)
+{
+    if (errorMessage != nullptr) errorMessage->clear();
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(json, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (errorMessage != nullptr) *errorMessage = parseError.errorString();
+        return {};
+    }
+    const QJsonArray array = document.object().value(QStringLiteral("servers")).toArray();
+    QVector<OpcDaDiscoveredServer> result;
+    QSet<QString> identities;
+    for (const QJsonValue &value : array) {
+        const QJsonObject object = value.toObject();
+        OpcDaDiscoveredServer server;
+        server.progId = object.value(QStringLiteral("progId")).toString().trimmed();
+        server.clsid = object.value(QStringLiteral("clsid")).toString().trimmed();
+        server.description = object.value(QStringLiteral("description")).toString().trimmed();
+        server.url = object.value(QStringLiteral("url")).toString().trimmed();
+        if (server.progId.isEmpty() && server.clsid.isEmpty()) continue;
+        const QString identity = normalized(server.progId + QLatin1Char('|') + server.clsid);
+        if (identities.contains(identity)) continue;
+        identities.insert(identity);
+        result.push_back(server);
+    }
+    return result;
+}
+
+OpcDaServerDiscoveryDialog::OpcDaServerDiscoveryDialog(
+    const DevicePluginCatalogEntry &entry,
+    const QVector<DeviceDefinition *> &existingDevices,
+    const QSet<QString> &existingDeviceCodes,
+    QWidget *parent)
+    : QDialog(parent)
+    , m_entry(entry)
+    , m_existingDevices(existingDevices)
+    , m_existingDeviceCodes(existingDeviceCodes)
+    , m_reservedDeviceCodes(existingDeviceCodes)
+{
+    setWindowTitle(QStringLiteral("%1 - %2").arg(trs("Discover"), entry.modelDisplayName.isEmpty()
+                                                       ? entry.modelName : entry.modelDisplayName));
+    resize(900, 600);
+    auto *root = new QVBoxLayout(this);
+
+    auto *rangeGroup = new QGroupBox(trs("Scan Range"), this);
+    auto *range = new QGridLayout(rangeGroup);
+    m_networkInterfaceCombo = new QComboBox(rangeGroup);
+    m_networkInterfaceCombo->setObjectName(QStringLiteral("opcDaDiscoveryNetworkInterface"));
+    QSet<quint32> listedAddresses;
+    for (const QNetworkInterface &networkInterface : QNetworkInterface::allInterfaces()) {
+        if (!isUsablePhysicalNetworkInterface(networkInterface)) continue;
+        for (const QNetworkAddressEntry &addressEntry : networkInterface.addressEntries()) {
+            bool addressOk = false;
+            const quint32 address = addressEntry.ip().toIPv4Address(&addressOk);
+            if (!addressOk || (address & 0xff000000U) == 0x7f000000U
+                || listedAddresses.contains(address)) {
+                continue;
+            }
+            listedAddresses.insert(address);
+            const QString interfaceName = networkInterface.humanReadableName().trimmed().isEmpty()
+                ? networkInterface.name() : networkInterface.humanReadableName();
+            m_networkInterfaceCombo->addItem(
+                QStringLiteral("%1 (%2)").arg(interfaceName, QHostAddress(address).toString()),
+                QVariant::fromValue(address));
+            const int index = m_networkInterfaceCombo->count() - 1;
+            m_networkInterfaceCombo->setItemData(
+                index, addressEntry.prefixLength(), kNetworkPrefixRole);
+        }
+    }
+    m_ipStartEdit = new QLineEdit(rangeGroup);
+    m_ipStartEdit->setObjectName(QStringLiteral("opcDaDiscoveryIpStart"));
+    m_ipEndEdit = new QLineEdit(rangeGroup);
+    m_ipEndEdit->setObjectName(QStringLiteral("opcDaDiscoveryIpEnd"));
+    m_timeoutSpin = new QSpinBox(rangeGroup);
+    m_timeoutSpin->setObjectName(QStringLiteral("opcDaDiscoveryTimeout"));
+    m_timeoutSpin->setRange(50, kMaximumProbeTimeoutMs);
+    m_timeoutSpin->setValue(1000);
+    m_timeoutSpin->setSuffix(QStringLiteral(" ms"));
+    range->addWidget(new QLabel(trs("Network Interface"), rangeGroup), 0, 0);
+    range->addWidget(m_networkInterfaceCombo, 0, 1, 1, 5);
+    range->addWidget(new QLabel(trs("IP Start"), rangeGroup), 1, 0);
+    range->addWidget(m_ipStartEdit, 1, 1);
+    range->addWidget(new QLabel(trs("IP End"), rangeGroup), 1, 2);
+    range->addWidget(m_ipEndEdit, 1, 3);
+    range->addWidget(new QLabel(trs("Probe Timeout"), rangeGroup), 1, 4);
+    range->addWidget(m_timeoutSpin, 1, 5);
+    root->addWidget(rangeGroup);
+
+    auto *body = new QHBoxLayout();
+    auto *left = new QGroupBox(trs("Discovered Devices"), this);
+    auto *leftLayout = new QVBoxLayout(left);
+    m_resultList = new QListWidget(left);
+    m_resultList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    leftLayout->addWidget(m_resultList);
+    body->addWidget(left, 1);
+    auto *right = new QGroupBox(trs("Device Parameters"), this);
+    auto *rightLayout = new QVBoxLayout(right);
+    m_detailTable = new QTableWidget(0, 2, right);
+    m_detailTable->setHorizontalHeaderLabels({trs("Parameter"), trs("Value")});
+    m_detailTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_detailTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_detailTable->verticalHeader()->setVisible(false);
+    rightLayout->addWidget(m_detailTable);
+    body->addWidget(right, 1);
+    root->addLayout(body, 1);
+
+    auto *commands = new QHBoxLayout();
+    m_statusLabel = new QLabel(this);
+    m_discoverButton = new QPushButton(trs("Discover"), this);
+    m_discoverButton->setObjectName(QStringLiteral("opcDaDiscoveryDiscover"));
+    m_discoverButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+    m_addCurrentButton = new QPushButton(trs("Add Current"), this);
+    m_addSelectedButton = new QPushButton(trs("Add Selected"), this);
+    m_cancelButton = new QPushButton(trs("Cancel"), this);
+    m_cancelButton->setObjectName(QStringLiteral("opcDaDiscoveryCancel"));
+    commands->addWidget(m_statusLabel, 1);
+    commands->addWidget(m_discoverButton);
+    commands->addWidget(m_addCurrentButton);
+    commands->addWidget(m_addSelectedButton);
+    commands->addWidget(m_cancelButton);
+    root->addLayout(commands);
+
+    connect(m_networkInterfaceCombo, &QComboBox::currentIndexChanged, this,
+            &OpcDaServerDiscoveryDialog::updateNetworkRange);
+    connect(m_discoverButton, &QPushButton::clicked, this, [this]() {
+        if (m_workerThread != nullptr) stopDiscovery(); else startDiscovery();
+    });
+    connect(m_resultList, &QListWidget::currentRowChanged, this,
+            &OpcDaServerDiscoveryDialog::showDetails);
+    connect(m_resultList, &QListWidget::itemSelectionChanged, this,
+            &OpcDaServerDiscoveryDialog::updateButtons);
+    connect(m_addCurrentButton, &QPushButton::clicked, this,
+            &OpcDaServerDiscoveryDialog::acceptCurrent);
+    connect(m_addSelectedButton, &QPushButton::clicked, this,
+            &OpcDaServerDiscoveryDialog::acceptSelected);
+    connect(m_cancelButton, &QPushButton::clicked, this,
+            &OpcDaServerDiscoveryDialog::reject);
+    updateNetworkRange();
+    updateButtons();
+}
+
+OpcDaServerDiscoveryDialog::~OpcDaServerDiscoveryDialog()
+{
+    if (m_cancelToken) m_cancelToken->store(true);
+    QThread *workerThread = m_workerThread;
+    m_workerThread = nullptr;
+    if (workerThread != nullptr) {
+        disconnect(workerThread, nullptr, this, nullptr);
+        workerThread->wait();
+        delete workerThread;
+    }
+}
+
+void OpcDaServerDiscoveryDialog::reject()
+{
+    if (m_workerThread != nullptr) {
+        m_closeWhenStopped = true;
+        stopDiscovery();
+        m_cancelButton->setEnabled(false);
+        m_cancelButton->setText(trs("Stopping..."));
+        return;
+    }
+    QDialog::reject();
+}
+
+void OpcDaServerDiscoveryDialog::updateNetworkRange()
+{
+    if (m_networkInterfaceCombo == nullptr
+        || m_networkInterfaceCombo->currentIndex() < 0) {
+        m_ipStartEdit->clear();
+        m_ipEndEdit->clear();
+        return;
+    }
+    bool addressOk = false;
+    const quint32 address = m_networkInterfaceCombo->currentData().toUInt(&addressOk);
+    bool prefixOk = false;
+    int prefixLength = m_networkInterfaceCombo->currentData(kNetworkPrefixRole)
+                           .toInt(&prefixOk);
+    if (!addressOk) {
+        m_ipStartEdit->clear();
+        m_ipEndEdit->clear();
+        return;
+    }
+    if (!prefixOk || prefixLength < 0 || prefixLength > 32) prefixLength = 24;
+    quint32 startAddress = 0;
+    quint32 endAddress = 0;
+    if (!deviceDiscoveryIpv4HostRange(
+            address, prefixLength, &startAddress, &endAddress)) {
+        m_ipStartEdit->clear();
+        m_ipEndEdit->clear();
+        return;
+    }
+    m_ipStartEdit->setText(QHostAddress(startAddress).toString());
+    m_ipEndEdit->setText(QHostAddress(endAddress).toString());
+}
+
+void OpcDaServerDiscoveryDialog::setDiscoveryControlsEnabled(bool enabled)
+{
+    m_networkInterfaceCombo->setEnabled(enabled);
+    m_ipStartEdit->setEnabled(enabled);
+    m_ipEndEdit->setEnabled(enabled);
+    m_timeoutSpin->setEnabled(enabled);
+}
+
+void OpcDaServerDiscoveryDialog::startDiscovery()
+{
+    if (m_workerThread != nullptr) return;
+    if (m_networkInterfaceCombo->currentIndex() < 0) {
+        QMessageBox::warning(this, trs("Discover Devices"),
+                             trs("Select a usable physical network interface."));
+        return;
+    }
+    bool interfaceAddressOk = false;
+    const quint32 interfaceAddress =
+        m_networkInterfaceCombo->currentData().toUInt(&interfaceAddressOk);
+    if (!interfaceAddressOk) {
+        QMessageBox::warning(this, trs("Discover Devices"),
+                             trs("The selected network interface has no usable IPv4 address."));
+        return;
+    }
+    QHostAddress startHost(m_ipStartEdit->text().trimmed());
+    QHostAddress endHost(m_ipEndEdit->text().trimmed());
+    bool startOk = false;
+    bool endOk = false;
+    const quint32 ipStart = startHost.toIPv4Address(&startOk);
+    const quint32 ipEnd = endHost.toIPv4Address(&endOk);
+    if (!startOk || !endOk || ipEnd < ipStart
+        || quint64(ipEnd) - quint64(ipStart) + 1 > kMaximumAddressCount) {
+        QMessageBox::warning(
+            this, trs("Discover Devices"),
+            trs("Enter a valid IPv4 range containing no more than 4096 addresses."));
+        return;
+    }
+    const int timeoutMs = qBound(1, m_timeoutSpin->value(), kMaximumProbeTimeoutMs);
+    m_results.clear();
+    m_reservedDeviceCodes = m_existingDeviceCodes;
+    m_resultList->clear();
+    m_detailTable->setRowCount(0);
+    m_statusLabel->setText(trs("Discovering live IP addresses..."));
+    setDiscoveryControlsEnabled(false);
+    m_discoverButton->setText(trs("Stop"));
+    m_discoverButton->setIcon(style()->standardIcon(QStyle::SP_MediaStop));
+    updateButtons();
+
+    const DevicePluginCatalogEntry entry = m_entry;
+    const auto cancelToken = std::make_shared<std::atomic_bool>(false);
+    m_cancelToken = cancelToken;
+    QPointer<OpcDaServerDiscoveryDialog> guard(this);
+    QThread *thread = QThread::create(
+        [guard, entry, ipStart, ipEnd, timeoutMs, interfaceAddress, cancelToken]() {
+        const int addressCount = int(quint64(ipEnd) - quint64(ipStart) + 1);
+        std::vector<unsigned char> reachable(size_t(addressCount), 0);
+        std::atomic_int completed{0};
+        runParallel(addressCount, kAddressDiscoveryConcurrency, cancelToken, [&](int index) {
+            const QString host = QHostAddress(ipStart + quint32(index)).toString();
+            reachable[size_t(index)] = pingWithCutil(
+                host.toStdString(), timeoutMs) ? 1 : 0;
+            const int done = completed.fetch_add(1) + 1;
+            if (guard && (done == addressCount || done % 16 == 0)) {
+                QMetaObject::invokeMethod(guard, [guard, done, addressCount]() {
+                    if (guard) guard->m_statusLabel->setText(
+                        trs("Discovering live IP addresses... %1/%2")
+                            .arg(done).arg(addressCount));
+                }, Qt::QueuedConnection);
+            }
+        });
+
+        QVector<QString> liveHosts;
+        for (int index = 0; index < addressCount; ++index) {
+            if (reachable[size_t(index)] != 0) {
+                liveHosts.push_back(QHostAddress(ipStart + quint32(index)).toString());
+            }
+        }
+        std::vector<unsigned char> rpcReachable(size_t(liveHosts.size()), 0);
+        std::atomic_int rpcCompleted{0};
+        runParallel(liveHosts.size(), kAddressDiscoveryConcurrency, cancelToken, [&](int index) {
+            rpcReachable[size_t(index)] = isRpcEndpointMapperReachable(
+                liveHosts.at(index), qMin(timeoutMs, kRpcPrefilterTimeoutMs),
+                interfaceAddress) ? 1 : 0;
+            const int done = rpcCompleted.fetch_add(1) + 1;
+            if (guard && (done == liveHosts.size() || done % 8 == 0)) {
+                const int liveCount = liveHosts.size();
+                QMetaObject::invokeMethod(guard, [guard, done, liveCount]() {
+                    if (guard) guard->m_statusLabel->setText(
+                        trs("Checking OPC DA discovery service... %1/%2")
+                            .arg(done).arg(liveCount));
+                }, Qt::QueuedConnection);
+            }
+        });
+        QVector<QString> opcCandidateHosts;
+        for (int index = 0; index < liveHosts.size(); ++index) {
+            if (rpcReachable[size_t(index)] != 0) {
+                opcCandidateHosts.push_back(liveHosts.at(index));
+            }
+        }
+        QVector<QPair<QString, OpcDaDiscoveredServer>> servers;
+        QString firstError;
+        for (int hostIndex = 0;
+             hostIndex < opcCandidateHosts.size() && !cancelToken->load();
+             ++hostIndex) {
+            const QString host = opcCandidateHosts.at(hostIndex);
+            if (guard) {
+                const int candidateCount = opcCandidateHosts.size();
+                QMetaObject::invokeMethod(guard, [guard, hostIndex, candidateCount, host]() {
+                    if (guard) guard->m_statusLabel->setText(
+                        trs("Discovering OPC DA servers on %1... %2/%3")
+                            .arg(host).arg(hostIndex + 1).arg(candidateCount));
+                }, Qt::QueuedConnection);
+            }
+            QString hostError;
+            CDCPluginClient client;
+            if (!configureOpcDaDiscoveryClient(&client, entry, host, &hostError)) {
+                if (firstError.isEmpty()) firstError = hostError;
+                continue;
+            }
+            char *jsonBuffer = nullptr;
+            unsigned long long jsonSize = 0;
+            if (client.scan(&jsonBuffer, &jsonSize) != TNDAS_OK) {
+                hostError = pluginError(client);
+            } else {
+                const QByteArray json(jsonBuffer, int(qMin<unsigned long long>(
+                    jsonSize, static_cast<unsigned long long>(std::numeric_limits<int>::max()))));
+                const QVector<OpcDaDiscoveredServer> hostServers =
+                    parseOpcDaServerDiscoveryResult(json, &hostError);
+                for (const OpcDaDiscoveredServer &server : hostServers) {
+                    servers.push_back(qMakePair(host, server));
+                }
+            }
+            if (jsonBuffer != nullptr) client.freeScanResult(jsonBuffer);
+            if (!hostError.isEmpty() && firstError.isEmpty()) firstError = hostError;
+        }
+        if (!guard) return;
+        const QString error = servers.isEmpty() ? firstError : QString();
+        QMetaObject::invokeMethod(guard, [guard, servers, error]() {
+            if (guard) guard->finishDiscovery(servers, error);
+        }, Qt::QueuedConnection);
+    });
+    m_workerThread = thread;
+    connect(thread, &QThread::finished, this, [this, thread, cancelToken]() {
+        if (m_workerThread == thread) {
+            m_workerThread = nullptr;
+            m_cancelToken.reset();
+            setDiscoveryControlsEnabled(true);
+            m_discoverButton->setEnabled(true);
+            m_discoverButton->setText(trs("Discover"));
+            m_discoverButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+            m_cancelButton->setEnabled(true);
+            m_cancelButton->setText(trs("Cancel"));
+            if (cancelToken->load()) m_statusLabel->setText(trs("Discovery stopped."));
+            updateButtons();
+        }
+        thread->deleteLater();
+        if (m_closeWhenStopped) {
+            m_closeWhenStopped = false;
+            QDialog::reject();
+        }
+    });
+    thread->start();
+}
+
+void OpcDaServerDiscoveryDialog::stopDiscovery()
+{
+    if (m_cancelToken) m_cancelToken->store(true);
+    if (m_workerThread != nullptr) {
+        m_statusLabel->setText(trs("Stopping discovery..."));
+        m_discoverButton->setEnabled(false);
+        m_discoverButton->setText(trs("Stopping..."));
+    }
+}
+
+void OpcDaServerDiscoveryDialog::finishDiscovery(
+    const QVector<QPair<QString, OpcDaDiscoveredServer>> &servers,
+    const QString &errorMessage)
+{
+    for (const auto &hostServer : servers) {
+        DiscoveredDeviceDefinition result = makeDefinition(hostServer.first, hostServer.second);
+        const int index = m_results.size();
+        m_results.push_back(result);
+        auto *item = new QListWidgetItem(result.summary, m_resultList);
+        item->setData(kResultIndexRole, index);
+        if (result.alreadyAdded) item->setFlags(item->flags() & ~Qt::ItemIsSelectable);
+    }
+    if (!errorMessage.isEmpty()) m_statusLabel->setText(errorMessage);
+    else if (servers.isEmpty()) m_statusLabel->setText(trs("Found %1 device(s).").arg(0));
+    else m_statusLabel->setText(trs("Found %1 device(s).").arg(servers.size()));
+    if (m_resultList->count() > 0) m_resultList->setCurrentRow(0);
+    updateButtons();
+}
+
+DiscoveredDeviceDefinition OpcDaServerDiscoveryDialog::makeDefinition(
+    const QString &host, const OpcDaDiscoveredServer &server)
+{
+    DiscoveredDeviceDefinition result;
+    result.entry = m_entry;
+    result.state = buildAddDeviceDialogState(m_entry);
+    result.state.useTcp = true;
+    result.state.tcpIp = host;
+    result.state.parameterValues.insert(QStringLiteral("server_progid"), server.progId);
+    result.state.parameterValues.insert(QStringLiteral("server_clsid"), server.clsid);
+    result.state.deviceCode = suggestUniqueDeviceCode(serverCodeBase(server), m_reservedDeviceCodes);
+    m_reservedDeviceCodes.insert(result.state.deviceCode);
+    result.automaticDeviceCode = result.state.deviceCode;
+    result.modelConfirmed = true;
+    result.connectionConfirmed = true;
+    result.alreadyAdded = alreadyConfigured(result.state.tcpIp, server);
+    result.discoveryInfo.insert(QStringLiteral("description"), server.description);
+    result.discoveryInfo.insert(QStringLiteral("url"), server.url);
+    result.identity = QStringLiteral("%1|%2|%3").arg(normalized(m_entry.driverName),
+                                                       normalized(result.state.tcpIp),
+                                                       normalized(server.progId + server.clsid));
+    result.summary = QStringLiteral("%1 | %2 | %3")
+        .arg(server.progId.isEmpty() ? server.clsid : server.progId,
+             server.description,
+             result.state.tcpIp);
+    return result;
+}
+
+bool OpcDaServerDiscoveryDialog::alreadyConfigured(
+    const QString &host, const OpcDaDiscoveredServer &server) const
+{
+    for (const DeviceDefinition *device : m_existingDevices) {
+        if (device == nullptr
+            || normalized(device->driverName()) != normalized(m_entry.driverName)
+            || normalized(device->ipAddress()) != normalized(host)) {
+            continue;
+        }
+        const QVariantMap properties = device->extProperties();
+        if ((!server.progId.isEmpty()
+             && normalized(properties.value(QStringLiteral("server_progid")).toString())
+                    == normalized(server.progId))
+            || (!server.clsid.isEmpty()
+                && normalized(properties.value(QStringLiteral("server_clsid")).toString())
+                       == normalized(server.clsid))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void OpcDaServerDiscoveryDialog::showDetails(int row)
+{
+    m_detailTable->setRowCount(0);
+    if (row < 0 || row >= m_results.size()) {
+        updateButtons();
+        return;
+    }
+    const DiscoveredDeviceDefinition &result = m_results.at(row);
+    const QString progId = result.state.parameterValues.value(QStringLiteral("server_progid"));
+    const QString clsid = result.state.parameterValues.value(QStringLiteral("server_clsid"));
+    m_detailTable->setRowCount(7);
+    setDetail(m_detailTable, 0, trs("Device Code"), result.state.deviceCode);
+    setDetail(m_detailTable, 1, trs("IP / Host"), result.state.tcpIp);
+    setDetail(m_detailTable, 2, QStringLiteral("ProgID"), progId);
+    setDetail(m_detailTable, 3, QStringLiteral("CLSID"), clsid);
+    setDetail(m_detailTable, 4, trs("Description"), result.discoveryInfo.value(QStringLiteral("description")).toString());
+    setDetail(m_detailTable, 5, QStringLiteral("URL"), result.discoveryInfo.value(QStringLiteral("url")).toString());
+    setDetail(m_detailTable, 6, trs("Status"), result.alreadyAdded ? trs("Already added") : trs("Ready"));
+    updateButtons();
+}
+
+void OpcDaServerDiscoveryDialog::updateButtons()
+{
+    const bool ready = m_workerThread == nullptr;
+    const int current = m_resultList == nullptr ? -1 : m_resultList->currentRow();
+    m_addCurrentButton->setEnabled(ready && current >= 0 && current < m_results.size()
+                                   && !m_results.at(current).alreadyAdded);
+    bool selected = false;
+    if (m_resultList != nullptr) {
+        for (QListWidgetItem *item : m_resultList->selectedItems()) {
+            const int index = item->data(kResultIndexRole).toInt();
+            if (index >= 0 && index < m_results.size() && !m_results.at(index).alreadyAdded) {
+                selected = true;
+                break;
+            }
+        }
+    }
+    m_addSelectedButton->setEnabled(ready && selected);
+}
+
+void OpcDaServerDiscoveryDialog::acceptCurrent()
+{
+    if (m_workerThread != nullptr) return;
+    const int row = m_resultList->currentRow();
+    if (row < 0 || row >= m_results.size() || m_results.at(row).alreadyAdded) return;
+    m_resultList->clearSelection();
+    m_resultList->item(row)->setSelected(true);
+    accept();
+}
+
+void OpcDaServerDiscoveryDialog::acceptSelected()
+{
+    if (m_workerThread == nullptr && !selectedDevices().isEmpty()) accept();
+}
+
+QVector<DiscoveredDeviceDefinition> OpcDaServerDiscoveryDialog::selectedDevices() const
+{
+    QVector<DiscoveredDeviceDefinition> selected;
+    for (QListWidgetItem *item : m_resultList->selectedItems()) {
+        const int index = item->data(kResultIndexRole).toInt();
+        if (index >= 0 && index < m_results.size() && !m_results.at(index).alreadyAdded) {
+            selected.push_back(m_results.at(index));
+        }
+    }
+    return selected;
+}

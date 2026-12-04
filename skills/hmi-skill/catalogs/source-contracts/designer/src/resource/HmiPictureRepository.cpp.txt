@@ -1,0 +1,2129 @@
+#include "resource/HmiPictureRepository.h"
+
+#include "common/AppResourceHelper.h"
+#include "common/UiScaleHelper.h"
+#include "database/DesignerSQLiteDatabase.h"
+#include "hmi_draw_catalog.h"
+#include "hmi_draw.h"
+#include "resource/HmiPictureDrawAdapter.h"
+
+#include <QElapsedTimer>
+#include <QDateTime>
+#include <QCache>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPainter>
+#include <QPixmapCache>
+#include <QSet>
+#include <QSvgRenderer>
+#include <QTemporaryFile>
+#include <QTemporaryDir>
+#include <QTextCodec>
+#include <QUrl>
+#include <QUuid>
+#include <QVariant>
+
+namespace {
+
+QCache<QString, QByteArray> &pictureBytesCache()
+{
+    static QCache<QString, QByteArray> cache(64 * 1024 * 1024);
+    return cache;
+}
+
+QHash<QString, QString> &pictureFileExtensionCache()
+{
+    static QHash<QString, QString> cache;
+    return cache;
+}
+
+QString pictureContentCacheKey(const QString &databasePath, const QString &fileName)
+{
+    QFileInfo database(databasePath);
+    QString identity = database.canonicalFilePath();
+    if (identity.isEmpty()) identity = database.absoluteFilePath();
+    return QDir::cleanPath(identity).toCaseFolded()
+        + QString::number(database.lastModified().toMSecsSinceEpoch()) + QString::number(database.size())
+        + QLatin1Char('\n') + fileName.trimmed().toCaseFolded();
+}
+
+void clearPictureContentCaches()
+{
+    pictureBytesCache().clear();
+    pictureFileExtensionCache().clear();
+    QPixmapCache::clear();
+}
+
+QString pictureDatabaseFileName(const QString &reference)
+{
+    QString fileName = reference.trimmed();
+    if (fileName.startsWith(QLatin1Char('@'))) {
+        fileName.remove(0, 1);
+    }
+    return fileName.trimmed();
+}
+
+std::string pictureDatabaseBytes(const QString &value)
+{
+    const QByteArray bytes = value.toLocal8Bit();
+    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+}
+
+QString pictureDatabaseError()
+{
+    std::string message = g_designerSQLiteDatabase.lastError();
+    if (message.empty()) message = g_designerSQLiteDatabase.error();
+    return QString::fromLocal8Bit(message.data(), static_cast<int>(message.size()));
+}
+
+QString pictureSqlText(const QString &value)
+{
+    return QStringLiteral("CAST(X'%1' AS TEXT)")
+        .arg(QString::fromLatin1(value.toUtf8().toHex()));
+}
+
+QString pictureSqlBlob(const QByteArray &value)
+{
+    return QStringLiteral("X'%1'").arg(QString::fromLatin1(value.toHex()));
+}
+
+QString pictureQueryText(const QVariant &value)
+{
+    return QString::fromUtf8(value.toByteArray());
+}
+
+QByteArray encodeGbkText(const QString &text);
+
+QString pictureFileNameEquals(const QString &column, const QString &fileName)
+{
+    const QString encoded = QString::fromLatin1(encodeGbkText(fileName).toHex());
+    // Legacy picture databases contain both TEXT and BLOB file names. Keep
+    // both comparisons on the indexed column instead of casting the column,
+    // which forced a full scan of the 400+ MB common picture database.
+    const QString utf8 = QString::fromLatin1(fileName.toUtf8().toHex());
+    return QStringLiteral("(%1=CAST(X'%2' AS TEXT) COLLATE NOCASE OR %1=X'%2' OR %1=CAST(X'%3' AS TEXT) COLLATE NOCASE OR %1=X'%3')")
+        .arg(column, encoded, utf8);
+}
+
+bool openGlobalPictureDatabase(const QString &path,
+                               bool readOnly,
+                               QString *errorMessage)
+{
+    return openDesignerSQLiteDatabase(path, readOnly, errorMessage);
+}
+
+bool executePictureSql(const QString &sql, QString *errorMessage)
+{
+    if (g_designerSQLiteDatabase.execSQL(pictureDatabaseBytes(sql), "")) return true;
+    if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+    return false;
+}
+
+bool selectPictureRows(const QString &sql,
+                       CSelectHelp *rows,
+                       QString *errorMessage)
+{
+    std::string selectError;
+    if (g_designerSQLiteDatabase.select(
+            pictureDatabaseBytes(sql), "", *rows, selectError) >= 0) {
+        return true;
+    }
+    if (errorMessage != nullptr) {
+        *errorMessage = selectError.empty()
+            ? pictureDatabaseError()
+            : QString::fromLocal8Bit(selectError);
+    }
+    return false;
+}
+
+QPixmap scalePixmapToTarget(const QPixmap &pixmap,
+                           const QSize &targetSize,
+                           qreal devicePixelRatio)
+{
+    if (pixmap.isNull()) {
+        return {};
+    }
+    if (!targetSize.isValid()) {
+        return pixmap;
+    }
+
+    const qreal effectiveDevicePixelRatio = qMax<qreal>(1.0, devicePixelRatio);
+    const QSize logicalSourceSize(qRound(pixmap.width() / pixmap.devicePixelRatioF()),
+                                  qRound(pixmap.height() / pixmap.devicePixelRatioF()));
+    const QSize renderSize = logicalSourceSize.scaled(targetSize, Qt::KeepAspectRatio);
+    const QSize physicalRenderSize(qMax(1, qRound(renderSize.width() * effectiveDevicePixelRatio)),
+                                   qMax(1, qRound(renderSize.height() * effectiveDevicePixelRatio)));
+    QPixmap scaled = pixmap.scaled(physicalRenderSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    scaled.setDevicePixelRatio(effectiveDevicePixelRatio);
+    return scaled;
+}
+
+bool ensureStateImageGroupTable(QString *errorMessage)
+{
+    const QString sql = QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS bs_state_image_group ("
+        "group_id TEXT PRIMARY KEY,"
+        "dir_id TEXT,"
+        "group_name TEXT NOT NULL,"
+        "data_type TEXT,"
+        "fallback_value TEXT,"
+        "description TEXT,"
+        "default_image_source TEXT,"
+        "fallback_image_source TEXT,"
+        "states_json TEXT,"
+        "updated_at TEXT)");
+    if (!executePictureSql(sql, errorMessage)) return false;
+
+    CSelectHelp columns;
+    if (!selectPictureRows(
+            QStringLiteral("PRAGMA table_info(bs_state_image_group)"),
+            &columns, errorMessage)) return false;
+    QSet<QString> names;
+    for (int row = 0; row < columns.size(); ++row) {
+        names.insert(QString::fromUtf8(columns.valueString(row, 1)).toLower());
+    }
+    const QList<QPair<QString, QString>> missing{
+        {QStringLiteral("dir_id"), QStringLiteral("TEXT")},
+        {QStringLiteral("data_type"), QStringLiteral("TEXT")},
+        {QStringLiteral("fallback_value"), QStringLiteral("TEXT")}};
+    for (const auto &column : missing) {
+        if (!names.contains(column.first)
+            && !executePictureSql(QStringLiteral("ALTER TABLE bs_state_image_group ADD COLUMN %1 %2")
+                                      .arg(column.first, column.second), errorMessage)) return false;
+    }
+    return true;
+}
+
+QStringList deduplicatedDirIds(const QStringList &dirIds)
+{
+    QStringList result;
+    for (const QString &dirId : dirIds) {
+        if (!dirId.isEmpty() && !result.contains(dirId)) {
+            result.push_back(dirId);
+        }
+    }
+    return result;
+}
+
+QTextCodec *gbkCodec()
+{
+    static QTextCodec *codec = QTextCodec::codecForName("GBK");
+    return codec;
+}
+
+QString decodeGbkBytes(const QByteArray &bytes)
+{
+    if (bytes.isEmpty()) {
+        return {};
+    }
+
+    QTextCodec::ConverterState utf8State;
+    const QString utf8 = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &utf8State);
+    if (utf8State.invalidChars == 0) return utf8;
+    QTextCodec *codec = gbkCodec();
+    return codec == nullptr ? QString::fromLocal8Bit(bytes) : codec->toUnicode(bytes);
+}
+
+QByteArray encodeGbkText(const QString &text)
+{
+    QTextCodec *codec = gbkCodec();
+    return codec == nullptr ? text.toLocal8Bit() : codec->fromUnicode(text);
+}
+
+QString displayTextFromFileName(const QString &fileName)
+{
+    const int left = fileName.indexOf('[');
+    const int right = fileName.indexOf(']', left + 1);
+    if (left >= 0 && right > left + 1) {
+        return fileName.mid(left + 1, right - left - 1).trimmed();
+    }
+    return fileName;
+}
+
+QString stateListToJson(const QVariantList &states)
+{
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(states)).toJson(QJsonDocument::Compact));
+}
+
+QVariantList stateListFromJson(const QString &text)
+{
+    const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
+    return document.isArray() ? document.array().toVariantList() : QVariantList();
+}
+
+} // namespace
+
+HmiPictureRepository::HmiPictureRepository(const QString &databasePath)
+    : m_databasePath(databasePath.trimmed().isEmpty()
+          ? QString()
+          : QFileInfo(databasePath).absoluteFilePath())
+{
+}
+
+QString HmiPictureRepository::defaultDatabasePath() const
+{
+    const QString overridePath = qEnvironmentVariable("TN_HMI_PICTURE_DATABASE").trimmed();
+    if (m_databasePath.isEmpty() && !overridePath.isEmpty()) return overridePath;
+    return m_databasePath.isEmpty()
+        ? AppResourceHelper::resolveIniDataPath(QStringLiteral("hmi_picture.db"))
+        : m_databasePath;
+}
+
+QVector<HmiPictureFolder> HmiPictureRepository::loadFolders(QString *errorMessage, bool imagesOnly) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    QElapsedTimer timer;
+    timer.start();
+    QVector<HmiPictureFolder> folders;
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return folders;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, true, errorMessage)) return folders;
+    CSelectHelp rows;
+    if (!selectPictureRows(
+            QStringLiteral(
+                "SELECT dir_id, hex(CAST(dir_name AS BLOB)), parent_dir_id "
+                "FROM bs_dir ORDER BY CASE WHEN dir_id='hmi_system_builtin' THEN 0 ELSE 1 END,dir_name"),
+            &rows, errorMessage)) {
+        return folders;
+    }
+    for (int row = 0; row < rows.size(); ++row) {
+        HmiPictureFolder folder;
+        folder.dirId = QString::fromUtf8(rows.valueString(row, 0));
+        const std::string name = rows.valueString(row, 1);
+        folder.dirName = decodeGbkBytes(QByteArray::fromHex(
+            QByteArray(name.data(), static_cast<int>(name.size()))));
+        folder.parentDirId = QString::fromUtf8(rows.valueString(row, 2));
+        folders.push_back(folder);
+    }
+    if (imagesOnly) {
+        const auto retained = hmiImageBrowseFolderIds();
+        for (int i = folders.size() - 1; i >= 0; --i)
+            if (folders.at(i).dirId.startsWith(QStringLiteral("hmi_builtin_")) && !retained.contains(folders.at(i).dirId)) folders.removeAt(i);
+    }
+    return folders;
+}
+
+QString HmiPictureRepository::ensureFolder(const QString &folderName, QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString name = folderName.trimmed();
+    if (name.isEmpty()) return QString();
+    const QVector<HmiPictureFolder> folders = loadFolders(errorMessage);
+    for (const HmiPictureFolder &folder : folders) {
+        if (folder.dirName.compare(name, Qt::CaseInsensitive) == 0) return folder.dirId;
+    }
+    const QString databasePath = defaultDatabasePath();
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)) return {};
+    const QString dirId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return {};
+    }
+    const bool ok = executePictureSql(
+        QStringLiteral(
+            "INSERT INTO bs_dir (dir_id, dir_name, parent_dir_id) "
+            "VALUES (%1,%2,%3)")
+            .arg(pictureSqlText(dirId),
+                 pictureSqlBlob(encodeGbkText(name)),
+                 pictureSqlText(QString())),
+        errorMessage);
+    if (ok) {
+        if (!g_designerSQLiteDatabase.commit()) {
+            if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+            return {};
+        }
+    } else {
+        g_designerSQLiteDatabase.rollback();
+    }
+    return ok ? dirId : QString();
+}
+
+QByteArray storedImportedPicture(const QByteArray &content, const QString &extension)
+{
+    if (extension.compare(QStringLiteral("svg"), Qt::CaseInsensitive) != 0) return content;
+    if (content.startsWith(QByteArray("HMIRES1\0", 8))) return content;
+    std::string compressed;
+    const std::string source(content.constData(), size_t(content.size()));
+    if (!util::zstdCompress(source, compressed, 5)) return {};
+    return HmiDraw::encode({{QStringLiteral("kind"), QStringLiteral("image")}, {QStringLiteral("extension"), QStringLiteral("svg")}},
+        content, QByteArray(compressed.data(), int(compressed.size())));
+}
+
+bool samePictureContent(const QByteArray &a, const QByteArray &b, const QString &extension)
+{
+    if (a == b) return true;
+    const auto first = HmiDraw::decode(a, extension), second = HmiDraw::decode(b, extension);
+    return first.valid && second.valid && !first.native() && !second.native() && first.content == second.content;
+}
+
+QString logicalPictureSha256(const QByteArray &stored, const QString &extension)
+{
+    // Resource identities describe image bytes, not a particular compression frame.
+    const auto resource = HmiDraw::decode(stored, extension);
+    return QString::fromLatin1(QCryptographicHash::hash(
+        resource.valid && !resource.native() ? resource.content : stored, QCryptographicHash::Sha256).toHex());
+}
+
+QString normalizedShortPictureFileName(const QString &fileName)
+{
+    const QString trimmed = fileName.trimmed();
+    if (trimmed.isEmpty() || trimmed.contains('/') || trimmed.contains('\\')
+        || QFileInfo(trimmed).fileName() != trimmed) {
+        return {};
+    }
+    const QFileInfo info(trimmed);
+    const QString suffix = info.suffix().toLower();
+    if (suffix.isEmpty()) {
+        return trimmed;
+    }
+    return info.completeBaseName() + QLatin1Char('.') + suffix;
+}
+
+QString suffixedPictureFileName(const QString &fileName, int suffixNumber)
+{
+    if (suffixNumber <= 1) {
+        return fileName;
+    }
+    const QFileInfo info(fileName);
+    const QString suffix = info.suffix().toLower();
+    const QString base = info.completeBaseName();
+    return suffix.isEmpty()
+        ? QStringLiteral("%1_%2").arg(base).arg(suffixNumber)
+        : QStringLiteral("%1_%2.%3").arg(base).arg(suffixNumber).arg(suffix);
+}
+
+bool loadPictureFileNames(QHash<QString, QString> *names,
+                          QString *errorMessage)
+{
+    names->clear();
+    CSelectHelp rows;
+    if (!selectPictureRows(
+            QStringLiteral("SELECT hex(CAST(file_name AS BLOB)) FROM bs_file"),
+            &rows, errorMessage)) {
+        return false;
+    }
+    for (int row = 0; row < rows.size(); ++row) {
+        const std::string stored = rows.valueString(row, 0);
+        const QString name = decodeGbkBytes(QByteArray::fromHex(
+            QByteArray(stored.data(), static_cast<int>(stored.size()))));
+        if (!name.isEmpty()) {
+            names->insert(name.toCaseFolded(), name);
+        }
+    }
+    return true;
+}
+
+QString allocatePictureFileName(const QString &requested,
+                                QHash<QString, QString> *reservedNames,
+                                const QSet<QString> &stockNames)
+{
+    for (int suffixNumber = 1; ; ++suffixNumber) {
+        const QString candidate = suffixedPictureFileName(requested, suffixNumber);
+        const QString folded = candidate.toCaseFolded();
+        if (!reservedNames->contains(folded) && !stockNames.contains(folded)) {
+            reservedNames->insert(folded, candidate);
+            return candidate;
+        }
+    }
+}
+
+QString pictureMimeType(const QString &extension)
+{
+    const QString normalized = extension.trimmed().toLower();
+    if (normalized == QStringLiteral("jpg") || normalized == QStringLiteral("jpeg"))
+        return QStringLiteral("image/jpeg");
+    if (normalized == QStringLiteral("svg")) return QStringLiteral("image/svg+xml");
+    return QStringLiteral("image/") + normalized;
+}
+
+QString HmiPictureRepository::ensureChildFolder(const QString &parentDirId,
+                                                const QString &folderName,
+                                                QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString parent = parentDirId.trimmed();
+    const QString name = folderName.trimmed();
+    if (parent.isEmpty() || name.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Parent folder and child folder name are required.");
+        return {};
+    }
+    const QVector<HmiPictureFolder> folders = loadFolders(errorMessage);
+    bool parentExists = false;
+    for (const HmiPictureFolder &folder : folders) {
+        if (folder.dirId == parent) parentExists = true;
+        if (folder.parentDirId == parent
+            && folder.dirName.compare(name, Qt::CaseInsensitive) == 0) return folder.dirId;
+    }
+    if (!parentExists) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Parent picture folder does not exist: %1").arg(parent);
+        return {};
+    }
+    if (!openGlobalPictureDatabase(defaultDatabasePath(), false, errorMessage)) return {};
+    const QString dirId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return {};
+    }
+    const bool ok = executePictureSql(
+        QStringLiteral("INSERT INTO bs_dir (dir_id, dir_name, parent_dir_id) VALUES (%1,%2,%3)")
+            .arg(pictureSqlText(dirId), pictureSqlBlob(encodeGbkText(name)), pictureSqlText(parent)),
+        errorMessage);
+    if (ok && g_designerSQLiteDatabase.commit()) return dirId;
+    g_designerSQLiteDatabase.rollback();
+    if (ok && errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+    return {};
+}
+
+HmiPicturePage HmiPictureRepository::loadPictures(const QStringList &dirIds,
+                                                  const QString &keyword,
+                                                  int page,
+                                                  int pageSize,
+                                                  const QString &fileExtFilter,
+                                                  QString *errorMessage,
+                                                  bool imagesOnly) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+    constexpr int kSearchResultLimit = 50;
+
+    HmiPicturePage result;
+    result.page = qMax(1, page);
+    result.pageSize = qBound(1, pageSize, MaximumPageSize);
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return result;
+    }
+
+    const QString trimmedKeyword = keyword.trimmed();
+    const QString normalizedFileExtFilter = fileExtFilter.trimmed().toLower();
+    const QStringList effectiveDirIds = deduplicatedDirIds(dirIds);
+    const bool globalSearch = !trimmedKeyword.isEmpty() && effectiveDirIds.isEmpty();
+    result.globalSearch = globalSearch;
+    if (globalSearch) {
+        result.page = 1;
+        result.pageSize = kSearchResultLimit;
+    }
+
+    QStringList whereClauses;
+    if (imagesOnly) {
+        QStringList names;
+        for (const QString &name : hmiBuiltinDrawNames()) {
+            names.append(pictureSqlText(name)); names.append(pictureSqlBlob(name.toUtf8()));
+        }
+        if (!names.isEmpty()) whereClauses.append(QStringLiteral("file_name NOT IN (%1)").arg(names.join(QLatin1Char(','))));
+    }
+
+    if (!effectiveDirIds.isEmpty()) {
+        QStringList values;
+        for (const QString &dirId : effectiveDirIds) {
+            values.push_back(pictureSqlText(dirId));
+        }
+        whereClauses.push_back(
+            QStringLiteral("dir_id IN (%1)").arg(values.join(QLatin1Char(','))));
+    }
+
+    if (!trimmedKeyword.isEmpty()) {
+        const QString keywordBlob = pictureSqlBlob(encodeGbkText(trimmedKeyword));
+        whereClauses.push_back(QStringLiteral(
+            "(instr(CAST(file_name AS BLOB), %1) > 0 "
+            "OR instr(CAST(info AS BLOB), %1) > 0)")
+            .arg(keywordBlob));
+    }
+
+    if (!normalizedFileExtFilter.isEmpty()) {
+        whereClauses.push_back(
+            QStringLiteral("lower(file_ext) = %1")
+                .arg(pictureSqlText(normalizedFileExtFilter)));
+    }
+
+    const QString whereSql = whereClauses.isEmpty() ? QString() : QStringLiteral(" WHERE ") + whereClauses.join(QStringLiteral(" AND "));
+    if (!openGlobalPictureDatabase(databasePath, true, errorMessage)) return result;
+    CSelectHelp countRows;
+    if (!selectPictureRows(
+            QStringLiteral("SELECT COUNT(*) FROM bs_file") + whereSql,
+            &countRows, errorMessage)
+        || countRows.size() <= 0) {
+        return result;
+    }
+    const int actualTotalCount = countRows.valueInt(0, 0, 0);
+    result.totalCount =
+        globalSearch ? qMin(actualTotalCount, kSearchResultLimit) : actualTotalCount;
+    result.limited = globalSearch && actualTotalCount > kSearchResultLimit;
+    if (!globalSearch) result.page = qMin(result.page, qMax(1, (actualTotalCount + result.pageSize - 1) / result.pageSize));
+
+    const int offset = globalSearch ? 0 : (result.page - 1) * result.pageSize;
+    CSelectHelp rows;
+    if (!selectPictureRows(
+            QStringLiteral(
+            "SELECT file_id, hex(CAST(file_name AS BLOB)), dir_id, file_size, file_ext, hex(CAST(info AS BLOB)), hex(file_cont) "
+            "FROM bs_file")
+            + whereSql
+            + QStringLiteral(" ORDER BY file_name LIMIT %1 OFFSET %2")
+                  .arg(result.pageSize)
+                  .arg(offset),
+            &rows, errorMessage)) {
+        return result;
+    }
+    for (int row = 0; row < rows.size(); ++row) {
+        const auto bytes = [&rows, row](int column) {
+            const std::string value = rows.valueString(row, column);
+            return QByteArray(value.data(), static_cast<int>(value.size()));
+        };
+        HmiPictureRecord record;
+        record.fileId = QString::fromUtf8(bytes(0));
+        record.fileName = decodeGbkBytes(QByteArray::fromHex(bytes(1)));
+        record.displayName = displayNameForFileName(record.fileName);
+        record.dirId = QString::fromUtf8(bytes(2));
+        record.fileSize = rows.valueInt(row, 3, 0);
+        record.fileExt = QString::fromUtf8(bytes(4));
+        record.info = decodeGbkBytes(QByteArray::fromHex(bytes(5)));
+        record.fileContent = QByteArray::fromHex(bytes(6));
+        result.records.push_back(record);
+    }
+    return result;
+}
+
+bool HmiPictureRepository::locatePicture(const QString &fileName,
+                                       QString *dirId,
+                                       int *rowIndex,
+                                       QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (dirId != nullptr) {
+        dirId->clear();
+    }
+    if (rowIndex != nullptr) {
+        *rowIndex = -1;
+    }
+
+    const QString trimmedFileName = pictureDatabaseFileName(fileName);
+    if (trimmedFileName.isEmpty()) {
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, true, errorMessage)) return false;
+    CSelectHelp rows;
+    if (!selectPictureRows(QStringLiteral(
+            "SELECT dir_id, ("
+            "SELECT COUNT(*) FROM bs_file prev "
+            "WHERE prev.dir_id = cur.dir_id AND CAST(prev.file_name AS BLOB) < CAST(cur.file_name AS BLOB)"
+            ") "
+            "FROM bs_file cur WHERE %1 LIMIT 1")
+            .arg(pictureFileNameEquals(QStringLiteral("cur.file_name"), trimmedFileName)),
+        &rows, errorMessage)) {
+        return false;
+    }
+    if (rows.size() <= 0) return false;
+    if (dirId != nullptr)
+        *dirId = QString::fromUtf8(rows.valueString(0, 0));
+    if (rowIndex != nullptr)
+        *rowIndex = rows.valueInt(0, 1, -1);
+    return true;
+}
+
+QByteArray HmiPictureRepository::loadStoredPictureBytes(const QString &fileName,
+                                                  QString *fileExt,
+                                                  QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedFileName = pictureDatabaseFileName(fileName);
+    if (trimmedFileName.isEmpty()) {
+        return {};
+    }
+
+    if (!fileName.trimmed().startsWith(QLatin1Char('@')) && QFileInfo::exists(trimmedFileName)) {
+        if (fileExt != nullptr) {
+            *fileExt = QFileInfo(trimmedFileName).suffix();
+        }
+        QFile file(trimmedFileName);
+        if (!file.open(QIODevice::ReadOnly)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Failed to open file: %1").arg(fileName);
+            }
+            return {};
+        }
+        return file.readAll();
+    }
+
+    // A toolbar needs the same source once for layout (native SVG size) and
+    // again for paint.  The old implementation opened the SQLite repository
+    // for both operations, once per visible toolbar item, which blocks the
+    // first canvas frame. Cache resolved rows and clear the caches after every
+    // successful repository mutation.
+    const QString databasePath = defaultDatabasePath();
+    const QString cacheKey = pictureContentCacheKey(databasePath, trimmedFileName);
+    if (const QByteArray *cached = pictureBytesCache().object(cacheKey)) {
+        if (fileExt != nullptr) {
+            *fileExt = pictureFileExtensionCache().value(cacheKey);
+        }
+        return *cached;
+    }
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return {};
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, true, errorMessage)) return {};
+    CSelectHelp rows;
+    if (!selectPictureRows(
+            QStringLiteral(
+                "SELECT hex(file_cont), file_ext FROM bs_file "
+                "WHERE %1 LIMIT 1")
+                .arg(pictureFileNameEquals(QStringLiteral("file_name"), trimmedFileName)),
+            &rows, errorMessage)
+        || rows.size() <= 0) {
+        if (errorMessage != nullptr && errorMessage->isEmpty())
+            *errorMessage = QStringLiteral("Picture not found: %1").arg(trimmedFileName);
+        return {};
+    }
+
+    const std::string content = rows.valueString(0, 0);
+    const QByteArray bytes = QByteArray::fromHex(
+        QByteArray(content.data(), static_cast<int>(content.size())));
+    const QString extension = QString::fromUtf8(rows.valueString(0, 1));
+    if (fileExt != nullptr) {
+        *fileExt = extension;
+    }
+    pictureFileExtensionCache().insert(cacheKey, extension);
+    pictureBytesCache().insert(cacheKey, new QByteArray(bytes), qMax(1, int(bytes.size())));
+    return bytes;
+}
+
+QByteArray HmiPictureRepository::loadPictureBytes(const QString &fileName, QString *fileExt, QString *errorMessage) const
+{
+    QString extension;
+    const QByteArray stored = loadStoredPictureBytes(fileName, &extension, errorMessage);
+    const auto resource = HmiDraw::decode(stored, extension, errorMessage);
+    if (fileExt) *fileExt = resource.extension;
+    return resource.valid ? resource.content : QByteArray();
+}
+
+bool HmiPictureRepository::isProtectedFolder(const QString &dirId) const
+{
+    QString current = dirId;
+    const auto folders = loadFolders();
+    QSet<QString> seen;
+    while (!current.isEmpty() && !seen.contains(current)) {
+        if (current == QStringLiteral("hmi_system_builtin")) return true;
+        seen.insert(current);
+        QString parent;
+        for (const auto &folder : folders) if (folder.dirId == current) { parent = folder.parentDirId; break; }
+        current = parent;
+    }
+    return false;
+}
+
+QByteArray HmiPictureRepository::loadPictureRenderBytes(const QString &fileName, QString *fileExt, QString *errorMessage) const
+{
+    QString extension;
+    const QByteArray stored = loadStoredPictureBytes(fileName, &extension, errorMessage);
+    const auto resource = HmiDraw::decode(stored, extension, errorMessage);
+    if (fileExt) *fileExt = resource.extension;
+    return HmiDraw::imageBytesForRendering(resource);
+}
+
+QString HmiPictureRepository::findPictureIdByFileName(const QString &fileName,
+                                                      QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedFileName = pictureDatabaseFileName(fileName);
+    if (trimmedFileName.isEmpty()) {
+        return {};
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return {};
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, true, errorMessage)) return {};
+    CSelectHelp rows;
+    if (!selectPictureRows(
+            QStringLiteral(
+                "SELECT file_id FROM bs_file "
+                "WHERE %1 LIMIT 1")
+                .arg(pictureFileNameEquals(QStringLiteral("file_name"), trimmedFileName)),
+            &rows, errorMessage)
+        || rows.size() <= 0) {
+        return {};
+    }
+    return QString::fromUtf8(rows.valueString(0, 0));
+}
+
+bool HmiPictureRepository::savePictureFile(const QString &dirId,
+                                           const QString &sourceFilePath,
+                                           bool overwriteExisting,
+                                           QString *savedFileName,
+                                           QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (savedFileName != nullptr) {
+        savedFileName->clear();
+    }
+
+    const QString trimmedDirId = dirId.trimmed();
+    const QString normalizedPath = QFileInfo(sourceFilePath).absoluteFilePath();
+    if (isProtectedFolder(trimmedDirId)) {
+        if (errorMessage) *errorMessage = QStringLiteral(u"\u7CFB\u7EDF\u5185\u7F6E\u76EE\u5F55\u4E0D\u80FD\u65B0\u589E\u6216\u4FEE\u6539\u8D44\u6E90\u3002");
+        return false;
+    }
+    if (trimmedDirId.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Target folder is required.");
+        }
+        return false;
+    }
+    if (!QFileInfo::exists(normalizedPath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture file not found: %1").arg(normalizedPath);
+        }
+        return false;
+    }
+
+    QFile file(normalizedPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = file.errorString();
+        }
+        return false;
+    }
+    QByteArray content = file.readAll();
+    file.close();
+
+    const QFileInfo fileInfo(normalizedPath);
+    QString fileName = normalizedShortPictureFileName(fileInfo.fileName());
+    if (fileName.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture needs a final short file name without a directory.");
+        }
+        return false;
+    }
+    QString fileExt = QFileInfo(fileName).suffix().toLower();
+    content = storedImportedPicture(content, fileExt);
+    if (content.isEmpty()) { if (errorMessage) *errorMessage = QStringLiteral("Picture compression failed or content is empty."); return false; }
+    const auto stockNames = hmiBuiltinPictureNames();
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)) return false;
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return false;
+    }
+    QHash<QString, QString> reservedNames;
+    if (!loadPictureFileNames(&reservedNames, errorMessage)) {
+        g_designerSQLiteDatabase.rollback();
+        return false;
+    }
+    const QString existingName = reservedNames.value(fileName.toCaseFolded());
+    QString existingFileId;
+    QByteArray existingContent;
+    if (!existingName.isEmpty()) {
+        CSelectHelp rows;
+        if (!selectPictureRows(
+                QStringLiteral(
+                    "SELECT file_id,hex(file_cont) FROM bs_file WHERE %1 LIMIT 1")
+                    .arg(pictureFileNameEquals(QStringLiteral("file_name"), existingName)),
+                &rows, errorMessage)) {
+            g_designerSQLiteDatabase.rollback();
+            return false;
+        }
+        if (rows.size() > 0) {
+            existingFileId = QString::fromUtf8(rows.valueString(0, 0));
+            const std::string stored = rows.valueString(0, 1);
+            existingContent = QByteArray::fromHex(
+                QByteArray(stored.data(), static_cast<int>(stored.size())));
+        }
+    }
+
+    if (!existingFileId.isEmpty() && samePictureContent(existingContent, content, fileExt)) {
+        g_designerSQLiteDatabase.rollback();
+        if (savedFileName != nullptr) {
+            *savedFileName = existingName;
+        }
+        return true;
+    }
+    if (stockNames.contains(fileName.toCaseFolded())
+        || (!existingFileId.isEmpty() && !overwriteExisting)) {
+        fileName = allocatePictureFileName(fileName, &reservedNames, stockNames);
+        fileExt = QFileInfo(fileName).suffix().toLower();
+        existingFileId.clear();
+    }
+
+    QString sql;
+    if (!existingFileId.isEmpty()) {
+        sql = QStringLiteral(
+                "UPDATE bs_file "
+                "SET file_name=%1,dir_id=%2,file_size=%3,file_ext=%4,"
+                "info=X'',file_cont=%5 WHERE file_id=%6")
+                .arg(pictureSqlBlob(encodeGbkText(fileName)),
+                     pictureSqlText(trimmedDirId))
+                .arg(content.size())
+                .arg(pictureSqlText(fileExt),
+                     pictureSqlBlob(content),
+                     pictureSqlText(existingFileId));
+    } else {
+        const QString newFileId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        sql = QStringLiteral(
+                "INSERT INTO bs_file (file_id, file_name, dir_id, file_size, file_ext, info, file_cont) "
+                "VALUES (%1,%2,%3,%4,%5,X'',%6)")
+                .arg(pictureSqlText(newFileId),
+                     pictureSqlBlob(encodeGbkText(fileName)),
+                     pictureSqlText(trimmedDirId))
+                .arg(content.size())
+                .arg(pictureSqlText(fileExt), pictureSqlBlob(content));
+    }
+    if (!executePictureSql(sql, errorMessage)) {
+        g_designerSQLiteDatabase.rollback();
+        return false;
+    }
+    const bool success = g_designerSQLiteDatabase.commit();
+    if (!success && errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+    if (success && savedFileName != nullptr) {
+        *savedFileName = fileName;
+    }
+    if (success) clearPictureContentCaches();
+    return success;
+}
+
+bool HmiPictureRepository::deletePicture(const QString &fileId,
+                                         QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedFileId = fileId.trimmed();
+    if (trimmedFileId.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture id is empty.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)) return false;
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return false;
+    }
+    if (!executePictureSql(
+            QStringLiteral("DELETE FROM bs_file WHERE file_id=%1")
+                .arg(pictureSqlText(trimmedFileId)),
+            errorMessage)) {
+        g_designerSQLiteDatabase.rollback();
+        return false;
+    }
+    const bool success = g_designerSQLiteDatabase.commit();
+    if (!success && errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+    if (success) clearPictureContentCaches();
+    return success;
+}
+
+bool HmiPictureRepository::importPicturesAtomically(
+    const QVector<HmiPictureImportRequest> &requests,
+    QVector<HmiPictureImportResult> *results,
+    QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (results != nullptr) {
+        results->clear();
+    }
+    if (requests.isEmpty()) {
+        if (errorMessage != nullptr) {
+            errorMessage->clear();
+        }
+        return true;
+    }
+
+    struct PreparedImport
+    {
+        HmiPictureImportRequest request;
+        QString fileName;
+        QString fileExt;
+        QByteArray content;
+        QString sha256;
+    };
+    QVector<PreparedImport> prepared;
+    QSet<QString> resourceKeys;
+    prepared.reserve(requests.size());
+    for (const HmiPictureImportRequest &request : requests) {
+        PreparedImport item;
+        item.request = request;
+        item.request.resourceKey = item.request.resourceKey.trimmed();
+        item.request.dirId = item.request.dirId.trimmed();
+        if (isProtectedFolder(item.request.dirId)) {
+            if (errorMessage) *errorMessage = QStringLiteral(u"\u7CFB\u7EDF\u5185\u7F6E\u76EE\u5F55\u4E0D\u80FD\u5BFC\u5165\u8D44\u6E90\u3002");
+            return false;
+        }
+        item.request.sourceFilePath =
+            QFileInfo(item.request.sourceFilePath).absoluteFilePath();
+        const QFileInfo info(item.request.sourceFilePath);
+        if (item.request.resourceKey.isEmpty()
+            || resourceKeys.contains(item.request.resourceKey.toLower())
+            || item.request.dirId.isEmpty() || !info.exists() || !info.isFile()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral(
+                    "Each picture import needs a unique resourceKey, an existing file, and a target folder.");
+            }
+            return false;
+        }
+        QFile file(item.request.sourceFilePath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = file.errorString();
+            }
+            return false;
+        }
+        item.content = file.readAll();
+        item.fileName = normalizedShortPictureFileName(
+            item.request.stableFileName.trimmed().isEmpty()
+                ? info.fileName() : item.request.stableFileName.trimmed());
+        item.fileExt = QFileInfo(item.fileName).suffix().toLower();
+        item.sha256 = logicalPictureSha256(item.content, item.fileExt);
+        item.content = storedImportedPicture(item.content, item.fileExt);
+        if (item.content.isEmpty() || item.fileName.isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Picture content is empty.");
+            }
+            return false;
+        }
+        resourceKeys.insert(item.request.resourceKey.toLower());
+        prepared.push_back(item);
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1")
+                .arg(databasePath);
+        }
+        return false;
+    }
+    QVector<HmiPictureImportResult> imported;
+    const auto stockNames = hmiBuiltinPictureNames();
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)) return false;
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return false;
+    }
+    QHash<QString, QString> reservedNames;
+    if (!loadPictureFileNames(&reservedNames, errorMessage)) {
+        g_designerSQLiteDatabase.rollback();
+        return false;
+    }
+    bool success = true;
+    for (PreparedImport &item : prepared) {
+        CSelectHelp folderRows;
+        if (!selectPictureRows(
+                QStringLiteral("SELECT 1 FROM bs_dir WHERE dir_id=%1 LIMIT 1")
+                    .arg(pictureSqlText(item.request.dirId)),
+                &folderRows, errorMessage)
+            || folderRows.size() <= 0) {
+            if (errorMessage != nullptr && errorMessage->isEmpty())
+                *errorMessage = QStringLiteral("Picture folder does not exist: %1")
+                                    .arg(item.request.dirId);
+            success = false;
+            break;
+        }
+
+        HmiPictureImportResult result;
+        result.resourceKey = item.request.resourceKey;
+        result.fileName = item.fileName;
+        result.dirId = item.request.dirId;
+        result.sha256 = item.sha256;
+
+        const QString existingName = reservedNames.value(item.fileName.toCaseFolded());
+        if (!existingName.isEmpty()) {
+            CSelectHelp nameRows;
+            if (!selectPictureRows(
+                    QStringLiteral(
+                        "SELECT file_id,dir_id,hex(file_cont) FROM bs_file "
+                        "WHERE %1 LIMIT 1")
+                        .arg(pictureFileNameEquals(QStringLiteral("file_name"), existingName)),
+                    &nameRows, errorMessage)) {
+                success = false;
+                break;
+            }
+            if (nameRows.size() > 0) {
+                const std::string stored = nameRows.valueString(0, 2);
+                const QByteArray storedContent = QByteArray::fromHex(
+                    QByteArray(stored.data(), static_cast<int>(stored.size())));
+                if (item.request.reuseExisting && samePictureContent(storedContent, item.content, item.fileExt)) {
+                    result.fileId = QString::fromUtf8(nameRows.valueString(0, 0));
+                    result.fileName = existingName;
+                    result.dirId = QString::fromUtf8(nameRows.valueString(0, 1));
+                    result.reused = true;
+                    imported.push_back(result);
+                    continue;
+                }
+            }
+        }
+
+        if (item.request.reuseExisting) {
+            CSelectHelp contentRows;
+            if (!selectPictureRows(
+                    QStringLiteral(
+                        "SELECT file_id,hex(CAST(file_name AS BLOB)),dir_id "
+                        "FROM bs_file WHERE file_cont=%1 LIMIT 1")
+                        .arg(pictureSqlBlob(item.content)),
+                    &contentRows, errorMessage)) {
+                success = false;
+                break;
+            }
+            if (contentRows.size() > 0) {
+                result.fileId = QString::fromUtf8(contentRows.valueString(0, 0));
+                const std::string storedName = contentRows.valueString(0, 1);
+                result.fileName = decodeGbkBytes(QByteArray::fromHex(QByteArray(
+                    storedName.data(), static_cast<int>(storedName.size()))));
+                result.dirId = QString::fromUtf8(contentRows.valueString(0, 2));
+                result.reused = true;
+                imported.push_back(result);
+                continue;
+            }
+        }
+
+        if (stockNames.contains(item.fileName.toCaseFolded())
+            || reservedNames.contains(item.fileName.toCaseFolded())) {
+            item.fileName = allocatePictureFileName(item.fileName, &reservedNames, stockNames);
+            item.fileExt = QFileInfo(item.fileName).suffix().toLower();
+            result.fileName = item.fileName;
+        } else {
+            reservedNames.insert(item.fileName.toCaseFolded(), item.fileName);
+        }
+
+        result.fileId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (!executePictureSql(
+                QStringLiteral(
+                    "INSERT INTO bs_file "
+                    "(file_id,file_name,dir_id,file_size,file_ext,info,file_cont) "
+                    "VALUES(%1,%2,%3,%4,%5,%6,%7)")
+                    .arg(pictureSqlText(result.fileId),
+                         pictureSqlBlob(encodeGbkText(item.fileName)),
+                         pictureSqlText(item.request.dirId))
+                    .arg(item.content.size())
+                    .arg(pictureSqlText(item.fileExt),
+                         pictureSqlBlob(encodeGbkText(item.request.info)),
+                         pictureSqlBlob(item.content)),
+                errorMessage)) {
+                    success = false;
+                    break;
+        }
+        imported.push_back(result);
+    }
+    if (success) {
+        success = g_designerSQLiteDatabase.commit();
+        if (!success && errorMessage != nullptr)
+            *errorMessage = pictureDatabaseError();
+    } else {
+        g_designerSQLiteDatabase.rollback();
+    }
+    if (success) {
+        clearPictureContentCaches();
+        if (results != nullptr) {
+            *results = imported;
+        }
+        if (errorMessage != nullptr) {
+            errorMessage->clear();
+        }
+    }
+    return success;
+}
+
+bool HmiPictureRepository::deletePicturesAtomically(
+    const QStringList &fileIds,
+    QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QSet<QString> ids(fileIds.cbegin(), fileIds.cend());
+    if (ids.isEmpty()) {
+        if (errorMessage != nullptr) {
+            errorMessage->clear();
+        }
+        return true;
+    }
+    if (!openGlobalPictureDatabase(defaultDatabasePath(), false, errorMessage))
+        return false;
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return false;
+    }
+    bool success = true;
+    for (const QString &fileId : ids) {
+        if (!executePictureSql(
+                QStringLiteral("DELETE FROM bs_file WHERE file_id=%1")
+                    .arg(pictureSqlText(fileId.trimmed())),
+                errorMessage)) {
+            success = false;
+            break;
+        }
+    }
+    if (success) {
+        success = g_designerSQLiteDatabase.commit();
+        if (!success && errorMessage != nullptr)
+            *errorMessage = pictureDatabaseError();
+    } else {
+        g_designerSQLiteDatabase.rollback();
+    }
+    if (success && errorMessage != nullptr) {
+        errorMessage->clear();
+    }
+    if (success) clearPictureContentCaches();
+    return success;
+}
+
+QVector<HmiStateImageGroup> HmiPictureRepository::loadStateImageGroups(QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    QVector<HmiStateImageGroup> groups;
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return groups;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, true, errorMessage)) return groups;
+    CSelectHelp tables;
+    if (!selectPictureRows(QStringLiteral("SELECT name FROM sqlite_master WHERE type='table' AND name='bs_state_image_group'"), &tables, errorMessage)
+        || tables.size() == 0) return groups;
+    CSelectHelp rows;
+    if (!selectPictureRows(QStringLiteral(
+                "SELECT group_id, dir_id, group_name, data_type, fallback_value, description, default_image_source, fallback_image_source, states_json "
+                "FROM bs_state_image_group ORDER BY group_name"),
+            &rows, errorMessage)) return groups;
+    for (int row = 0; row < rows.size(); ++row) {
+        const auto text = [&rows, row](int column) {
+            return QString::fromUtf8(rows.valueString(row, column));
+        };
+        HmiStateImageGroup group;
+        group.groupId = text(0);
+        group.dirId = text(1);
+        group.name = text(2);
+        group.dataType = text(3);
+        group.fallbackValue = text(4);
+        group.description = text(5);
+        group.defaultImageSource = text(6);
+        group.fallbackImageSource = text(7);
+        group.states = stateListFromJson(text(8));
+        groups.push_back(group);
+    }
+    return groups;
+}
+
+bool HmiPictureRepository::loadStateImageGroup(const QString &groupId,
+                                               HmiStateImageGroup *group,
+                                               QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (group != nullptr) {
+        *group = HmiStateImageGroup();
+    }
+    const QString trimmedGroupId = groupId.trimmed();
+    if (trimmedGroupId.isEmpty()) {
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)
+        || !ensureStateImageGroupTable(errorMessage)) return false;
+    CSelectHelp rows;
+    if (!selectPictureRows(QStringLiteral(
+            "SELECT group_id, dir_id, group_name, data_type, fallback_value, description, default_image_source, fallback_image_source, states_json "
+            "FROM bs_state_image_group WHERE group_id=%1 LIMIT 1")
+            .arg(pictureSqlText(trimmedGroupId)),
+        &rows, errorMessage)
+        || rows.size() <= 0) return false;
+    if (group != nullptr) {
+        const auto text = [&rows](int column) {
+            return QString::fromUtf8(rows.valueString(0, column));
+        };
+        group->groupId = text(0);
+        group->dirId = text(1);
+        group->name = text(2);
+        group->dataType = text(3);
+        group->fallbackValue = text(4);
+        group->description = text(5);
+        group->defaultImageSource = text(6);
+        group->fallbackImageSource = text(7);
+        group->states = stateListFromJson(text(8));
+    }
+    return true;
+}
+
+bool HmiPictureRepository::saveStateImageGroup(const HmiStateImageGroup &group,
+                                               QString *savedGroupId,
+                                               QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    if (savedGroupId != nullptr) {
+        savedGroupId->clear();
+    }
+    if (group.name.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("State group name is required.");
+        }
+        return false;
+    }
+    HmiStateImageGroup existing;
+    if (isProtectedFolder(group.dirId)
+        || (!group.groupId.trimmed().isEmpty() && loadStateImageGroup(group.groupId, &existing)
+            && isProtectedFolder(existing.dirId))) {
+        if (errorMessage) *errorMessage = QStringLiteral("System built-in state groups cannot be changed.");
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    const QString effectiveGroupId = group.groupId.trimmed().isEmpty()
+        ? QUuid::createUuid().toString(QUuid::WithoutBraces)
+        : group.groupId.trimmed();
+
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)
+        || !ensureStateImageGroupTable(errorMessage)) return false;
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return false;
+    }
+    bool success = executePictureSql(QStringLiteral(
+            "INSERT OR REPLACE INTO bs_state_image_group "
+            "(group_id, dir_id, group_name, data_type, fallback_value, description, default_image_source, fallback_image_source, states_json, updated_at) "
+            "VALUES (%1,%2,%3,%4,%5,%6,%7,%8,%9,datetime('now','localtime'))")
+            .arg(pictureSqlText(effectiveGroupId),
+                 pictureSqlText(group.dirId.trimmed()),
+                 pictureSqlText(group.name.trimmed()),
+                 pictureSqlText(group.dataType.trimmed().toUpper()),
+                 pictureSqlText(group.fallbackValue.trimmed()),
+                 pictureSqlText(group.description.trimmed()),
+                 pictureSqlText(group.defaultImageSource.trimmed()),
+                 pictureSqlText(group.fallbackImageSource.trimmed()),
+                 pictureSqlText(stateListToJson(group.states))),
+        errorMessage);
+    if (success) {
+        success = g_designerSQLiteDatabase.commit();
+        if (!success && errorMessage != nullptr)
+            *errorMessage = pictureDatabaseError();
+    } else {
+        g_designerSQLiteDatabase.rollback();
+    }
+    if (success && savedGroupId != nullptr) {
+        *savedGroupId = effectiveGroupId;
+    }
+    return success;
+}
+
+bool HmiPictureRepository::deleteStateImageGroup(const QString &groupId,
+                                                 QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedGroupId = groupId.trimmed();
+    HmiStateImageGroup existing;
+    if (loadStateImageGroup(trimmedGroupId, &existing) && isProtectedFolder(existing.dirId)) {
+        if (errorMessage) *errorMessage = QStringLiteral("System built-in state groups cannot be deleted.");
+        return false;
+    }
+    if (trimmedGroupId.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("State group id is empty.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Picture database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    if (!openGlobalPictureDatabase(databasePath, false, errorMessage)
+        || !ensureStateImageGroupTable(errorMessage)) return false;
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        if (errorMessage != nullptr) *errorMessage = pictureDatabaseError();
+        return false;
+    }
+    bool success = executePictureSql(
+        QStringLiteral("DELETE FROM bs_state_image_group WHERE group_id=%1")
+            .arg(pictureSqlText(trimmedGroupId)),
+        errorMessage);
+    if (success) {
+        success = g_designerSQLiteDatabase.commit();
+        if (!success && errorMessage != nullptr)
+            *errorMessage = pictureDatabaseError();
+    } else {
+        g_designerSQLiteDatabase.rollback();
+    }
+    return success;
+}
+
+bool HmiPictureRepository::exportPortableCustomDatabase(
+    const QStringList &fileNames,
+    const QString &targetDatabasePath,
+    QJsonObject *manifest,
+    QString *errorMessage) const
+{
+    if (manifest != nullptr) *manifest = QJsonObject();
+    const QString target = QFileInfo(targetDatabasePath).absoluteFilePath();
+    if (target.isEmpty() || QFileInfo::exists(target)) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Portable custom database target must not already exist.");
+        return false;
+    }
+    QMap<QString, HmiPictureRecord> selected;
+    const auto addFileName = [this, &selected, errorMessage](const QString &requested) {
+        const QString fileName = pictureDatabaseFileName(requested);
+        if (fileName.isEmpty() || selected.contains(fileName)) return true;
+        QString loadError;
+        const HmiPicturePage page = loadPictures({}, fileName, 1, 40, QString(), &loadError);
+        for (const HmiPictureRecord &record : page.records) {
+            if (record.fileName == fileName) {
+                selected.insert(record.fileName, record);
+                break;
+            }
+        }
+        if (!selected.contains(fileName)) {
+            if (errorMessage != nullptr) *errorMessage = loadError.isEmpty()
+                ? QStringLiteral("Referenced custom picture was not found: %1").arg(fileName) : loadError;
+            return false;
+        }
+        return true;
+    };
+    const auto addResourceKey = [this, &selected, errorMessage](const QString &resourceKey) {
+        const QString key = resourceKey.trimmed().toLower();
+        if (!key.startsWith(QStringLiteral("custom:")) || key.size() != 71) {
+            if (errorMessage != nullptr)
+                *errorMessage = QStringLiteral("Invalid custom resourceKey in state group: %1")
+                                    .arg(resourceKey);
+            return false;
+        }
+        const QString sha256 = key.mid(7);
+        for (const HmiPictureRecord &record : selected) {
+            if (logicalPictureSha256(record.fileContent, record.fileExt) == sha256)
+                return true;
+        }
+        QString loadError;
+        const HmiPicturePage candidates = loadPictures(
+            {}, QStringLiteral("custom_") + sha256.left(16), 1, 100,
+            QString(), &loadError);
+        for (const HmiPictureRecord &record : candidates.records) {
+            if (logicalPictureSha256(record.fileContent, record.fileExt) == sha256) {
+                selected.insert(record.fileName, record);
+                return true;
+            }
+        }
+        if (errorMessage != nullptr) {
+            *errorMessage = loadError.isEmpty()
+                ? QStringLiteral("Referenced custom resourceKey was not found: %1").arg(key)
+                : loadError;
+        }
+        return false;
+    };
+    const auto addReference = [&addFileName, &addResourceKey](const QString &reference) {
+        return reference.trimmed().startsWith(QStringLiteral("custom:"),
+                                              Qt::CaseInsensitive)
+            ? addResourceKey(reference) : addFileName(reference);
+    };
+    for (const QString &requested : QSet<QString>(fileNames.cbegin(), fileNames.cend())) {
+        if (!addReference(requested)) return false;
+    }
+    QString groupLoadError;
+    const QVector<HmiStateImageGroup> allStateGroups =
+        loadStateImageGroups(&groupLoadError);
+    if (!groupLoadError.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = groupLoadError;
+        return false;
+    }
+    QSet<QString> includedGroupIds;
+    bool expanded = true;
+    while (expanded) {
+        expanded = false;
+        for (const HmiStateImageGroup &group : allStateGroups) {
+            if (includedGroupIds.contains(group.groupId)) continue;
+            bool referenced = selected.contains(pictureDatabaseFileName(group.defaultImageSource))
+                || selected.contains(pictureDatabaseFileName(group.fallbackImageSource));
+            for (const QVariant &stateValue : group.states) {
+                const QVariantMap state = stateValue.toMap();
+                QString fileName = state.value(QStringLiteral("fileName")).toString();
+                if (fileName.isEmpty())
+                    fileName = state.value(QStringLiteral("imageSource")).toString();
+                referenced = referenced || selected.contains(pictureDatabaseFileName(fileName));
+                const QString key = state.value(QStringLiteral("resourceKey")).toString();
+                if (!referenced && key.startsWith(QStringLiteral("custom:"))) {
+                    const QString sha256 = key.mid(7).toLower();
+                    for (const HmiPictureRecord &record : selected) {
+                        if (logicalPictureSha256(record.fileContent, record.fileExt) == sha256) {
+                            referenced = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!referenced) continue;
+            includedGroupIds.insert(group.groupId);
+            const int previousCount = selected.size();
+            if (!addReference(group.defaultImageSource)
+                || !addReference(group.fallbackImageSource)) return false;
+            for (const QVariant &stateValue : group.states) {
+                const QVariantMap state = stateValue.toMap();
+                QString fileName = state.value(QStringLiteral("fileName")).toString();
+                if (fileName.isEmpty())
+                    fileName = state.value(QStringLiteral("imageSource")).toString();
+                if (!fileName.isEmpty() && !addReference(fileName)) return false;
+                const QString key = state.value(QStringLiteral("resourceKey")).toString();
+                if (!key.isEmpty() && !addResourceKey(key)) return false;
+            }
+            expanded = expanded || selected.size() != previousCount;
+        }
+    }
+    QString folderLoadError;
+    const QVector<HmiPictureFolder> folders = loadFolders(&folderLoadError);
+    if (!folderLoadError.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = folderLoadError;
+        return false;
+    }
+    // Keep the SQLite file and its implicit -journal sidecar comfortably
+    // below the legacy Windows path limit while retaining a same-directory,
+    // same-volume atomic rename.
+    const QString temporary = QFileInfo(target).absoluteDir().filePath(
+        QStringLiteral(".tnc-%1.db").arg(
+            QUuid::createUuid().toString(QUuid::WithoutBraces).left(12)));
+    bool success = false;
+    QString failure;
+    if (!openDesignerSQLiteDatabase(temporary, false, &failure)) {
+        success = false;
+    } else if (!g_designerSQLiteDatabase.beginImmediate()) {
+        failure = pictureDatabaseError();
+    } else {
+            DesignerSqlQuery query;
+            const QStringList schema{
+                QStringLiteral("CREATE TABLE portability_meta (schema_version TEXT NOT NULL, catalog_version TEXT NOT NULL, created_at TEXT NOT NULL)"),
+                QStringLiteral("CREATE TABLE bs_dir (dir_id TEXT PRIMARY KEY, dir_name TEXT NOT NULL, parent_dir_id TEXT)"),
+                QStringLiteral("CREATE TABLE bs_file (file_id TEXT PRIMARY KEY, file_name TEXT NOT NULL UNIQUE, dir_id TEXT, file_size INTEGER, file_ext TEXT, info TEXT, file_cont BLOB NOT NULL)"),
+                QStringLiteral("CREATE TABLE bs_state_image_group (group_id TEXT PRIMARY KEY, dir_id TEXT, group_name TEXT NOT NULL, data_type TEXT, fallback_value TEXT, description TEXT, default_image_source TEXT, fallback_image_source TEXT, states_json TEXT, updated_at TEXT)"),
+                QStringLiteral("CREATE TABLE custom_resource_meta (resource_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, file_name TEXT NOT NULL, sha256 TEXT NOT NULL, mime_type TEXT, width INTEGER, height INTEGER, source_json TEXT)")};
+            for (const QString &sql : schema) {
+                if (!query.exec(sql)) { failure = query.lastError().text(); break; }
+            }
+            if (failure.isEmpty()) {
+                query.prepare(QStringLiteral("INSERT INTO portability_meta VALUES(?,?,datetime('now'))"));
+                query.addBindValue(QStringLiteral("tn-hmi-custom-portability-v1"));
+                query.addBindValue(QStringLiteral("tn-hmi-custom-catalog-v1"));
+                if (!query.exec()) failure = query.lastError().text();
+            }
+            QHash<QString, HmiPictureFolder> folderById;
+            for (const HmiPictureFolder &folder : folders) folderById.insert(folder.dirId, folder);
+            QSet<QString> requiredFolderIds;
+            for (const HmiPictureRecord &record : selected) {
+                QString id = record.dirId;
+                while (!id.isEmpty() && !requiredFolderIds.contains(id)) {
+                    requiredFolderIds.insert(id);
+                    id = folderById.value(id).parentDirId;
+                }
+            }
+            for (const QString &id : requiredFolderIds) {
+                const HmiPictureFolder folder = folderById.value(id);
+                query.prepare(QStringLiteral("INSERT INTO bs_dir VALUES(?,?,?)"));
+                query.addBindValue(folder.dirId); query.addBindValue(folder.dirName); query.addBindValue(folder.parentDirId);
+                if (!query.exec()) { failure = query.lastError().text(); break; }
+            }
+            QJsonArray resources;
+            QJsonArray stateGroups;
+            for (const HmiPictureRecord &record : selected) {
+                const QString sha = logicalPictureSha256(record.fileContent, record.fileExt);
+                const QPixmap pixmap = pixmapFromContent(record.fileContent, record.fileExt);
+                const QString resourceKey = QStringLiteral("custom:") + sha;
+                query.prepare(QStringLiteral("INSERT INTO bs_file VALUES(?,?,?,?,?,?,?)"));
+                query.addBindValue(record.fileId); query.addBindValue(record.fileName); query.addBindValue(record.dirId);
+                query.addBindValue(record.fileContent.size()); query.addBindValue(record.fileExt);
+                query.addBindValue(record.info); query.addBindValue(record.fileContent);
+                if (!query.exec()) { failure = query.lastError().text(); break; }
+                query.prepare(QStringLiteral("INSERT INTO custom_resource_meta VALUES(?,?,?,?,?,?,?,?)"));
+                query.addBindValue(resourceKey); query.addBindValue(record.fileId); query.addBindValue(record.fileName);
+                query.addBindValue(sha); query.addBindValue(pictureMimeType(record.fileExt));
+                query.addBindValue(pixmap.width()); query.addBindValue(pixmap.height()); query.addBindValue(record.info);
+                if (!query.exec()) { failure = query.lastError().text(); break; }
+                const QJsonObject provenance = QJsonDocument::fromJson(record.info.toUtf8()).object();
+                resources.append(QJsonObject{{QStringLiteral("resourceKey"), resourceKey},
+                                             {QStringLiteral("fileName"), record.fileName},
+                                             {QStringLiteral("sha256"), sha},
+                                             {QStringLiteral("folderId"), record.dirId},
+                                             {QStringLiteral("provenance"), provenance},
+                                             {QStringLiteral("license"), provenance.value(QStringLiteral("license"))}});
+            }
+            if (failure.isEmpty()) {
+                for (const HmiStateImageGroup &group : allStateGroups) {
+                    if (!includedGroupIds.contains(group.groupId)) continue;
+                    query.prepare(QStringLiteral("INSERT INTO bs_state_image_group VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))"));
+                    query.addBindValue(group.groupId); query.addBindValue(group.dirId); query.addBindValue(group.name);
+                    query.addBindValue(group.dataType); query.addBindValue(group.fallbackValue);
+                    query.addBindValue(group.description); query.addBindValue(group.defaultImageSource);
+                    query.addBindValue(group.fallbackImageSource); query.addBindValue(stateListToJson(group.states));
+                    if (!query.exec()) { failure = query.lastError().text(); break; }
+                    stateGroups.append(QJsonObject{
+                        {QStringLiteral("groupId"), group.groupId},
+                        {QStringLiteral("name"), group.name},
+                        {QStringLiteral("dataType"), group.dataType},
+                        {QStringLiteral("fallbackValue"), group.fallbackValue},
+                        {QStringLiteral("description"), group.description},
+                        {QStringLiteral("defaultImageSource"), group.defaultImageSource},
+                        {QStringLiteral("fallbackImageSource"), group.fallbackImageSource},
+                        {QStringLiteral("states"), QJsonArray::fromVariantList(group.states)}});
+                }
+            }
+            success = failure.isEmpty() && g_designerSQLiteDatabase.commit();
+            if (!success && failure.isEmpty()) failure = pictureDatabaseError();
+            if (!success) g_designerSQLiteDatabase.rollback();
+            if (success && manifest != nullptr) {
+                *manifest = QJsonObject{{QStringLiteral("schemaVersion"), QStringLiteral("tn-hmi-custom-portability-v1")},
+                                        {QStringLiteral("resourceCount"), selected.size()},
+                                        {QStringLiteral("resources"), resources},
+                                        {QStringLiteral("stateGroupCount"), stateGroups.size()},
+                                        {QStringLiteral("stateGroups"), stateGroups}};
+            }
+    }
+    closeDesignerSQLiteDatabase();
+    if (success) success = QFile::rename(temporary, target);
+    if (!success) QFile::remove(temporary);
+    if (!success && errorMessage != nullptr) *errorMessage = failure.isEmpty()
+        ? QStringLiteral("Could not publish portable custom database.") : failure;
+    return success;
+}
+
+bool HmiPictureRepository::verifyPortableCustomDatabaseInCleanRoom(
+    const QString &portableDatabasePath,
+    QJsonObject *report,
+    QString *errorMessage)
+{
+    if (report != nullptr) *report = QJsonObject();
+    const QString portablePath = QFileInfo(portableDatabasePath).absoluteFilePath();
+    if (!QFileInfo::exists(portablePath)) {
+        if (errorMessage != nullptr)
+            *errorMessage = QStringLiteral("Portable custom database was not found.");
+        return false;
+    }
+    QTemporaryDir cleanRoom;
+    if (!cleanRoom.isValid()) {
+        if (errorMessage != nullptr)
+            *errorMessage = QStringLiteral("Could not create a clean-room picture database directory.");
+        return false;
+    }
+    const QString targetPath = cleanRoom.filePath(QStringLiteral("hmi_picture.db"));
+    QString failure;
+    if (openDesignerSQLiteDatabase(targetPath, false, &failure)) {
+            DesignerSqlQuery query;
+            const QStringList schema{
+                QStringLiteral("CREATE TABLE bs_dir (dir_id TEXT PRIMARY KEY, dir_name BLOB NOT NULL, parent_dir_id TEXT)"),
+                QStringLiteral("CREATE TABLE bs_file (file_id TEXT PRIMARY KEY, file_name BLOB NOT NULL UNIQUE, dir_id TEXT, file_size INTEGER, file_ext TEXT, info BLOB, file_cont BLOB NOT NULL)"),
+                QStringLiteral("CREATE TABLE bs_state_image_group (group_id TEXT PRIMARY KEY, dir_id TEXT, group_name TEXT NOT NULL, data_type TEXT, fallback_value TEXT, description TEXT, default_image_source TEXT, fallback_image_source TEXT, states_json TEXT, updated_at TEXT)")};
+            for (const QString &sql : schema) {
+                if (!query.exec(sql)) {
+                    failure = query.lastError().text();
+                    break;
+                }
+            }
+    }
+    closeDesignerSQLiteDatabase();
+    if (!failure.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = failure;
+        return false;
+    }
+
+    struct ExpectedResource { QString resourceKey; QString fileName; QString sha256; };
+    QVector<ExpectedResource> expectedResources;
+    QStringList expectedGroupIds;
+    if (openDesignerSQLiteDatabase(portablePath, true, &failure)) {
+            DesignerSqlQuery resources;
+            if (!resources.exec(QStringLiteral(
+                    "SELECT resource_key,file_name,sha256 FROM custom_resource_meta ORDER BY resource_key"))) {
+                failure = resources.lastError().text();
+            }
+            while (failure.isEmpty() && resources.next()) {
+                expectedResources.push_back({pictureQueryText(resources.value(0)),
+                                             pictureQueryText(resources.value(1)),
+                                             pictureQueryText(resources.value(2))});
+            }
+            DesignerSqlQuery groups;
+            if (failure.isEmpty()
+                && !groups.exec(QStringLiteral(
+                    "SELECT group_id FROM bs_state_image_group ORDER BY group_id"))) {
+                failure = groups.lastError().text();
+            }
+            while (failure.isEmpty() && groups.next())
+                expectedGroupIds.push_back(pictureQueryText(groups.value(0)));
+    }
+    closeDesignerSQLiteDatabase();
+    if (!failure.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = failure;
+        return false;
+    }
+
+    HmiPictureRepository cleanRepository(targetPath);
+    QJsonObject mergeReport;
+    if (!cleanRepository.mergePortableCustomDatabase(
+            portablePath, &mergeReport, &failure)) {
+        closeDesignerSQLiteDatabase();
+        if (errorMessage != nullptr) *errorMessage = failure;
+        return false;
+    }
+    QHash<QString, QString> fileNameByResourceKey;
+    int decodedResourceCount = 0;
+    for (const ExpectedResource &expected : expectedResources) {
+        QString extension;
+        const QByteArray bytes = cleanRepository.loadPictureBytes(
+            expected.fileName, &extension, &failure);
+        const QString sha256 = QString::fromLatin1(QCryptographicHash::hash(
+            bytes, QCryptographicHash::Sha256).toHex());
+        if (bytes.isEmpty() || sha256 != expected.sha256
+            || pixmapFromContent(bytes, extension).isNull()) {
+            failure = QStringLiteral(
+                "Clean-room custom picture could not be resolved, decoded, or hash-verified: %1")
+                          .arg(expected.fileName);
+            break;
+        }
+        fileNameByResourceKey.insert(expected.resourceKey, expected.fileName);
+        ++decodedResourceCount;
+    }
+    int resolvedStateGroupCount = 0;
+    for (const QString &groupId : expectedGroupIds) {
+        if (!failure.isEmpty()) break;
+        HmiStateImageGroup group;
+        if (!cleanRepository.loadStateImageGroup(groupId, &group, &failure)) break;
+        QStringList referencedFiles{group.defaultImageSource,
+                                    group.fallbackImageSource};
+        for (const QVariant &stateValue : group.states) {
+            const QVariantMap state = stateValue.toMap();
+            QString fileName = state.value(QStringLiteral("fileName")).toString();
+            if (fileName.isEmpty())
+                fileName = state.value(QStringLiteral("imageSource")).toString();
+            if (fileName.isEmpty())
+                fileName = fileNameByResourceKey.value(
+                    state.value(QStringLiteral("resourceKey")).toString());
+            referencedFiles.push_back(fileName);
+        }
+        referencedFiles.removeAll(QString());
+        referencedFiles.removeDuplicates();
+        for (const QString &fileName : referencedFiles) {
+            if (cleanRepository.loadPictureBytes(fileName, nullptr, &failure).isEmpty()) {
+                failure = QStringLiteral(
+                    "Clean-room state group '%1' references a missing picture: %2")
+                              .arg(groupId, fileName);
+                break;
+            }
+        }
+        if (failure.isEmpty()) ++resolvedStateGroupCount;
+    }
+    closeDesignerSQLiteDatabase();
+    if (!failure.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = failure;
+        return false;
+    }
+    mergeReport.insert(QStringLiteral("cleanRoomVerified"), true);
+    mergeReport.insert(QStringLiteral("resolvedResourceCount"),
+                       decodedResourceCount);
+    mergeReport.insert(QStringLiteral("resolvedStateGroupCount"),
+                       resolvedStateGroupCount);
+    if (report != nullptr) *report = mergeReport;
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+bool HmiPictureRepository::mergePortableCustomDatabase(
+    const QString &portableDatabasePath,
+    QJsonObject *report,
+    QString *errorMessage) const
+{
+    if (report != nullptr) *report = QJsonObject();
+    const QString sourcePath = QFileInfo(portableDatabasePath).absoluteFilePath();
+    if (!QFileInfo::exists(sourcePath)) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Portable custom database was not found.");
+        return false;
+    }
+    QVector<HmiPictureImportRequest> requests;
+    QList<QTemporaryFile *> temporaryFiles;
+    QVector<HmiStateImageGroup> groups;
+    QString failure;
+    if (!openDesignerSQLiteDatabase(sourcePath, true, &failure)) {
+        // failure is populated by the shared database wrapper.
+    } else {
+        DesignerSqlQuery meta;
+        if (failure.isEmpty() && (!meta.exec(QStringLiteral("SELECT schema_version FROM portability_meta LIMIT 1"))
+                                  || !meta.next() || pictureQueryText(meta.value(0)) != QStringLiteral("tn-hmi-custom-portability-v1")))
+            failure = QStringLiteral("Unsupported portable custom database schema.");
+        DesignerSqlQuery files;
+        if (failure.isEmpty() && !files.exec(QStringLiteral(
+                "SELECT m.resource_key,f.file_name,hex(f.file_cont),m.sha256,m.source_json "
+                "FROM bs_file f JOIN custom_resource_meta m ON m.file_id=f.file_id")))
+            failure = files.lastError().text();
+        while (failure.isEmpty() && files.next()) {
+            const QByteArray content = QByteArray::fromHex(files.value(2).toByteArray());
+            const QString sha = QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
+            const auto decoded = HmiDraw::decode(content, QFileInfo(pictureQueryText(files.value(1))).suffix());
+            const QString logicalSha = QString::fromLatin1(QCryptographicHash::hash(decoded.content, QCryptographicHash::Sha256).toHex());
+            if (!decoded.valid || (sha != pictureQueryText(files.value(3)) && logicalSha != pictureQueryText(files.value(3)))) { failure = QStringLiteral("Portable custom resource hash mismatch."); break; }
+            QTemporaryFile *temporary = new QTemporaryFile(QDir::temp().filePath(QStringLiteral("tn_custom_XXXXXX")));
+            temporaryFiles.push_back(temporary);
+            if (!temporary->open() || temporary->write(content) != content.size()) { failure = temporary->errorString(); break; }
+            temporary->flush();
+            HmiPictureImportRequest request;
+            request.resourceKey = pictureQueryText(files.value(0)); request.sourceFilePath = temporary->fileName();
+            request.stableFileName = pictureQueryText(files.value(1)); request.info = pictureQueryText(files.value(4));
+            requests.push_back(request);
+        }
+        DesignerSqlQuery stateRows;
+        if (failure.isEmpty() && stateRows.exec(QStringLiteral("SELECT group_id,dir_id,group_name,data_type,fallback_value,description,default_image_source,fallback_image_source,states_json FROM bs_state_image_group"))) {
+            while (stateRows.next()) {
+                HmiStateImageGroup group;
+                group.groupId = pictureQueryText(stateRows.value(0)); group.dirId = pictureQueryText(stateRows.value(1));
+                group.name = pictureQueryText(stateRows.value(2)); group.dataType = pictureQueryText(stateRows.value(3));
+                group.fallbackValue = pictureQueryText(stateRows.value(4)); group.description = pictureQueryText(stateRows.value(5));
+                group.defaultImageSource = pictureQueryText(stateRows.value(6)); group.fallbackImageSource = pictureQueryText(stateRows.value(7));
+                group.states = stateListFromJson(pictureQueryText(stateRows.value(8))); groups.push_back(group);
+            }
+        }
+    }
+    closeDesignerSQLiteDatabase();
+    if (failure.isEmpty()) {
+        // Preload the read-only stock catalog before the target merge transaction.
+        hmiBuiltinPictureNames();
+        QString rootId;
+        if (openGlobalPictureDatabase(defaultDatabasePath(), false, &failure)
+            && ensureStateImageGroupTable(&failure)) {
+            g_designerSQLiteDatabase.commit();
+            if (!g_designerSQLiteDatabase.beginImmediate()) failure = pictureDatabaseError();
+        }
+        if (failure.isEmpty()) {
+            CSelectHelp rootRows;
+            if (!selectPictureRows(
+                    QStringLiteral("SELECT dir_id FROM bs_dir WHERE (parent_dir_id IS NULL OR parent_dir_id='') AND %1 LIMIT 1")
+                        .arg(pictureFileNameEquals(QStringLiteral("dir_name"), QStringLiteral("user_custom"))),
+                    &rootRows, &failure)) {
+                rootId.clear();
+            } else if (rootRows.size() > 0) {
+                rootId = QString::fromUtf8(rootRows.valueString(0, 0));
+            } else {
+                rootId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                if (!executePictureSql(
+                        QStringLiteral("INSERT INTO bs_dir (dir_id,dir_name,parent_dir_id) VALUES(%1,%2,'')")
+                            .arg(pictureSqlText(rootId),
+                                 pictureSqlBlob(encodeGbkText(QStringLiteral("user_custom")))),
+                        &failure)) {
+                    rootId.clear();
+                }
+            }
+        }
+        for (HmiPictureImportRequest &request : requests) request.dirId = rootId;
+        int importedCount = 0;
+        int reusedCount = 0;
+        for (const HmiPictureImportRequest &request : requests) {
+            if (!failure.isEmpty()) break;
+            QFile file(request.sourceFilePath);
+            if (!file.open(QIODevice::ReadOnly)) { failure = file.errorString(); break; }
+            const QByteArray content = file.readAll();
+            const QString fileName = request.stableFileName.trimmed();
+            CSelectHelp nameRows;
+            if (!selectPictureRows(
+                    QStringLiteral("SELECT file_id,hex(file_cont) FROM bs_file WHERE %1 LIMIT 1")
+                        .arg(pictureFileNameEquals(QStringLiteral("file_name"), fileName)),
+                    &nameRows, &failure)) break;
+            if (nameRows.size() > 0) {
+                const std::string stored = nameRows.valueString(0, 1);
+                const QByteArray storedContent = QByteArray::fromHex(
+                    QByteArray(stored.data(), static_cast<int>(stored.size())));
+                if (!samePictureContent(storedContent, content, QFileInfo(fileName).suffix())) {
+                    failure = QStringLiteral("A different picture with the same stable file name exists: %1")
+                                  .arg(fileName);
+                    break;
+                }
+                ++reusedCount;
+                continue;
+            }
+            CSelectHelp contentRows;
+            if (!selectPictureRows(
+                    QStringLiteral("SELECT file_id,hex(CAST(file_name AS BLOB)) FROM bs_file WHERE file_cont=%1 LIMIT 1")
+                        .arg(pictureSqlBlob(content)), &contentRows, &failure)) break;
+            if (contentRows.size() > 0) {
+                const std::string encodedName = contentRows.valueString(0, 1);
+                const QString existingName = decodeGbkBytes(QByteArray::fromHex(
+                    QByteArray(encodedName.data(), static_cast<int>(encodedName.size()))));
+                failure = QStringLiteral("The same custom picture content exists under a different stable file name: %1 (expected %2)")
+                              .arg(existingName, fileName);
+                break;
+            }
+            const QString fileId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const QString fileExt = QFileInfo(fileName).suffix().toLower();
+            if (!executePictureSql(
+                    QStringLiteral("INSERT INTO bs_file "
+                                   "(file_id,file_name,dir_id,file_size,file_ext,info,file_cont) "
+                                   "VALUES(%1,%2,%3,%4,%5,%6,%7)")
+                        .arg(pictureSqlText(fileId), pictureSqlBlob(encodeGbkText(fileName)),
+                             pictureSqlText(rootId))
+                        .arg(content.size())
+                        .arg(pictureSqlText(fileExt), pictureSqlBlob(encodeGbkText(request.info)),
+                             pictureSqlBlob(content)), &failure)) break;
+            ++importedCount;
+        }
+        int importedStateGroupCount = 0;
+        int reusedStateGroupCount = 0;
+        for (HmiStateImageGroup &group : groups) {
+            if (!failure.isEmpty()) break;
+            group.dirId = rootId;
+            if (group.groupId.trimmed().isEmpty())
+                group.groupId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const QString normalizedDataType = group.dataType.trimmed().toUpper();
+            const QString normalizedStates = stateListToJson(group.states);
+            CSelectHelp existingGroups;
+            if (!selectPictureRows(QStringLiteral(
+                    "SELECT group_name,data_type,fallback_value,description,default_image_source,fallback_image_source,states_json "
+                    "FROM bs_state_image_group WHERE group_id=%1 LIMIT 1")
+                        .arg(pictureSqlText(group.groupId)), &existingGroups, &failure)) break;
+            if (existingGroups.size() > 0) {
+                const auto existing = [&existingGroups](int column) {
+                    return QString::fromUtf8(existingGroups.valueString(0, column));
+                };
+                const bool identical = existing(0) == group.name.trimmed()
+                    && existing(1).toUpper() == normalizedDataType
+                    && existing(2) == group.fallbackValue.trimmed()
+                    && existing(3) == group.description.trimmed()
+                    && existing(4) == group.defaultImageSource.trimmed()
+                    && existing(5) == group.fallbackImageSource.trimmed()
+                    && existing(6) == normalizedStates;
+                if (!identical) {
+                    failure = QStringLiteral("A different shared custom state group already uses groupId: %1")
+                                  .arg(group.groupId);
+                    break;
+                }
+                ++reusedStateGroupCount;
+                continue;
+            }
+            if (!executePictureSql(QStringLiteral(
+                    "INSERT INTO bs_state_image_group "
+                    "(group_id,dir_id,group_name,data_type,fallback_value,description,default_image_source,fallback_image_source,states_json,updated_at) "
+                    "VALUES(%1,%2,%3,%4,%5,%6,%7,%8,%9,datetime('now','localtime'))")
+                        .arg(pictureSqlText(group.groupId), pictureSqlText(rootId),
+                             pictureSqlText(group.name.trimmed()),
+                             pictureSqlText(normalizedDataType),
+                             pictureSqlText(group.fallbackValue.trimmed()),
+                             pictureSqlText(group.description.trimmed()),
+                             pictureSqlText(group.defaultImageSource.trimmed()),
+                             pictureSqlText(group.fallbackImageSource.trimmed()),
+                             pictureSqlText(normalizedStates)), &failure)) break;
+            ++importedStateGroupCount;
+        }
+        if (failure.isEmpty() && !g_designerSQLiteDatabase.commit())
+            failure = pictureDatabaseError();
+        if (!failure.isEmpty()) {
+            g_designerSQLiteDatabase.rollback();
+        } else if (report != nullptr) {
+            *report = QJsonObject{{QStringLiteral("schemaVersion"), QStringLiteral("tn-hmi-custom-portability-v1")},
+                                   {QStringLiteral("importedResourceCount"), importedCount},
+                                   {QStringLiteral("reusedResourceCount"), reusedCount},
+                                   {QStringLiteral("stateGroupCount"), groups.size()},
+                                   {QStringLiteral("importedStateGroupCount"), importedStateGroupCount},
+                                   {QStringLiteral("reusedStateGroupCount"), reusedStateGroupCount},
+                                  {QStringLiteral("transactional"), true},
+                                  {QStringLiteral("targetFolder"), QStringLiteral("user_custom")}};
+        }
+    }
+    qDeleteAll(temporaryFiles);
+    if (!failure.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = failure;
+        return false;
+    }
+    clearPictureContentCaches();
+    return true;
+}
+
+QString HmiPictureRepository::displayNameForFileName(const QString &fileName)
+{
+    const QString extracted = displayTextFromFileName(fileName);
+    return extracted.isEmpty() ? fileName : extracted;
+}
+
+QPixmap HmiPictureRepository::loadPixmapByFileName(const QString &fileName,
+                                                   const QSize &targetSize,
+                                                   QString *errorMessage,
+                                                   qreal devicePixelRatio)
+{
+    const QString trimmedFileName = fileName.trimmed();
+    if (trimmedFileName.isEmpty()) {
+        return {};
+    }
+
+    const QSize effectiveSize = targetSize.isValid() ? targetSize : UiScale::size(96, 96);
+    const qreal effectiveDevicePixelRatio = qMax<qreal>(1.0, devicePixelRatio);
+    const QString cacheKey = QStringLiteral("hmi_picture::%1::%2x%3::dpr%4")
+        .arg(trimmedFileName)
+        .arg(effectiveSize.width())
+        .arg(effectiveSize.height())
+        .arg(qRound(effectiveDevicePixelRatio * 100.0));
+
+    QPixmap cached;
+    if (QPixmapCache::find(cacheKey, &cached)) {
+        return cached;
+    }
+
+    HmiPictureRepository repository;
+    QString fileExt;
+    const QByteArray content = repository.loadStoredPictureBytes(trimmedFileName, &fileExt, errorMessage);
+    if (content.isEmpty()) {
+        return {};
+    }
+
+    const QPixmap pixmap = pixmapFromContent(content, fileExt, effectiveSize, effectiveDevicePixelRatio);
+    if (!pixmap.isNull()) {
+        QPixmapCache::insert(cacheKey, pixmap);
+    }
+    return pixmap;
+}
+
+QPixmap HmiPictureRepository::loadOriginalPixmapByFileName(const QString &fileName,
+                                                           QString *errorMessage)
+{
+    const QString trimmedFileName = fileName.trimmed();
+    if (trimmedFileName.isEmpty()) {
+        return {};
+    }
+
+    const QString cacheKey = QStringLiteral("hmi_picture::original::%1").arg(trimmedFileName);
+    QPixmap cached;
+    if (QPixmapCache::find(cacheKey, &cached)) {
+        return cached;
+    }
+
+    HmiPictureRepository repository;
+    QString fileExt;
+    const QByteArray content = repository.loadStoredPictureBytes(trimmedFileName, &fileExt, errorMessage);
+    if (content.isEmpty()) {
+        return {};
+    }
+
+    const QPixmap pixmap = pixmapFromContent(content, fileExt, QSize());
+    if (!pixmap.isNull()) {
+        QPixmapCache::insert(cacheKey, pixmap);
+    }
+    return pixmap;
+}
+
+QPixmap HmiPictureRepository::pixmapFromContent(const QByteArray &content,
+                                                const QString &fileExt,
+                                                const QSize &targetSize,
+                                                qreal devicePixelRatio)
+{
+    const auto resource = HmiDraw::decode(content, fileExt);
+    if (!resource.valid) return {};
+    if (resource.wrapped) {
+        // Stock thumbnails must use the same fitting/rendering as their painter.
+        // Otherwise extremely thin SVGs can round down to an invisible preview.
+        if (!resource.native() && (!resource.metadata.contains(QStringLiteral("family")) || !targetSize.isValid()))
+            return pixmapFromContent(HmiDraw::processedSvgContent(resource), resource.extension, targetSize, devicePixelRatio);
+        const QSize size = targetSize.isValid() ? targetSize : QSize(96, 96);
+        QPixmap pixmap(QSize(qMax(1, qRound(size.width() * devicePixelRatio)), qMax(1, qRound(size.height() * devicePixelRatio))));
+        pixmap.setDevicePixelRatio(devicePixelRatio); pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        if (!HmiDraw::paint(&painter, QRectF(QPointF(0, 0), QSizeF(size)), resource)) return {};
+        return pixmap;
+    }
+    const QByteArray imageBytes = HmiDraw::imageBytesForRendering(resource);
+    const QString ext = resource.extension;
+    const QSize effectiveSize = targetSize.isValid() ? targetSize : UiScale::size(96, 96);
+    const qreal effectiveDevicePixelRatio = qMax<qreal>(1.0, devicePixelRatio);
+
+    if (ext == QStringLiteral("svg") || imageBytes.startsWith("<svg") || imageBytes.contains("<svg")) {
+        QSvgRenderer renderer(HmiDraw::imageBytesForRendering(resource));
+        if (!renderer.isValid()) {
+            return {};
+        }
+        QSize svgSize = renderer.defaultSize();
+        if (svgSize.isEmpty()) {
+            svgSize = UiScale::size(96, 96);
+        }
+        const QSize renderSize = targetSize.isValid()
+            ? svgSize.scaled(effectiveSize, Qt::KeepAspectRatio)
+            : svgSize;
+        const QSize physicalRenderSize(qMax(1, qRound(renderSize.width() * effectiveDevicePixelRatio)),
+                                       qMax(1, qRound(renderSize.height() * effectiveDevicePixelRatio)));
+        QPixmap pixmap(physicalRenderSize);
+        pixmap.setDevicePixelRatio(effectiveDevicePixelRatio);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        renderer.render(&painter, QRectF(QPointF(0, 0), QSizeF(renderSize)));
+        if (!targetSize.isValid()) {
+            return pixmap;
+        }
+        return pixmap;
+    }
+
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(imageBytes)) {
+        return {};
+    }
+    if (!targetSize.isValid()) {
+        return pixmap;
+    }
+
+    const QPixmap scaled = scalePixmapToTarget(pixmap, effectiveSize, effectiveDevicePixelRatio);
+    return scaled;
+}

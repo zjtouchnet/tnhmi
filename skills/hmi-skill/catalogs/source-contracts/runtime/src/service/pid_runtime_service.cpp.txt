@@ -1,0 +1,577 @@
+#include "service/pid_runtime_service.h"
+
+#include "app/runtime_service_registry.h"
+#include "database/baselib_bridge.h"
+#include "database/project_db.h"
+#include "document/runtime_variable_write_result.h"
+#include "service/virtual_plc_service.h"
+
+#include <QtMath>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include <QThread>
+#include <QTimer>
+
+namespace
+{
+QJsonObject parseObject(const std::string& json)
+{
+    const QJsonDocument document = QJsonDocument::fromJson(QByteArray::fromStdString(json));
+    return document.isObject() ? document.object() : QJsonObject();
+}
+
+double bounded(double value, double minimum, double maximum)
+{
+    return qBound(minimum, value, maximum);
+}
+
+QVariantMap addressMap(const QJsonObject& address)
+{
+    return address.toVariantMap();
+}
+
+double positionPidStep(double kp, double ti, double td, double filterSeconds,
+                       const QString& direction, double effectiveError,
+                       double pv, double dt, double outMin, double outMax,
+                       double& integral, double& previousPv,
+                       double& filteredDerivative)
+{
+    const double candidateIntegral = integral
+        + (ti > 0.0 ? kp * effectiveError * dt / ti : 0.0);
+    const double rawDerivative = dt > 0.0 ? (pv - previousPv) / dt : 0.0;
+    const double alpha = filterSeconds > 0.0 ? dt / (filterSeconds + dt) : 1.0;
+    filteredDerivative += alpha * (rawDerivative - filteredDerivative);
+    const double derivativeSign = direction == QStringLiteral("direct") ? 1.0 : -1.0;
+    const double derivative = kp * td * derivativeSign * filteredDerivative;
+    const double unconstrained = kp * effectiveError + candidateIntegral + derivative;
+    const bool drivesFurtherHigh = unconstrained > outMax && effectiveError > 0.0;
+    const bool drivesFurtherLow = unconstrained < outMin && effectiveError < 0.0;
+    if (!drivesFurtherHigh && !drivesFurtherLow) integral = candidateIntegral;
+    previousPv = pv;
+    return bounded(kp * effectiveError + integral + derivative, outMin, outMax);
+}
+
+double incrementalPidStep(double lastOutput, double kp, double ti, double td,
+                          double effectiveError, double previousError,
+                          double previousError2, double dt,
+                          double outMin, double outMax)
+{
+    const double integralDelta = ti > 0.0 ? kp * dt * effectiveError / ti : 0.0;
+    const double derivativeDelta = td > 0.0
+        ? kp * td * (effectiveError - 2.0 * previousError + previousError2) / dt
+        : 0.0;
+    return bounded(lastOutput + kp * (effectiveError - previousError)
+                       + integralDelta + derivativeDelta,
+                   outMin, outMax);
+}
+}
+
+CPidRuntimeService::CPidRuntimeService(QObject* parent)
+    : QObject(parent)
+    , m_pVirtualPlcService(NULL)
+    , m_pTimer(new QTimer(this))
+{
+    m_pTimer->setInterval(25);
+    m_pTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_pTimer, &QTimer::timeout, this, &CPidRuntimeService::processLoops);
+}
+
+CPidRuntimeService::~CPidRuntimeService()
+{
+    unloadProject();
+}
+
+void CPidRuntimeService::setVirtualPlcService(CVirtualPlcService* service)
+{
+    if (m_pVirtualPlcService == service) return;
+    if (m_pVirtualPlcService != NULL)
+        disconnect(m_pVirtualPlcService, NULL, this, NULL);
+    m_pVirtualPlcService = service;
+    if (m_pVirtualPlcService != NULL)
+    {
+        connect(m_pVirtualPlcService,
+                &CVirtualPlcService::runtimeAddressValueChanged,
+                this, &CPidRuntimeService::onRuntimeAddressValueChanged);
+    }
+}
+
+bool CPidRuntimeService::loadProject(const std::string& projectFilePath)
+{
+    unloadProject();
+    if (!loadConfiguration(projectFilePath)) return false;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (LoopState& loop : m_loops)
+        loop.nextRunMs = now;
+    if (!m_loops.isEmpty()) m_pTimer->start();
+    return true;
+}
+
+void CPidRuntimeService::unloadProject()
+{
+    m_pTimer->stop();
+    m_loops.clear();
+    m_addressTimestamps.clear();
+    m_lastError.clear();
+}
+
+std::string CPidRuntimeService::lastError() const
+{
+    return m_lastError;
+}
+
+QVariantList CPidRuntimeService::snapshot() const
+{
+    QVariantList result;
+    for (const LoopState& loop : m_loops) result.push_back(stateMap(loop));
+    return result;
+}
+
+bool CPidRuntimeService::loadConfiguration(const std::string& projectFilePath)
+{
+    CTNLuaSQLiteUtil database;
+    database.setReadonly(true);
+    if (!database.login(projectFilePath))
+    {
+        m_lastError = database.error();
+        return false;
+    }
+    CSelectHelp tableHelp;
+    std::string error;
+    if (database.select(
+            "select name from sqlite_master where type='table' and name='pid_loop'",
+            tableHelp, error) < 0)
+    {
+        m_lastError = error;
+        database.logout();
+        return false;
+    }
+    if (tableHelp.size() <= 0)
+    {
+        database.logout();
+        return true;
+    }
+    CSelectHelp help;
+    if (database.select(
+            "select loop_id,loop_name,enabled,algorithm,cycle_ms,direction,startup_mode,"
+            "pv_json,sp_json,out_json,mode_json,manual_output_json,status_output_json,"
+            "kp,ti,td,derivative_filter,deadband,sp_min,sp_max,out_min,out_max,"
+            "pv_timeout_ms,failure_policy from pid_loop order by sort_index,rowid",
+            help, error) < 0)
+    {
+        m_lastError = error;
+        database.logout();
+        return false;
+    }
+    for (int row = 0; row < help.size(); ++row)
+    {
+        LoopState loop;
+        loop.id = QString::fromStdString(help.valueString(row, "loop_id")).trimmed();
+        loop.name = QString::fromStdString(help.valueString(row, "loop_name")).trimmed();
+        loop.enabled = help.valueInt(row, "enabled") != 0;
+        loop.algorithm = QString::fromStdString(help.valueString(row, "algorithm"));
+        loop.cycleMs = qBound(100, help.valueInt(row, "cycle_ms"), 60000);
+        loop.direction = QString::fromStdString(help.valueString(row, "direction"));
+        loop.startupMode = QString::fromStdString(help.valueString(row, "startup_mode"));
+        loop.pv = parseObject(help.valueString(row, "pv_json"));
+        loop.sp = parseObject(help.valueString(row, "sp_json"));
+        loop.out = parseObject(help.valueString(row, "out_json"));
+        loop.mode = parseObject(help.valueString(row, "mode_json"));
+        loop.manualOutput = parseObject(help.valueString(row, "manual_output_json"));
+        loop.statusOutput = parseObject(help.valueString(row, "status_output_json"));
+        const auto number = [&help, row](const char* column) {
+            return QString::fromStdString(help.valueString(row, column)).toDouble();
+        };
+        loop.kp = number("kp");
+        loop.ti = number("ti");
+        loop.td = number("td");
+        loop.derivativeFilter = number("derivative_filter");
+        loop.deadband = number("deadband");
+        loop.spMin = number("sp_min");
+        loop.spMax = number("sp_max");
+        loop.outMin = number("out_min");
+        loop.outMax = number("out_max");
+        loop.pvTimeoutMs = qBound(100, help.valueInt(row, "pv_timeout_ms"), 600000);
+        loop.failurePolicy = QString::fromStdString(help.valueString(row, "failure_policy"));
+        loop.lastOutput = loop.outMin;
+        m_loops.push_back(loop);
+    }
+    database.logout();
+    return true;
+}
+
+void CPidRuntimeService::processLoops()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (LoopState& loop : m_loops)
+    {
+        if (now < loop.nextRunMs) continue;
+        loop.nextRunMs = now + loop.cycleMs;
+        if (!loop.enabled)
+        {
+            setStatus(loop, 0);
+            continue;
+        }
+        processLoop(loop, now);
+    }
+}
+
+void CPidRuntimeService::processLoop(LoopState& loop, qint64 nowMs)
+{
+    bool automatic = loop.startupMode != QStringLiteral("manual");
+    if (loop.mode.value(QStringLiteral("enabled")).toBool())
+    {
+        double modeValue = 0.0;
+        if (!readNumber(loop.mode.value(QStringLiteral("address")).toObject(), &modeValue))
+        {
+            applyFault(loop, QStringLiteral("mode_value_unavailable"));
+            return;
+        }
+        automatic = !qFuzzyIsNull(modeValue);
+    }
+
+    if (!automatic)
+    {
+        if (loop.manualOutput.value(QStringLiteral("enabled")).toBool())
+        {
+            double manualValue = 0.0;
+            if (!readNumber(loop.manualOutput.value(QStringLiteral("address")).toObject(),
+                            &manualValue))
+            {
+                applyFault(loop, QStringLiteral("manual_output_unavailable"));
+                return;
+            }
+            manualValue = bounded(manualValue, loop.outMin, loop.outMax);
+            QString error;
+            if (!writeNumber(loop.out, manualValue, &error))
+            {
+                applyFault(loop, error);
+                return;
+            }
+            loop.lastOutput = manualValue;
+        }
+        loop.initialized = false;
+        loop.wasAutomatic = false;
+        setStatus(loop, 2);
+        return;
+    }
+
+    double pv = 0.0;
+    if (!readNumber(loop.pv, &pv))
+    {
+        applyFault(loop, QStringLiteral("pv_unavailable"));
+        return;
+    }
+    const QString pvKey = addressKey(loop.pv);
+    qint64 pvTimestamp = m_addressTimestamps.value(pvKey, 0);
+    if (pvTimestamp <= 0)
+    {
+        pvTimestamp = nowMs;
+        m_addressTimestamps.insert(pvKey, pvTimestamp);
+    }
+    if (pvTimestamp > 0 && nowMs - pvTimestamp > loop.pvTimeoutMs)
+    {
+        applyFault(loop, QStringLiteral("pv_timeout"));
+        return;
+    }
+    double sp = loop.sp.value(QStringLiteral("value")).toDouble();
+    if (loop.sp.value(QStringLiteral("source")).toString() == QStringLiteral("device")
+        && !readNumber(loop.sp.value(QStringLiteral("address")).toObject(), &sp))
+    {
+        applyFault(loop, QStringLiteral("sp_unavailable"));
+        return;
+    }
+    sp = bounded(sp, loop.spMin, loop.spMax);
+    const double error = loop.direction == QStringLiteral("direct") ? pv - sp : sp - pv;
+    const double effectiveError = qAbs(error) <= loop.deadband ? 0.0 : error;
+    const double dt = loop.lastRunMs > 0
+        ? qBound(0.001, static_cast<double>(nowMs - loop.lastRunMs) / 1000.0, 60.0)
+        : static_cast<double>(loop.cycleMs) / 1000.0;
+
+    if (!loop.initialized || !loop.wasAutomatic)
+    {
+        double currentOutput = loop.lastOutput;
+        readNumber(loop.out, &currentOutput);
+        loop.lastOutput = bounded(currentOutput, loop.outMin, loop.outMax);
+        loop.integral = loop.lastOutput - loop.kp * effectiveError;
+        loop.previousPv = pv;
+        loop.previousError = effectiveError;
+        loop.previousError2 = effectiveError;
+        loop.filteredDerivative = 0.0;
+        loop.initialized = true;
+    }
+
+    double output = loop.lastOutput;
+    double candidateIntegral = loop.integral;
+    double candidatePreviousPv = loop.previousPv;
+    double candidateFilteredDerivative = loop.filteredDerivative;
+    const bool positionAlgorithm = loop.algorithm != QStringLiteral("incremental");
+    if (loop.algorithm == QStringLiteral("incremental"))
+    {
+        output = incrementalPidStep(
+            loop.lastOutput, loop.kp, loop.ti, loop.td, effectiveError,
+            loop.previousError, loop.previousError2, dt, loop.outMin, loop.outMax);
+    }
+    else
+    {
+        output = positionPidStep(
+            loop.kp, loop.ti, loop.td, loop.derivativeFilter, loop.direction,
+            effectiveError, pv, dt, loop.outMin, loop.outMax,
+            candidateIntegral, candidatePreviousPv, candidateFilteredDerivative);
+    }
+    output = bounded(output, loop.outMin, loop.outMax);
+    QString errorMessage;
+    if (!writeNumber(loop.out, output, &errorMessage))
+    {
+        applyFault(loop, errorMessage);
+        return;
+    }
+    // Commit the controller memory only after the asynchronous write was
+    // accepted; a rejected route must not advance the PID state.
+    if (positionAlgorithm)
+    {
+        loop.integral = candidateIntegral;
+        loop.previousPv = candidatePreviousPv;
+        loop.filteredDerivative = candidateFilteredDerivative;
+    }
+    loop.currentPv = pv;
+    loop.currentSp = sp;
+    loop.previousPv = pv;
+    loop.previousError2 = loop.previousError;
+    loop.previousError = effectiveError;
+    loop.lastOutput = output;
+    loop.lastRunMs = nowMs;
+    loop.wasAutomatic = true;
+    setStatus(loop, 1);
+}
+
+bool CPidRuntimeService::readNumber(const QJsonObject& address, double* value) const
+{
+    if (m_pVirtualPlcService == NULL || value == NULL) return false;
+    QVariant result;
+    if (!m_pVirtualPlcService->readRuntimeAddress(addressMap(address), result)) return false;
+    bool ok = false;
+    const double number = result.toDouble(&ok);
+    if (!ok || !qIsFinite(number)) return false;
+    *value = number;
+    return true;
+}
+
+bool CPidRuntimeService::writeNumber(const QJsonObject& address, double value,
+                                     QString* errorMessage)
+{
+    if (m_pVirtualPlcService == NULL)
+    {
+        if (errorMessage != NULL) *errorMessage = QStringLiteral("virtual_plc_unavailable");
+        return false;
+    }
+    CRuntimeVariableWriteResult result;
+    if (m_pVirtualPlcService->queueRuntimeAddressWrite(addressMap(address), value, result))
+        return true;
+    if (errorMessage != NULL)
+        *errorMessage = QString::fromStdString(result.errorText().empty()
+            ? result.errorCode() : result.errorText());
+    return false;
+}
+
+void CPidRuntimeService::applyFault(LoopState& loop, const QString& diagnostic)
+{
+    if (loop.failurePolicy == QStringLiteral("safe"))
+    {
+        QString ignored;
+        writeNumber(loop.out, loop.outMin, &ignored);
+        loop.lastOutput = loop.outMin;
+    }
+    loop.initialized = false;
+    loop.wasAutomatic = false;
+    setStatus(loop, 3, diagnostic);
+}
+
+void CPidRuntimeService::setStatus(LoopState& loop, int status,
+                                   const QString& diagnostic)
+{
+    const bool changed = loop.status != status || loop.diagnostic != diagnostic;
+    loop.status = status;
+    loop.diagnostic = diagnostic;
+    if (changed && loop.statusOutput.value(QStringLiteral("enabled")).toBool())
+    {
+        QString ignored;
+        writeNumber(loop.statusOutput.value(QStringLiteral("address")).toObject(),
+                    static_cast<double>(status), &ignored);
+    }
+    if (changed) emit loopStateChanged(loop.id, stateMap(loop));
+}
+
+QVariantMap CPidRuntimeService::stateMap(const LoopState& loop) const
+{
+    return {
+        {QStringLiteral("id"), loop.id},
+        {QStringLiteral("name"), loop.name},
+        {QStringLiteral("enabled"), loop.enabled},
+        {QStringLiteral("status"), loop.status},
+        {QStringLiteral("diagnostic"), loop.diagnostic},
+        {QStringLiteral("pv"), loop.currentPv},
+        {QStringLiteral("sp"), loop.currentSp},
+        {QStringLiteral("out"), loop.lastOutput},
+        {QStringLiteral("mode"), loop.status == 2 ? QStringLiteral("manual")
+                                                   : QStringLiteral("auto")},
+    };
+}
+
+QString CPidRuntimeService::addressKey(const QJsonObject& address)
+{
+    return QStringLiteral("%1|%2|%3|%4|%5|%6")
+        .arg(address.value(QStringLiteral("deviceId")).toString().trimmed().toUpper(),
+             address.value(QStringLiteral("segment")).toString().trimmed().toUpper(),
+             address.value(QStringLiteral("address")).toString().trimmed(),
+             address.value(QStringLiteral("type")).toString().trimmed().toUpper(),
+             QString::number(qMax(1, address.value(QStringLiteral("length")).toInt(1))),
+             QString::number(address.value(QStringLiteral("bitStart")).toInt(-1)));
+}
+
+void CPidRuntimeService::onRuntimeAddressValueChanged(
+    const QVariantMap& addressInfo, const QVariant&, qint64 timestamp)
+{
+    m_addressTimestamps.insert(
+        addressKey(QJsonObject::fromVariantMap(addressInfo)),
+        timestamp > 0 ? timestamp : QDateTime::currentMSecsSinceEpoch());
+}
+
+bool runPidRuntimeControllerSmokeTest()
+{
+    bool passed = true;
+    double integral = 0.0;
+    double previousPv = 0.0;
+    double filteredDerivative = 0.0;
+    const double normal = positionPidStep(
+        2.0, 10.0, 0.0, 0.0, QStringLiteral("reverse"),
+        10.0, 0.0, 0.5, 0.0, 100.0,
+        integral, previousPv, filteredDerivative);
+    passed = passed && normal > 20.0 && normal < 22.0 && integral > 0.0;
+
+    integral = 0.0;
+    previousPv = 0.0;
+    filteredDerivative = 0.0;
+    const double saturated = positionPidStep(
+        20.0, 1.0, 0.0, 0.0, QStringLiteral("reverse"),
+        20.0, 0.0, 1.0, 0.0, 100.0,
+        integral, previousPv, filteredDerivative);
+    passed = passed && qFuzzyCompare(saturated + 1.0, 101.0)
+        && qFuzzyIsNull(integral);
+
+    const double incremental = incrementalPidStep(
+        40.0, 2.0, 10.0, 0.0, 5.0, 4.0, 3.0,
+        0.5, 0.0, 100.0);
+    passed = passed && incremental > 42.0 && incremental < 43.0;
+
+    QTemporaryDir directory;
+    const QString projectPath = directory.isValid()
+        ? QDir(directory.path()).filePath(QStringLiteral("pid_local_hmi.xdp")) : QString();
+    CProjectDb projectDb;
+    bool localHmiPassed = !projectPath.isEmpty()
+        && projectDb.openReadWrite(projectPath.toStdString());
+    const QStringList sql = {
+        QStringLiteral("create table pid_loop ("
+                       "loop_id text,loop_name text,enabled integer,algorithm text,cycle_ms integer,"
+                       "direction text,startup_mode text,pv_json text,sp_json text,out_json text,"
+                       "mode_json text,manual_output_json text,status_output_json text,"
+                       "kp real,ti real,td real,derivative_filter real,deadband real,"
+                       "sp_min real,sp_max real,out_min real,out_max real,pv_timeout_ms integer,"
+                       "failure_policy text,sort_index integer)"),
+        QStringLiteral("insert into pid_loop values ("
+                       "'local_hmi_pid','Local HMI PID',1,'position',100,'reverse','auto',"
+                       "'{\"deviceId\":\"0\",\"segment\":\"LW\",\"address\":\"10\",\"type\":\"FLOAT\",\"length\":2,\"bitStart\":-1}',"
+                       "'{\"source\":\"constant\",\"value\":50}',"
+                       "'{\"deviceId\":\"0\",\"segment\":\"LW\",\"address\":\"20\",\"type\":\"FLOAT\",\"length\":2,\"bitStart\":-1}',"
+                       "'{\"enabled\":false}','{\"enabled\":false}','{\"enabled\":false}',"
+                       "1.0,10.0,0.0,0.0,0.0,0.0,100.0,0.0,100.0,2000,'hold',0)")};
+    if (localHmiPassed)
+    {
+        for (const QString& statement : sql)
+        {
+            if (!projectDb.session()->handle()->execSQL(
+                    statement.toStdString(), std::string()))
+            {
+                localHmiPassed = false;
+                break;
+            }
+        }
+        projectDb.close();
+    }
+
+    CRuntimeServiceRegistry registry;
+    CVirtualPlcService virtualPlc;
+    virtualPlc.setServiceRegistry(&registry);
+    if (localHmiPassed)
+    {
+        localHmiPassed = registry.initServices()
+            && virtualPlc.initVirtualPlc()
+            && registry.registerService("virtual_plc_service", &virtualPlc);
+    }
+    const QVariantMap pvAddress{
+        {QStringLiteral("deviceId"), QStringLiteral("0")},
+        {QStringLiteral("segment"), QStringLiteral("LW")},
+        {QStringLiteral("address"), QStringLiteral("10")},
+        {QStringLiteral("type"), QStringLiteral("FLOAT")},
+        {QStringLiteral("length"), 2},
+        {QStringLiteral("bitStart"), -1}};
+    const QVariantMap outAddress{
+        {QStringLiteral("deviceId"), QStringLiteral("0")},
+        {QStringLiteral("segment"), QStringLiteral("LW")},
+        {QStringLiteral("address"), QStringLiteral("20")},
+        {QStringLiteral("type"), QStringLiteral("FLOAT")},
+        {QStringLiteral("length"), 2},
+        {QStringLiteral("bitStart"), -1}};
+    CRuntimeVariableWriteResult writeResult;
+    if (localHmiPassed)
+    {
+        localHmiPassed = virtualPlc.writeRuntimeAddress(pvAddress, 40, writeResult)
+            && virtualPlc.writeRuntimeAddress(outAddress, 0, writeResult);
+    }
+    CPidRuntimeService pidService;
+    pidService.setVirtualPlcService(&virtualPlc);
+    if (localHmiPassed)
+    {
+        localHmiPassed = pidService.loadProject(projectPath.toStdString());
+    }
+    QElapsedTimer localTimer;
+    localTimer.start();
+    while (localHmiPassed && localTimer.elapsed() < 450)
+    {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(10);
+    }
+    QVariant outputValue;
+    const QVariantList states = pidService.snapshot();
+    if (localHmiPassed)
+    {
+        const QVariantMap state = states.isEmpty() ? QVariantMap() : states.first().toMap();
+        localHmiPassed = virtualPlc.readRuntimeAddress(outAddress, outputValue)
+            && outputValue.toDouble() > 0.0
+            && outputValue.toDouble() <= 100.0
+            && state.value(QStringLiteral("status")).toInt() == 1
+            && qFuzzyCompare(state.value(QStringLiteral("pv")).toDouble() + 1.0, 41.0)
+            && qFuzzyCompare(state.value(QStringLiteral("sp")).toDouble() + 1.0, 51.0);
+        if (!localHmiPassed)
+        {
+            qWarning().noquote() << QStringLiteral(
+                "PID Local HMI diagnostic: states=%1 output=%2 error=%3")
+                    .arg(QString::fromUtf8(QJsonDocument::fromVariant(states).toJson(
+                             QJsonDocument::Compact)),
+                         outputValue.toString(), QString::fromStdString(pidService.lastError()));
+        }
+    }
+    pidService.unloadProject();
+    virtualPlc.shutdownVirtualPlc();
+    registry.shutdownServices();
+    passed = passed && localHmiPassed;
+
+    if (!passed)
+        qWarning("PID runtime controller smoke test failed");
+    else
+        qInfo("PID runtime controller smoke test passed");
+    return passed;
+}

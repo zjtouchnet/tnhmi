@@ -1,0 +1,116 @@
+#include "document/AtomicBuildArtifact.h"
+
+#include <QDir>
+#include <QCryptographicHash>
+#include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
+#include <QUuid>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) *errorMessage = message;
+    return false;
+}
+
+QString stagingPrefix(const QFileInfo &target)
+{
+    QString name = target.fileName();
+#ifdef Q_OS_WIN
+    name = name.toCaseFolded();
+#endif
+    // A full target basename plus UUID can push an otherwise valid Windows
+    // output path past the SQLite VFS limit. Keep the stage beside its target
+    // but use a bounded, target-scoped identifier instead of duplicating it.
+    const QByteArray key = QCryptographicHash::hash(
+        name.toUtf8(), QCryptographicHash::Sha256).toHex().left(32);
+    return QStringLiteral(".tnbuild-%1-").arg(QString::fromLatin1(key));
+}
+}
+
+QString AtomicBuildArtifact::stagingPath(const QString &targetFilePath)
+{
+    const QFileInfo target(targetFilePath);
+    return target.dir().filePath(
+        stagingPrefix(target) + QUuid::createUuid().toString(QUuid::WithoutBraces));
+}
+
+void AtomicBuildArtifact::cleanupStale(const QString &targetFilePath)
+{
+    const QFileInfo target(targetFilePath);
+    QFile::remove(
+        target.dir().filePath(
+            QStringLiteral(".%1.runtime-ready.json")
+                .arg(target.fileName())));
+    const QString legacyPrefix =
+        QStringLiteral(".%1.tnbuild-").arg(target.fileName());
+    const QString prefix = stagingPrefix(target);
+    const QFileInfoList files =
+        target.dir().entryInfoList(QDir::Files | QDir::Hidden, QDir::Name);
+    for (const QFileInfo &file : files) {
+        if (file.fileName().startsWith(prefix)
+            || file.fileName().startsWith(legacyPrefix)) {
+            QFile::remove(file.absoluteFilePath());
+        }
+    }
+}
+
+bool AtomicBuildArtifact::publish(const QString &stagingFilePath,
+                                  const QString &targetFilePath,
+                                  QString *errorMessage)
+{
+    QFile input(stagingFilePath);
+    if (!input.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage, input.errorString());
+    }
+    if (!QDir().mkpath(QFileInfo(targetFilePath).absolutePath())) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create build output directory."));
+    }
+    QSaveFile output(targetFilePath);
+    output.setDirectWriteFallback(false);
+    if (!output.open(QIODevice::WriteOnly)) {
+        return fail(errorMessage, output.errorString());
+    }
+    QByteArray buffer;
+    buffer.resize(1024 * 1024);
+    while (!input.atEnd()) {
+        const qint64 count = input.read(buffer.data(), buffer.size());
+        if (count < 0) {
+            output.cancelWriting();
+            return fail(errorMessage, input.errorString());
+        }
+        if (count > 0 && output.write(buffer.constData(), count) != count) {
+            output.cancelWriting();
+            return fail(errorMessage, output.errorString());
+        }
+    }
+    input.close();
+    if (!output.commit()) {
+        return fail(errorMessage, output.errorString());
+    }
+    // The target database may have been opened in WAL mode by a previous
+    // runtime process.  Once the main database has been atomically replaced,
+    // those sidecars belong to the old database image and must never be
+    // replayed against the newly compiled artifact.
+    const QString walPath = targetFilePath + QStringLiteral("-wal");
+    const QString shmPath = targetFilePath + QStringLiteral("-shm");
+    if ((QFileInfo::exists(walPath) && !QFile::remove(walPath))
+        || (QFileInfo::exists(shmPath) && !QFile::remove(shmPath))) {
+        return fail(errorMessage,
+                    QStringLiteral("The runtime project was replaced, but stale SQLite sidecar files could not be removed."));
+    }
+    discard(stagingFilePath);
+    return true;
+}
+
+void AtomicBuildArtifact::discard(const QString &stagingFilePath)
+{
+    if (!stagingFilePath.trimmed().isEmpty()) {
+        QFile::remove(stagingFilePath);
+        QFile::remove(stagingFilePath + QStringLiteral("-wal"));
+        QFile::remove(stagingFilePath + QStringLiteral("-shm"));
+    }
+}

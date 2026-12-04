@@ -1,0 +1,1317 @@
+#include "workspace/HmiPictureSelectDialog.h"
+
+#include "ai/CommonPictureCategoryUtils.h"
+#include "common/CommonPictureCatalog.h"
+#include "picture_search/DesignerPictureSearchIndex.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "workspace/PictureStateSelectionUtils.h"
+#include "workspace/PictureGridPagination.h"
+#include "hmi_draw_catalog.h"
+#include "hmi_draw.h"
+
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QClipboard>
+#include <QCache>
+#include <QEvent>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFileInfo>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QListWidgetItem>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSizePolicy>
+#include <QStyledItemDelegate>
+#include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QTreeWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <climits>
+
+namespace {
+constexpr int kThumbnailIconEdge = 72;
+constexpr int kThumbnailGridWidth = 76;
+constexpr int kThumbnailGridHeight = 74;
+constexpr int kStateThumbnailEdge = 52;
+constexpr int kStateListWidth = 116;
+constexpr int kCommonCategoryRole = Qt::UserRole + 100;
+constexpr int kCommonGroupRole = Qt::UserRole + 101;
+constexpr int kStateIndexRole = Qt::UserRole + 102;
+
+QString normalizedPictureFileExt(const QString &fileExt)
+{
+    return fileExt.trimmed().toLower();
+}
+
+QString normalizedCommonPictureDisplayPath(const QString &value)
+{
+    return value.trimmed().replace(QLatin1Char('.'), QLatin1Char('/'));
+}
+
+bool isTransparentColorText(const QString &text)
+{
+    return text.trimmed().compare(QStringLiteral("transparent"), Qt::CaseInsensitive) == 0;
+}
+
+QString normalizedPictureColorText(const QString &colorText)
+{
+    const QString trimmed = colorText.trimmed();
+    if (trimmed.isEmpty() || trimmed == QStringLiteral("-1")) {
+        return trimmed;
+    }
+
+    const QColor color(trimmed);
+    if (!color.isValid()) {
+        return QString();
+    }
+    return color.alpha() == 0 || isTransparentColorText(trimmed)
+        ? QStringLiteral("transparent")
+        : color.name(QColor::HexRgb);
+}
+
+QString normalizedPictureColorNodeText(const QString &colorText)
+{
+    const QColor color(colorText.trimmed());
+    if (!color.isValid()) {
+        return QString();
+    }
+    return color.alpha() >= 255 ? color.name(QColor::HexRgb) : color.name(QColor::HexArgb);
+}
+
+QString commonTreeItemKey(const QString &categoryKey, const QString &groupKey)
+{
+    return QStringLiteral("%1|%2").arg(categoryKey.trimmed(), groupKey.trimmed());
+}
+
+QVector<CommonPictureCatalog::GroupEntry> cachedCommonGroupEntries(const QString &categoryKey);
+
+QTreeWidgetItem *firstLeafItem(QTreeWidgetItem *item)
+{
+    if (item == nullptr) {
+        return nullptr;
+    }
+    if (item->childCount() <= 0) {
+        return item;
+    }
+    for (int index = 0; index < item->childCount(); ++index) {
+        if (QTreeWidgetItem *leaf = firstLeafItem(item->child(index)); leaf != nullptr) {
+            return leaf;
+        }
+    }
+    return item;
+}
+
+void expandItemPath(QTreeWidgetItem *item)
+{
+    for (QTreeWidgetItem *current = item; current != nullptr; current = current->parent()) {
+        current->setExpanded(true);
+    }
+}
+
+QString displayTextForCommonPictureCategory(const QString &categoryKey,
+                                            const QString &categoryTitle = QString())
+{
+    const QString trimmedTitle = categoryTitle.trimmed();
+    if (TranslationManager::instance().currentLanguage() == QStringLiteral("cn") && !trimmedTitle.isEmpty()) {
+        return normalizedCommonPictureDisplayPath(trimmedTitle);
+    }
+    return normalizedCommonPictureDisplayPath(categoryKey);
+}
+
+QString leafTextForCommonPictureCategory(const QString &categoryKey,
+                                         const QString &categoryTitle = QString())
+{
+    const QString displayPath = displayTextForCommonPictureCategory(categoryKey, categoryTitle);
+    const int separatorIndex = displayPath.lastIndexOf(QLatin1Char('/'));
+    return separatorIndex >= 0 ? displayPath.mid(separatorIndex + 1).trimmed() : displayPath;
+}
+
+class PureIconItemDelegate : public QStyledItemDelegate
+{
+public:
+    explicit PureIconItemDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem viewOption(option);
+        initStyleOption(&viewOption, index);
+        viewOption.text.clear();
+        painter->save();
+        painter->setClipRect(viewOption.rect);
+        painter->fillRect(viewOption.rect, Qt::transparent);
+        if (viewOption.state.testFlag(QStyle::State_Selected)) {
+            painter->fillRect(viewOption.rect, QColor(0xD9, 0xEB, 0xFA));
+        }
+        painter->restore();
+
+        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+        if (icon.isNull()) {
+            return;
+        }
+
+        const QSize availableSize = viewOption.decorationSize.isValid()
+            ? viewOption.decorationSize
+            : viewOption.rect.size();
+        const QSize actualSize = icon.actualSize(availableSize, QIcon::Normal, QIcon::Off);
+        const QRect iconRect(QPoint(0, 0), actualSize);
+        const QRect alignedRect = QStyle::alignedRect(viewOption.direction,
+                                                      Qt::AlignCenter,
+                                                      iconRect.size(),
+                                                      viewOption.rect);
+        icon.paint(painter, alignedRect, Qt::AlignCenter, QIcon::Normal, QIcon::Off);
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        Q_UNUSED(index);
+        return option.decorationSize.isValid() ? option.decorationSize : option.rect.size();
+    }
+};
+
+QIcon buildThumbnailIcon(const QPixmap &sourcePixmap, const QSize &previewSize, qreal devicePixelRatio)
+{
+    constexpr int kThumbnailInnerMargin = 4;
+    const qreal effectiveDevicePixelRatio = qMax<qreal>(1.0, devicePixelRatio);
+    const QSize physicalCanvasSize(qMax(1, qRound(previewSize.width() * effectiveDevicePixelRatio)),
+                                   qMax(1, qRound(previewSize.height() * effectiveDevicePixelRatio)));
+    QPixmap canvas(physicalCanvasSize);
+    canvas.setDevicePixelRatio(effectiveDevicePixelRatio);
+    canvas.fill(Qt::transparent);
+
+    if (sourcePixmap.isNull()) {
+        return QIcon(canvas);
+    }
+
+    QPainter painter(&canvas);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    const QRect targetRect(0,
+                           0,
+                           qMax(1, previewSize.width()),
+                           qMax(1, previewSize.height()));
+    const QRect contentRect = targetRect.adjusted(kThumbnailInnerMargin,
+                                                  kThumbnailInnerMargin,
+                                                  -kThumbnailInnerMargin,
+                                                  -kThumbnailInnerMargin);
+    const qreal sourceWidth = sourcePixmap.width() / sourcePixmap.devicePixelRatioF();
+    const qreal sourceHeight = sourcePixmap.height() / sourcePixmap.devicePixelRatioF();
+    const QPointF topLeft(contentRect.center().x() - sourceWidth / 2.0,
+                          contentRect.center().y() - sourceHeight / 2.0);
+    painter.drawPixmap(topLeft, sourcePixmap);
+    return QIcon(canvas);
+}
+
+QString formatFileSize(int bytes)
+{
+    if (bytes >= 1024 * 1024) {
+        return QString::number(bytes / 1024.0 / 1024.0, 'f', 1) + QStringLiteral(" MB");
+    }
+    if (bytes >= 1024) {
+        return QString::number(bytes / 1024.0, 'f', 1) + QStringLiteral(" KB");
+    }
+    return QString::number(bytes) + QStringLiteral(" B");
+}
+
+QVector<HmiPictureFolder> &systemFolderCache()
+{
+    static QVector<HmiPictureFolder> cache;
+    return cache;
+}
+
+bool &systemFolderCacheReady()
+{
+    static bool ready = false;
+    return ready;
+}
+
+QCache<QString, HmiPicturePage> &systemPageCache()
+{
+    static QCache<QString, HmiPicturePage> cache(64 * 1024 * 1024);
+    return cache;
+}
+
+QString systemPageCacheKey(const QStringList &dirIds,
+                           const QString &keyword,
+                           int currentPage,
+                           int pageSize,
+                           const QString &fileExtFilter)
+{
+    return QStringLiteral("%1|%2|%3|%4|%5")
+        .arg(dirIds.join(QStringLiteral(",")),
+             keyword.trimmed().toLower(),
+             QString::number(currentPage),
+             QString::number(pageSize),
+             fileExtFilter.trimmed().toLower());
+}
+
+QHash<QString, QVector<CommonPictureCatalog::GroupEntry>> &commonGroupEntriesCache()
+{
+    static QHash<QString, QVector<CommonPictureCatalog::GroupEntry>> cache;
+    return cache;
+}
+
+QVector<CommonPictureCatalog::GroupEntry> cachedCommonGroupEntries(const QString &categoryKey)
+{
+    const QString trimmedKey = categoryKey.trimmed();
+    auto &cache = commonGroupEntriesCache();
+    const auto it = cache.constFind(trimmedKey);
+    if (it != cache.constEnd()) {
+        return it.value();
+    }
+    const QVector<CommonPictureCatalog::GroupEntry> groups =
+        CommonPictureCatalog::groupEntriesForCategory(trimmedKey);
+    cache.insert(trimmedKey, groups);
+    return groups;
+}
+
+QVariantMap normalizedPictureState(const QVariantMap &rawState, bool commonPicture)
+{
+    QVariantMap state;
+    state.insert(QStringLiteral("value"), rawState.value(QStringLiteral("value")).toString().trimmed());
+    const QString imageSource = rawState.value(QStringLiteral("imageSource")).toString().trimmed();
+    state.insert(QStringLiteral("imageSource"), imageSource);
+    const QVariantMap rawOptions = rawState.value(QStringLiteral("pic_options")).toMap();
+    const bool useImage = rawState.contains(QStringLiteral("useImage"))
+        ? rawState.value(QStringLiteral("useImage")).toBool()
+        : (!imageSource.isEmpty() || !rawOptions.isEmpty());
+    state.insert(QStringLiteral("useImage"), useImage);
+    state.insert(QStringLiteral("isDefault"), rawState.value(QStringLiteral("isDefault")).toBool());
+    state.insert(QStringLiteral("color"),
+                 normalizedPictureColorText(rawState.value(QStringLiteral("color")).toString()));
+    state.insert(QStringLiteral("colorNode"),
+                 normalizedPictureColorNodeText(rawState.value(QStringLiteral("colorNode")).toString()));
+
+    QVariantMap options = rawOptions;
+    if (commonPicture) {
+        const QString normalizedColor = state.value(QStringLiteral("color")).toString().trimmed();
+        // Empty and -1 mean that the state does not override the gallery
+        // resource color. Keep the color already carried by pic_options so
+        // gallery preview, click insertion, and drag insertion stay identical.
+        if (!normalizedColor.isEmpty() && normalizedColor != QStringLiteral("-1")) {
+            options.insert(QStringLiteral("color"), normalizedColor);
+        }
+    }
+    state.insert(QStringLiteral("pic_options"), options);
+    return state;
+}
+
+QVariantMap normalizedPictureSelectionImpl(const QVariantMap &selection)
+{
+    const bool commonPicture = CommonPictureCatalog::isCommonPictureLibrary(selection);
+    QVariantMap normalized;
+    if (selection.contains(QStringLiteral("value"))) {
+        normalized.insert(QStringLiteral("value"), selection.value(QStringLiteral("value")));
+    }
+
+    QVariantList states;
+    const QVariantList rawStates = selection.value(QStringLiteral("imageStates")).toList();
+    states.reserve(rawStates.size());
+    bool hasDefault = false;
+    for (const QVariant &entry : rawStates) {
+        const QVariantMap state = normalizedPictureState(entry.toMap(), commonPicture);
+        if (state.value(QStringLiteral("isDefault")).toBool()) {
+            hasDefault = true;
+        }
+        states.push_back(state);
+    }
+    if (!hasDefault && !states.isEmpty()) {
+        QVariantMap state = states.first().toMap();
+        state.insert(QStringLiteral("isDefault"), true);
+        states[0] = state;
+    }
+    normalized.insert(QStringLiteral("imageStates"), states);
+    return states.isEmpty() ? QVariantMap() : normalized;
+}
+
+QVariantMap buildSystemPictureSelectionImpl(const QString &fileName)
+{
+    QString trimmedFileName = fileName.trimmed();
+    if (trimmedFileName.startsWith(QLatin1Char('@'))) {
+        trimmedFileName.remove(0, 1);
+        trimmedFileName = trimmedFileName.trimmed();
+    }
+    if (trimmedFileName.isEmpty()) {
+        return QVariantMap();
+    }
+    const QString imageReference = QLatin1Char('@') + trimmedFileName;
+
+    CommonPictureCatalog::PictureCatalogEntry entry;
+    if (CommonPictureCatalog::findPictureByFileName(trimmedFileName, &entry)) {
+        QVariantMap preset = CommonPictureCatalog::buildPresetProps(entry);
+        if (!preset.isEmpty()) {
+            QVariantList states = preset.value(QStringLiteral("imageStates")).toList();
+            for (QVariant &value : states) {
+                QVariantMap state = value.toMap();
+                state.insert(QStringLiteral("imageSource"), QLatin1Char('@') + HmiDraw::shortName(state.value(QStringLiteral("imageSource")).toString()));
+                value = state;
+            }
+            preset.insert(QStringLiteral("imageStates"), states);
+            if (preset.contains(QStringLiteral("imageSource"))) preset.insert(QStringLiteral("imageSource"), imageReference);
+            return normalizedPictureSelectionImpl(preset);
+        }
+    }
+
+    QVariantMap state;
+    state.insert(QStringLiteral("value"), QStringLiteral("0"));
+    state.insert(QStringLiteral("isDefault"), true);
+    state.insert(QStringLiteral("useImage"), true);
+    state.insert(QStringLiteral("imageSource"), imageReference);
+    state.insert(QStringLiteral("color"), QString());
+    state.insert(QStringLiteral("colorNode"), QString());
+    state.insert(QStringLiteral("pic_options"), QVariantMap());
+
+    QVariantMap selection;
+    selection.insert(QStringLiteral("imageStates"), QVariantList{state});
+    return normalizedPictureSelectionImpl(selection);
+}
+
+QString primaryImageSourceImpl(const QVariantMap &selection)
+{
+    const QVariantList states = selection.value(QStringLiteral("imageStates")).toList();
+    for (const QVariant &entry : states) {
+        const QString imageSource = entry.toMap().value(QStringLiteral("imageSource")).toString().trimmed();
+        if (!imageSource.isEmpty()) {
+            return imageSource;
+        }
+    }
+    return QString();
+}
+
+QString displayNameImpl(const QVariantMap &selection)
+{
+    if (selection.isEmpty()) {
+        return QString();
+    }
+
+    const QString imageSource = primaryImageSourceImpl(selection);
+    if (imageSource.isEmpty()) {
+        return QString();
+    }
+    const QString databaseFileName = imageSource.startsWith(QLatin1Char('@'))
+        ? imageSource.mid(1).trimmed() : imageSource;
+    const QString fileName = QFileInfo(databaseFileName).fileName().trimmed();
+    return fileName.isEmpty() ? imageSource : fileName;
+}
+
+QVariantMap buttonIcoPreviewState(const QVariantMap &selection)
+{
+    QVariantMap state = CommonPictureCatalog::resolveState(selection);
+    const QVariantList states = selection.value(QStringLiteral("imageStates")).toList();
+    for (const QVariant &entry : states) {
+        const QVariantMap candidate = entry.toMap();
+        if (candidate.value(QStringLiteral("value")).toString().trimmed() == QStringLiteral("1")) {
+            return candidate;
+        }
+    }
+    return state;
+}
+
+bool pictureSelectionsEqual(const QVariantMap &lhs, const QVariantMap &rhs)
+{
+    return normalizedPictureSelectionImpl(lhs) == normalizedPictureSelectionImpl(rhs);
+}
+
+} // namespace
+
+HmiPictureSelectDialog::HmiPictureSelectDialog(const QVariantMap &initialPicture,
+                                               FileFilter fileFilter,
+                                               LibraryScope libraryScope,
+                                               const QString &initialCommonGroup,
+                                               bool allowStateAppend,
+                                               QWidget *parent)
+    : QDialog(parent)
+    , m_fileFilter(fileFilter)
+    , m_libraryScope(fileFilter == FileFilter::SvgOnly ? LibraryScope::SystemOnly : libraryScope)
+    , m_allowStateAppend(allowStateAppend)
+    , m_initialCommonGroup(initialCommonGroup.trimmed())
+    , m_initialPicture(normalizedPictureSelectionImpl(initialPicture))
+{
+    buildUi();
+    restoreInitialContext();
+}
+
+QVariantMap HmiPictureSelectDialog::selectedPicture() const
+{
+    return m_selectedPicture;
+}
+
+QVariantMap HmiPictureSelectDialog::choosePicture(QWidget *parent,
+                                                  const QVariantMap &initialPicture,
+                                                  FileFilter fileFilter,
+                                                  LibraryScope libraryScope,
+                                                  const QString &initialCommonGroup,
+                                                  bool allowStateAppend)
+{
+    HmiPictureSelectDialog dialog(initialPicture,
+                                  fileFilter,
+                                  libraryScope,
+                                  initialCommonGroup,
+                                  allowStateAppend,
+                                  parent);
+    if (dialog.exec() != QDialog::Accepted) {
+        return QVariantMap();
+    }
+    return dialog.selectedPicture();
+}
+
+QVariantMap HmiPictureSelectDialog::buildSystemPictureSelection(const QString &fileName)
+{
+    return buildSystemPictureSelectionImpl(fileName);
+}
+
+QVariantMap HmiPictureSelectDialog::normalizePictureSelection(const QVariantMap &selection)
+{
+    return normalizedPictureSelectionImpl(selection);
+}
+
+QString HmiPictureSelectDialog::primaryImageSource(const QVariantMap &selection)
+{
+    return primaryImageSourceImpl(normalizedPictureSelectionImpl(selection));
+}
+
+QString HmiPictureSelectDialog::displayName(const QVariantMap &selection)
+{
+    return displayNameImpl(normalizedPictureSelectionImpl(selection));
+}
+
+void HmiPictureSelectDialog::buildUi()
+{
+    setWindowTitle(m_fileFilter == FileFilter::SvgOnly ? trs("Select SVG") : trs("Select Picture"));
+    resize(UiScale::dialogSize(1080, 720, this));
+
+    auto *layout = new QVBoxLayout(this);
+
+    auto *splitLayout = new QHBoxLayout();
+    splitLayout->setSpacing(UiScale::px(8, this));
+
+    auto *leftPanel = new QWidget(this);
+    leftPanel->setMinimumWidth(UiScale::px(280, this));
+    auto *leftLayout = new QVBoxLayout(leftPanel);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+
+    if (m_libraryScope == LibraryScope::SystemAndCommon) {
+        auto *sourceRow = new QHBoxLayout();
+        sourceRow->addWidget(new QLabel(trs("Library"), leftPanel));
+        m_sourceCombo = new QComboBox(leftPanel);
+        m_sourceCombo->addItem(trs("System Library"), QStringLiteral("system"));
+        m_sourceCombo->hide(); // One unified hierarchy, including protected system built-ins.
+        sourceRow->addWidget(m_sourceCombo, 1);
+        leftLayout->addLayout(sourceRow);
+    }
+
+    m_folderTree = new QTreeWidget(leftPanel);
+    m_folderTree->setHeaderHidden(true);
+    m_folderTree->setIndentation(UiScale::px(18, this));
+    m_folderTree->setAnimated(true);
+    m_folderTree->setUniformRowHeights(true);
+    leftLayout->addWidget(m_folderTree, 1);
+
+    splitLayout->addWidget(leftPanel, 0);
+
+    auto *rightPanel = new QWidget(this);
+    auto *rightLayout = new QVBoxLayout(rightPanel);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+
+    auto *searchLayout = new QHBoxLayout();
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setPlaceholderText(trs("Search the current library"));
+    m_searchEdit->setMinimumWidth(UiScale::px(320, this));
+    m_searchEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *searchButton = new QPushButton(trs("Search"), this);
+    auto *clearButton = new QPushButton(trs("Clear"), this);
+    m_copyFileNameButton = new QPushButton(trs("Copy File Name"), this);
+    searchLayout->addWidget(new QLabel(trs("Keyword"), this));
+    searchLayout->addWidget(m_searchEdit, 1);
+    searchLayout->addWidget(searchButton);
+    searchLayout->addWidget(clearButton);
+    searchLayout->addWidget(m_copyFileNameButton);
+    rightLayout->addLayout(searchLayout);
+
+    m_pictureList = new QListWidget(this);
+    m_pictureList->setViewMode(QListView::IconMode);
+    m_pictureList->setResizeMode(QListView::Adjust);
+    m_pictureList->setMovement(QListView::Static);
+    m_pictureList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_pictureList->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_pictureList->setItemDelegate(new PureIconItemDelegate(m_pictureList));
+    m_pictureList->setIconSize(UiScale::size(kThumbnailIconEdge, kThumbnailIconEdge, this));
+    m_pictureList->setGridSize(UiScale::size(kThumbnailGridWidth, kThumbnailGridHeight, this));
+    m_pictureList->setSpacing(UiScale::px(1, this));
+    m_pictureList->setWordWrap(false);
+    m_pictureList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_pageResizeTimer = new QTimer(this);
+    m_pageResizeTimer->setSingleShot(true);
+    m_pageResizeTimer->setInterval(80);
+    connect(m_pageResizeTimer, &QTimer::timeout, this, [this]() {
+        if (!updatePageCapacity(true)) return;
+        const QVariantMap keep = m_selectedPicture;
+        refreshPictures();
+        for (int i = 0; i < m_pictureList->count(); ++i) {
+            if (pictureSelectionsEqual(m_pictureList->item(i)->data(Qt::UserRole).toMap(), keep)) {
+                m_pictureList->setCurrentRow(i); break;
+            }
+        }
+    });
+    m_pictureList->viewport()->installEventFilter(this);
+
+    m_statePicturePanel = new QWidget(this);
+    m_statePicturePanel->setFixedWidth(UiScale::px(kStateListWidth, this));
+    auto *statePictureLayout = new QVBoxLayout(m_statePicturePanel);
+    statePictureLayout->setContentsMargins(0, 0, 0, 0);
+    statePictureLayout->setSpacing(UiScale::px(4, this));
+
+    m_statePictureList = new QTreeWidget(m_statePicturePanel);
+    m_statePictureList->setHeaderHidden(true);
+    m_statePictureList->setRootIsDecorated(false);
+    m_statePictureList->setIndentation(0);
+    m_statePictureList->setUniformRowHeights(true);
+    m_statePictureList->setColumnCount(2);
+    m_statePictureList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_statePictureList->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_statePictureList->setIconSize(
+        UiScale::size(kStateThumbnailEdge, kStateThumbnailEdge, this));
+    m_statePictureList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_statePictureList->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_statePictureList->header()->setSectionResizeMode(0, QHeaderView::Fixed);
+    m_statePictureList->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_statePictureList->setColumnWidth(0, UiScale::px(30, this));
+    statePictureLayout->addWidget(m_statePictureList, 1);
+    m_addStateButton = new QPushButton(trs("Add"), m_statePicturePanel);
+    m_addStateButton->setVisible(m_allowStateAppend);
+    m_addStateButton->setEnabled(false);
+    statePictureLayout->addWidget(m_addStateButton);
+    m_statePicturePanel->hide();
+
+    auto *pictureLayout = new QHBoxLayout();
+    pictureLayout->setContentsMargins(0, 0, 0, 0);
+    pictureLayout->setSpacing(UiScale::px(6, this));
+    pictureLayout->addWidget(m_pictureList, 1);
+    pictureLayout->addWidget(m_statePicturePanel);
+    rightLayout->addLayout(pictureLayout, 1);
+
+    auto *pageLayout = new QHBoxLayout();
+    m_statusLabel = new QLabel(this);
+    m_selectedNameLabel = new QLabel(this);
+    m_selectedNameLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_pageLabel = new QLabel(trs("Page 0 / 0"), this);
+    m_prevPageButton = new QPushButton(trs("Prev"), this);
+    m_nextPageButton = new QPushButton(trs("Next"), this);
+    pageLayout->addWidget(m_statusLabel);
+    pageLayout->addWidget(m_selectedNameLabel, 1);
+    pageLayout->addWidget(m_prevPageButton);
+    pageLayout->addWidget(m_pageLabel);
+    pageLayout->addWidget(m_nextPageButton);
+    rightLayout->addLayout(pageLayout);
+
+    splitLayout->addWidget(rightPanel, 1);
+    layout->addLayout(splitLayout, 1);
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    if (QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok)) {
+        okButton->setText(trs("OK"));
+        okButton->setAutoDefault(false);
+        okButton->setDefault(false);
+    }
+    if (QPushButton *cancelButton = m_buttonBox->button(QDialogButtonBox::Cancel)) {
+        cancelButton->setText(trs("Cancel"));
+        cancelButton->setAutoDefault(false);
+    }
+    layout->addWidget(m_buttonBox);
+
+    if (m_sourceCombo != nullptr) {
+        connect(m_sourceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
+            m_currentPage = 1;
+            updateSourceUi();
+            if (usesCommonPictureLibrary()) {
+                loadCommonCategories();
+                if (m_folderTree != nullptr && m_folderTree->currentItem() == nullptr && m_folderTree->topLevelItemCount() > 0) {
+                    QTreeWidgetItem *item = firstLeafItem(m_folderTree->topLevelItem(0));
+                    m_folderTree->setCurrentItem(item);
+                    expandItemPath(item);
+                }
+            } else {
+                loadFolders();
+                if (m_folderTree != nullptr
+                    && m_folderTree->currentItem() == nullptr
+                    && m_folderTree->topLevelItemCount() > 0) {
+                    QTreeWidgetItem *item = m_folderTree->topLevelItem(0);
+                    m_folderTree->setCurrentItem(item);
+                    expandItemPath(item);
+                }
+            }
+            refreshPictures();
+        });
+    }
+    connect(m_folderTree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *, QTreeWidgetItem *) {
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(searchButton, &QPushButton::clicked, this, [this]() {
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(clearButton, &QPushButton::clicked, this, [this]() {
+        m_searchEdit->clear();
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(m_searchEdit, &QLineEdit::returnPressed, this, [this]() {
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(m_prevPageButton, &QPushButton::clicked, this, [this]() {
+        if (m_currentPage > 1) {
+            --m_currentPage;
+            refreshPictures();
+        }
+    });
+    connect(m_nextPageButton, &QPushButton::clicked, this, [this]() {
+        const int totalPages = qMax(1, (m_totalCount + m_pageSize - 1) / m_pageSize);
+        if (m_currentPage < totalPages) {
+            ++m_currentPage;
+            refreshPictures();
+        }
+    });
+    connect(m_pictureList, &QListWidget::itemSelectionChanged, this, &HmiPictureSelectDialog::updateSelectionState);
+    connect(m_pictureList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) {
+        updateSelectionState();
+        if (!m_selectedPicture.isEmpty()) {
+            accept();
+        }
+    });
+    connect(m_statePictureList, &QTreeWidget::itemDoubleClicked, this,
+            [this](QTreeWidgetItem *item, int column) {
+        if (item == nullptr || column != 1) {
+            return;
+        }
+        const QVariantMap selectedState = pictureSelectionForState(
+            m_selectedPicture, item->data(1, kStateIndexRole).toInt());
+        if (selectedState.isEmpty()) {
+            return;
+        }
+        m_selectedPicture = normalizedPictureSelectionImpl(selectedState);
+        if (!m_selectedPicture.isEmpty()) {
+            accept();
+        }
+    });
+    connect(m_statePictureList, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem *current, QTreeWidgetItem *) {
+        m_addStateButton->setEnabled(m_allowStateAppend && current != nullptr);
+    });
+    connect(m_addStateButton, &QPushButton::clicked, this, [this]() {
+        QTreeWidgetItem *item = m_statePictureList->currentItem();
+        if (item == nullptr) {
+            return;
+        }
+        QVariantMap selectedState = pictureSelectionForState(
+            m_selectedPicture, item->data(1, kStateIndexRole).toInt());
+        selectedState = normalizedPictureSelectionImpl(selectedState);
+        if (selectedState.isEmpty()) {
+            return;
+        }
+        m_selectedPicture = pictureSelectionForAppend(selectedState);
+        accept();
+    });
+    connect(m_copyFileNameButton, &QPushButton::clicked, this, [this]() {
+        updateSelectionState();
+        const QString fileName = primaryImageSource(m_selectedPicture);
+        if (!fileName.isEmpty()) {
+            QApplication::clipboard()->setText(fileName);
+        }
+    });
+    connect(m_buttonBox, &QDialogButtonBox::accepted, this, [this]() {
+        updateSelectionState();
+        if (m_selectedPicture.isEmpty()) {
+            QMessageBox::information(this, trs("Select Picture"), trs("Please select one picture first."));
+            return;
+        }
+        accept();
+    });
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    updateSourceUi();
+    updateSelectionState();
+}
+
+void HmiPictureSelectDialog::updateSourceUi()
+{
+    if (m_folderTree != nullptr) {
+        m_folderTree->setVisible(true);
+    }
+}
+
+void HmiPictureSelectDialog::loadFolders()
+{
+    QVector<HmiPictureFolder> folders = systemFolderCache();
+    QString errorMessage;
+    if (!systemFolderCacheReady()) {
+        folders = m_repository.loadFolders(&errorMessage, true);
+        if (errorMessage.isEmpty() || !folders.isEmpty()) {
+            systemFolderCache() = folders;
+            systemFolderCacheReady() = true;
+        }
+    }
+    QSignalBlocker blocker(m_folderTree);
+    m_folderTree->clear();
+    m_folderItemMap.clear();
+    m_commonTreeItemMap.clear();
+
+    if (!errorMessage.isEmpty() && folders.isEmpty()) {
+        m_statusLabel->setText(errorMessage);
+        return;
+    }
+
+    const QIcon folderIcon(QStringLiteral(":/app/icons/ribbon/folder_open.svg"));
+    QHash<QString, QTreeWidgetItem *> itemMap;
+    for (const HmiPictureFolder &folder : folders) {
+        auto *item = new QTreeWidgetItem(QStringList{folder.dirName});
+        item->setData(0, Qt::UserRole, folder.dirId);
+        item->setIcon(0, folderIcon);
+        itemMap.insert(folder.dirId, item);
+        m_folderItemMap.insert(folder.dirId, item);
+    }
+
+    for (const HmiPictureFolder &folder : folders) {
+        QTreeWidgetItem *parentItem = itemMap.value(folder.parentDirId, nullptr);
+        if (parentItem != nullptr) {
+            parentItem->addChild(itemMap.value(folder.dirId));
+        } else {
+            m_folderTree->addTopLevelItem(itemMap.value(folder.dirId));
+        }
+    }
+
+}
+
+void HmiPictureSelectDialog::loadCommonCategories()
+{
+    if (m_folderTree == nullptr || !usesCommonPictureLibrary()) {
+        return;
+    }
+
+    QSignalBlocker blocker(m_folderTree);
+    m_folderTree->clear();
+    m_folderItemMap.clear();
+    m_commonTreeItemMap.clear();
+
+    const QIcon folderIcon(QStringLiteral(":/app/icons/ribbon/folder_open.svg"));
+    const QVector<CommonPictureCatalog::CategoryEntry> categories = CommonPictureCatalog::categories();
+    for (const CommonPictureCatalog::CategoryEntry &entry : categories) {
+        const QString categoryKey = entry.key.trimmed();
+        if (categoryKey.isEmpty()) {
+            continue;
+        }
+
+        auto *categoryItem = new QTreeWidgetItem(QStringList{displayTextForCommonPictureCategory(categoryKey, entry.title)});
+        categoryItem->setData(0, kCommonCategoryRole, categoryKey);
+        categoryItem->setData(0, kCommonGroupRole, QString());
+        categoryItem->setIcon(0, folderIcon);
+        m_folderTree->addTopLevelItem(categoryItem);
+        m_commonTreeItemMap.insert(commonTreeItemKey(categoryKey, QString()), categoryItem);
+        const QVector<CommonPictureCatalog::GroupEntry> groups = cachedCommonGroupEntries(categoryKey);
+        for (const CommonPictureCatalog::GroupEntry &group : groups) {
+            const QString groupKey = group.key.trimmed();
+            if (groupKey.isEmpty()) {
+                continue;
+            }
+
+            auto *groupItem = new QTreeWidgetItem(QStringList{
+                leafTextForCommonPictureCategory(groupKey, group.title)});
+            groupItem->setData(0, kCommonCategoryRole, categoryKey);
+            groupItem->setData(0,
+                               kCommonGroupRole,
+                               isCommonPictureThirdLevelParentGroupKey(groupKey) ? QString() : groupKey);
+            groupItem->setIcon(0, folderIcon);
+            categoryItem->addChild(groupItem);
+
+            if (isCommonPictureThirdLevelParentGroupKey(groupKey)) {
+                const QVector<CommonPictureCatalog::GroupEntry> nestedGroups =
+                    cachedCommonGroupEntries(groupKey);
+                for (const CommonPictureCatalog::GroupEntry &nestedGroup : nestedGroups) {
+                    const QString nestedKey = nestedGroup.key.trimmed();
+                    if (nestedKey.isEmpty()) {
+                        continue;
+                    }
+                    auto *nestedItem = new QTreeWidgetItem(QStringList{
+                        leafTextForCommonPictureCategory(nestedKey, nestedGroup.title)});
+                    nestedItem->setData(0, kCommonCategoryRole, categoryKey);
+                    nestedItem->setData(0, kCommonGroupRole, nestedKey);
+                    nestedItem->setIcon(0, folderIcon);
+                    groupItem->addChild(nestedItem);
+                    m_commonTreeItemMap.insert(commonTreeItemKey(categoryKey, nestedKey), nestedItem);
+                }
+            } else {
+                m_commonTreeItemMap.insert(commonTreeItemKey(categoryKey, groupKey), groupItem);
+            }
+        }
+    }
+}
+
+void HmiPictureSelectDialog::refreshPictures()
+{
+    m_pictureList->setVerticalScrollBarPolicy(m_searchEdit->text().trimmed().isEmpty() ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
+    updatePageCapacity();
+    m_pictureList->clear();
+    m_selectedPicture.clear();
+    m_totalCount = 0;
+
+    const QSize previewSize = m_pictureList != nullptr
+        ? m_pictureList->iconSize()
+        : UiScale::size(kThumbnailIconEdge, kThumbnailIconEdge, this);
+    const qreal previewDevicePixelRatio = m_pictureList != nullptr
+        ? m_pictureList->devicePixelRatioF()
+        : devicePixelRatioF();
+
+    if (usesCommonPictureLibrary()) {
+        const QString keyword = m_searchEdit != nullptr ? m_searchEdit->text().trimmed() : QString();
+        if (!keyword.isEmpty()) {
+            const DesignerPictureSearchIndex semanticIndex;
+            QString semanticError;
+            const QVector<DesignerPictureSearchIndex::Entry> semanticMatches =
+                semanticIndex.search(keyword, QString(), 50, &semanticError);
+            QVector<CommonPictureCatalog::PictureCatalogEntry> fallbackMatches;
+            if (!semanticError.isEmpty())
+                fallbackMatches = CommonPictureCatalog::searchPictures(keyword, QString(), 50);
+            const int matchCount = semanticError.isEmpty()
+                ? semanticMatches.size() : fallbackMatches.size();
+            m_totalCount = matchCount;
+            const int totalPages = qMax(1, (m_totalCount + m_pageSize - 1) / m_pageSize);
+            m_currentPage = qBound(1, m_currentPage, totalPages);
+            const int firstMatch = (m_currentPage - 1) * m_pageSize;
+            const int lastMatch = qMin(firstMatch + m_pageSize, m_totalCount);
+            for (int index = firstMatch; index < lastMatch; ++index) {
+                const CommonPictureCatalog::PictureCatalogEntry &entry = semanticError.isEmpty()
+                    ? semanticMatches.at(index).picture : fallbackMatches.at(index);
+                QVariantMap selection = normalizedPictureSelectionImpl(
+                    CommonPictureCatalog::buildPresetProps(entry));
+                if (selection.isEmpty()) continue;
+                const QVariantMap state = CommonPictureCatalog::resolveState(selection);
+                auto *item = new QListWidgetItem();
+                item->setData(Qt::UserRole, selection);
+                item->setData(Qt::DisplayRole, QVariant());
+                item->setToolTip(semanticError.isEmpty()
+                    ? semanticMatches.at(index).meaning : entry.title);
+                const QPixmap pixmap = CommonPictureCatalog::renderPreviewPixmap(
+                    CommonPictureCatalog::categoryForProps(selection),
+                    CommonPictureCatalog::groupForProps(selection),
+                    CommonPictureCatalog::resolvedStateOptions(selection, state),
+                    previewSize,
+                    previewDevicePixelRatio);
+                if (!pixmap.isNull()) {
+                    item->setIcon(buildThumbnailIcon(pixmap, previewSize, previewDevicePixelRatio));
+                }
+                m_pictureList->addItem(item);
+            }
+            m_pageLabel->setText(trs("Page")
+                                 + QStringLiteral(" %1 / %2").arg(m_currentPage).arg(totalPages));
+            m_statusLabel->setText(trs("Total") + QStringLiteral(": %1").arg(m_totalCount));
+            m_prevPageButton->setEnabled(m_currentPage > 1);
+            m_nextPageButton->setEnabled(m_currentPage < totalPages);
+            restoreInitialSelection();
+            updateSelectionState();
+            return;
+        }
+
+        const QString topCategoryKey = currentCommonCategoryKey();
+        if (topCategoryKey.isEmpty()) {
+            m_pageLabel->setText(trs("Page 0 / 0"));
+            m_statusLabel->setText(trs("Select a category to browse pictures."));
+            m_prevPageButton->setEnabled(false);
+            m_nextPageButton->setEnabled(false);
+            updateSelectionState();
+            return;
+        }
+
+        const QString browseGroupKey = currentCommonGroupKey();
+        if (browseGroupKey.isEmpty()) {
+            m_pageLabel->setText(trs("Page 0 / 0"));
+            m_statusLabel->setText(trs("Select a group to browse pictures."));
+            m_prevPageButton->setEnabled(false);
+            m_nextPageButton->setEnabled(false);
+            updateSelectionState();
+            return;
+        }
+
+        const QVector<CommonPictureCatalog::GroupEntry> groups = cachedCommonGroupEntries(browseGroupKey);
+        const QString browseGroupType = commonPictureLeafToken(browseGroupKey);
+        for (const CommonPictureCatalog::GroupEntry &group : groups) {
+            const QString groupKey = group.key.trimmed();
+            if (groupKey.isEmpty()) {
+                continue;
+            }
+
+            QVariantMap selection;
+            QVariantMap state;
+            QString tooltip;
+            if (topCategoryKey == QStringLiteral("normal")) {
+                selection = CommonPictureCatalog::buildNormalPicPresetProps(browseGroupKey, groupKey);
+                state = CommonPictureCatalog::resolveState(selection);
+                tooltip = QStringLiteral("%1 / %2")
+                    .arg(displayTextForCommonPictureCategory(browseGroupKey),
+                         displayTextForCommonPictureCategory(groupKey, group.title));
+            } else {
+                selection = CommonPictureCatalog::buildPresetProps(browseGroupKey, groupKey);
+                state = browseGroupType == QStringLiteral("button_ico")
+                    ? buttonIcoPreviewState(selection)
+                    : CommonPictureCatalog::resolveState(selection);
+                tooltip = displayTextForCommonPictureCategory(groupKey, group.title);
+            }
+
+            selection = normalizedPictureSelectionImpl(selection);
+            if (selection.isEmpty()) {
+                continue;
+            }
+
+            const QString filterText = QStringLiteral("%1 %2 %3")
+                .arg(groupKey,
+                     group.title.trimmed(),
+                     tooltip);
+            if (!keyword.isEmpty() && !filterText.contains(keyword, Qt::CaseInsensitive)) {
+                continue;
+            }
+
+            auto *item = new QListWidgetItem();
+            item->setData(Qt::UserRole, selection);
+            item->setData(Qt::DisplayRole, QVariant());
+            item->setToolTip(tooltip);
+
+            const QString actualGroupKey = CommonPictureCatalog::groupForProps(selection);
+            const QPixmap pixmap = CommonPictureCatalog::renderPreviewPixmap(browseGroupKey,
+                                                                             actualGroupKey,
+                                                                             CommonPictureCatalog::resolvedStateOptions(selection, state),
+                                                                             previewSize,
+                                                                             previewDevicePixelRatio);
+            if (!pixmap.isNull()) {
+                item->setIcon(buildThumbnailIcon(pixmap, previewSize, previewDevicePixelRatio));
+            }
+            m_pictureList->addItem(item);
+        }
+
+        m_totalCount = m_pictureList->count();
+        m_pageLabel->setText(trs("Page 1 / 1"));
+        m_statusLabel->setText(trs("Total") + QStringLiteral(": %1").arg(m_totalCount));
+        m_prevPageButton->setEnabled(false);
+        m_nextPageButton->setEnabled(false);
+        restoreInitialSelection();
+        updateSelectionState();
+        return;
+    }
+
+    const QString keyword = m_searchEdit->text().trimmed();
+    const QStringList dirIds = keyword.isEmpty() ? selectedDirIds() : QStringList();
+    if (keyword.isEmpty() && dirIds.isEmpty()) {
+        m_pageLabel->setText(trs("Page 0 / 0"));
+        m_statusLabel->setText(trs("Select a folder to browse pictures."));
+        m_prevPageButton->setEnabled(false);
+        m_nextPageButton->setEnabled(false);
+        updateSelectionState();
+        return;
+    }
+
+    const QString fileExtFilter = m_fileFilter == FileFilter::SvgOnly ? QStringLiteral("svg") : QString();
+    QString errorMessage;
+    const QString cacheKey = systemPageCacheKey(dirIds, keyword, m_currentPage, m_pageSize, fileExtFilter);
+    HmiPicturePage page;
+    if (const auto *cachedPage = systemPageCache().object(cacheKey)) {
+        page = *cachedPage;
+    } else {
+        page = m_repository.loadPictures(dirIds,
+                                         keyword,
+                                         m_currentPage,
+                                         m_pageSize,
+                                         fileExtFilter,
+                                         &errorMessage,
+                                         true);
+        if (errorMessage.isEmpty() || !page.records.isEmpty()) {
+            qint64 bytes = 1;
+            for (const auto &record : page.records) bytes += record.fileContent.size() + sizeof(HmiPictureRecord);
+            systemPageCache().insert(cacheKey, new HmiPicturePage(page), int(qMin<qint64>(bytes, INT_MAX)));
+        }
+    }
+
+    m_totalCount = page.totalCount;
+    m_currentPage = page.page;
+    for (const HmiPictureRecord &record : page.records) {
+        const auto descriptor = HmiDraw::decode(record.fileContent, record.fileExt);
+        if (descriptor.native()) continue;
+        if (m_fileFilter == FileFilter::SvgOnly && (normalizedPictureFileExt(record.fileExt) != QStringLiteral("svg")
+            || HmiDraw::decode(record.fileContent, record.fileExt).native())) {
+            continue;
+        }
+        const QPixmap pixmap = HmiPictureRepository::pixmapFromContent(record.fileContent,
+                                                                       record.fileExt,
+                                                                       previewSize,
+                                                                       previewDevicePixelRatio);
+        // Source metadata records the old parser result. Known source repairs
+        // can now render these SVGs without changing their stored records.
+        if (!descriptor.metadata.value(QStringLiteral("renderable"), true).toBool() && pixmap.isNull()) continue;
+        auto *item = new QListWidgetItem();
+        item->setData(Qt::UserRole, buildSystemPictureSelectionImpl(record.fileName));
+        item->setData(Qt::DisplayRole, QVariant());
+        item->setToolTip(QStringLiteral("%1\n%2\n%3")
+            .arg(record.fileName)
+            .arg(record.fileExt)
+            .arg(formatFileSize(record.fileSize)));
+
+        if (!pixmap.isNull()) {
+            item->setIcon(buildThumbnailIcon(pixmap, previewSize, previewDevicePixelRatio));
+        }
+        m_pictureList->addItem(item);
+    }
+
+    const int totalPages = page.globalSearch ? 1 : qMax(1, (m_totalCount + m_pageSize - 1) / m_pageSize);
+    m_pageLabel->setText(trs("Page") + QStringLiteral(" %1 / %2").arg(page.globalSearch ? 1 : m_currentPage).arg(totalPages));
+    if (!errorMessage.isEmpty()) {
+        m_statusLabel->setText(errorMessage);
+    } else {
+        m_statusLabel->setText((page.globalSearch ? trs("Global Search Total") : trs("Total"))
+                               + QStringLiteral(": %1").arg(m_totalCount));
+    }
+    m_prevPageButton->setEnabled(!page.globalSearch && m_currentPage > 1);
+    m_nextPageButton->setEnabled(!page.globalSearch && m_currentPage < totalPages);
+    restoreInitialSelection();
+    updateSelectionState();
+}
+
+QStringList HmiPictureSelectDialog::selectedDirIds() const
+{
+    QTreeWidgetItem *item = m_folderTree->currentItem();
+    if (item == nullptr) {
+        return {};
+    }
+
+    const QString dirId = item->data(0, Qt::UserRole).toString();
+    if (dirId.isEmpty()) {
+        return {};
+    }
+
+    return {dirId};
+}
+
+bool HmiPictureSelectDialog::eventFilter(QObject *watched, QEvent *event)
+{
+    if (m_pictureList && watched == m_pictureList->viewport() && m_pageResizeTimer
+        && (event->type() == QEvent::Resize || event->type() == QEvent::Show)) m_pageResizeTimer->start();
+    return QDialog::eventFilter(watched, event);
+}
+
+bool HmiPictureSelectDialog::updatePageCapacity(bool keepSelection)
+{
+    const int capacity = pictureGridPageCapacity(m_pictureList);
+    if (capacity == m_pageSize) return false;
+    m_currentPage = pictureGridPageForAnchor(m_currentPage, m_pageSize, capacity,
+        keepSelection ? m_pictureList->currentRow() : 0, m_totalCount);
+    m_pageSize = capacity;
+    m_pictureList->setProperty("picturePageSize", capacity);
+    return true;
+}
+
+void HmiPictureSelectDialog::restoreInitialSelection()
+{
+    if (m_initialPicture.isEmpty()) {
+        if (m_pictureList->count() > 0 && m_pictureList->currentItem() == nullptr) {
+            m_pictureList->setCurrentRow(0);
+        }
+        return;
+    }
+
+    for (int row = 0; row < m_pictureList->count(); ++row) {
+        QListWidgetItem *item = m_pictureList->item(row);
+        if (item != nullptr && pictureSelectionsEqual(item->data(Qt::UserRole).toMap(), m_initialPicture)) {
+            m_pictureList->setCurrentItem(item);
+            m_pictureList->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+            updateSelectionState();
+            return;
+        }
+    }
+
+    // The properties dialog passes only the state currently being edited,
+    // while a Common Pic catalog item may contain its complete multi-state
+    // contract. Match the current state's file name as a stable fallback so
+    // reopening the browser still highlights the catalog item it came from.
+    const QString initialImageSource = primaryImageSourceImpl(m_initialPicture);
+    if (usesCommonPictureLibrary() && !initialImageSource.isEmpty()) {
+        for (int row = 0; row < m_pictureList->count(); ++row) {
+            QListWidgetItem *item = m_pictureList->item(row);
+            if (item == nullptr) {
+                continue;
+            }
+            const QVariantList candidateStates = item->data(Qt::UserRole)
+                                                     .toMap()
+                                                     .value(QStringLiteral("imageStates"))
+                                                     .toList();
+            const bool containsInitialState = std::any_of(
+                candidateStates.cbegin(),
+                candidateStates.cend(),
+                [&initialImageSource](const QVariant &stateValue) {
+                    return stateValue.toMap()
+                               .value(QStringLiteral("imageSource"))
+                               .toString()
+                               .trimmed()
+                               .compare(initialImageSource, Qt::CaseInsensitive) == 0;
+                });
+            if (containsInitialState) {
+                m_pictureList->setCurrentItem(item);
+                m_pictureList->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+                updateSelectionState();
+                return;
+            }
+        }
+    }
+
+    if (m_pictureList->count() > 0 && m_pictureList->currentItem() == nullptr) {
+        m_pictureList->setCurrentRow(0);
+    }
+}
+
+void HmiPictureSelectDialog::restoreInitialContext()
+{
+    const bool initialCommonPicture =
+        (m_libraryScope == LibraryScope::SystemAndCommon && m_initialPicture.isEmpty())
+        || CommonPictureCatalog::isCommonPictureLibrary(m_initialPicture);
+    if (m_sourceCombo != nullptr) {
+        const QSignalBlocker blocker(m_sourceCombo);
+        m_sourceCombo->setCurrentIndex(0);
+    }
+    updateSourceUi();
+
+    if (usesCommonPictureLibrary()) {
+        loadCommonCategories();
+        QString initialBrowseGroup = CommonPictureCatalog::categoryForProps(m_initialPicture);
+        if (initialBrowseGroup.isEmpty()) {
+            initialBrowseGroup = m_initialCommonGroup;
+        }
+        const QString initialTopCategory = commonPictureTopCategoryKey(initialBrowseGroup);
+        QTreeWidgetItem *initialItem = nullptr;
+        if (!initialTopCategory.isEmpty()) {
+            initialItem = m_commonTreeItemMap.value(commonTreeItemKey(initialTopCategory, initialBrowseGroup), nullptr);
+            if (initialItem == nullptr) {
+                initialItem = m_commonTreeItemMap.value(commonTreeItemKey(initialTopCategory, QString()), nullptr);
+            }
+        }
+        if (initialItem == nullptr && m_folderTree->topLevelItemCount() > 0) {
+            initialItem = firstLeafItem(m_folderTree->topLevelItem(0));
+        }
+        if (initialItem != nullptr) {
+            m_folderTree->setCurrentItem(initialItem);
+            expandItemPath(initialItem);
+        }
+        refreshPictures();
+        return;
+    }
+
+    loadFolders();
+    const QString initialFileName = primaryImageSourceImpl(m_initialPicture);
+    if (!initialFileName.isEmpty()) {
+        QString dirId;
+        int rowIndex = -1;
+        if (m_repository.locatePicture(initialFileName, &dirId, &rowIndex)) {
+            if (QTreeWidgetItem *item = m_folderItemMap.value(dirId, nullptr); item != nullptr) {
+                m_currentPage = rowIndex >= 0 ? (rowIndex / m_pageSize) + 1 : 1;
+                m_folderTree->setCurrentItem(item);
+                expandItemPath(item);
+            }
+        }
+    } else if (m_folderTree->topLevelItemCount() > 0) {
+        QTreeWidgetItem *item = m_folderTree->topLevelItem(0);
+        m_folderTree->setCurrentItem(item);
+        expandItemPath(item);
+    }
+    refreshPictures();
+}
+
+void HmiPictureSelectDialog::updateSelectionState()
+{
+    QListWidgetItem *item = m_pictureList->currentItem();
+    if (item == nullptr) {
+        m_selectedPicture.clear();
+        m_copyFileNameButton->setEnabled(false);
+        m_selectedNameLabel->clear();
+        m_selectedNameLabel->setToolTip(QString());
+        refreshStatePictures();
+        return;
+    }
+
+    m_selectedPicture = normalizedPictureSelectionImpl(item->data(Qt::UserRole).toMap());
+    const QString selectedName = displayName(m_selectedPicture);
+    m_copyFileNameButton->setEnabled(!primaryImageSource(m_selectedPicture).isEmpty());
+    m_selectedNameLabel->setText(trs("Selected") + QStringLiteral(": ") + selectedName);
+    m_selectedNameLabel->setToolTip(selectedName);
+    refreshStatePictures();
+}
+
+void HmiPictureSelectDialog::refreshStatePictures()
+{
+    m_statePictureList->clear();
+    if (m_selectedPicture.isEmpty()) {
+        m_statePicturePanel->hide();
+        return;
+    }
+
+    const QVariantList states = m_selectedPicture.value(QStringLiteral("imageStates")).toList();
+    const QVariantMap pictureInfo = queryPicInfo(primaryImageSourceImpl(m_selectedPicture));
+    if (states.isEmpty() || !pictureInfo.value(QStringLiteral("isMultiState")).toBool()) {
+        m_statePicturePanel->hide();
+        return;
+    }
+
+    const QSize previewSize = m_statePictureList->iconSize();
+    const qreal devicePixelRatio = m_statePictureList->devicePixelRatioF();
+    for (int index = 0; index < states.size(); ++index) {
+        const QVariantMap state = states.at(index).toMap();
+        auto *item = new QTreeWidgetItem(m_statePictureList);
+        const QString value = state.value(QStringLiteral("value")).toString().trimmed();
+        item->setText(0, value.isEmpty() ? QString::number(index) : value);
+        item->setTextAlignment(0, Qt::AlignCenter);
+        item->setData(1, kStateIndexRole, index);
+        item->setSizeHint(0, UiScale::size(0, kStateThumbnailEdge + 6, this));
+
+        const QPixmap pixmap = CommonPictureCatalog::renderPreviewPixmap(
+            CommonPictureCatalog::categoryForState(m_selectedPicture, state),
+            CommonPictureCatalog::groupForState(m_selectedPicture, state),
+            CommonPictureCatalog::resolvedStateOptions(m_selectedPicture, state),
+            previewSize,
+            devicePixelRatio);
+        if (!pixmap.isNull()) {
+            item->setIcon(1, buildThumbnailIcon(pixmap, previewSize, devicePixelRatio));
+        }
+    }
+    m_statePictureList->setCurrentItem(m_statePictureList->topLevelItem(0));
+    m_statePicturePanel->show();
+}
+
+bool HmiPictureSelectDialog::usesCommonPictureLibrary() const
+{
+    return false;
+}
+
+QString HmiPictureSelectDialog::currentCommonCategoryKey() const
+{
+    if (m_folderTree == nullptr || m_folderTree->currentItem() == nullptr) {
+        return QString();
+    }
+    return m_folderTree->currentItem()->data(0, kCommonCategoryRole).toString().trimmed();
+}
+
+QString HmiPictureSelectDialog::currentCommonGroupKey() const
+{
+    if (m_folderTree == nullptr || m_folderTree->currentItem() == nullptr) {
+        return QString();
+    }
+    return m_folderTree->currentItem()->data(0, kCommonGroupRole).toString().trimmed();
+}

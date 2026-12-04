@@ -1,0 +1,1570 @@
+#include "service/collected_io_runtime_service.h"
+
+#include "app/runtime_performance_metrics.h"
+#include "app/legacy_device_license.h"
+#include "app/runtime_service_registry.h"
+#include "document/runtime_collected_models.h"
+#include "document/runtime_project.h"
+#include "document/runtime_simulation_models.h"
+#include "runtime/collected_device_worker_session.h"
+#include "runtime/runtime_kernel.h"
+#include "runtime/runtime_lua_engine.h"
+#include "runtime/runtime_log_store.h"
+#include "runtime/runtime_page_host.h"
+#include "service/collected_data_storage_service.h"
+#include "service/collected_data_report_service.h"
+#include "service/collected_variable_registry.h"
+#include "service/event_runtime_service.h"
+#include "service/virtual_plc_runtime.h"
+#include "service/virtual_plc_service.h"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+
+#include <thread>
+
+namespace
+{
+struct ExternalBindingDescriptor
+{
+    QString deviceId;
+    QString segment;
+    QString address;
+    QString dataType;
+    int dataLength = 0;
+    int bitStart = -1;
+};
+
+void collectedWriteTraceLog(const QString& message)
+{
+    RuntimeLogStore::append(QStringLiteral("debug"),
+                            QStringLiteral("Collected I/O"),
+                            message.trimmed());
+}
+
+int collectedPumpIntervalMs()
+{
+    return 50;
+}
+
+bool parseRuntimeUniqueKey(
+    const std::string& rawUniqueKey,
+    ExternalBindingDescriptor& outDescriptor)
+{
+    outDescriptor = ExternalBindingDescriptor();
+
+    const QString uniqueKey = QString::fromStdString(rawUniqueKey).trimmed();
+    const QStringList parts = uniqueKey.split(QLatin1Char(':'));
+    if (parts.size() != 5 && parts.size() != 6)
+    {
+        return false;
+    }
+
+    bool lengthOk = false;
+    const int dataLength = parts.at(4).trimmed().toInt(&lengthOk);
+    if (!lengthOk || dataLength <= 0)
+    {
+        return false;
+    }
+
+    outDescriptor.deviceId = parts.at(0).trimmed();
+    outDescriptor.segment = parts.at(1).trimmed();
+    outDescriptor.address = parts.at(2).trimmed();
+    outDescriptor.dataType = parts.at(3).trimmed().toUpper();
+    outDescriptor.dataLength = dataLength;
+    if (parts.size() == 6)
+    {
+        bool bitStartOk = false;
+        outDescriptor.bitStart = parts.at(5).trimmed().toInt(&bitStartOk);
+        if (!bitStartOk || outDescriptor.bitStart < 0) return false;
+    }
+    return !outDescriptor.deviceId.isEmpty()
+        && !outDescriptor.segment.isEmpty()
+        && !outDescriptor.address.isEmpty()
+        && !outDescriptor.dataType.isEmpty();
+}
+
+QVariantMap runtimeAddressInfo(const RuntimeCollectedVariableRecord& record)
+{
+    QVariantMap result;
+    result.insert(QStringLiteral("deviceId"), record.deviceId.trimmed());
+    result.insert(QStringLiteral("segment"), record.segment.trimmed());
+    result.insert(QStringLiteral("address"), record.address.trimmed());
+    result.insert(QStringLiteral("type"), record.dataType.trimmed());
+    result.insert(QStringLiteral("length"), qMax(1, record.dataLength));
+    result.insert(QStringLiteral("bitStart"), record.bitStart);
+    return result;
+}
+
+QVariant defaultCollectedValue(const QString& rawDataType)
+{
+    const QString dataType = rawDataType.trimmed().toUpper();
+    if (dataType == QStringLiteral("BOOL") || dataType == QStringLiteral("BOOLEAN"))
+    {
+        return QVariant(false);
+    }
+    if (dataType == QStringLiteral("FLOAT") || dataType == QStringLiteral("FLOAT32")
+        || dataType == QStringLiteral("DOUBLE") || dataType == QStringLiteral("FLOAT64"))
+    {
+        return QVariant(0.0);
+    }
+    if (dataType == QStringLiteral("STRING") || dataType == QStringLiteral("CHAR")
+        || dataType == QStringLiteral("TEXT"))
+    {
+        return QVariant(QString());
+    }
+    return QVariant(static_cast<qlonglong>(0));
+}
+}
+
+CCollectedIoRuntimeService::CCollectedIoRuntimeService()
+    : m_pServiceRegistry(NULL)
+    , m_bInited(false)
+    , m_bProjectLoaded(false)
+    , m_bUnlicensedCollectionExpired(false)
+    , m_bSimulationEnabled(false)
+    , m_pPumpTimer(NULL)
+    , m_pDataStorageService(new CCollectedDataStorageService())
+    , m_pDataReportService(NULL)
+{
+}
+
+CCollectedIoRuntimeService::~CCollectedIoRuntimeService()
+{
+    shutdownCollectedIoRuntimeService();
+}
+
+bool CCollectedIoRuntimeService::initCollectedIoRuntimeService()
+{
+    unloadProject();
+    m_sLastError.clear();
+    ensurePumpTimer();
+    m_bInited = true;
+    return true;
+}
+
+bool CCollectedIoRuntimeService::shutdownCollectedIoRuntimeService()
+{
+    unloadProject();
+    if (m_pPumpTimer != NULL)
+    {
+        delete m_pPumpTimer;
+        m_pPumpTimer = NULL;
+    }
+    delete m_pDataStorageService;
+    m_pDataStorageService = NULL;
+    delete m_pDataReportService;
+    m_pDataReportService = NULL;
+    m_bInited = false;
+    return true;
+}
+
+void CCollectedIoRuntimeService::setServiceRegistry(CRuntimeServiceRegistry* serviceRegistry)
+{
+    m_pServiceRegistry = serviceRegistry;
+}
+
+void CCollectedIoRuntimeService::setSimulationEnabled(bool enabled)
+{
+    m_bSimulationEnabled = enabled;
+}
+
+bool CCollectedIoRuntimeService::simulationEnabled() const
+{
+    return m_bSimulationEnabled;
+}
+
+bool CCollectedIoRuntimeService::loadProject(const CRuntimeProject& project)
+{
+    if (!m_bInited)
+    {
+        m_sLastError = "collected_runtime_service_not_inited";
+        return false;
+    }
+
+    unloadProject();
+    if (m_bUnlicensedCollectionExpired)
+    {
+        m_sLastError = "collection_trial_expired";
+        return true;
+    }
+    // Runtime-created projects used by previews and focused control tests may
+    // intentionally live only in memory.  Persistence/reporting settings are
+    // stored in the project database, so those optional services can only be
+    // loaded when the project has a backing file.  Normal XDP projects always
+    // have projectPath(), while dedicated storage/report tests provide a real
+    // temporary XDP and still exercise the complete persistence path.
+    if (!project.projectPath().empty())
+    {
+        if (m_pDataStorageService == NULL)
+        {
+            m_pDataStorageService = new CCollectedDataStorageService();
+        }
+        if (m_pDataStorageService == NULL)
+        {
+            m_sLastError = "collected_data_storage_alloc_failed";
+            return false;
+        }
+        QString storageError;
+        if (!m_pDataStorageService->loadProject(project, &storageError))
+        {
+            m_sLastError = storageError.toStdString();
+            return false;
+        }
+        if (m_pDataReportService == NULL)
+        {
+            m_pDataReportService = new CCollectedDataReportService();
+        }
+        if (m_pDataReportService == NULL)
+        {
+            m_sLastError = "collected_data_report_alloc_failed";
+            return false;
+        }
+        CEventRuntimeService* eventService = m_pServiceRegistry != NULL
+            ? static_cast<CEventRuntimeService*>(
+                  m_pServiceRegistry->service("event_runtime_service"))
+            : NULL;
+        m_pDataReportService->setEventRuntimeService(eventService);
+        if (eventService != NULL)
+        {
+            m_tceEventRecordConnection = QObject::connect(
+                eventService, &CEventRuntimeService::tceEventRecordPrepared,
+                eventService,
+                [this](const QByteArray& serializedRow,
+                       const QString& dcEventId, bool budgetReserved) {
+                    if (m_pDataReportService != NULL)
+                    {
+                        m_pDataReportService->acceptEventRecord(
+                            serializedRow, dcEventId, budgetReserved);
+                    }
+                }, Qt::DirectConnection);
+            m_tceEventDropConnection = QObject::connect(
+                eventService, &CEventRuntimeService::tceEventRowsDropped,
+                eventService, [this](qint64 count) {
+                    if (m_pDataReportService != NULL)
+                    {
+                        m_pDataReportService->recordDroppedIceEventRows(count);
+                    }
+                }, Qt::DirectConnection);
+        }
+        QString reportError;
+        if (!m_pDataReportService->loadProject(project, &reportError))
+        {
+            m_sLastError = reportError.toStdString();
+            return false;
+        }
+    }
+    if (m_pServiceRegistry != NULL)
+    {
+        CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+            m_pServiceRegistry->service("collected_variable_registry"));
+        if (registry != NULL && !registry->loadFromProject(project))
+        {
+            m_sLastError = registry->lastError();
+            if (m_sLastError.empty())
+            {
+                m_sLastError = "collected_registry_load_project_failed";
+            }
+            return false;
+        }
+    }
+
+    const RuntimeCollectedDeviceRecordList& deviceRecords = project.collectedDeviceRecords();
+    for (const RuntimeCollectedDeviceRecord& record : deviceRecords)
+    {
+        if (!record.enabled)
+            m_setDisabledDevices.insert(normalizedVariableId(record.deviceId.toStdString()));
+    }
+    std::map<std::string, RuntimeCollectedVariableRecordList> deviceVariableMap;
+    const RuntimeCollectedVariableRecordList& variableRecords = project.collectedVariableRecords();
+    RuntimeLogStore::append(QStringLiteral("info"),
+                            QStringLiteral("Collected"),
+                            QStringLiteral("Collection configuration loaded"),
+                            QStringLiteral("devices=%1 variables=%2")
+                                .arg(deviceRecords.size())
+                                .arg(variableRecords.size()));
+    for (int i = 0; i < variableRecords.size(); ++i)
+    {
+        const std::string deviceKey = normalizedVariableId(variableRecords.at(i).deviceId.toStdString());
+        if (!deviceKey.empty())
+        {
+            deviceVariableMap[deviceKey].push_back(variableRecords.at(i));
+        }
+    }
+    int licensedDeviceLimit = -1;
+#ifdef Q_OS_LINUX
+    const LegacyDeviceLicense::Status license = LegacyDeviceLicense::check();
+    if (license.authorized) licensedDeviceLimit = license.licensedInterfaces;
+#endif
+    for (int i = 0; i < deviceRecords.size() && !m_bSimulationEnabled; ++i)
+    {
+        if (licensedDeviceLimit >= 0
+            && static_cast<int>(m_mapDeviceSessions.size()) >= licensedDeviceLimit)
+        {
+            RuntimeLogStore::append(QStringLiteral("warning"),
+                                    QStringLiteral("Collected"),
+                                    QStringLiteral("Legacy license interface limit reached"));
+            break;
+        }
+        const RuntimeCollectedDeviceRecord& record = deviceRecords.at(i);
+        if (!record.enabled) continue;
+        const std::string deviceKey = normalizedVariableId(record.deviceId.toStdString());
+        if (deviceKey.empty())
+        {
+            continue;
+        }
+
+        CCollectedDeviceWorkerSession* session = new CCollectedDeviceWorkerSession();
+        if (session == NULL || !session->initSession(record))
+        {
+            delete session;
+            m_sLastError = "collected_device_session_init_failed";
+            unloadProject();
+            return false;
+        }
+        const std::map<std::string, RuntimeCollectedVariableRecordList>::const_iterator variableIt =
+            deviceVariableMap.find(deviceKey);
+        if (variableIt != deviceVariableMap.end())
+        {
+            session->setConfiguredVariables(variableIt->second);
+        }
+        m_mapDeviceSessions[deviceKey] = session;
+        RuntimeLogStore::append(QStringLiteral("info"),
+                                QStringLiteral("Collected"),
+                                QStringLiteral("Device session configured"),
+                                QStringLiteral("deviceId=%1 variables=%2")
+                                    .arg(record.deviceId.trimmed())
+                                    .arg(variableIt == deviceVariableMap.end() ? 0 : variableIt->second.size()));
+    }
+
+    m_bProjectLoaded = true;
+    rebuildActiveVariables();
+    startPumpTimer();
+    if (m_bSimulationEnabled)
+    {
+        for (int i = 0; i < variableRecords.size(); ++i)
+        {
+            if (m_setDisabledDevices.count(normalizedVariableId(variableRecords.at(i).deviceId.toStdString())))
+                continue;
+            CRuntimeVariableWriteResult ignored;
+            writeSimulatedValue(variableRecords.at(i),
+                                defaultCollectedValue(variableRecords.at(i).dataType),
+                                ignored,
+                                "simulated_device_default");
+        }
+        RuntimeLogStore::append(QStringLiteral("info"),
+                                QStringLiteral("Collected"),
+                                QStringLiteral("Simulation collection enabled"),
+                                QStringLiteral("devices=0 variables=%1 realSessions=0")
+                                    .arg(variableRecords.size()));
+    }
+    return true;
+}
+
+void CCollectedIoRuntimeService::unloadProject()
+{
+    stopPumpTimer();
+    QObject::disconnect(m_tceEventRecordConnection);
+    m_tceEventRecordConnection = QMetaObject::Connection();
+    QObject::disconnect(m_tceEventDropConnection);
+    m_tceEventDropConnection = QMetaObject::Connection();
+    if (m_pDataStorageService != NULL)
+    {
+        m_pDataStorageService->unloadProject();
+    }
+    if (m_pDataReportService != NULL)
+    {
+        m_pDataReportService->unloadProject();
+    }
+    std::vector<CCollectedDeviceWorkerSession*> sessions;
+    sessions.reserve(m_mapDeviceSessions.size());
+    for (std::map<std::string, CCollectedDeviceWorkerSession*>::iterator it = m_mapDeviceSessions.begin();
+         it != m_mapDeviceSessions.end(); ++it)
+        if (it->second != NULL) sessions.push_back(it->second);
+    m_mapDeviceSessions.clear();
+    // Session destruction stops and joins each acquisition thread.  Keep that
+    // work inside the service lifetime: a detached cleanup can outlive runtime
+    // shutdown and touch Qt's already-destroyed process-wide mutexes.
+    for (std::size_t index = 0; index < sessions.size(); ++index)
+    {
+        delete sessions[index];
+    }
+    m_setActiveVariables.clear();
+    m_setDisabledDevices.clear();
+    m_sLastError.clear();
+    m_bProjectLoaded = false;
+}
+
+void CCollectedIoRuntimeService::expireUnlicensedCollection()
+{
+    if (m_bUnlicensedCollectionExpired) return;
+    m_bUnlicensedCollectionExpired = true;
+    unloadProject();
+    m_sLastError = "collection_trial_expired";
+    RuntimeLogStore::append(QStringLiteral("warning"),
+                            QStringLiteral("Collected"),
+                            QStringLiteral("Unlicensed one-hour collection trial expired"));
+    qWarning() << "Unlicensed one-hour collection trial expired; collection stopped";
+}
+
+void CCollectedIoRuntimeService::ensurePumpTimer()
+{
+    if (m_pPumpTimer != NULL)
+    {
+        return;
+    }
+
+    m_pPumpTimer = new QTimer();
+    m_pPumpTimer->setInterval(collectedPumpIntervalMs());
+    m_pPumpTimer->setSingleShot(false);
+    QObject::connect(m_pPumpTimer, &QTimer::timeout, m_pPumpTimer, [this]() {
+        this->pumpPendingCollectedUpdates();
+    });
+}
+
+void CCollectedIoRuntimeService::startPumpTimer()
+{
+    ensurePumpTimer();
+    if (m_pPumpTimer != NULL && !m_pPumpTimer->isActive())
+    {
+        m_pPumpTimer->start();
+    }
+}
+
+void CCollectedIoRuntimeService::stopPumpTimer()
+{
+    if (m_pPumpTimer != NULL && m_pPumpTimer->isActive())
+    {
+        m_pPumpTimer->stop();
+    }
+}
+
+bool CCollectedIoRuntimeService::syncActiveVariablesFromRuntime()
+{
+    m_sLastError.clear();
+    if (!m_bInited)
+    {
+        m_sLastError = "collected_runtime_service_not_inited";
+        return false;
+    }
+    if (!m_bProjectLoaded)
+    {
+        m_sLastError = "collected_runtime_project_not_loaded";
+        return false;
+    }
+
+    rebuildActiveVariables();
+    return true;
+}
+
+std::size_t CCollectedIoRuntimeService::sessionCount() const
+{
+    return m_mapDeviceSessions.size();
+}
+
+bool CCollectedIoRuntimeService::hasDeviceSession(const std::string& deviceId) const
+{
+    return m_mapDeviceSessions.find(normalizedVariableId(deviceId)) != m_mapDeviceSessions.end();
+}
+
+std::size_t CCollectedIoRuntimeService::activeVariableCountForDevice(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->activeVariableCount();
+}
+
+quint64 CCollectedIoRuntimeService::successfulReadCount(const std::string& variableId)
+{
+    CCollectedVariableRegistry* registry = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CCollectedVariableRegistry*>(
+              m_pServiceRegistry->service("collected_variable_registry"));
+    RuntimeCollectedVariableRecord record;
+    if (registry == NULL
+        || !registry->findVariable(normalizedVariableId(variableId), record))
+    {
+        return 0;
+    }
+    const std::string deviceId =
+        normalizedVariableId(record.deviceId.trimmed().toStdString());
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator sessionIt =
+        m_mapDeviceSessions.find(deviceId);
+    if (sessionIt == m_mapDeviceSessions.end() || sessionIt->second == NULL)
+    {
+        return 0;
+    }
+    return sessionIt->second->successfulReadCount(record.variableId.toStdString());
+}
+
+bool CCollectedIoRuntimeService::isDeviceSessionThreadRunning(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return false;
+    }
+    return it->second->isThreadRunning();
+}
+
+int CCollectedIoRuntimeService::deviceSessionState(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->state();
+}
+
+bool CCollectedIoRuntimeService::isDeviceSessionPluginPrepared(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return false;
+    }
+    return it->second->isPluginPrepared();
+}
+
+bool CCollectedIoRuntimeService::isDeviceSessionPluginLoaded(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return false;
+    }
+    return it->second->isPluginLoaded();
+}
+
+int CCollectedIoRuntimeService::deviceSessionConnectionState(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->connectionState();
+}
+
+int CCollectedIoRuntimeService::deviceSessionReconnectFailureCount(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->reconnectFailureCount();
+}
+
+int CCollectedIoRuntimeService::deviceSessionConsecutiveAbnormalCount(
+    const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->consecutiveAbnormalCount();
+}
+
+qint64 CCollectedIoRuntimeService::deviceSessionReconnectRemainingMs(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->reconnectRemainingMs();
+}
+
+QString CCollectedIoRuntimeService::deviceSessionPluginPath(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return QString();
+    }
+    return QString::fromStdString(it->second->pluginPath());
+}
+
+QString CCollectedIoRuntimeService::deviceSessionPluginProperty(
+    const std::string& deviceId,
+    const QString& name) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return QString();
+    }
+    return it->second->pluginPropertyValue(name);
+}
+
+int CCollectedIoRuntimeService::deviceSessionLastErrorCode(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return 0;
+    }
+    return it->second->lastErrorCode();
+}
+
+QString CCollectedIoRuntimeService::deviceSessionLastErrorText(const std::string& deviceId) const
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return QString();
+    }
+    return it->second->lastErrorText();
+}
+
+bool CCollectedIoRuntimeService::forceDeviceSessionDisconnect(const std::string& deviceId)
+{
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL)
+    {
+        return false;
+    }
+    it->second->forceDisconnect();
+    return true;
+}
+
+bool CCollectedIoRuntimeService::pumpPendingCollectedUpdates()
+{
+    RuntimePerformanceTimer pumpTimer(RuntimePerformanceMetric::CollectionPump);
+    if (m_pServiceRegistry == NULL)
+    {
+        return false;
+    }
+
+    CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+        m_pServiceRegistry->service("virtual_plc_service"));
+    if (virtualPlcService == NULL)
+    {
+        return false;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    CRuntimeKernel* runtimeKernel = static_cast<CRuntimeKernel*>(
+        m_pServiceRegistry->service("runtime_kernel"));
+    CRuntimePageHost* pageHost = runtimeKernel == NULL ? NULL : runtimeKernel->currentPageHost();
+    CRuntimeLuaEngine* luaEngine = pageHost == NULL ? NULL : pageHost->luaEngine();
+
+    bool updated = false;
+    for (std::map<std::string, CCollectedDeviceWorkerSession*>::iterator it = m_mapDeviceSessions.begin();
+         it != m_mapDeviceSessions.end();
+         ++it)
+    {
+        RuntimeCollectedValueUpdateList updates = it->second->takePendingUpdates();
+        pumpTimer.addUnits(static_cast<quint64>(updates.size()));
+        for (int i = 0; i < updates.size(); ++i)
+        {
+            RuntimeCollectedValueUpdate update = updates.at(i);
+            if (qEnvironmentVariableIsSet("TN_APP_V2_COLLECTED_UPDATE_TRACE"))
+            {
+                qInfo().noquote() << QStringLiteral(
+                    "collected update variable=%1 hasValue=%2 timedOut=%3 value=%4 timestamp=%5")
+                    .arg(update.variableId.trimmed(),
+                         update.hasValue ? QStringLiteral("true") : QStringLiteral("false"),
+                         update.isTimedOut ? QStringLiteral("true") : QStringLiteral("false"),
+                         update.value.toString(),
+                         QString::number(update.timestampMs));
+            }
+            RuntimeCollectedVariableRecord record;
+            if (registry != NULL
+                && registry->findVariable(update.variableId.trimmed().toStdString(), record))
+            {
+                if (update.hasValue && !update.isTimedOut
+                    && record.luaEnabled && !record.luaScript.trimmed().isEmpty()
+                    && luaEngine != NULL)
+                {
+                    update.value = luaEngine->evaluateBindingExpressionValue(
+                        record.luaScript, update.value, record.dataType);
+                }
+                if (m_pDataStorageService != NULL)
+                {
+                    m_pDataStorageService->acceptUpdate(record, update);
+                }
+                if (m_pDataReportService != NULL)
+                {
+                    m_pDataReportService->acceptUpdate(record, update);
+                }
+                if (update.isTimedOut)
+                {
+                    virtualPlcService->markExternalDeviceValueTimedOut(
+                        record.deviceId.trimmed().toStdString(),
+                        record.segment.trimmed().toStdString(),
+                        record.address.trimmed().toStdString(),
+                        record.dataType.trimmed().toStdString(),
+                        record.dataLength,
+                        30000,
+                        update.consecutiveFailureCount,
+                        update.timestampMs,
+                        record.bitStart);
+                }
+                else if (update.hasValue)
+                {
+                    virtualPlcService->updateExternalDeviceValue(
+                        record.deviceId.trimmed().toStdString(),
+                        record.segment.trimmed().toStdString(),
+                        record.address.trimmed().toStdString(),
+                        record.dataType.trimmed().toStdString(),
+                        record.dataLength,
+                        update.value,
+                        update.timestampMs,
+                        record.bitStart);
+                }
+            }
+            updated = true;
+        }
+        const QVector<CCollectedDeviceWorkerSession::RuntimeCollectedWriteCompletion> completions =
+            it->second->takePendingWriteCompletions();
+        pumpTimer.addUnits(static_cast<quint64>(completions.size()));
+        for (const CCollectedDeviceWorkerSession::RuntimeCollectedWriteCompletion& completion : completions)
+        {
+            if (completion.success)
+            {
+                virtualPlcService->updateExternalDeviceValue(
+                    completion.record.deviceId.trimmed().toStdString(),
+                    completion.record.segment.trimmed().toStdString(),
+                    completion.record.address.trimmed().toStdString(),
+                    completion.record.dataType.trimmed().toStdString(),
+                    completion.record.dataLength,
+                    completion.value,
+                    0,
+                    completion.record.bitStart);
+            }
+            else
+            {
+                collectedWriteTraceLog(QStringLiteral("asynchronous device write failed | variableId=%1 error=%2 text=%3")
+                    .arg(completion.record.variableId.trimmed(),
+                         QString::fromStdString(completion.errorKey),
+                         completion.errorText));
+            }
+            updated = true;
+        }
+    }
+    if (m_pDataStorageService != NULL)
+    {
+        m_pDataStorageService->tick(QDateTime::currentMSecsSinceEpoch());
+    }
+    if (m_pDataReportService != NULL)
+    {
+        m_pDataReportService->tick(QDateTime::currentMSecsSinceEpoch());
+    }
+    return updated;
+}
+
+bool CCollectedIoRuntimeService::rejectDisabledDevice(
+    const QString& deviceId, CRuntimeVariableWriteResult& outResult)
+{
+    if (!m_setDisabledDevices.count(normalizedVariableId(deviceId.toStdString()))) return false;
+    m_sLastError = "device_disabled";
+    outResult.setSuccess(false);
+    outResult.setDeviceId(deviceId.trimmed().toStdString());
+    outResult.setErrorCode(m_sLastError);
+    return true;
+}
+
+bool CCollectedIoRuntimeService::queueCollectedVariableWrite(
+    const std::string& variableId,
+    const QVariant& value,
+    CRuntimeVariableWriteResult& outResult)
+{
+    outResult.reset();
+    outResult.setSourceKey(variableId);
+    outResult.setRequestedValue(value);
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setSourceType("collected_device_async");
+    if (!m_bInited || !m_bProjectLoaded || m_pServiceRegistry == NULL)
+    {
+        m_sLastError = "collected_runtime_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    RuntimeCollectedVariableRecord record;
+    if (registry == NULL || !registry->findVariable(normalizedVariableId(variableId), record))
+    {
+        m_sLastError = "collected_variable_not_found";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    if (m_bSimulationEnabled)
+    {
+        return writeSimulatedValue(record, value, outResult, "simulated_device_async");
+    }
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator sessionIt =
+        m_mapDeviceSessions.find(normalizedVariableId(record.deviceId.trimmed().toStdString()));
+    if (sessionIt == m_mapDeviceSessions.end() || sessionIt->second == NULL)
+    {
+        m_sLastError = "collected_device_session_not_found";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    QString errorKey;
+    if (!sessionIt->second->queueWriteVariable(record, value, errorKey))
+    {
+        m_sLastError = errorKey.toStdString();
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    outResult.setVariableId(record.variableId.trimmed().toStdString());
+    outResult.setDeviceId(record.deviceId.trimmed().toStdString());
+    outResult.setSegment(record.segment.trimmed().toStdString());
+    outResult.setAddress(record.address.trimmed().toStdString());
+    outResult.setSuccess(true);
+    outResult.setAppliedValue(value);
+    return true;
+}
+
+bool CCollectedIoRuntimeService::queueDeviceAddressWrite(
+    const RuntimeCollectedVariableRecord& record,
+    const QVariant& value,
+    CRuntimeVariableWriteResult& outResult)
+{
+    outResult.reset();
+    m_sLastError.clear();
+    outResult.setRequestedValue(value);
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setSourceType("device_address_async");
+    if (!m_bInited || !m_bProjectLoaded)
+    {
+        m_sLastError = "collected_runtime_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+
+    if (m_bSimulationEnabled)
+    {
+        return writeSimulatedValue(record, value, outResult, "simulated_device_async");
+    }
+
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator sessionIt =
+        m_mapDeviceSessions.find(normalizedVariableId(record.deviceId.trimmed().toStdString()));
+    if (sessionIt == m_mapDeviceSessions.end() || sessionIt->second == NULL)
+    {
+        m_sLastError = "collected_device_session_not_found";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    QString errorKey;
+    if (!sessionIt->second->queueWriteVariable(record, value, errorKey))
+    {
+        m_sLastError = errorKey.toStdString();
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    outResult.setDeviceId(record.deviceId.trimmed().toStdString());
+    outResult.setSegment(record.segment.trimmed().toStdString());
+    outResult.setAddress(record.address.trimmed().toStdString());
+    outResult.setSuccess(true);
+    outResult.setAppliedValue(value);
+    return true;
+}
+
+bool CCollectedIoRuntimeService::writeCollectedVariable(
+    const std::string& variableId,
+    const QVariant& value,
+    CRuntimeVariableWriteResult& outResult)
+{
+    outResult.reset();
+    outResult.setSourceKey(variableId);
+    outResult.setRequestedValue(value);
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setSourceType("collected_device");
+    m_sLastError.clear();
+    collectedWriteTraceLog(QStringLiteral("begin | variableId=%1 value=%2")
+        .arg(QString::fromStdString(variableId), value.toString()));
+
+    if (!m_bInited)
+    {
+        m_sLastError = "collected_runtime_service_not_inited";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    if (!m_bProjectLoaded)
+    {
+        m_sLastError = "collected_runtime_project_not_loaded";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    if (m_pServiceRegistry == NULL)
+    {
+        m_sLastError = "service_registry_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    if (registry == NULL)
+    {
+        m_sLastError = "collected_variable_registry_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    RuntimeCollectedVariableRecord record;
+    const std::string normalizedId = normalizedVariableId(variableId);
+    if (!registry->findVariable(normalizedId, record))
+    {
+        m_sLastError = "collected_variable_not_found";
+        outResult.setErrorCode(m_sLastError);
+        collectedWriteTraceLog(QStringLiteral("variable not found | variableId=%1")
+            .arg(QString::fromStdString(variableId)));
+        return false;
+    }
+
+    outResult.setVariableId(record.variableId.trimmed().toStdString());
+    outResult.setDeviceId(record.deviceId.trimmed().toStdString());
+    outResult.setSegment(record.segment.trimmed().toStdString());
+    outResult.setAddress(record.address.trimmed().toStdString());
+
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    if (m_bSimulationEnabled)
+    {
+        return writeSimulatedValue(record, value, outResult, "simulated_device");
+    }
+
+    const std::string deviceKey = normalizedVariableId(record.deviceId.trimmed().toStdString());
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator sessionIt =
+        m_mapDeviceSessions.find(deviceKey);
+    if (sessionIt == m_mapDeviceSessions.end() || sessionIt->second == NULL)
+    {
+        m_sLastError = "collected_device_session_not_found";
+        outResult.setErrorCode(m_sLastError);
+        collectedWriteTraceLog(QStringLiteral("session missing | variableId=%1 deviceId=%2")
+            .arg(record.variableId.trimmed(), record.deviceId.trimmed()));
+        return false;
+    }
+
+    int errorCode = 0;
+    QString errorText;
+    if (!sessionIt->second->writeVariable(record, value, errorCode, errorText))
+    {
+        m_sLastError = sessionIt->second->lastErrorKey();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "plugin_write_failed";
+        }
+        outResult.setErrorCode(m_sLastError);
+        outResult.setErrorText(errorText.trimmed().isEmpty()
+                                   ? QString::number(errorCode).toStdString()
+                                   : errorText.trimmed().toStdString());
+        collectedWriteTraceLog(QStringLiteral(
+            "device write failed | variableId=%1 deviceId=%2 error=%3 text=%4")
+            .arg(record.variableId.trimmed(),
+                record.deviceId.trimmed(),
+                QString::fromStdString(m_sLastError),
+                errorText));
+        return false;
+    }
+
+    pumpPendingCollectedUpdates();
+
+    outResult.setSuccess(true);
+    outResult.setAppliedValue(value);
+    collectedWriteTraceLog(QStringLiteral(
+        "ok | variableId=%1 deviceId=%2 segment=%3 address=%4 value=%5")
+        .arg(record.variableId.trimmed(),
+             record.deviceId.trimmed(),
+             record.segment.trimmed(),
+             record.address.trimmed(),
+             value.toString()));
+    return true;
+}
+
+bool CCollectedIoRuntimeService::readCollectedVariableNow(
+    const std::string& variableId,
+    QVariant& outValue,
+    CRuntimeVariableWriteResult& outResult)
+{
+    outValue.clear();
+    outResult = CRuntimeVariableWriteResult();
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setSourceType("collected_device_read");
+    if (!m_bInited || !m_bProjectLoaded || m_pServiceRegistry == NULL)
+    {
+        m_sLastError = "collected_runtime_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    RuntimeCollectedVariableRecord record;
+    const std::string normalizedId = normalizedVariableId(variableId);
+    if (registry == NULL || !registry->findVariable(normalizedId, record))
+    {
+        m_sLastError = "collected_variable_not_found";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    if (m_bSimulationEnabled)
+    {
+        return readSimulatedValue(record, outValue, outResult, "simulated_device_read");
+    }
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator sessionIt =
+        m_mapDeviceSessions.find(normalizedVariableId(record.deviceId.trimmed().toStdString()));
+    if (sessionIt == m_mapDeviceSessions.end() || sessionIt->second == NULL)
+    {
+        m_sLastError = "collected_device_session_not_found";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    int errorCode = 0;
+    QString errorText;
+    if (!sessionIt->second->readVariableNow(record, outValue, errorCode, errorText))
+    {
+        m_sLastError = sessionIt->second->lastErrorKey();
+        if (m_sLastError.empty()) m_sLastError = "plugin_read_failed";
+        outResult.setErrorCode(m_sLastError);
+        outResult.setErrorText(errorText.toStdString());
+        return false;
+    }
+    CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+        m_pServiceRegistry->service("virtual_plc_service"));
+    if (virtualPlcService == NULL || !virtualPlcService->updateExternalDeviceValue(
+            record.deviceId.trimmed().toStdString(), record.segment.trimmed().toStdString(),
+            record.address.trimmed().toStdString(), record.dataType.trimmed().toStdString(),
+            record.dataLength, outValue, 0, record.bitStart))
+    {
+        m_sLastError = "runtime_address_update_failed";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    outResult.setSuccess(true);
+    outResult.setVariableId(record.variableId.trimmed().toStdString());
+    outResult.setDeviceId(record.deviceId.trimmed().toStdString());
+    outResult.setSegment(record.segment.trimmed().toStdString());
+    outResult.setAddress(record.address.trimmed().toStdString());
+    outResult.setAppliedValue(outValue);
+    m_sLastError.clear();
+    return true;
+}
+
+bool CCollectedIoRuntimeService::readDeviceAddressNow(const RuntimeCollectedVariableRecord& record,
+                                                       QVariant& outValue,
+                                                       CRuntimeVariableWriteResult& outResult)
+{
+    outValue.clear();
+    outResult = CRuntimeVariableWriteResult();
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setSourceType("device_address_read");
+    if (!m_bInited || !m_bProjectLoaded)
+    {
+        m_sLastError = "collected_runtime_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    if (m_bSimulationEnabled)
+    {
+        return readSimulatedValue(record, outValue, outResult, "simulated_device_read");
+    }
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator sessionIt =
+        m_mapDeviceSessions.find(normalizedVariableId(record.deviceId.trimmed().toStdString()));
+    if (sessionIt == m_mapDeviceSessions.end() || sessionIt->second == NULL) {
+        m_sLastError = "collected_device_session_not_found"; outResult.setErrorCode(m_sLastError); return false;
+    }
+    int errorCode = 0; QString errorText;
+    if (!sessionIt->second->readVariableNow(record, outValue, errorCode, errorText)) {
+        m_sLastError = sessionIt->second->lastErrorKey();
+        if (m_sLastError.empty()) m_sLastError = "plugin_read_failed";
+        outResult.setErrorCode(m_sLastError); outResult.setErrorText(errorText.toStdString()); return false;
+    }
+    outResult.setSuccess(true); outResult.setDeviceId(record.deviceId.trimmed().toStdString());
+    outResult.setSegment(record.segment.trimmed().toStdString()); outResult.setAddress(record.address.trimmed().toStdString());
+    outResult.setAppliedValue(outValue); m_sLastError.clear(); return true;
+}
+
+bool CCollectedIoRuntimeService::writeDeviceAddressNow(const RuntimeCollectedVariableRecord& record,
+                                                        const QVariant& value, CRuntimeVariableWriteResult& outResult)
+{
+    outResult = CRuntimeVariableWriteResult();
+    if (!m_bInited || !m_bProjectLoaded)
+    {
+        outResult.setErrorCode("collected_runtime_not_ready");
+        return false;
+    }
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    if (m_bSimulationEnabled)
+    {
+        return writeSimulatedValue(record, value, outResult, "simulated_device");
+    }
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(record.deviceId.trimmed().toStdString()));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL) { outResult.setErrorCode("collected_device_session_not_found"); return false; }
+    int errorCode = 0; QString errorText;
+    if (!it->second->writeVariable(record, value, errorCode, errorText)) { outResult.setErrorCode(it->second->lastErrorKey()); outResult.setErrorText(errorText.toStdString()); return false; }
+    pumpPendingCollectedUpdates();
+    outResult.setSuccess(true); outResult.setAppliedValue(value); return true;
+}
+
+bool CCollectedIoRuntimeService::writeSimulatedValue(
+    const RuntimeCollectedVariableRecord& record,
+    const QVariant& value,
+    CRuntimeVariableWriteResult& outResult,
+    const std::string& sourceType)
+{
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    CVirtualPlcService* virtualPlcService = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcService*>(
+              m_pServiceRegistry->service("virtual_plc_service"));
+    if (virtualPlcService == NULL)
+    {
+        m_sLastError = "virtual_plc_service_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    const int dataLength = qMax(1, record.dataLength);
+    if (!virtualPlcService->updateExternalDeviceValue(
+            record.deviceId.trimmed().toStdString(),
+            record.segment.trimmed().toStdString(),
+            record.address.trimmed().toStdString(),
+            record.dataType.trimmed().toStdString(),
+            dataLength,
+            value,
+            0,
+            record.bitStart))
+    {
+        m_sLastError = virtualPlcService->lastError().empty()
+            ? "runtime_address_update_failed"
+            : virtualPlcService->lastError();
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    outResult.setSourceType(sourceType);
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setRequestedValue(value);
+    outResult.setVariableId(record.variableId.trimmed().toStdString());
+    outResult.setDeviceId(record.deviceId.trimmed().toStdString());
+    outResult.setSegment(record.segment.trimmed().toStdString());
+    outResult.setAddress(record.address.trimmed().toStdString());
+    outResult.setSuccess(true);
+    outResult.setAppliedValue(value);
+    m_sLastError.clear();
+    return true;
+}
+
+bool CCollectedIoRuntimeService::readSimulatedValue(
+    const RuntimeCollectedVariableRecord& record,
+    QVariant& outValue,
+    CRuntimeVariableWriteResult& outResult,
+    const std::string& sourceType)
+{
+    if (rejectDisabledDevice(record.deviceId, outResult)) return false;
+    CVirtualPlcService* virtualPlcService = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcService*>(
+              m_pServiceRegistry->service("virtual_plc_service"));
+    if (virtualPlcService == NULL)
+    {
+        m_sLastError = "virtual_plc_service_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+
+    RuntimeCollectedVariableRecord normalizedRecord = record;
+    normalizedRecord.dataLength = qMax(1, normalizedRecord.dataLength);
+    if (!virtualPlcService->readRuntimeAddress(runtimeAddressInfo(normalizedRecord), outValue))
+    {
+        outValue = defaultCollectedValue(normalizedRecord.dataType);
+        CRuntimeVariableWriteResult ignored;
+        if (!writeSimulatedValue(normalizedRecord, outValue, ignored, sourceType))
+        {
+            outResult.setErrorCode(ignored.errorCode());
+            return false;
+        }
+    }
+
+    outResult.setSourceType(sourceType);
+    outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    outResult.setVariableId(normalizedRecord.variableId.trimmed().toStdString());
+    outResult.setDeviceId(normalizedRecord.deviceId.trimmed().toStdString());
+    outResult.setSegment(normalizedRecord.segment.trimmed().toStdString());
+    outResult.setAddress(normalizedRecord.address.trimmed().toStdString());
+    outResult.setSuccess(true);
+    outResult.setAppliedValue(outValue);
+    m_sLastError.clear();
+    return true;
+}
+
+bool CCollectedIoRuntimeService::publishSimulatedValue(
+    const RuntimeCollectedSimulationRecord& simulationRecord,
+    const QVariant& value,
+    qint64 timestampMs)
+{
+    if (!m_bSimulationEnabled || !m_bProjectLoaded || m_pServiceRegistry == NULL)
+    {
+        return false;
+    }
+
+    if (m_setDisabledDevices.count(normalizedVariableId(simulationRecord.deviceId.toStdString())))
+    {
+        m_sLastError = "device_disabled";
+        return false;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+        m_pServiceRegistry->service("virtual_plc_service"));
+    if (registry == NULL || virtualPlcService == NULL)
+    {
+        return false;
+    }
+
+    RuntimeCollectedVariableRecord record;
+    const QStringList variableIds = registry->variableIds();
+    for (int i = 0; i < variableIds.size(); ++i)
+    {
+        RuntimeCollectedVariableRecord candidate;
+        if (!registry->findVariable(variableIds.at(i).toStdString(), candidate))
+        {
+            continue;
+        }
+        if (candidate.deviceId.trimmed().compare(simulationRecord.deviceId.trimmed(), Qt::CaseInsensitive) == 0
+            && candidate.segment.trimmed().compare(simulationRecord.segment.trimmed(), Qt::CaseInsensitive) == 0
+            && candidate.address.trimmed().compare(simulationRecord.address.trimmed(), Qt::CaseInsensitive) == 0
+            && (simulationRecord.dataType.trimmed().isEmpty()
+                || candidate.dataType.trimmed().compare(simulationRecord.dataType.trimmed(), Qt::CaseInsensitive) == 0)
+            && candidate.bitStart == simulationRecord.bitStart
+            && candidate.dataLength == qMax(1, simulationRecord.dataLength))
+        {
+            record = candidate;
+            break;
+        }
+    }
+
+    if (record.deviceId.trimmed().isEmpty())
+    {
+        record.deviceId = simulationRecord.deviceId;
+        record.segment = simulationRecord.segment;
+        record.address = simulationRecord.address;
+        record.dataType = simulationRecord.dataType;
+        record.dataLength = qMax(1, simulationRecord.dataLength);
+        record.bitStart = simulationRecord.bitStart;
+    }
+
+    const qint64 effectiveTimestamp = timestampMs > 0
+        ? timestampMs
+        : QDateTime::currentMSecsSinceEpoch();
+    if (!virtualPlcService->updateExternalDeviceValue(
+            record.deviceId.trimmed().toStdString(),
+            record.segment.trimmed().toStdString(),
+            record.address.trimmed().toStdString(),
+            record.dataType.trimmed().toStdString(),
+            qMax(1, record.dataLength),
+            value,
+            effectiveTimestamp,
+            record.bitStart))
+    {
+        return false;
+    }
+
+    if (!record.variableId.trimmed().isEmpty())
+    {
+        RuntimeCollectedValueUpdate update;
+        update.variableId = record.variableId;
+        update.virtualSegment = record.virtualSegment;
+        update.virtualAddress = record.virtualAddress;
+        update.value = value;
+        update.hasValue = true;
+        update.quality = 2;
+        update.timestampMs = effectiveTimestamp;
+        if (m_pDataStorageService != NULL)
+        {
+            m_pDataStorageService->acceptUpdate(record, update);
+        }
+        if (m_pDataReportService != NULL)
+        {
+            m_pDataReportService->acceptUpdate(record, update);
+        }
+    }
+    return true;
+}
+
+bool CCollectedIoRuntimeService::deviceTransferLimits(const std::string& deviceId, int& outMaxReadBytes,
+                                                       int& outMaxWriteBytes) const
+{
+    outMaxReadBytes = 0; outMaxWriteBytes = 0;
+    if (m_bSimulationEnabled && m_bProjectLoaded && !deviceId.empty())
+    {
+        outMaxReadBytes = 65535;
+        outMaxWriteBytes = 65535;
+        return true;
+    }
+    const std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it =
+        m_mapDeviceSessions.find(normalizedVariableId(deviceId));
+    if (it == m_mapDeviceSessions.end() || it->second == NULL) return false;
+    const QJsonObject properties = QJsonDocument::fromJson(it->second->deviceRecord().extProp.toUtf8()).object();
+    outMaxReadBytes = qMax(0, properties.value(QStringLiteral("max_read")).toInt());
+    outMaxWriteBytes = qMax(0, properties.value(QStringLiteral("max_write")).toInt());
+    return true;
+}
+
+QStringList CCollectedIoRuntimeService::activeVariableIds() const
+{
+    QStringList result;
+    for (std::set<std::string>::const_iterator it = m_setActiveVariables.begin();
+         it != m_setActiveVariables.end();
+         ++it)
+    {
+        result.push_back(QString::fromStdString(*it));
+    }
+    return result;
+}
+
+bool CCollectedIoRuntimeService::isVariableActive(const std::string& variableId) const
+{
+    return m_setActiveVariables.find(normalizedVariableId(variableId)) != m_setActiveVariables.end();
+}
+
+bool CCollectedIoRuntimeService::hasActiveConnectionFault() const
+{
+    for (std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator it = m_mapDeviceSessions.begin();
+         it != m_mapDeviceSessions.end();
+         ++it)
+    {
+        const CCollectedDeviceWorkerSession* session = it->second;
+        if (session == NULL || session->activeVariableCount() == 0)
+        {
+            continue;
+        }
+
+        const int connectionState = session->connectionState();
+        if ((connectionState == CCollectedDeviceWorkerSession::kConnectionDisconnected
+             || connectionState == CCollectedDeviceWorkerSession::kConnectionWaitingReconnect)
+            && (session->lastErrorCode() != 0 || !session->lastErrorText().trimmed().isEmpty()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList CCollectedIoRuntimeService::deviceIds() const
+{
+    QStringList ids;
+    for (const auto& entry : m_mapDeviceSessions)
+        ids.push_back(QString::fromStdString(entry.first));
+    return ids;
+}
+
+CCollectedDataStorageService* CCollectedIoRuntimeService::dataStorageService() const
+{
+    return m_pDataStorageService;
+}
+
+CCollectedDataReportService* CCollectedIoRuntimeService::dataReportService() const
+{
+    return m_pDataReportService;
+}
+
+std::string CCollectedIoRuntimeService::lastError() const
+{
+    return m_sLastError;
+}
+
+void CCollectedIoRuntimeService::rebuildActiveVariables()
+{
+    CVirtualPlcRuntime* virtualPlcRuntime = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcRuntime*>(m_pServiceRegistry->service("virtual_plc_runtime"));
+    CCollectedVariableRegistry* registry = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CCollectedVariableRegistry*>(m_pServiceRegistry->service("collected_variable_registry"));
+
+    std::map<std::string, std::set<std::string> > deviceVariables;
+    m_setActiveVariables.clear();
+    if (m_bSimulationEnabled && registry != NULL)
+    {
+        const QStringList variableIds = registry->variableIds();
+        for (int i = 0; i < variableIds.size(); ++i)
+        {
+            const std::string variableId = normalizedVariableId(variableIds.at(i).toStdString());
+            RuntimeCollectedVariableRecord record;
+            if (!variableId.empty() && registry->findVariable(variableId, record)
+                && !m_setDisabledDevices.count(normalizedVariableId(record.deviceId.toStdString())))
+            {
+                m_setActiveVariables.insert(variableId);
+            }
+        }
+        RuntimeLogStore::append(QStringLiteral("info"),
+                                QStringLiteral("Collected"),
+                                QStringLiteral("Simulation variable set rebuilt"),
+                                QStringLiteral("activeVariables=%1 realSessions=0")
+                                    .arg(static_cast<qlonglong>(m_setActiveVariables.size())));
+        return;
+    }
+    const QString collectionMode = qEnvironmentVariable("TN_APP_COLLECTION_MODE")
+                                       .trimmed()
+                                       .toLower();
+    const bool fullCollection = collectionMode == QStringLiteral("full");
+    const bool shadowCollection = collectionMode == QStringLiteral("shadow");
+    const bool activateAllVariables = fullCollection || shadowCollection;
+    std::set<std::string> selectiveCandidateVariables;
+    if (registry != NULL)
+    {
+        const QStringList variableIds = registry->variableIds();
+        for (int i = 0; i < variableIds.size(); ++i)
+        {
+            RuntimeCollectedVariableRecord record;
+            if (!registry->findVariable(variableIds.at(i).toStdString(), record))
+            {
+                continue;
+            }
+
+            const std::string deviceId = record.deviceId.trimmed().toUpper().toStdString();
+            const std::string variableId = record.variableId.trimmed().toUpper().toStdString();
+            if (deviceId.empty() || variableId.empty()
+                || m_mapDeviceSessions.find(deviceId) == m_mapDeviceSessions.end())
+            {
+                continue;
+            }
+
+            if (record.backgroundRequired)
+            {
+                selectiveCandidateVariables.insert(variableId);
+            }
+            if (activateAllVariables || record.backgroundRequired)
+            {
+                m_setActiveVariables.insert(variableId);
+                deviceVariables[deviceId].insert(variableId);
+            }
+        }
+    }
+
+    if (!fullCollection && virtualPlcRuntime != NULL && registry != NULL)
+    {
+        for (std::map<std::string, CCollectedDeviceWorkerSession*>::const_iterator sessionIt =
+                 m_mapDeviceSessions.begin();
+             sessionIt != m_mapDeviceSessions.end();
+             ++sessionIt)
+        {
+            const std::vector<std::string> uniqueKeys =
+                virtualPlcRuntime->subscribedUniqueKeysForDevice(sessionIt->first);
+            for (std::size_t i = 0; i < uniqueKeys.size(); ++i)
+            {
+                ExternalBindingDescriptor descriptor;
+                if (!parseRuntimeUniqueKey(uniqueKeys[i], descriptor))
+                {
+                    continue;
+                }
+
+                RuntimeCollectedVariableRecord record;
+                if (!registry->findVariableByDeviceAddress(
+                        descriptor.deviceId.toStdString(),
+                        descriptor.segment.toStdString(),
+                        descriptor.address.toStdString(),
+                        descriptor.dataType.toStdString(),
+                        descriptor.dataLength,
+                        descriptor.bitStart,
+                        record))
+                {
+                    continue;
+                }
+
+                const std::string deviceId = record.deviceId.trimmed().toUpper().toStdString();
+                const std::string variableId = record.variableId.trimmed().toUpper().toStdString();
+                if (deviceId.empty() || variableId.empty()
+                    || m_mapDeviceSessions.find(deviceId) == m_mapDeviceSessions.end())
+                {
+                    continue;
+                }
+                selectiveCandidateVariables.insert(variableId);
+                m_setActiveVariables.insert(variableId);
+                deviceVariables[deviceId].insert(variableId);
+            }
+        }
+    }
+
+    for (std::map<std::string, CCollectedDeviceWorkerSession*>::iterator it = m_mapDeviceSessions.begin();
+         it != m_mapDeviceSessions.end();
+         ++it)
+    {
+        const std::map<std::string, std::set<std::string> >::const_iterator deviceIt =
+            deviceVariables.find(it->first);
+        if (deviceIt == deviceVariables.end())
+        {
+            it->second->setActiveVariableIds(std::set<std::string>());
+        }
+        else
+        {
+            it->second->setActiveVariableIds(deviceIt->second);
+        }
+    }
+    RuntimeLogStore::append(QStringLiteral("info"),
+                            QStringLiteral("Collected"),
+                            QStringLiteral("Active variable set rebuilt | mode=%1 activeCount=%2 selectiveCount=%3 sessions=%4")
+                                .arg(fullCollection
+                                         ? QStringLiteral("full")
+                                         : (shadowCollection
+                                                ? QStringLiteral("shadow")
+                                                : QStringLiteral("selective")))
+                                .arg(static_cast<qlonglong>(m_setActiveVariables.size()))
+                                .arg(static_cast<qlonglong>(selectiveCandidateVariables.size()))
+                                .arg(static_cast<qlonglong>(m_mapDeviceSessions.size())),
+                            QStringLiteral("mode=%1 activeVariables=%2 selectiveVariables=%3 sessions=%4")
+                                .arg(fullCollection
+                                         ? QStringLiteral("full")
+                                         : (shadowCollection
+                                                ? QStringLiteral("shadow")
+                                                : QStringLiteral("selective")))
+                                .arg(static_cast<qlonglong>(m_setActiveVariables.size()))
+                                .arg(static_cast<qlonglong>(selectiveCandidateVariables.size()))
+                                .arg(static_cast<qlonglong>(m_mapDeviceSessions.size())));
+}
+
+std::string CCollectedIoRuntimeService::normalizedVariableId(const std::string& variableId) const
+{
+    return QString::fromStdString(variableId).trimmed().toUpper().toStdString();
+}
+
+bool CCollectedIoRuntimeService::isCollectedVariable(const std::string& variableId) const
+{
+    if (m_pServiceRegistry == NULL)
+    {
+        return false;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    return registry != NULL && registry->hasCollectedVariable(variableId);
+}

@@ -1,0 +1,3186 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "app/runtime_service_registry.h"
+#include "document/runtime_widget.h"
+#include "runtime/runtime_action_dispatcher.h"
+#include "runtime/runtime_lua_engine.h"
+#include "runtime/runtime_page_host.h"
+#include "runtime/runtime_common_picture_utils.h"
+#include "runtime/runtime_container_picture_utils.h"
+#include "runtime/runtime_saved_picture_state.h"
+#include "runtime/runtime_web_button_picture_utils.h"
+#include "service/virtual_plc_service.h"
+#include "hmi_draw_catalog.h"
+#include "hmi_draw.h"
+#include "widget_factory/controls/write_algorithm_controller.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/widget_factory.h"
+#include "widget_factory/widget_style_utils.h"
+#if !defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+#include "common/CommonPictureCatalog.h"
+#endif
+
+#include <QCoreApplication>
+#include <QBuffer>
+#include <QCache>
+#include <QDynamicPropertyChangeEvent>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QImage>
+#include <QHideEvent>
+#include <QJsonDocument>
+#include <QMouseEvent>
+#include <QMovie>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPixmap>
+#include <QRegularExpression>
+#include <QResizeEvent>
+#include <QSet>
+#include <QShowEvent>
+#include <QStringList>
+#include <QSvgRenderer>
+#include <QTimer>
+#include <QtMath>
+#include <QUuid>
+#include <QVector>
+#include <QWidget>
+
+namespace
+{
+
+constexpr qint64 kStaticLampImageCacheEntryMaxBytes = 64 * 1024;
+constexpr int kStaticLampImageCacheSlots = 2;
+constexpr int kStaticLampImageCacheKeyMaxBytes = 4096;
+constexpr qsizetype kStaticLampImageCacheMaxCost = 4 * 1024 * 1024;
+constexpr qsizetype kStaticLampImageCacheMaxEntries = 256;
+constexpr qsizetype kStaticLampImageCacheEntryOverheadBytes = 64;
+QCache<QString, QImage>& staticLampImageCache()
+{
+    // This cache only holds QImages rendered from the compiled public lamp
+    // catalog, never project-local picture database resources.
+    static QCache<QString, QImage> cache(kStaticLampImageCacheMaxCost);
+    return cache;
+}
+
+QTimer* sharedBitBlinkClock()
+{
+    static QTimer* timer = NULL;
+    if (timer == NULL)
+    {
+        timer = new QTimer(QCoreApplication::instance());
+        timer->setInterval(500);
+        timer->setProperty("phase", true);
+        QObject::connect(timer, &QTimer::timeout, timer, []() {
+            QTimer* clock = sharedBitBlinkClock();
+            clock->setProperty("phase", !clock->property("phase").toBool());
+        });
+        timer->start();
+    }
+    return timer;
+}
+
+bool bitValueFromText(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    return normalized == QStringLiteral("1") || normalized == QStringLiteral("true")
+        || normalized == QStringLiteral("on");
+}
+
+QString makePictureConnectionName()
+{
+    return QStringLiteral("tn_app_picture_")
+        + QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+
+CVirtualPlcService* sharedVirtualPlcService()
+{
+    CRuntimeServiceRegistry* serviceRegistry = CWidgetFactory::sharedServiceRegistry();
+    if (serviceRegistry == NULL)
+    {
+        return NULL;
+    }
+
+    return static_cast<CVirtualPlcService*>(serviceRegistry->service("virtual_plc_service"));
+}
+
+bool triggerPictureTargetAction(const CRuntimeWidget& widget, QWidget* sourceControl)
+{
+    const QString targetRef = widget.prop(QStringLiteral("target.ref")).toString().trimmed();
+    if (targetRef.isEmpty())
+    {
+        return false;
+    }
+
+    const QString targetType = widget.prop(QStringLiteral("target.type"))
+        .toString().trimmed().toLower();
+    if (!targetType.isEmpty()
+        && targetType != QStringLiteral("page")
+        && targetType != QStringLiteral("popup")
+        && targetType != QStringLiteral("tab"))
+    {
+        return false;
+    }
+
+    QVariantMap params;
+    params.insert(QStringLiteral("target"), targetRef);
+    QVariantMap step;
+    if (targetType.isEmpty() || targetType == QStringLiteral("page"))
+    {
+        step.insert(QStringLiteral("type"), QStringLiteral("page.navigate"));
+        params.insert(QStringLiteral("navigationMode"), QStringLiteral("replace"));
+    }
+    else
+    {
+        step.insert(QStringLiteral("type"), QStringLiteral("window.open"));
+        params.insert(QStringLiteral("targetKind"), QStringLiteral("user"));
+        params.insert(QStringLiteral("openMode"), targetType == QStringLiteral("tab")
+            ? QStringLiteral("tab") : QStringLiteral("modal"));
+        if (targetType == QStringLiteral("tab"))
+        {
+            params.insert(QStringLiteral("tabTargetScope"), QStringLiteral("parent"));
+        }
+    }
+    step.insert(QStringLiteral("params"), params);
+
+    RuntimeActionDispatcher dispatcher;
+    const RuntimeActionDispatchResult result = dispatcher.executeInteractionSteps(
+        widget, QVariantList() << step, sourceControl);
+    return result.handled && result.success;
+}
+
+bool isCommonPictureLibrary(const CRuntimeWidget& widget)
+{
+#if !defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    const QString directSource = widget.prop(QStringLiteral("imageSource")).toString().trimmed();
+    if (!directSource.startsWith(QLatin1Char('@'))
+        && !directSource.isEmpty() && containsPicFileName(directSource))
+    {
+        return true;
+    }
+    for (const QVariant& entry : RuntimeSavedPictureState::states(widget.props()))
+    {
+        const QString source = RuntimeSavedPictureState::stateSource(entry.toMap());
+        if (!source.startsWith(QLatin1Char('@')) && containsPicFileName(source))
+        {
+            return true;
+        }
+    }
+    return false;
+#else
+    const QString directSource = RuntimeSavedPictureState::rootSource(widget.props());
+    if (!directSource.isEmpty() && containsPicFileName(directSource))
+    {
+        return true;
+    }
+    for (const QVariant& entry : RuntimeSavedPictureState::states(widget.props()))
+    {
+        const QString source = RuntimeSavedPictureState::stateSource(entry.toMap());
+        if (!source.isEmpty() && containsPicFileName(source))
+        {
+            return true;
+        }
+    }
+    return false;
+#endif
+}
+
+QString defaultProjectDatabasePath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("ini/tn_app.xdp"));
+}
+
+QVariantMap defaultImageState(const CRuntimeWidget& widget)
+{
+    QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    if (imageStates.isEmpty())
+    {
+        imageStates = widget.prop(QStringLiteral("stateImages")).toList();
+    }
+    QVariantMap fallbackState;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        if (state.value(QStringLiteral("imageSource")).toString().trimmed().isEmpty())
+        {
+            continue;
+        }
+
+        if (state.value(QStringLiteral("isDefault")).toBool())
+        {
+            return state;
+        }
+
+        if (fallbackState.isEmpty())
+        {
+            fallbackState = state;
+        }
+    }
+
+    return fallbackState;
+}
+
+QVariantList pictureStates(const CRuntimeWidget& widget)
+{
+    QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    if (imageStates.isEmpty())
+    {
+        imageStates = widget.prop(QStringLiteral("stateImages")).toList();
+    }
+    return imageStates;
+}
+
+bool pictureMovieEnabled(const CRuntimeWidget& widget)
+{
+    const QVariant value = widget.prop(QStringLiteral("eanble_movie"));
+    if (value.type() == QVariant::String)
+    {
+        const QString text = value.toString().trimmed().toLower();
+        return text == QStringLiteral("1")
+            || text == QStringLiteral("true")
+            || text == QStringLiteral("yes")
+            || text == QStringLiteral("on");
+    }
+    return value.toBool();
+}
+
+bool canPlayPictureMovie(const CRuntimeWidget& widget, const QVariantList& imageStates)
+{
+    return isCommonPictureLibrary(widget) || imageStates.size() > 1;
+}
+
+bool usesNormalizedCommonPictureMovie(const CRuntimeWidget& widget)
+{
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    return isCommonPictureLibrary(widget)
+        && RuntimeSavedPictureState::states(widget.props()).size() <= 1;
+#else
+    return isCommonPictureLibrary(widget)
+        && RuntimeCommonPictureUtils::isFanCommonPictureProps(widget.props());
+#endif
+}
+
+bool usesInteractiveWebCommonPictureState(const CRuntimeWidget& widget)
+{
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    return isCommonPictureLibrary(widget)
+        && RuntimeWebButtonPictureUtils::isWebButtonCommonPictureProps(widget.props());
+#else
+    return isCommonPictureLibrary(widget)
+        && RuntimeCommonPictureUtils::isWebButtonCommonPictureProps(widget.props());
+#endif
+}
+
+#if !defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+bool usesNormalCommonPictureStateByValue(const CRuntimeWidget& widget,
+                                         const QVariantMap& state)
+{
+    return isCommonPictureLibrary(widget)
+        && RuntimeCommonPictureUtils::isNormalCommonPictureProps(widget.props(), state);
+}
+#endif
+
+QString resolvedInteractiveCommonPictureState(const QVariantMap& options,
+                                             bool hovered,
+                                             bool pressed)
+{
+    const QString baseState = options.value(QStringLiteral("state"))
+                                  .toString()
+                                  .trimmed()
+                                  .toLower();
+    if (baseState == QStringLiteral("disabled") || baseState == QStringLiteral("checked"))
+    {
+        return baseState;
+    }
+    if (pressed)
+    {
+        return QStringLiteral("pressed");
+    }
+    if (hovered)
+    {
+        return QStringLiteral("hover");
+    }
+    return QStringLiteral("normal");
+}
+
+bool hasPictureWriteAlgorithm(const CRuntimeWidget& widget)
+{
+    return !widget.prop(QStringLiteral("write.algorithm")).toMap().isEmpty();
+}
+
+bool hasPictureRuntimeActions(const CRuntimeWidget& widget)
+{
+    return !widget.prop(QStringLiteral("events")).toList().isEmpty();
+}
+
+bool hasPictureTargetAction(const CRuntimeWidget& widget)
+{
+    return !widget.prop(QStringLiteral("target.ref")).toString().trimmed().isEmpty();
+}
+
+bool hasActivePictureWriteTarget(const CRuntimeWidget& widget);
+
+bool isInteractivePictureWidget(const CRuntimeWidget& widget)
+{
+    return hasActivePictureWriteTarget(widget)
+        || hasPictureWriteAlgorithm(widget)
+        || hasPictureRuntimeActions(widget)
+        || hasPictureTargetAction(widget);
+}
+
+int pictureMovieIntervalMs(const CRuntimeWidget& widget)
+{
+    return qMax(1, widget.prop(QStringLiteral("refresh_time")).toInt());
+}
+
+QVariantMap pictureMovieBinding(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("movie_binding")).toMap();
+}
+
+QVariantMap pictureReadDevice(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("readDevice")).toMap();
+}
+
+QString pictureReadBindingProperty(const QVariantMap& readDevice)
+{
+    QString propertyName = readDevice.value(QStringLiteral("propertyName")).toString().trimmed();
+    if (!propertyName.isEmpty())
+    {
+        return propertyName;
+    }
+
+    propertyName = readDevice.value(QStringLiteral("targetProperty")).toString().trimmed();
+    if (!propertyName.isEmpty())
+    {
+        return propertyName;
+    }
+
+    propertyName = readDevice.value(QStringLiteral("bindingProperty")).toString().trimmed();
+    if (!propertyName.isEmpty())
+    {
+        return propertyName;
+    }
+
+    return QStringLiteral("value");
+}
+
+bool hasActivePictureValueReadBinding(const CRuntimeWidget& widget)
+{
+    const QVariantMap readDevice = pictureReadDevice(widget);
+    if (readDevice.isEmpty())
+    {
+        return false;
+    }
+
+    if (pictureReadBindingProperty(readDevice).compare(QStringLiteral("value"), Qt::CaseInsensitive) != 0)
+    {
+        return false;
+    }
+
+    const QString segment = readDevice.value(QStringLiteral("segment")).toString().trimmed().toUpper();
+    const QString address = readDevice.value(QStringLiteral("address")).toString().trimmed();
+    return !segment.isEmpty() && !address.isEmpty();
+}
+
+bool hasActivePictureMovieBinding(const QVariantMap& binding)
+{
+    return !binding.value(QStringLiteral("deviceId")).toString().trimmed().isEmpty()
+        && !binding.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+        && !binding.value(QStringLiteral("address")).toString().trimmed().isEmpty();
+}
+
+QVariantMap pictureWriteDevice(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("writeDevice")).toMap();
+}
+
+QVariantMap effectivePictureWriteDevice(const CRuntimeWidget& widget)
+{
+    const QVariantMap writeDevice = pictureWriteDevice(widget);
+    if (!writeDevice.value(QStringLiteral("enabled")).toBool())
+    {
+        return QVariantMap();
+    }
+
+    if (!writeDevice.value(QStringLiteral("useDiffAddress")).toBool())
+    {
+        const QVariantMap readDevice = pictureReadDevice(widget);
+        if (readDevice.value(QStringLiteral("enabled")).toBool()
+            && pictureReadBindingProperty(readDevice).compare(QStringLiteral("value"), Qt::CaseInsensitive) == 0)
+        {
+            return readDevice;
+        }
+    }
+
+    return writeDevice;
+}
+
+QString pictureWriteSegment(const QVariantMap& writeDevice)
+{
+    QString segment = writeDevice.value(QStringLiteral("segment")).toString().trimmed();
+    const QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    if (segment.isEmpty())
+    {
+        int index = 0;
+        while (index < address.size() && address.at(index).isLetter())
+        {
+            ++index;
+        }
+        segment = address.left(index);
+    }
+    return segment;
+}
+
+QString pictureWriteAddress(const QVariantMap& writeDevice, const QString& segment)
+{
+    QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    if (!segment.isEmpty() && address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = address.mid(segment.size()).trimmed();
+    }
+    if (address.startsWith(QLatin1Char(':')))
+    {
+        address.remove(0, 1);
+    }
+    return address.trimmed();
+}
+
+bool hasActivePictureWriteTarget(const CRuntimeWidget& widget)
+{
+    const QVariantMap writeDevice = effectivePictureWriteDevice(widget);
+    if (writeDevice.isEmpty())
+    {
+        return false;
+    }
+
+    const QString segment = pictureWriteSegment(writeDevice);
+    const QString address = pictureWriteAddress(writeDevice, segment);
+    return !segment.isEmpty() && !address.isEmpty();
+}
+
+QVariantMap pictureValueDevice(const CRuntimeWidget& widget)
+{
+    if (hasActivePictureValueReadBinding(widget))
+    {
+        return pictureReadDevice(widget);
+    }
+    return effectivePictureWriteDevice(widget);
+}
+
+bool pictureValueTargetMatchesValueChange(const CRuntimeWidget& widget,
+                                          const QString& segment,
+                                          const QString& address)
+{
+    const QVariantMap valueDevice = pictureValueDevice(widget);
+    if (valueDevice.isEmpty())
+    {
+        return false;
+    }
+
+    const QString valueSegment = pictureWriteSegment(valueDevice);
+    const QString valueAddress = pictureWriteAddress(valueDevice, valueSegment);
+    return valueSegment.compare(segment.trimmed(), Qt::CaseInsensitive) == 0
+        && valueAddress.compare(address.trimmed(), Qt::CaseInsensitive) == 0;
+}
+
+bool pictureValueTargetMatchesRuntimeAddress(const CRuntimeWidget& widget,
+                                             const QVariantMap& addressInfo)
+{
+    const QVariantMap valueDevice = pictureValueDevice(widget);
+    if (valueDevice.isEmpty())
+    {
+        return false;
+    }
+
+    const QString valueSegment = pictureWriteSegment(valueDevice);
+    const QString valueAddress = pictureWriteAddress(valueDevice, valueSegment);
+    return valueDevice.value(QStringLiteral("deviceId")).toString().trimmed()
+               .compare(addressInfo.value(QStringLiteral("deviceId")).toString().trimmed(),
+                        Qt::CaseInsensitive) == 0
+        && valueSegment.compare(addressInfo.value(QStringLiteral("segment")).toString().trimmed(),
+                                Qt::CaseInsensitive) == 0
+        && valueAddress.compare(addressInfo.value(QStringLiteral("address")).toString().trimmed(),
+                                Qt::CaseInsensitive) == 0;
+}
+
+bool pictureMovieBindingMatchesValueChange(const QVariantMap& binding,
+                                           const QString& segment,
+                                           const QString& address)
+{
+    if (!hasActivePictureMovieBinding(binding))
+    {
+        return false;
+    }
+
+    const QString bindingSegment = binding.value(QStringLiteral("segment")).toString().trimmed().toUpper();
+    const QString bindingAddress = binding.value(QStringLiteral("address")).toString().trimmed();
+    return bindingSegment == segment.trimmed().toUpper()
+        && bindingAddress.compare(address.trimmed(), Qt::CaseInsensitive) == 0;
+}
+
+bool pictureMovieBindingMatchesRuntimeAddress(const QVariantMap& binding,
+                                              const QVariantMap& addressInfo)
+{
+    if (!hasActivePictureMovieBinding(binding))
+    {
+        return false;
+    }
+
+    return binding.value(QStringLiteral("deviceId")).toString().trimmed()
+               .compare(addressInfo.value(QStringLiteral("deviceId")).toString().trimmed(),
+                        Qt::CaseInsensitive) == 0
+        && binding.value(QStringLiteral("segment")).toString().trimmed()
+               .compare(addressInfo.value(QStringLiteral("segment")).toString().trimmed(),
+                        Qt::CaseInsensitive) == 0
+        && binding.value(QStringLiteral("address")).toString().trimmed()
+               .compare(addressInfo.value(QStringLiteral("address")).toString().trimmed(),
+                        Qt::CaseInsensitive) == 0;
+}
+
+QVariantMap pictureMovieTrigger(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("movie_trigger")).toMap();
+}
+
+QVariantMap commonPictureStateOptions(const CRuntimeWidget& widget, const QVariantMap& state)
+{
+#if !defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    const QVariantMap props = widget.props();
+    if (RuntimeCommonPictureUtils::isShapeCommonPictureProps(props, state))
+    {
+        return RuntimeCommonPictureUtils::resolvedShapePictureOptions(props, state);
+    }
+    if (RuntimeContainerPictureUtils::isContainerCommonPictureProps(props, state))
+    {
+        return RuntimeContainerPictureUtils::resolvedContainerPictureOptions(props, state);
+    }
+    return RuntimeContainerPictureUtils::baseCommonPictureStateOptions(props, state);
+#else
+    return RuntimeSavedPictureState::savedOptions(widget.props(), state);
+#endif
+}
+
+QString stateImageSource(const QVariantMap& imageState)
+{
+    QString source = imageState.value(QStringLiteral("imageSource")).toString().trimmed();
+    if (source.isEmpty())
+    {
+        source = imageState.value(QStringLiteral("imageSrc")).toString().trimmed();
+    }
+    if (source.isEmpty())
+    {
+        source = imageState.value(QStringLiteral("source")).toString().trimmed();
+    }
+    return source;
+}
+
+QString stateValueText(const QVariant& stateValue)
+{
+    if (!stateValue.isValid() || stateValue.isNull())
+    {
+        return QString();
+    }
+
+    const QVariantMap stateMap = stateValue.toMap();
+    if (!stateMap.isEmpty())
+    {
+        return stateMap.value(QStringLiteral("value")).toString().trimmed();
+    }
+
+    if (stateValue.type() == QVariant::Bool)
+    {
+        return stateValue.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    }
+
+    return stateValue.toString().trimmed();
+}
+
+int pictureStateIndexForValue(const QVariantList& imageStates, const QString& value)
+{
+    if (imageStates.isEmpty())
+    {
+        return -1;
+    }
+
+    int defaultIndex = 0;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        if (state.value(QStringLiteral("isDefault")).toBool())
+        {
+            defaultIndex = index;
+        }
+        if (state.value(QStringLiteral("value")).toString().trimmed() == value)
+        {
+            return index;
+        }
+    }
+    return value.isEmpty() ? defaultIndex : -1;
+}
+
+QString normalizedAnimationTriggerType(const QVariantMap& trigger)
+{
+    QString type = trigger.value(QStringLiteral("type")).toString().trimmed();
+    if (type.isEmpty())
+    {
+        type = trigger.value(QStringLiteral("mode")).toString().trimmed();
+    }
+    if (!type.isEmpty())
+    {
+        return type;
+    }
+    return QString();
+}
+
+bool variantEquals(const QVariant& left, const QString& rightText)
+{
+    bool leftOk = false;
+    bool rightOk = false;
+    const double leftNumber = left.toDouble(&leftOk);
+    const double rightNumber = rightText.trimmed().toDouble(&rightOk);
+    if (leftOk && rightOk)
+    {
+        return qFuzzyCompare(leftNumber + 1.0, rightNumber + 1.0);
+    }
+    return left.toString().trimmed().compare(rightText.trimmed(), Qt::CaseInsensitive) == 0;
+}
+
+bool variantCompareNumber(const QVariant& left,
+                          const QString& rightText,
+                          bool& ok,
+                          double& leftNumber,
+                          double& rightNumber)
+{
+    ok = false;
+    bool leftOk = false;
+    bool rightOk = false;
+    leftNumber = left.toDouble(&leftOk);
+    rightNumber = rightText.trimmed().toDouble(&rightOk);
+    ok = leftOk && rightOk;
+    return ok;
+}
+
+bool pictureMovieTriggerMatches(const QVariantMap& trigger, const QVariant& value)
+{
+    const QString type = normalizedAnimationTriggerType(trigger);
+    if (type.isEmpty() || type == QStringLiteral("changed"))
+    {
+        return true;
+    }
+
+    const QString triggerValue = trigger.value(QStringLiteral("value")).toString().trimmed();
+    if (type == QStringLiteral("=="))
+    {
+        return variantEquals(value, triggerValue);
+    }
+    if (type == QStringLiteral("!="))
+    {
+        return !variantEquals(value, triggerValue);
+    }
+
+    double leftNumber = 0.0;
+    double rightNumber = 0.0;
+    bool ok = false;
+    if (type == QStringLiteral(">")
+        || type == QStringLiteral(">=")
+        || type == QStringLiteral("<")
+        || type == QStringLiteral("<="))
+    {
+        if (!variantCompareNumber(value, triggerValue, ok, leftNumber, rightNumber) || !ok)
+        {
+            return false;
+        }
+        if (type == QStringLiteral(">"))
+        {
+            return leftNumber > rightNumber;
+        }
+        if (type == QStringLiteral(">="))
+        {
+            return leftNumber >= rightNumber;
+        }
+        if (type == QStringLiteral("<"))
+        {
+            return leftNumber < rightNumber;
+        }
+        return leftNumber <= rightNumber;
+    }
+
+    if (type == QStringLiteral("range"))
+    {
+        const QString minimum = trigger.value(QStringLiteral("minimum"),
+                                              trigger.value(QStringLiteral("min")))
+                                    .toString()
+                                    .trimmed();
+        const QString maximum = trigger.value(QStringLiteral("maximum"),
+                                              trigger.value(QStringLiteral("max")))
+                                    .toString()
+                                    .trimmed();
+        double minimumNumber = 0.0;
+        double maximumNumber = 0.0;
+        if (!variantCompareNumber(value, minimum, ok, leftNumber, minimumNumber) || !ok)
+        {
+            return false;
+        }
+        bool maximumOk = false;
+        variantCompareNumber(value, maximum, maximumOk, leftNumber, maximumNumber);
+        if (!maximumOk)
+        {
+            return false;
+        }
+        return leftNumber >= minimumNumber && leftNumber <= maximumNumber;
+    }
+
+    return false;
+}
+
+QVariant evaluatePictureMovieBindingValue(const QVariantMap& binding, const QObject* sourceObject)
+{
+    const QString segment = binding.value(QStringLiteral("segment")).toString().trimmed().toUpper();
+    const QString address = binding.value(QStringLiteral("address")).toString().trimmed();
+    if (segment.isEmpty() || address.isEmpty())
+    {
+        return QVariant();
+    }
+
+    CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+    if (virtualPlcService == NULL)
+    {
+        return QVariant();
+    }
+
+    QVariant value;
+    if (!virtualPlcService->readRuntimeAddress(binding, value))
+    {
+        return QVariant();
+    }
+
+    const QString expression = binding.value(QStringLiteral("expression")).toString().trimmed();
+    if (!expression.isEmpty())
+    {
+        CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(sourceObject);
+        CRuntimeLuaEngine* luaEngine = pageHost != NULL ? pageHost->luaEngine() : NULL;
+        if (luaEngine != NULL)
+        {
+            value = luaEngine->evaluateBindingExpressionValue(expression, value);
+        }
+    }
+
+    return value;
+}
+
+bool hasDirectStatePayload(const QVariantMap& state)
+{
+    return !stateImageSource(state).isEmpty()
+        || !state.value(QStringLiteral("pic_options")).toMap().isEmpty()
+        || state.contains(QStringLiteral("color"))
+        || state.contains(QStringLiteral("useImage"))
+        || state.contains(QStringLiteral("isDefault"));
+}
+
+QString resolvedStateValue(const CRuntimeWidget& widget)
+{
+    if (isCommonPictureLibrary(widget))
+    {
+        const QString value = stateValueText(widget.prop(QStringLiteral("value")));
+        if (!value.isEmpty())
+        {
+            return value;
+        }
+    }
+
+    const QString imageStateValue = stateValueText(widget.prop(QStringLiteral("imageState")));
+    if (!imageStateValue.isEmpty())
+    {
+        return imageStateValue;
+    }
+
+    const QString currentStateValue = stateValueText(widget.prop(QStringLiteral("currentState")));
+    if (!currentStateValue.isEmpty())
+    {
+        return currentStateValue;
+    }
+
+    const QString stateValue = stateValueText(widget.prop(QStringLiteral("state")));
+    if (!stateValue.isEmpty())
+    {
+        return stateValue;
+    }
+
+    return stateValueText(widget.prop(QStringLiteral("value")));
+}
+
+QVariantMap directResolvedState(const CRuntimeWidget& widget)
+{
+    const QVariantMap imageState = widget.prop(QStringLiteral("imageState")).toMap();
+    if (hasDirectStatePayload(imageState))
+    {
+        return imageState;
+    }
+
+    const QVariantMap currentState = widget.prop(QStringLiteral("currentState")).toMap();
+    if (hasDirectStatePayload(currentState))
+    {
+        return currentState;
+    }
+
+    const QVariantMap state = widget.prop(QStringLiteral("state")).toMap();
+    if (hasDirectStatePayload(state))
+    {
+        return state;
+    }
+
+    return QVariantMap();
+}
+
+QVariantMap normalizedDirectResolvedState(const QVariantMap& state)
+{
+    if (state.isEmpty())
+    {
+        return state;
+    }
+
+    QVariantMap normalizedState = state;
+    const QString source = stateImageSource(normalizedState);
+    if (!source.isEmpty())
+    {
+        normalizedState.insert(QStringLiteral("imageSource"), source);
+    }
+    return normalizedState;
+}
+
+QVariantMap resolvedPictureState(const CRuntimeWidget& widget,
+                                 const QString& currentValue,
+                                 const QVariantMap& directState)
+{
+    const QVariantMap normalizedDirectState = normalizedDirectResolvedState(directState);
+    if (!normalizedDirectState.isEmpty())
+    {
+        return normalizedDirectState;
+    }
+
+    if (isCommonPictureLibrary(widget))
+    {
+        const bool bitLamp = QString::fromStdString(widget.widgetType()).trimmed()
+            == QStringLiteral("bit_lamp");
+        QVariantMap defaultState;
+        QVariantMap matchedState;
+        QVariantMap firstState;
+        QVariantMap lastState;
+
+        const QVariantList imageStates = pictureStates(widget);
+        for (int index = 0; index < imageStates.size(); ++index)
+        {
+            const QVariantMap imageState = imageStates.at(index).toMap();
+            if (imageState.isEmpty())
+            {
+                continue;
+            }
+            if (imageState.contains(QStringLiteral("useImage"))
+                && !imageState.value(QStringLiteral("useImage")).toBool())
+            {
+                continue;
+            }
+
+            if (firstState.isEmpty())
+            {
+                firstState = imageState;
+            }
+            lastState = imageState;
+            if (imageState.value(QStringLiteral("isDefault")).toBool() && defaultState.isEmpty())
+            {
+                defaultState = imageState;
+            }
+            if (imageState.value(QStringLiteral("value")).toString().trimmed() == currentValue)
+            {
+                matchedState = imageState;
+            }
+        }
+
+        if (!matchedState.isEmpty())
+        {
+            return matchedState;
+        }
+        if (bitLamp)
+        {
+            return lastState;
+        }
+        if (!defaultState.isEmpty())
+        {
+            return defaultState;
+        }
+        if (!firstState.isEmpty())
+        {
+            return firstState;
+        }
+
+        const QVariantMap directOptions = widget.prop(QStringLiteral("pic_options")).toMap();
+        if (!directOptions.isEmpty())
+        {
+            QVariantMap directState;
+            directState.insert(QStringLiteral("pic_options"), directOptions);
+            directState.insert(QStringLiteral("isDefault"), true);
+            return directState;
+        }
+
+        return QVariantMap();
+    }
+
+    QVariantMap defaultState;
+    QVariantMap matchedState;
+    QVariantMap firstUsableState;
+    QVariantMap lastUsableState;
+
+    const QVariantList imageStates = pictureStates(widget);
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        QVariantMap imageState = imageStates.at(index).toMap();
+        if (imageState.contains(QStringLiteral("useImage"))
+            && !imageState.value(QStringLiteral("useImage")).toBool())
+        {
+            continue;
+        }
+        const QString source = stateImageSource(imageState);
+        if (source.isEmpty())
+        {
+            continue;
+        }
+
+        if (!source.isEmpty())
+        {
+            imageState.insert(QStringLiteral("imageSource"), source);
+        }
+        if (firstUsableState.isEmpty())
+        {
+            firstUsableState = imageState;
+        }
+        lastUsableState = imageState;
+        if (imageState.value(QStringLiteral("isDefault")).toBool() && defaultState.isEmpty())
+        {
+            defaultState = imageState;
+        }
+        if (imageState.value(QStringLiteral("value")).toString().trimmed() == currentValue)
+        {
+            matchedState = imageState;
+        }
+    }
+
+    if (!matchedState.isEmpty())
+    {
+        return matchedState;
+    }
+    if (QString::fromStdString(widget.widgetType()).trimmed() == QStringLiteral("bit_lamp"))
+    {
+        return lastUsableState;
+    }
+    if (!defaultState.isEmpty())
+    {
+        return defaultState;
+    }
+    if (!firstUsableState.isEmpty())
+    {
+        return firstUsableState;
+    }
+
+    QString directSource = widget.prop(QStringLiteral("imageSource")).toString().trimmed();
+    if (directSource.isEmpty())
+    {
+        directSource = widget.prop(QStringLiteral("imageSrc")).toString().trimmed();
+    }
+    if (directSource.isEmpty())
+    {
+        directSource = widget.prop(QStringLiteral("iconSource")).toString().trimmed();
+    }
+    if (directSource.isEmpty())
+    {
+        directSource = widget.prop(QStringLiteral("fallbackImageSource")).toString().trimmed();
+    }
+    if (directSource.isEmpty())
+    {
+        directSource = widget.prop(QStringLiteral("fallbackImageSrc")).toString().trimmed();
+    }
+    if (!directSource.isEmpty())
+    {
+        QVariantMap directState;
+        directState.insert(QStringLiteral("imageSource"), directSource);
+        directState.insert(QStringLiteral("isDefault"), true);
+        return directState;
+    }
+
+    return QVariantMap();
+}
+
+QVariantMap resolvedPictureTextState(const CRuntimeWidget& widget,
+                                     const QVariantMap& resolvedState)
+{
+    if (resolvedState.contains(QStringLiteral("showText")))
+    {
+        return resolvedState;
+    }
+
+    const QString resolvedValue = stateValueText(resolvedState.value(QStringLiteral("value")));
+    QVariantMap defaultTextState;
+    const QVariantList imageStates = pictureStates(widget);
+    for (const QVariant& entry : imageStates)
+    {
+        const QVariantMap state = entry.toMap();
+        if (!state.contains(QStringLiteral("showText")))
+        {
+            continue;
+        }
+        if (!resolvedValue.isEmpty()
+            && stateValueText(state.value(QStringLiteral("value"))) == resolvedValue)
+        {
+            return state;
+        }
+        if (defaultTextState.isEmpty() && state.value(QStringLiteral("isDefault")).toBool())
+        {
+            defaultTextState = state;
+        }
+    }
+    return defaultTextState;
+}
+
+QString pictureColorText(const CRuntimeWidget& widget)
+{
+    const QString colorText = defaultImageState(widget).value(QStringLiteral("color")).toString().trimmed();
+    return colorText == QStringLiteral("-1") ? QString() : colorText;
+}
+
+QString pictureFitMode(const CRuntimeWidget& widget)
+{
+    const QString configuredMode = widget.prop(QStringLiteral("fitMode")).toString().trimmed().toLower();
+    // Keep old pages safe: an omitted fitMode means "contain".  Explicit
+    // "none" still preserves the original-size behavior when it is needed.
+    return configuredMode.isEmpty() ? QStringLiteral("contain") : configuredMode;
+}
+
+QColor svgColorFromToken(const QString& token)
+{
+    return colorFromString(token, QColor());
+}
+
+QString normalizedSvgColorKey(const QString& token)
+{
+    const QColor color = svgColorFromToken(token);
+    if (color.isValid())
+    {
+        return color.alpha() >= 255
+            ? color.name(QColor::HexRgb).toLower()
+            : color.name(QColor::HexArgb).toLower();
+    }
+
+    return token.trimmed().simplified().toLower();
+}
+
+QString normalizedSvgCurrentColor(const QString& token)
+{
+    const QColor color = svgColorFromToken(token);
+    if (color.isValid())
+    {
+        return color.alpha() >= 255
+            ? color.name(QColor::HexRgb)
+            : color.name(QColor::HexArgb);
+    }
+
+    return token.trimmed();
+}
+
+QByteArray colorizedSvgContent(const QByteArray& content, const QColor& color)
+{
+    if (!color.isValid())
+    {
+        return content;
+    }
+
+    const int svgTagEnd = content.indexOf('>');
+    if (svgTagEnd < 0)
+    {
+        return content;
+    }
+
+    const QByteArray style = QStringLiteral(
+        "<style id=\"tn_app_picture_color\">"
+        "*[fill]:not([fill=\"none\"]){fill:%1 !important;}"
+        "*[stroke]:not([stroke=\"none\"]){stroke:%1 !important;}"
+        "</style>")
+        .arg(color.name(QColor::HexRgb))
+        .toUtf8();
+
+    QByteArray result = content;
+    result.insert(svgTagEnd + 1, style);
+    return result;
+}
+
+QByteArray remappedSvgContentByColorNode(const QByteArray& content,
+                                         const QString& sourceColorNode,
+                                         const QColor& targetColor)
+{
+    if (content.isEmpty() || sourceColorNode.trimmed().isEmpty() || !targetColor.isValid())
+    {
+        return content;
+    }
+
+    const QString sourceKey = normalizedSvgColorKey(sourceColorNode);
+    if (sourceKey.isEmpty())
+    {
+        return content;
+    }
+
+    static const QRegularExpression colorRegex(
+        QStringLiteral("#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\\b|rgba?\\([^\\)]+\\)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QString svgText = QString::fromUtf8(content);
+    QString result;
+    result.reserve(svgText.size() + 32);
+    int lastPosition = 0;
+    bool changed = false;
+    QRegularExpressionMatchIterator iterator = colorRegex.globalMatch(svgText);
+    while (iterator.hasNext())
+    {
+        const QRegularExpressionMatch match = iterator.next();
+        result += svgText.mid(lastPosition, match.capturedStart() - lastPosition);
+        const QString token = match.captured(0);
+        if (normalizedSvgColorKey(token) == sourceKey)
+        {
+            result += targetColor.alpha() >= 255
+                ? targetColor.name(QColor::HexRgb)
+                : targetColor.name(QColor::HexArgb);
+            changed = true;
+        }
+        else
+        {
+            result += token;
+        }
+        lastPosition = match.capturedEnd();
+    }
+    result += svgText.mid(lastPosition);
+    return changed ? result.toUtf8() : content;
+}
+
+int renderedSvgOpaquePixelCount(const QByteArray& content)
+{
+    QSvgRenderer renderer(content);
+    if (!renderer.isValid())
+    {
+        return 0;
+    }
+
+    QSize renderSize = renderer.defaultSize();
+    if (!renderSize.isValid() || renderSize.width() <= 0 || renderSize.height() <= 0)
+    {
+        renderSize = QSize(256, 256);
+    }
+    renderSize.scale(QSize(256, 256), Qt::KeepAspectRatio);
+    renderSize = renderSize.expandedTo(QSize(1, 1));
+    QImage image(renderSize, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    renderer.render(&painter, QRectF(QPointF(0.0, 0.0), QSizeF(renderSize)));
+    painter.end();
+
+    int count = 0;
+    for (int y = 0; y < image.height(); ++y)
+    {
+        const QRgb* row = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+        for (int x = 0; x < image.width(); ++x)
+        {
+            count += qAlpha(row[x]) > 0 ? 1 : 0;
+        }
+    }
+    return count;
+}
+
+QString dominantSvgColorNodeFromContent(const QByteArray& content)
+{
+    static const QRegularExpression colorRegex(
+        QStringLiteral("#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\\b|rgba?\\([^\\)]+\\)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QString svgText = QString::fromUtf8(content);
+    QHash<QString, QString> sourceByKey;
+    QRegularExpressionMatchIterator iterator = colorRegex.globalMatch(svgText);
+    while (iterator.hasNext())
+    {
+        const QString token = iterator.next().captured(0);
+        const QString key = normalizedSvgColorKey(token);
+        if (!key.isEmpty())
+        {
+            sourceByKey.insert(key, token);
+        }
+    }
+
+    int largestArea = 0;
+    QString dominantColor;
+    for (auto candidate = sourceByKey.constBegin(); candidate != sourceByKey.constEnd(); ++candidate)
+    {
+        QString isolatedSvg = svgText;
+        for (auto color = sourceByKey.constBegin(); color != sourceByKey.constEnd(); ++color)
+        {
+            isolatedSvg = QString::fromUtf8(remappedSvgContentByColorNode(
+                isolatedSvg.toUtf8(), color.key(),
+                color.key() == candidate.key() ? QColor(Qt::white) : QColor(Qt::transparent)));
+        }
+        const int area = renderedSvgOpaquePixelCount(isolatedSvg.toUtf8());
+        if (area > largestArea)
+        {
+            largestArea = area;
+            dominantColor = candidate.value();
+        }
+    }
+    return dominantColor;
+}
+
+QByteArray remappedSvgContent(const QByteArray& content, const QVariantList& mappings)
+{
+    if (content.isEmpty() || mappings.isEmpty())
+    {
+        return content;
+    }
+
+    QString svgText = QString::fromUtf8(content);
+    if (svgText.trimmed().isEmpty())
+    {
+        return content;
+    }
+
+    QHash<QString, QString> sourceMappings;
+    QHash<QString, QString> sourceKeyMappings;
+    for (int index = 0; index < mappings.size(); ++index)
+    {
+        const QVariantMap entry = mappings.at(index).toMap();
+        const QString source = entry.value(QStringLiteral("source")).toString().trimmed();
+        const QString sourceKey = entry.value(QStringLiteral("sourceKey")).toString().trimmed().toLower();
+        const QString target = normalizedSvgCurrentColor(
+            entry.value(QStringLiteral("color"),
+                entry.value(QStringLiteral("currentColor"))).toString());
+        if (source.isEmpty() || target.isEmpty())
+        {
+            continue;
+        }
+
+        sourceMappings.insert(source.toLower(), target);
+
+        const QString normalizedKey = sourceKey.isEmpty()
+            ? normalizedSvgColorKey(source)
+            : sourceKey;
+        if (!normalizedKey.isEmpty())
+        {
+            sourceKeyMappings.insert(normalizedKey, target);
+        }
+    }
+
+    if (sourceMappings.isEmpty())
+    {
+        return content;
+    }
+
+    static const QRegularExpression colorRegex(
+        QStringLiteral("#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\\b|rgba?\\([^\\)]+\\)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    QString remappedText;
+    remappedText.reserve(svgText.size() + 32);
+    int lastPos = 0;
+    bool changed = false;
+
+    QRegularExpressionMatchIterator iterator = colorRegex.globalMatch(svgText);
+    while (iterator.hasNext())
+    {
+        const QRegularExpressionMatch match = iterator.next();
+        if (!match.hasMatch())
+        {
+            continue;
+        }
+
+        const int start = match.capturedStart(0);
+        const int end = match.capturedEnd(0);
+        const QString matched = match.captured(0);
+        const QString matchedKey = normalizedSvgColorKey(matched);
+        const QString target = sourceMappings.value(matched.toLower(),
+            sourceKeyMappings.value(matchedKey));
+
+        remappedText.append(svgText.mid(lastPos, start - lastPos));
+        if (!target.isEmpty() && matched.compare(target, Qt::CaseInsensitive) != 0)
+        {
+            remappedText.append(target);
+            changed = true;
+        }
+        else
+        {
+            remappedText.append(matched);
+        }
+        lastPos = end;
+    }
+
+    remappedText.append(svgText.mid(lastPos));
+    return changed ? remappedText.toUtf8() : content;
+}
+
+QPixmap applyTransparentColorToPixmap(const QPixmap& pixmap, const QColor& transparentColor)
+{
+    if (!transparentColor.isValid() || pixmap.isNull())
+    {
+        return pixmap;
+    }
+
+    QImage image = pixmap.toImage().convertToFormat(QImage::Format_ARGB32);
+    const QRgb transparentRgb = qRgb(
+        transparentColor.red(),
+        transparentColor.green(),
+        transparentColor.blue());
+    for (int y = 0; y < image.height(); ++y)
+    {
+        QRgb* scanLine = reinterpret_cast<QRgb*>(image.scanLine(y));
+        for (int x = 0; x < image.width(); ++x)
+        {
+            if (qRgb(qRed(scanLine[x]), qGreen(scanLine[x]), qBlue(scanLine[x])) == transparentRgb)
+            {
+                scanLine[x] = qRgba(
+                    qRed(scanLine[x]),
+                    qGreen(scanLine[x]),
+                    qBlue(scanLine[x]),
+                    0);
+            }
+        }
+    }
+
+    QPixmap filtered = QPixmap::fromImage(image);
+    filtered.setDevicePixelRatio(pixmap.devicePixelRatioF());
+    return filtered;
+}
+
+bool loadPictureBytesFromProjectDb(
+    const QString& imageSource,
+    QByteArray& outContent,
+    QString& outFileExt,
+    QString& outError)
+{
+    outContent.clear();
+    outFileExt.clear();
+    outError.clear();
+
+    if (loadSharedProjectPictureBytes(imageSource, outContent, outFileExt))
+    {
+        return true;
+    }
+
+    const QString databasePath = defaultProjectDatabasePath();
+    outError = QFileInfo::exists(databasePath)
+        ? QStringLiteral("picture_not_found")
+        : QStringLiteral("project_db_not_found");
+    return false;
+}
+
+bool loadPictureBytes(
+    const QString& imageSource,
+    QByteArray& outContent,
+    QString& outFileExt,
+    QString& outError)
+{
+    outContent.clear();
+    outFileExt.clear();
+    outError.clear();
+
+    auto decodedContent = [&]() {
+        const auto resource = HmiDraw::decode(outContent, outFileExt, &outError);
+        if (!resource.valid) return false;
+        if (!resource.native()) outContent = resource.extension == QStringLiteral("svg")
+            ? HmiDraw::processedSvgContent(resource) : resource.content;
+        outFileExt = resource.extension;
+        return true;
+    };
+
+    const QString trimmedSource = imageSource.trimmed();
+    if (trimmedSource.startsWith(QLatin1Char('@')))
+    {
+        const QString fileName = trimmedSource.mid(1).trimmed();
+        if (!fileName.isEmpty()
+            && loadSharedProjectPictureBytes(fileName, outContent, outFileExt))
+        {
+            return decodedContent();
+        }
+        outError = QStringLiteral("hmi_picture_not_found");
+        return false;
+    }
+
+    const QString existingPath = existingResourcePath(trimmedSource);
+    if (!existingPath.isEmpty())
+    {
+        QFile file(existingPath);
+        if (!file.open(QIODevice::ReadOnly))
+        {
+            outError = file.errorString();
+            return false;
+        }
+
+        outContent = file.readAll();
+        outFileExt = QFileInfo(existingPath).suffix().trimmed();
+        return decodedContent();
+    }
+
+    return loadPictureBytesFromProjectDb(trimmedSource, outContent, outFileExt, outError) && decodedContent();
+}
+
+bool drawCommonPicture(
+    QPainter& painter,
+    const QRectF& targetRect,
+    const QString& group,
+    const QVariantMap& options)
+{
+    if (group.trimmed().isEmpty() || !targetRect.isValid())
+    {
+        return false;
+    }
+
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    static const bool matchingFullDrawCapability =
+        tnFullDrawSavedStateV1Capability() == 1;
+    if (!matchingFullDrawCapability)
+    {
+        return false;
+    }
+#endif
+    return drawPic(&painter, targetRect, group.trimmed(), options);
+}
+
+void drawPixmapByFitMode(
+    QPainter& painter,
+    const QRectF& targetRect,
+    const QPixmap& sourcePixmap,
+    const QString& fitMode)
+{
+    if (sourcePixmap.isNull() || !targetRect.isValid())
+    {
+        return;
+    }
+
+    const QSizeF logicalSize(
+        sourcePixmap.width() / sourcePixmap.devicePixelRatioF(),
+        sourcePixmap.height() / sourcePixmap.devicePixelRatioF());
+
+    if (fitMode == QStringLiteral("tile"))
+    {
+        painter.drawTiledPixmap(targetRect, sourcePixmap);
+        return;
+    }
+
+    if (fitMode == QStringLiteral("center"))
+    {
+        const QPointF topLeft(
+            targetRect.center().x() - logicalSize.width() / 2.0,
+            targetRect.center().y() - logicalSize.height() / 2.0);
+        painter.save();
+        painter.setClipRect(targetRect);
+        painter.drawPixmap(topLeft, sourcePixmap);
+        painter.restore();
+        return;
+    }
+
+    if (fitMode.isEmpty() || fitMode == QStringLiteral("none"))
+    {
+        painter.save();
+        painter.setClipRect(targetRect);
+        painter.drawPixmap(targetRect.topLeft(), sourcePixmap);
+        painter.restore();
+        return;
+    }
+
+    QSize drawSize = targetRect.size().toSize();
+    const QSize logicalPixmapSize = logicalSize.toSize();
+    if (fitMode == QStringLiteral("contain") || fitMode == QStringLiteral("contain-top-left"))
+    {
+        drawSize = logicalPixmapSize.scaled(drawSize, Qt::KeepAspectRatio);
+    }
+    else if (fitMode == QStringLiteral("cover"))
+    {
+        drawSize = logicalPixmapSize.scaled(drawSize, Qt::KeepAspectRatioByExpanding);
+    }
+
+    const QRectF drawRect = fitMode == QStringLiteral("contain-top-left")
+        ? QRectF(targetRect.topLeft(), drawSize)
+        : QRectF(
+            targetRect.center().x() - drawSize.width() / 2.0,
+            targetRect.center().y() - drawSize.height() / 2.0,
+            drawSize.width(),
+            drawSize.height());
+
+    painter.save();
+    painter.setClipRect(targetRect);
+    painter.drawPixmap(
+        drawRect,
+        sourcePixmap,
+        QRectF(QPointF(0.0, 0.0), logicalSize));
+    painter.restore();
+}
+
+bool drawSvgByFitMode(
+    QPainter& painter,
+    const QRectF& targetRect,
+    const QByteArray& content,
+    const QString& fitMode,
+    const QColor& color,
+    const QString& colorNode = QString(),
+    bool allowUniformColor = true)
+{
+    const QByteArray svgContent = !colorNode.trimmed().isEmpty()
+        ? remappedSvgContentByColorNode(content, colorNode, color)
+        : (allowUniformColor ? colorizedSvgContent(content, color) : content);
+    QSvgRenderer renderer(svgContent);
+    if (!renderer.isValid())
+    {
+        return false;
+    }
+
+    QSizeF svgSize = renderer.defaultSize();
+    if (!svgSize.isValid() || svgSize.width() <= 0.0 || svgSize.height() <= 0.0)
+    {
+        svgSize = targetRect.size();
+    }
+
+    if (fitMode == QStringLiteral("tile"))
+    {
+        const QSize tileSize = svgSize.toSize().expandedTo(QSize(1, 1));
+        QPixmap tilePixmap(tileSize);
+        tilePixmap.fill(Qt::transparent);
+        QPainter tilePainter(&tilePixmap);
+        renderer.render(&tilePainter, QRectF(QPointF(0.0, 0.0), QSizeF(tileSize)));
+        painter.drawTiledPixmap(targetRect, tilePixmap);
+        return true;
+    }
+
+    QSizeF drawSize = targetRect.size();
+    if (fitMode == QStringLiteral("contain") || fitMode == QStringLiteral("contain-top-left"))
+    {
+        drawSize = svgSize.scaled(targetRect.size(), Qt::KeepAspectRatio);
+    }
+    else if (fitMode == QStringLiteral("cover"))
+    {
+        drawSize = svgSize.scaled(targetRect.size(), Qt::KeepAspectRatioByExpanding);
+    }
+    else if (fitMode == QStringLiteral("center"))
+    {
+        drawSize = svgSize;
+    }
+    else if (fitMode.isEmpty() || fitMode == QStringLiteral("none"))
+    {
+        painter.save();
+        painter.setClipRect(targetRect);
+        renderer.render(&painter, QRectF(targetRect.topLeft(), svgSize));
+        painter.restore();
+        return true;
+    }
+
+    const QRectF drawRect = fitMode == QStringLiteral("contain-top-left")
+        ? QRectF(targetRect.topLeft(), drawSize)
+        : QRectF(
+            targetRect.center().x() - drawSize.width() / 2.0,
+            targetRect.center().y() - drawSize.height() / 2.0,
+            drawSize.width(),
+            drawSize.height());
+    painter.save();
+    painter.setClipRect(targetRect);
+    renderer.render(&painter, drawRect);
+    painter.restore();
+    return true;
+}
+
+Qt::BrushStyle stateVectorHatchStyle(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    if (normalized == QStringLiteral("dense1")) return Qt::Dense1Pattern;
+    if (normalized == QStringLiteral("dense2")) return Qt::Dense2Pattern;
+    if (normalized == QStringLiteral("dense3")) return Qt::Dense3Pattern;
+    if (normalized == QStringLiteral("dense4")) return Qt::Dense4Pattern;
+    if (normalized == QStringLiteral("dense5")) return Qt::Dense5Pattern;
+    if (normalized == QStringLiteral("dense6")) return Qt::Dense6Pattern;
+    if (normalized == QStringLiteral("dense7")) return Qt::Dense7Pattern;
+    if (normalized == QStringLiteral("hor")) return Qt::HorPattern;
+    if (normalized == QStringLiteral("ver")) return Qt::VerPattern;
+    if (normalized == QStringLiteral("cross")) return Qt::CrossPattern;
+    if (normalized == QStringLiteral("bdiag")) return Qt::BDiagPattern;
+    if (normalized == QStringLiteral("fdiag")) return Qt::FDiagPattern;
+    if (normalized == QStringLiteral("diagcross")) return Qt::DiagCrossPattern;
+    return Qt::SolidPattern;
+}
+
+bool paintStateVectorAppearance(const CRuntimeWidget& widget,
+                                QPainter& painter,
+                                const QRectF& rect)
+{
+    const QVariantMap appearance =
+        widget.prop(QStringLiteral("vectorAppearance")).toMap();
+    if (appearance.isEmpty()
+        || !appearance.value(QStringLiteral("enabled"), false).toBool()
+        || rect.isEmpty())
+    {
+        return false;
+    }
+
+    const bool innerVisible =
+        appearance.value(QStringLiteral("innerVisible"), true).toBool();
+    const bool outerVisible =
+        appearance.value(QStringLiteral("outerVisible"), true).toBool();
+    const QColor inner =
+        colorFromString(appearance.value(QStringLiteral("innerColor")).toString(),
+                        QColor(QStringLiteral("#F2F2F2")));
+    const QColor outer =
+        colorFromString(appearance.value(QStringLiteral("outerColor")).toString(),
+                        QColor(QStringLiteral("#0000FF")));
+    const qreal outerWidth = qBound<qreal>(
+        0.0, appearance.value(QStringLiteral("outerWidth"), 1).toDouble(), 32.0);
+    const bool rounded =
+        appearance.value(QStringLiteral("outerStyle"),
+                         QStringLiteral("rounded")).toString()
+            != QStringLiteral("square");
+    const qreal cornerRadius =
+        rounded ? qMin<qreal>(4.0, qMin(rect.width(), rect.height()) / 2.0) : 0.0;
+    const QColor pattern =
+        colorFromString(appearance.value(QStringLiteral("patternColor")).toString(),
+                        QColor(QStringLiteral("#8080FF")));
+    const QString patternType =
+        appearance.value(QStringLiteral("patternType"),
+                         QStringLiteral("none")).toString();
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setPen(Qt::NoPen);
+    const auto drawShape = [&painter](const QRectF& targetRect, qreal radius) {
+        if (radius > 0.0) painter.drawRoundedRect(targetRect, radius, radius);
+        else painter.drawRect(targetRect);
+    };
+    const bool drawOuter = outerVisible && outerWidth > 0.0;
+    if (drawOuter)
+    {
+        painter.setBrush(outer);
+        drawShape(rect, cornerRadius);
+    }
+    const qreal inset = drawOuter
+        ? qMin(outerWidth, qMin(rect.width(), rect.height()) / 2.0)
+        : 0.0;
+    const QRectF contentRect = rect.adjusted(inset, inset, -inset, -inset);
+    const qreal contentRadius = qMax<qreal>(0.0, cornerRadius - inset);
+    if (!contentRect.isEmpty())
+    {
+        painter.setBrush(innerVisible ? QBrush(inner) : Qt::NoBrush);
+        drawShape(contentRect, contentRadius);
+    }
+    if (!contentRect.isEmpty() && patternType != QStringLiteral("none"))
+    {
+        painter.setBrush(QBrush(pattern, stateVectorHatchStyle(patternType)));
+        drawShape(contentRect, contentRadius);
+    }
+    painter.restore();
+    return true;
+}
+
+class CPictureControl : public QWidget
+{
+public:
+    CPictureControl(const CRuntimeWidget& widget, QWidget* parent)
+        : QWidget(parent)
+        , m_widget(widget)
+        , m_isSvgControl(QString::fromStdString(widget.widgetType()).trimmed().compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0)
+        , m_currentValue(resolvedStateValue(widget))
+        , m_directState(directResolvedState(widget))
+        , m_fitMode(pictureFitMode(widget))
+        , m_textColor(textColorForWidget(widget, QColor(QStringLiteral("#1F2329"))))
+        , m_backgroundColor(colorFromString(
+              widget.prop(QStringLiteral("backgroundColor")).toString(),
+              QColor(Qt::transparent)))
+        , m_movieTimer(new QTimer(this))
+        , m_pWriteController(new CWriteAlgorithmController(this))
+    {
+        if (m_pWriteController != NULL)
+        {
+            m_pWriteController->setRuntimeWidget(widget);
+        }
+        refreshAppearance();
+        refreshTransformState();
+        refreshMovieState();
+        applyResolvedState();
+        updateInteractionState();
+        setMouseTracking(true);
+
+        if (m_movieTimer != NULL)
+        {
+            QObject::connect(m_movieTimer, &QTimer::timeout, this, [this]() {
+                advanceMovieFrame();
+            });
+        }
+        if (QString::fromStdString(widget.widgetType()).trimmed() == QStringLiteral("bit_lamp"))
+        {
+            QObject::connect(sharedBitBlinkClock(), &QTimer::timeout, this, [this]() {
+                if (!bitLampBlinkConditionMatchesCurrentValue())
+                {
+                    return;
+                }
+                if (m_bitBlinkResetPending)
+                {
+                    m_bitBlinkPhase = true;
+                    m_bitBlinkResetPending = false;
+                }
+                else m_bitBlinkPhase = sharedBitBlinkClock()->property("phase").toBool();
+                applyResolvedState();
+                update();
+            });
+        }
+        if (CVirtualPlcService* virtualPlcService = sharedVirtualPlcService())
+        {
+            QObject::connect(
+                virtualPlcService,
+                &CVirtualPlcService::valueChanged,
+                this,
+                [this](const QString& segment,
+                       const QString& address,
+                       const QVariant& value,
+                       qint64 timestamp) {
+                    Q_UNUSED(timestamp);
+                    if (pictureValueTargetMatchesValueChange(m_widget, segment, address))
+                    {
+                        setProperty("value", value);
+                    }
+                    if (!pictureMovieBindingMatchesValueChange(m_movieBinding, segment, address))
+                    {
+                        return;
+                    }
+
+                    const bool triggerMatched = movieTriggerMatched();
+                    if (!triggerMatched)
+                    {
+                        if (usesNormalizedCommonPictureMovie(m_widget)
+                            && !qFuzzyIsNull(m_commonPictureMovieValue))
+                        {
+                            m_commonPictureMovieValue = 0.0;
+                            applyResolvedState();
+                            update();
+                            return;
+                        }
+                        if (m_movieFrameIndex != 0)
+                        {
+                            m_movieFrameIndex = 0;
+                            applyResolvedState();
+                            update();
+                        }
+                        return;
+                    }
+
+                    if (m_movieFrameIndex < 0 && !m_movieStates.isEmpty())
+                    {
+                        m_movieFrameIndex = 0;
+                        applyResolvedState();
+                        update();
+                    }
+                },
+                Qt::QueuedConnection);
+            QObject::connect(
+                virtualPlcService,
+                &CVirtualPlcService::runtimeAddressValueChanged,
+                this,
+                [this](const QVariantMap& addressInfo,
+                       const QVariant& value,
+                       qint64 timestamp) {
+                    Q_UNUSED(timestamp);
+                    if (pictureValueTargetMatchesRuntimeAddress(m_widget, addressInfo)
+                        && value.isValid() && !value.isNull())
+                    {
+                        setProperty("value", value);
+                    }
+                    if (!pictureMovieBindingMatchesRuntimeAddress(m_movieBinding, addressInfo))
+                    {
+                        return;
+                    }
+
+                    m_movieBindingValue = value;
+                    m_hasMovieBindingValue = value.isValid() && !value.isNull();
+
+                    if (movieTriggerMatched())
+                    {
+                        if (m_movieFrameIndex < 0 && !m_movieStates.isEmpty())
+                        {
+                            m_movieFrameIndex = 0;
+                            applyResolvedState();
+                            update();
+                        }
+                        return;
+                    }
+
+                    Q_UNUSED(value);
+                    if (usesNormalizedCommonPictureMovie(m_widget)
+                        && !qFuzzyIsNull(m_commonPictureMovieValue))
+                    {
+                        m_commonPictureMovieValue = 0.0;
+                        applyResolvedState();
+                        update();
+                    }
+                    else if (m_movieFrameIndex != 0)
+                    {
+                        m_movieFrameIndex = 0;
+                        applyResolvedState();
+                        update();
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+        refreshMovieTimer();
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL
+            && (event->type() == QEvent::UngrabMouse
+                || event->type() == QEvent::WindowDeactivate
+                || event->type() == QEvent::TouchCancel))
+        {
+            cancelPointerInteraction();
+        }
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "value"
+                || propertyName == "state"
+                || propertyName == "currentState"
+                || propertyName == "imageState")
+            {
+                if ((propertyName == "value"
+                        && !property("value").toString().trimmed().isEmpty())
+                    || (propertyName == "state"
+                        && !property("state").toMap().isEmpty())
+                    || (propertyName == "currentState"
+                        && !property("currentState").toMap().isEmpty())
+                    || (propertyName == "imageState"
+                        && !property("imageState").toMap().isEmpty()))
+                {
+                    setProperty("tn_waiting_bound_value", false);
+                }
+                syncRuntimeProperty(propertyName);
+                refreshStateSelection();
+                refreshMovieState();
+                refreshMovieTimer();
+                applyResolvedState();
+                update();
+            }
+            else if (propertyName == "tn_picture_movie_binding_value")
+            {
+                m_movieBindingValue = property(propertyName.constData());
+                m_hasMovieBindingValue = m_movieBindingValue.isValid()
+                    && !m_movieBindingValue.isNull();
+                if (!movieTriggerMatched())
+                {
+                    m_movieFrameIndex = 0;
+                    m_commonPictureMovieValue = 0.0;
+                }
+                applyResolvedState();
+                update();
+            }
+            else if (propertyName == "imageSource"
+                || propertyName == "imageSrc"
+                || propertyName == "source"
+                || propertyName == "iconSource"
+                || propertyName == "fallbackImageSource"
+                || propertyName == "fallbackImageSrc"
+                || propertyName == "imageStates"
+                || propertyName == "stateImages"
+                || propertyName == "legacyHoverImageSource"
+                || propertyName == "hoverDarken"
+                || propertyName == "legacyGif"
+                || propertyName == "legacyGifAutoPlay"
+                || propertyName == "legacyGridEnabled"
+                || propertyName == "legacyGridRows"
+                || propertyName == "legacyGridColumns"
+                || propertyName == "fitMode"
+                || propertyName == "svg_cont"
+                || propertyName == "svgColors"
+                || propertyName == "fillColor"
+                || propertyName == "pic_options"
+                || propertyName == "maximum"
+                || propertyName == "phase"
+                || propertyName == "indicatorMode"
+                || propertyName == "outputReverse"
+                || propertyName == "liquidColor"
+                || propertyName == "shellColor"
+                || propertyName == "showAccessories"
+                || propertyName == "showTop"
+                || propertyName == "wallThickness"
+                || propertyName == "eanble_movie"
+                || propertyName == "refresh_time"
+                || propertyName == "movie_binding"
+                || propertyName == "movie_trigger"
+                || propertyName == "vectorAppearance"
+                || propertyName == "readDevice"
+                || propertyName == "writeDevice"
+                || propertyName == "write.algorithm"
+                || propertyName == "releaseOnUp"
+                || propertyName == "tn_bound_read_only"
+                || propertyName == "events"
+                || propertyName == "target.type"
+                || propertyName == "target.ref"
+                || propertyName == "target.openMode")
+            {
+                syncRuntimeProperty(propertyName);
+                if (m_pWriteController != NULL)
+                {
+                    m_pWriteController->updateRuntimeProperty(
+                        QString::fromUtf8(propertyName),
+                        property(propertyName.constData()));
+                }
+                refreshStateSelection();
+                if (propertyName == "indicatorMode" || propertyName == "outputReverse")
+                {
+                    m_bitBlinkPhase = true;
+                    m_bitBlinkResetPending = true;
+                }
+                m_fitMode = pictureFitMode(m_widget);
+                refreshMovieState();
+                applyResolvedState();
+                refreshMovieTimer();
+                updateInteractionState();
+                update();
+            }
+            else if (RuntimeCommonPictureUtils::isShapePictureOptionName(
+                    RuntimeCommonPictureUtils::resolvedCommonPictureGroup(
+                        m_widget.props(), QVariantMap()),
+                    QString::fromUtf8(propertyName),
+                    m_widget.props()))
+            {
+                syncRuntimeProperty(propertyName);
+                applyResolvedState();
+                update();
+            }
+            else if (propertyName == "backgroundColor" || propertyName == "textStyle")
+            {
+                syncRuntimeProperty(propertyName);
+                refreshAppearance();
+                update();
+            }
+            else if (propertyName == "rotationAngle"
+                || propertyName == "rotationCenterX"
+                || propertyName == "rotationCenterY")
+            {
+                syncRuntimeProperty(propertyName);
+                refreshTransformState();
+                update();
+            }
+        }
+
+        return QWidget::event(event);
+    }
+
+    void paintEvent(QPaintEvent* event)
+    {
+        Q_UNUSED(event);
+
+        // Imported EBPro controls whose image and vector appearances are both
+        // disabled deliberately retain a designer-only outline.  They must
+        // still receive their normal input/binding events at runtime, but EBPro
+        // does not paint a fallback fill, caption, or default Common Pic.
+        if (m_widget.prop(QStringLiteral("weintekVisualMode")).toString()
+            == QStringLiteral("outline-only"))
+        {
+            return;
+        }
+        if (m_bitVisualHidden)
+        {
+            // Returning without painting leaves the previous backing-store
+            // pixels intact on Windows/offscreen platforms, so a blinking bit
+            // lamp never becomes visually blank.  Replace this frame with a
+            // transparent one while keeping the control alive for bindings and
+            // input events.
+            QPainter clearPainter(this);
+            clearPainter.setCompositionMode(QPainter::CompositionMode_Source);
+            clearPainter.fillRect(rect(), Qt::transparent);
+            return;
+        }
+
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+        const QRectF contentRect = rect().adjusted(1, 1, -1, -1);
+        const auto applyRotation = [this](QPainter& target) {
+            if (qFuzzyIsNull(m_rotationAngle))
+            {
+                return;
+            }
+
+            const QRectF bounds = rect();
+            const QPointF anchor(bounds.left() + bounds.width() * m_rotationCenterX,
+                                 bounds.top() + bounds.height() * m_rotationCenterY);
+            target.translate(anchor);
+            target.rotate(m_rotationAngle);
+            target.translate(-anchor);
+        };
+        // Keep the configured/default picture visible while a bound device is
+        // still waiting for its first value.  Communication failures can leave
+        // this flag set indefinitely; hiding the complete picture in that
+        // state made valid packed images and Common Pic controls look broken.
+
+        // Render a hovered image into an alpha-only layer first.  Painting a
+        // translucent black rectangle directly on the widget also darkens the
+        // transparent parts of PNG/SVG pictures, which turns their bounding
+        // rectangle grey.  SourceAtop on this layer limits the darkening to
+        // pixels contributed by the image itself.
+        const bool darkenHoveredImage =
+            RuntimeCommonPictureUtils::shouldDarkenHoveredPicture(
+                m_widget.props(), m_hoveredInside, m_pressedInside);
+        QImage hoverImageLayer;
+        QPainter hoverImagePainter;
+        QPainter* imagePainter = &painter;
+        if (darkenHoveredImage)
+        {
+            const qreal devicePixelRatio = devicePixelRatioF();
+            hoverImageLayer = QImage(
+                QSize(qRound(width() * devicePixelRatio), qRound(height() * devicePixelRatio)),
+                QImage::Format_ARGB32_Premultiplied);
+            hoverImageLayer.setDevicePixelRatio(devicePixelRatio);
+            hoverImageLayer.fill(Qt::transparent);
+            hoverImagePainter.begin(&hoverImageLayer);
+            hoverImagePainter.setRenderHint(QPainter::Antialiasing, true);
+            hoverImagePainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            imagePainter = &hoverImagePainter;
+        }
+        applyRotation(*imagePainter);
+
+        const bool vectorDrawn =
+            paintStateVectorAppearance(m_widget, *imagePainter, contentRect);
+        bool imageDrawn = false;
+        if (!m_bitImageHidden && m_isCommonPictureLibrary)
+        {
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+            const QRectF commonPictureRect = contentRect;
+#else
+            QRectF commonPictureRect = contentRect;
+            if (RuntimeCommonPictureUtils::isShapeCommonPictureProps(m_widget.props()))
+            {
+                const qreal strokeWidth = qMax<qreal>(0.5,
+                    m_commonPictureOptions.value(QStringLiteral("stroke_width")).toDouble());
+                const qreal margin = qMax<qreal>(2.0, strokeWidth * 1.5);
+                commonPictureRect = commonPictureRect.adjusted(-margin, -margin, margin, margin);
+            }
+#endif
+            imageDrawn = drawCachedStaticLampImage(
+                *imagePainter, commonPictureRect, darkenHoveredImage);
+            if (!imageDrawn)
+            {
+                imageDrawn = drawCommonPicture(
+                    *imagePainter,
+                    commonPictureRect,
+                    m_commonPictureGroup,
+                    m_commonPictureOptions);
+            }
+        }
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+        if (!imageDrawn && !m_bitImageHidden && m_pictureBytes.isEmpty()
+            && m_isCommonPictureLibrary && !m_imageSource.isEmpty())
+        {
+            // Direct draw is the runtime fast path. Only a failed direct draw
+            // falls back to project/resource bytes, preserving non-catalog
+            // images without pre-querying the designer catalog.
+            loadPictureBytes(m_imageSource, m_pictureBytes, m_fileExt, m_lastError);
+            refreshLegacyGifMovie();
+        }
+#endif
+        if (!imageDrawn && !m_bitImageHidden && !m_pictureBytes.isEmpty())
+        {
+            const bool isSvg = m_fileExt.compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0
+                || m_pictureBytes.startsWith("<svg")
+                || m_pictureBytes.contains("<svg");
+            if (m_legacyGifMovie != NULL)
+            {
+                // CTNGif renders QMovie at the complete control geometry.
+                // Keep a stopped movie stopped (auto_play=0) instead of
+                // silently replacing it with a static image state.
+                const QPixmap frame = m_legacyGifMovie->currentPixmap();
+                if (!frame.isNull())
+                {
+                    imagePainter->drawPixmap(contentRect, frame, frame.rect());
+                }
+                // A stopped CTNGif QMovie intentionally has no static fallback.
+                imageDrawn = true;
+            }
+            else if (isSvg)
+            {
+                imageDrawn = drawSvgByFitMode(
+                    *imagePainter,
+                    contentRect,
+                    m_pictureBytes,
+                    m_fitMode,
+                    m_pictureColor,
+                    m_pictureColorNode,
+                    m_isSvgControl);
+            }
+            else
+            {
+                QPixmap pixmap;
+                if (pixmap.loadFromData(m_pictureBytes))
+                {
+                    drawPixmapByFitMode(
+                        *imagePainter,
+                        contentRect,
+                        applyTransparentColorToPixmap(pixmap, m_pictureColor),
+                        m_fitMode);
+                    imageDrawn = true;
+                }
+            }
+        }
+
+        if (!imageDrawn && !vectorDrawn && !m_bitImageHidden)
+        {
+            if (hoverImagePainter.isActive())
+            {
+                hoverImagePainter.end();
+            }
+            if (darkenHoveredImage)
+            {
+                applyRotation(painter);
+            }
+            if (m_backgroundColor.isValid())
+            {
+                painter.fillRect(rect(), m_backgroundColor);
+            }
+            painter.setPen(m_textColor.isValid() ? m_textColor : QColor(QStringLiteral("#1F2329")));
+            painter.setFont(font());
+            painter.drawText(
+                contentRect,
+                widgetAlignment(m_widget, Qt::AlignHCenter, Qt::AlignVCenter) | Qt::TextWordWrap,
+                fallbackText());
+        }
+
+        if ((imageDrawn || vectorDrawn) && hoverImagePainter.isActive())
+        {
+            hoverImagePainter.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+            hoverImagePainter.fillRect(contentRect, QColor(0, 0, 0, 64));
+            hoverImagePainter.end();
+            painter.drawImage(QPoint(0, 0), hoverImageLayer);
+            applyRotation(painter);
+        }
+
+        if (m_showStateText && !m_stateText.isEmpty())
+        {
+            painter.save();
+            painter.setPen(m_stateTextColor);
+            painter.setFont(m_stateTextFont);
+            painter.drawText(contentRect.adjusted(4.0, 4.0, -4.0, -4.0),
+                             m_stateTextAlignment | Qt::TextWordWrap,
+                             m_stateText);
+            painter.restore();
+        }
+
+        drawLegacyGrid(painter, contentRect);
+
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event != NULL && event->button() == Qt::LeftButton)
+        {
+            m_pressedInside = rect().contains(event->pos());
+            m_hoveredInside = m_pressedInside;
+            if (m_pressedInside && m_pWriteController != NULL)
+            {
+                m_pWriteController->handlePress();
+                syncLocalValueFromVisualTarget();
+            }
+            applyResolvedState();
+            update();
+            RuntimeActionDispatcher dispatcher;
+            dispatcher.dispatch(m_widget, QStringLiteral("press"), this);
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        const bool wasPressedInside = m_pressedInside;
+        m_pressedInside = false;
+        const bool releaseInside = event != NULL && rect().contains(event->pos());
+        m_hoveredInside = releaseInside;
+        applyResolvedState();
+        update();
+        QWidget::mouseReleaseEvent(event);
+        if (event == NULL || event->button() != Qt::LeftButton)
+        {
+            return;
+        }
+
+        if (m_pWriteController != NULL)
+        {
+            m_pWriteController->handleRelease();
+            syncLocalValueFromVisualTarget();
+        }
+        RuntimeActionDispatcher dispatcher;
+        const RuntimeActionDispatchResult releaseResult =
+            dispatcher.dispatch(m_widget, QStringLiteral("release"), this);
+        if (wasPressedInside && releaseInside)
+        {
+            if (m_pWriteController != NULL)
+            {
+                m_pWriteController->handleClick();
+                syncLocalValueFromVisualTarget();
+            }
+            const RuntimeActionDispatchResult clickResult =
+                dispatcher.dispatch(m_widget, QStringLiteral("click"), this);
+            if (!clickResult.handled)
+            {
+                triggerPictureTargetAction(m_widget, this);
+            }
+        }
+        Q_UNUSED(releaseResult);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        const bool hoveredInside = event != NULL && rect().contains(event->pos());
+        if (m_hoveredInside != hoveredInside)
+        {
+            m_hoveredInside = hoveredInside;
+            applyResolvedState();
+            update();
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    void enterEvent(QEnterEvent* event) override
+#else
+    void enterEvent(QEvent* event) override
+#endif
+    {
+        m_hoveredInside = true;
+        applyResolvedState();
+        update();
+        QWidget::enterEvent(event);
+    }
+
+    void leaveEvent(QEvent* event) override
+    {
+        m_hoveredInside = false;
+        applyResolvedState();
+        update();
+        QWidget::leaveEvent(event);
+    }
+
+    void showEvent(QShowEvent* event) override
+    {
+        QWidget::showEvent(event);
+        if (!m_bWindowActive && m_pWriteController != NULL)
+        {
+            m_bWindowActive = true;
+            m_pWriteController->handleWindowOpen();
+        }
+    }
+
+    void hideEvent(QHideEvent* event) override
+    {
+        cancelPointerInteraction();
+        if (m_bWindowActive && m_pWriteController != NULL)
+        {
+            m_bWindowActive = false;
+            m_pWriteController->handleWindowClose();
+        }
+        QWidget::hideEvent(event);
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QWidget::resizeEvent(event);
+        if (m_legacyGifMovie != NULL)
+        {
+            m_legacyGifMovie->setScaledSize(size());
+        }
+    }
+
+private:
+    bool isStaticTwoStateLampImage() const
+    {
+        const QString widgetType =
+            QString::fromStdString(m_widget.widgetType()).trimmed().toLower();
+        const QString currentValue = m_currentValue.trimmed();
+        if ((widgetType != QStringLiteral("bit_lamp")
+             && widgetType != QStringLiteral("word_lamp"))
+            || m_isSvgControl
+            || (currentValue != QStringLiteral("0")
+                && currentValue != QStringLiteral("1"))
+            || !m_isCommonPictureLibrary
+            || m_commonPictureGroup.isEmpty()
+            || m_movieEnabled
+            || m_legacyGifMovie != NULL
+            || !qFuzzyIsNull(m_rotationAngle)
+            || m_hoveredInside
+            || m_pressedInside
+            || !m_directState.isEmpty()
+            || !property("tn_ui_set_image_override").toString().trimmed().isEmpty())
+        {
+            return false;
+        }
+
+        if (widgetType == QStringLiteral("bit_lamp"))
+        {
+            const QString indicatorMode = m_widget.prop(
+                QStringLiteral("indicatorMode")).toString().trimmed();
+            if (indicatorMode == QStringLiteral("showWhen0")
+                || indicatorMode == QStringLiteral("showWhen1")
+                || indicatorMode == QStringLiteral("blinkWhen0")
+                || indicatorMode == QStringLiteral("blinkWhen1"))
+            {
+                return false;
+            }
+        }
+
+        const QVariantList states = pictureStates(m_widget);
+        if (states.size() != kStaticLampImageCacheSlots)
+        {
+            return false;
+        }
+
+        QSet<QString> values;
+        for (const QVariant& stateValue : states)
+        {
+            const QVariantMap state = stateValue.toMap();
+            const QString value = stateValueText(
+                state.value(QStringLiteral("value"))).trimmed();
+            const QString source = state.value(
+                QStringLiteral("imageSource")).toString().trimmed();
+            const QString expectedSourceSuffix =
+                QStringLiteral("_lamp_standard_%1.svg").arg(value);
+            if ((value != QStringLiteral("0") && value != QStringLiteral("1"))
+                || values.contains(value)
+                || !state.value(QStringLiteral("useImage")).toBool()
+                || source.isEmpty()
+                || source.startsWith(QLatin1Char('@'))
+                || !source.endsWith(expectedSourceSuffix, Qt::CaseInsensitive)
+#if !defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+                || !containsPicFileName(source)
+#endif
+            )
+            {
+                return false;
+            }
+            values.insert(value);
+        }
+        return values.size() == kStaticLampImageCacheSlots;
+    }
+
+    bool drawCachedStaticLampImage(QPainter& painter,
+                                   const QRectF& targetRect,
+                                   bool darkenHoveredImage)
+    {
+        if (darkenHoveredImage || m_bitImageHidden || m_bitVisualHidden
+            || !isStaticTwoStateLampImage() || targetRect.isEmpty())
+        {
+            return false;
+        }
+
+        const qreal devicePixelRatio = devicePixelRatioF();
+        const qreal scaledWidth = qreal(width()) * devicePixelRatio;
+        const qreal scaledHeight = qreal(height()) * devicePixelRatio;
+        const qreal maximumAxisPixels = kStaticLampImageCacheEntryMaxBytes / 4;
+        if (!qIsFinite(devicePixelRatio) || devicePixelRatio <= 0.0
+            || !qIsFinite(scaledWidth) || !qIsFinite(scaledHeight)
+            || scaledWidth <= 0.0 || scaledHeight <= 0.0
+            || scaledWidth > maximumAxisPixels || scaledHeight > maximumAxisPixels)
+        {
+            return false;
+        }
+
+        const int pixelWidth = qCeil(scaledWidth);
+        const int pixelHeight = qCeil(scaledHeight);
+        if (pixelWidth <= 0 || pixelHeight <= 0
+            || qint64(pixelWidth) > kStaticLampImageCacheEntryMaxBytes
+                / (4 * qint64(pixelHeight)))
+        {
+            return false;
+        }
+        const qint64 estimatedBytes = qint64(pixelWidth) * pixelHeight * 4;
+        if (estimatedBytes <= 0 || estimatedBytes > kStaticLampImageCacheEntryMaxBytes)
+        {
+            return false;
+        }
+
+        QVariantList keyParts;
+        keyParts << QStringLiteral("static-common-lamp-image-v1")
+                 << m_commonPictureGroup
+                 << m_commonPictureOptions
+                 << width()
+                 << height()
+                 << targetRect.x()
+                 << targetRect.y()
+                 << targetRect.width()
+                 << targetRect.height()
+                 << QString::number(devicePixelRatio, 'g', 17);
+        const QByteArray serializedKey = QJsonDocument::fromVariant(keyParts)
+            .toJson(QJsonDocument::Compact);
+        if (serializedKey.isEmpty()
+            || serializedKey.size() > kStaticLampImageCacheKeyMaxBytes)
+        {
+            return false;
+        }
+        const QString cacheKey = QString::fromUtf8(serializedKey);
+        const qsizetype keyCost = qsizetype(cacheKey.size()) * sizeof(QChar)
+            + sizeof(QString) + kStaticLampImageCacheEntryOverheadBytes;
+        if (estimatedBytes + keyCost > kStaticLampImageCacheMaxCost)
+        {
+            return false;
+        }
+
+        QCache<QString, QImage>& imageCache = staticLampImageCache();
+        if (const QImage* cachedImage = imageCache.object(cacheKey))
+        {
+            painter.drawImage(QPointF(0.0, 0.0), *cachedImage);
+            return true;
+        }
+
+        QImage image(QSize(pixelWidth, pixelHeight), QImage::Format_ARGB32_Premultiplied);
+        if (image.isNull())
+        {
+            return false;
+        }
+        image.setDevicePixelRatio(devicePixelRatio);
+        if (qint64(image.bytesPerLine()) * image.height()
+            > kStaticLampImageCacheEntryMaxBytes)
+        {
+            return false;
+        }
+        image.fill(Qt::transparent);
+        {
+            QPainter imagePainter(&image);
+            imagePainter.setRenderHint(QPainter::Antialiasing, true);
+            imagePainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            if (!drawCommonPicture(imagePainter,
+                                   targetRect,
+                                   m_commonPictureGroup,
+                                   m_commonPictureOptions))
+            {
+                return false;
+            }
+        }
+
+        const qsizetype imageBytes = qint64(image.bytesPerLine()) * image.height();
+        const qsizetype entryCost = imageBytes + keyCost;
+        if (imageCache.count() >= kStaticLampImageCacheMaxEntries)
+        {
+            imageCache.clear();
+        }
+        imageCache.insert(cacheKey, new QImage(image), entryCost);
+        painter.drawImage(QPointF(0.0, 0.0), image);
+        return true;
+    }
+
+    void cancelPointerInteraction()
+    {
+        if (!m_pressedInside)
+        {
+            m_hoveredInside = false;
+            return;
+        }
+
+        m_pressedInside = false;
+        m_hoveredInside = false;
+        if (m_pWriteController != NULL)
+        {
+            m_pWriteController->handleCancel();
+            syncLocalValueFromVisualTarget();
+        }
+        applyResolvedState();
+        update();
+    }
+
+    void syncRuntimeProperty(const QByteArray& propertyName)
+    {
+        QVariantMap props = m_widget.props();
+        props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+        m_widget.setProps(props);
+    }
+
+    void refreshAppearance()
+    {
+        setFont(fontFromWidget(m_widget, font()));
+        m_textColor = textColorForWidget(m_widget, QColor(QStringLiteral("#1F2329")));
+        m_backgroundColor = colorFromString(
+            m_widget.prop(QStringLiteral("backgroundColor")).toString(),
+            QColor(Qt::transparent));
+    }
+
+    void drawLegacyGrid(QPainter& painter, const QRectF& bounds) const
+    {
+        if (!m_widget.prop(QStringLiteral("legacyGridEnabled")).toBool())
+        {
+            return;
+        }
+
+        const int rowCount = qMax(1, m_widget.prop(QStringLiteral("legacyGridRows")).toInt());
+        const int columnCount = qMax(1, m_widget.prop(QStringLiteral("legacyGridColumns")).toInt());
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing, false);
+        painter.setPen(QPen(Qt::black, 1));
+        for (int row = 0; row <= rowCount; ++row)
+        {
+            const qreal y = bounds.top() + bounds.height() * row / rowCount;
+            painter.drawLine(QPointF(bounds.left(), y), QPointF(bounds.right(), y));
+        }
+        for (int column = 0; column <= columnCount; ++column)
+        {
+            const qreal x = bounds.left() + bounds.width() * column / columnCount;
+            painter.drawLine(QPointF(x, bounds.top()), QPointF(x, bounds.bottom()));
+        }
+        painter.restore();
+    }
+
+    bool isInteractiveEnabled() const
+    {
+        return isEnabled()
+            && !property("tn_bound_read_only").toBool()
+            && isInteractivePictureWidget(m_widget);
+    }
+
+    void updateInteractionState()
+    {
+        const bool hoverEnabled = m_widget.prop(QStringLiteral("hoverDarken")).toBool();
+        setCursor((isInteractiveEnabled() || hoverEnabled) ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    }
+
+    void syncLocalValueFromVisualTarget()
+    {
+        const QVariantMap valueDevice = pictureValueDevice(m_widget);
+        if (valueDevice.isEmpty())
+        {
+            return;
+        }
+
+        CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+        if (virtualPlcService == NULL)
+        {
+            return;
+        }
+
+        const QString segment = pictureWriteSegment(valueDevice);
+        const QString address = pictureWriteAddress(valueDevice, segment);
+        if (segment.isEmpty() || address.isEmpty())
+        {
+            return;
+        }
+
+        QVariant value;
+        if ((!virtualPlcService->readRuntimeAddress(valueDevice, value)
+                || !value.isValid() || value.isNull())
+            && !virtualPlcService->readValue(segment.toStdString(), address.toStdString(), value))
+        {
+            return;
+        }
+        setProperty("value", value);
+    }
+
+    void drawInteractiveHoverOverlay(QPainter& painter, const QRectF& contentRect)
+    {
+        if (!isInteractiveEnabled()
+            || usesInteractiveWebCommonPictureState(m_widget)
+            || (!m_hoveredInside && !m_pressedInside))
+        {
+            return;
+        }
+
+        const QColor fillColor = m_pressedInside
+            ? QColor(37, 99, 235, 56)
+            : QColor(96, 165, 250, 36);
+        const QColor borderColor = m_pressedInside
+            ? QColor(37, 99, 235, 160)
+            : QColor(96, 165, 250, 132);
+
+        painter.save();
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(fillColor);
+        painter.drawRect(contentRect);
+        painter.restore();
+    }
+
+    void refreshTransformState()
+    {
+        m_rotationAngle = m_widget.prop(QStringLiteral("rotationAngle")).toDouble();
+        m_rotationCenterX = m_widget.prop(QStringLiteral("rotationCenterX")).isValid()
+            ? m_widget.prop(QStringLiteral("rotationCenterX")).toDouble()
+            : 0.5;
+        m_rotationCenterY = m_widget.prop(QStringLiteral("rotationCenterY")).isValid()
+            ? m_widget.prop(QStringLiteral("rotationCenterY")).toDouble()
+            : 0.5;
+    }
+
+    void refreshStateSelection()
+    {
+        const QString nextValue = resolvedStateValue(m_widget);
+        if (nextValue != m_currentValue)
+        {
+            m_bitBlinkPhase = true;
+            m_bitBlinkResetPending = true;
+        }
+        m_currentValue = nextValue;
+        m_directState = directResolvedState(m_widget);
+    }
+
+    bool bitLampBlinkConditionMatchesCurrentValue() const
+    {
+        if (QString::fromStdString(m_widget.widgetType()).trimmed()
+            != QStringLiteral("bit_lamp"))
+        {
+            return false;
+        }
+
+        const QString indicatorMode = m_widget.prop(QStringLiteral("indicatorMode"))
+                                          .toString().trimmed();
+        bool state = bitValueFromText(m_currentValue);
+        if (m_widget.prop(QStringLiteral("outputReverse")).toBool())
+        {
+            state = !state;
+        }
+
+        return (indicatorMode == QStringLiteral("showWhen0") && !state)
+            || (indicatorMode == QStringLiteral("showWhen1") && state)
+            || (indicatorMode == QStringLiteral("blinkWhen0") && !state)
+            || (indicatorMode == QStringLiteral("blinkWhen1") && state);
+    }
+
+    void refreshMovieState()
+    {
+        m_movieEnabled = pictureMovieEnabled(m_widget);
+        m_movieIntervalMs = pictureMovieIntervalMs(m_widget);
+        m_movieBinding = pictureMovieBinding(m_widget);
+        m_movieTrigger = pictureMovieTrigger(m_widget);
+        m_movieStates = pictureStates(m_widget);
+        if (!m_movieEnabled || !canPlayPictureMovie(m_widget, m_movieStates))
+        {
+            m_commonPictureMovieValue = 0.0;
+            m_movieFrameIndex = -1;
+            return;
+        }
+
+        if (hasActivePictureMovieBinding(m_movieBinding) && !movieTriggerMatched())
+        {
+            m_commonPictureMovieValue = 0.0;
+            m_movieFrameIndex = 0;
+            return;
+        }
+
+        const int matchedIndex = pictureStateIndexForValue(m_movieStates, m_currentValue);
+        if (m_movieFrameIndex < 0 || m_movieFrameIndex >= m_movieStates.size())
+        {
+            m_movieFrameIndex = matchedIndex >= 0 ? matchedIndex : 0;
+        }
+        else if (matchedIndex >= 0 && m_directState.isEmpty())
+        {
+            m_movieFrameIndex = matchedIndex;
+        }
+    }
+
+    void refreshMovieTimer()
+    {
+        if (m_movieTimer == NULL)
+        {
+            return;
+        }
+
+        if (!m_movieEnabled || !canPlayPictureMovie(m_widget, m_movieStates))
+        {
+            m_movieTimer->stop();
+            return;
+        }
+
+        m_movieTimer->start(qMax(1, m_movieIntervalMs));
+    }
+
+    void refreshLegacyGifMovie()
+    {
+        const bool isLegacyGif = m_widget.prop(QStringLiteral("legacyGif")).toBool();
+        const bool isGifContent = m_fileExt.compare(QStringLiteral("gif"), Qt::CaseInsensitive) == 0;
+        if (!isLegacyGif || !isGifContent || m_pictureBytes.isEmpty())
+        {
+            if (m_legacyGifMovie != NULL)
+            {
+                m_legacyGifMovie->stop();
+                delete m_legacyGifMovie;
+                m_legacyGifMovie = NULL;
+            }
+            if (m_legacyGifBuffer != NULL)
+            {
+                delete m_legacyGifBuffer;
+                m_legacyGifBuffer = NULL;
+            }
+            m_legacyGifBytes.clear();
+            return;
+        }
+
+        if (m_legacyGifMovie != NULL && m_legacyGifBytes == m_pictureBytes)
+        {
+            return;
+        }
+
+        if (m_legacyGifMovie != NULL)
+        {
+            m_legacyGifMovie->stop();
+            delete m_legacyGifMovie;
+            m_legacyGifMovie = NULL;
+        }
+        if (m_legacyGifBuffer != NULL)
+        {
+            delete m_legacyGifBuffer;
+            m_legacyGifBuffer = NULL;
+        }
+
+        m_legacyGifBytes = m_pictureBytes;
+        m_legacyGifBuffer = new QBuffer(this);
+        m_legacyGifBuffer->setData(m_legacyGifBytes);
+        if (!m_legacyGifBuffer->open(QIODevice::ReadOnly))
+        {
+            delete m_legacyGifBuffer;
+            m_legacyGifBuffer = NULL;
+            return;
+        }
+        m_legacyGifMovie = new QMovie(m_legacyGifBuffer, QByteArrayLiteral("gif"), this);
+        m_legacyGifMovie->setScaledSize(size());
+        QObject::connect(m_legacyGifMovie, &QMovie::frameChanged, this, [this](int) {
+            update();
+        });
+        if (m_widget.prop(QStringLiteral("legacyGifAutoPlay")).toBool())
+        {
+            m_legacyGifMovie->start();
+        }
+    }
+
+    QVariantMap currentMovieState() const
+    {
+        if (!m_movieEnabled
+            || m_movieFrameIndex < 0
+            || m_movieFrameIndex >= m_movieStates.size())
+        {
+            return QVariantMap();
+        }
+        return m_movieStates.at(m_movieFrameIndex).toMap();
+    }
+
+    bool movieTriggerMatched() const
+    {
+        if (!hasActivePictureMovieBinding(m_movieBinding))
+        {
+            return true;
+        }
+
+        const QVariant bindingValue = m_hasMovieBindingValue
+            ? m_movieBindingValue
+            : evaluatePictureMovieBindingValue(m_movieBinding, this);
+        if (!bindingValue.isValid())
+        {
+            return false;
+        }
+
+        return pictureMovieTriggerMatches(m_movieTrigger, bindingValue);
+    }
+
+    void advanceMovieFrame()
+    {
+        if (!m_movieEnabled || !canPlayPictureMovie(m_widget, m_movieStates))
+        {
+            return;
+        }
+        if (!movieTriggerMatched())
+        {
+            if (usesNormalizedCommonPictureMovie(m_widget)
+                && !qFuzzyIsNull(m_commonPictureMovieValue))
+            {
+                m_commonPictureMovieValue = 0.0;
+                applyResolvedState();
+                update();
+                return;
+            }
+            if (m_movieFrameIndex != 0)
+            {
+                m_movieFrameIndex = 0;
+                applyResolvedState();
+                update();
+            }
+            return;
+        }
+
+        if (usesNormalizedCommonPictureMovie(m_widget))
+        {
+            m_commonPictureMovieValue += 0.02;
+            if (m_commonPictureMovieValue >= 1.0)
+            {
+                m_commonPictureMovieValue -= 1.0;
+            }
+            applyResolvedState();
+            update();
+            return;
+        }
+
+        if (m_movieFrameIndex < 0 || m_movieFrameIndex >= m_movieStates.size())
+        {
+            m_movieFrameIndex = 0;
+        }
+        else if (m_movieStates.size() > 1)
+        {
+            m_movieFrameIndex = (m_movieFrameIndex + 1) % m_movieStates.size();
+        }
+
+        applyResolvedState();
+        update();
+    }
+
+    void applyResolvedState()
+    {
+        m_isCommonPictureLibrary = isCommonPictureLibrary(m_widget);
+        m_commonPictureGroup.clear();
+        m_commonPictureOptions.clear();
+        m_pictureBytes.clear();
+        m_fileExt.clear();
+        m_lastError.clear();
+        m_showStateText = false;
+        m_stateText.clear();
+        m_bitVisualHidden = false;
+        m_bitImageHidden = false;
+
+        // ui:set(control, "file.ext") is an explicit visual override.  It must
+        // win over the imageStates configured on the control until ui:set is
+        // called again with a non-image state value.
+        const QString uiSetImageOverride =
+            property("tn_ui_set_image_override").toString().trimmed();
+        if (!uiSetImageOverride.isEmpty())
+        {
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+            if (containsPicFileName(uiSetImageOverride))
+#else
+            if (!uiSetImageOverride.startsWith(QLatin1Char('@'))
+                && containsPicFileName(uiSetImageOverride))
+#endif
+            {
+                m_isCommonPictureLibrary = true;
+                m_commonPictureGroup = uiSetImageOverride;
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+                m_imageSource = uiSetImageOverride;
+                const QVariantMap props = m_widget.props();
+                const QString controlType = QString::fromStdString(m_widget.widgetType()).trimmed();
+                const QVariant movieValue = m_movieEnabled
+                    ? QVariant(m_commonPictureMovieValue) : QVariant();
+                const QString interactionState = resolvedInteractiveCommonPictureState(
+                    QVariantMap(), m_hoveredInside, m_pressedInside && m_hoveredInside);
+                m_commonPictureOptions = RuntimeSavedPictureState::withRuntimeContext(
+                    QVariantMap(),
+                    props,
+                    m_directState,
+                    controlType,
+                    m_currentValue,
+                    movieValue,
+                    interactionState,
+                    true);
+#else
+                m_commonPictureOptions.clear();
+#endif
+                return;
+            }
+
+            m_isCommonPictureLibrary = false;
+            m_imageSource = uiSetImageOverride;
+            loadPictureBytes(m_imageSource, m_pictureBytes, m_fileExt, m_lastError);
+            refreshLegacyGifMovie();
+            return;
+        }
+
+        if (m_isSvgControl)
+        {
+            const QString svgContent = m_widget.prop(QStringLiteral("svg_cont")).toString().trimmed();
+            if (!svgContent.isEmpty())
+            {
+                m_imageSource.clear();
+                m_pictureColor = colorFromString(m_widget.prop(QStringLiteral("fillColor")).toString().trimmed(), QColor());
+                m_pictureColorNode.clear();
+                m_pictureBytes = remappedSvgContent(svgContent.toUtf8(),
+                    m_widget.prop(QStringLiteral("svgColors")).toList());
+                m_fileExt = QStringLiteral("svg");
+                return;
+            }
+        }
+
+        QVariantMap resolvedState = currentMovieState();
+        if (resolvedState.isEmpty())
+        {
+            const QString widgetType = QString::fromStdString(m_widget.widgetType());
+            QString visualValue = RuntimeCommonPictureUtils::resolvedMomentaryPressValue(
+                widgetType,
+                m_widget.props(),
+                m_currentValue,
+                isInteractiveEnabled(),
+                m_pressedInside && m_hoveredInside);
+            if (widgetType == QStringLiteral("bit_lamp"))
+            {
+                bool state = bitValueFromText(m_currentValue);
+                const bool invert = m_widget.prop(QStringLiteral("outputReverse")).toBool();
+                if (invert) state = !state;
+                const QString indicatorMode = m_widget.prop(QStringLiteral("indicatorMode")).toString();
+                const bool condition0 = !state;
+                const bool alternate = (indicatorMode == QStringLiteral("showWhen0") && condition0)
+                    || (indicatorMode == QStringLiteral("showWhen1") && state);
+                const bool blink = (indicatorMode == QStringLiteral("blinkWhen0") && condition0)
+                    || (indicatorMode == QStringLiteral("blinkWhen1") && state);
+                if (alternate && !m_bitBlinkPhase) state = !state;
+                if (blink && !m_bitBlinkPhase) m_bitVisualHidden = true;
+                visualValue = state ? QStringLiteral("1") : QStringLiteral("0");
+            }
+            resolvedState = resolvedPictureState(m_widget, visualValue, m_directState);
+            if (widgetType == QStringLiteral("bit_lamp"))
+            {
+                const QVariant fallbackImageEnabled = m_widget.prop(
+                    QStringLiteral("fallbackImageEnabled"));
+                const bool hideMissing = fallbackImageEnabled.isValid()
+                    && !fallbackImageEnabled.toBool();
+                const bool exactState = stateValueText(resolvedState.value(QStringLiteral("value"))) == visualValue;
+                if (!exactState && hideMissing) m_bitImageHidden = true;
+                if (resolvedState.isEmpty()) m_bitImageHidden = true;
+            }
+        }
+        QVariantMap textState = resolvedPictureTextState(m_widget, resolvedState);
+        if (QString::fromStdString(m_widget.widgetType()).trimmed() == QStringLiteral("bit_lamp")
+            && m_widget.prop(QStringLiteral("useState0LabelForBoth")).toBool())
+        {
+            const QVariantList imageStates = pictureStates(m_widget);
+            for (const QVariant& entry : imageStates)
+            {
+                const QVariantMap state0 = entry.toMap();
+                if (stateValueText(state0.value(QStringLiteral("value"))) != QStringLiteral("0"))
+                {
+                    continue;
+                }
+                for (const QString& key : {QStringLiteral("showText"),
+                                           QStringLiteral("text"),
+                                           QStringLiteral("textStyle")})
+                {
+                    if (state0.contains(key))
+                    {
+                        textState.insert(key, state0.value(key));
+                    }
+                }
+                break;
+            }
+        }
+        m_showStateText = textState.value(QStringLiteral("showText"), false).toBool();
+        if (m_showStateText)
+        {
+            m_stateText = textState.value(QStringLiteral("text")).toString();
+            const QVariantMap style = textState.value(QStringLiteral("textStyle")).toMap();
+            m_stateTextColor = colorFromString(
+                style.value(QStringLiteral("color"), QStringLiteral("#1F2329")).toString(),
+                QColor(QStringLiteral("#1F2329")));
+            m_stateTextFont = font();
+            m_stateTextFont.setPointSize(qMax(1, style.value(QStringLiteral("size"), 12).toInt()));
+            m_stateTextFont.setBold(style.value(QStringLiteral("bold"), false).toBool());
+            m_stateTextFont.setItalic(style.value(QStringLiteral("italic"), false).toBool());
+            m_stateTextFont.setUnderline(style.value(QStringLiteral("underline"), false).toBool());
+            const QString horizontal = style.value(
+                QStringLiteral("textAlign"), QStringLiteral("center")).toString();
+            const QString vertical = style.value(
+                QStringLiteral("verticalAlign"), QStringLiteral("center")).toString();
+            m_stateTextAlignment = horizontal == QStringLiteral("left") ? Qt::AlignLeft
+                : horizontal == QStringLiteral("right") ? Qt::AlignRight : Qt::AlignHCenter;
+            m_stateTextAlignment |= vertical == QStringLiteral("top") ? Qt::AlignTop
+                : vertical == QStringLiteral("bottom") ? Qt::AlignBottom : Qt::AlignVCenter;
+        }
+        const QString resolvedImageSource = stateImageSource(resolvedState);
+        if (resolvedImageSource.startsWith(QLatin1Char('@')) && !containsPicFileName(resolvedImageSource))
+        {
+            m_isCommonPictureLibrary = false;
+        }
+        else if (!resolvedImageSource.isEmpty() && containsPicFileName(resolvedImageSource)
+#if !defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+                 && containsPicFileName(resolvedImageSource)
+#endif
+        )
+        {
+            m_isCommonPictureLibrary = true;
+        }
+        if (m_isCommonPictureLibrary)
+        {
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+            m_imageSource = resolvedImageSource;
+#else
+            m_imageSource.clear();
+#endif
+            m_pictureColor = QColor();
+            if (m_bitImageHidden)
+            {
+                return;
+            }
+            const QVariantMap commonPictureProps = m_widget.props();
+            m_commonPictureGroup = RuntimeCommonPictureUtils::resolvedCommonPictureGroup(
+                commonPictureProps,
+                resolvedState);
+            QVariantMap savedOptions = commonPictureStateOptions(m_widget, resolvedState);
+            const QString controlType = QString::fromStdString(m_widget.widgetType()).trimmed();
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+            const QVariant movieValue = m_movieEnabled
+                ? QVariant(m_commonPictureMovieValue) : QVariant();
+            const QString interactionState = resolvedInteractiveCommonPictureState(
+                savedOptions, m_hoveredInside, m_pressedInside && m_hoveredInside);
+            m_commonPictureOptions = RuntimeSavedPictureState::withRuntimeContext(
+                savedOptions,
+                commonPictureProps,
+                resolvedState,
+                controlType,
+                m_currentValue,
+                movieValue,
+                interactionState,
+                true);
+#else
+            if (usesNormalCommonPictureStateByValue(m_widget, resolvedState)
+                && !RuntimeCommonPictureUtils::hasExplicitPictureDrawState(resolvedState))
+            {
+                const QString resolvedValue = stateValueText(resolvedState.value(QStringLiteral("value")));
+                if (!m_currentValue.isEmpty() && resolvedValue != m_currentValue)
+                {
+                    savedOptions.insert(QStringLiteral("value"), m_currentValue);
+                    savedOptions.remove(QStringLiteral("id"));
+                }
+            }
+            if (usesNormalizedCommonPictureMovie(m_widget))
+            {
+                savedOptions.insert(QStringLiteral("value"), m_commonPictureMovieValue);
+            }
+            if (usesInteractiveWebCommonPictureState(m_widget)
+                && !RuntimeCommonPictureUtils::hasExplicitPictureDrawState(resolvedState))
+            {
+                savedOptions.insert(
+                    QStringLiteral("state"),
+                    resolvedInteractiveCommonPictureState(
+                        savedOptions,
+                        m_hoveredInside,
+                        m_pressedInside && m_hoveredInside));
+            }
+            m_commonPictureOptions = savedOptions;
+#endif
+            if (m_commonPictureGroup.isEmpty())
+            {
+                m_lastError = QStringLiteral("empty_picture_file_name");
+            }
+            return;
+        }
+
+        if (m_bitImageHidden)
+        {
+            m_imageSource.clear();
+            return;
+        }
+        m_imageSource = stateImageSource(resolvedState);
+        if (m_hoveredInside) {
+            const QString legacyHoverSource = m_widget.prop(QStringLiteral("legacyHoverImageSource")).toString().trimmed();
+            if (!legacyHoverSource.isEmpty()) {
+                m_imageSource = legacyHoverSource;
+            }
+        }
+        m_pictureColor = colorFromString(
+            resolvedState.value(QStringLiteral("color")).toString().trimmed(),
+            QColor());
+        m_pictureColorNode = resolvedState.value(QStringLiteral("colorNode")).toString().trimmed();
+        if (m_pictureColor.isValid() && m_pictureColorNode.isEmpty()
+            && m_imageSource.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive))
+        {
+            QString imageExtension;
+            QString pictureError;
+            QByteArray svgContent;
+            loadPictureBytes(m_imageSource, svgContent, imageExtension, pictureError);
+            if (imageExtension.compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0
+                || svgContent.startsWith("<svg") || svgContent.contains("<svg"))
+            {
+                m_pictureColorNode = dominantSvgColorNodeFromContent(svgContent);
+            }
+        }
+        if (m_imageSource.isEmpty())
+        {
+            m_lastError = QStringLiteral("empty_image_source");
+            return;
+        }
+
+        loadPictureBytes(m_imageSource, m_pictureBytes, m_fileExt, m_lastError);
+        refreshLegacyGifMovie();
+    }
+
+    QString fallbackText() const
+    {
+        if (m_isCommonPictureLibrary && !m_commonPictureGroup.isEmpty())
+        {
+            return m_commonPictureGroup;
+        }
+        if (!m_imageSource.isEmpty())
+        {
+            return m_imageSource;
+        }
+
+        const QString text = widgetText(m_widget).trimmed();
+        return text.isEmpty() ? QStringLiteral("[picture]") : text;
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    bool m_isSvgControl;
+    bool m_isCommonPictureLibrary = false;
+    QString m_currentValue;
+    QVariantMap m_directState;
+    QString m_imageSource;
+    QString m_commonPictureGroup;
+    QString m_fitMode;
+    QVariantMap m_commonPictureOptions;
+    QColor m_pictureColor;
+    QString m_pictureColorNode;
+    QColor m_textColor;
+    QColor m_backgroundColor;
+    bool m_showStateText = false;
+    QString m_stateText;
+    QColor m_stateTextColor;
+    QFont m_stateTextFont;
+    Qt::Alignment m_stateTextAlignment = Qt::AlignCenter;
+    double m_rotationAngle = 0.0;
+    double m_rotationCenterX = 0.5;
+    double m_rotationCenterY = 0.5;
+    QTimer* m_movieTimer = NULL;
+    CWriteAlgorithmController* m_pWriteController = NULL;
+    bool m_movieEnabled = false;
+    int m_movieIntervalMs = 500;
+    QVariantMap m_movieBinding;
+    QVariantMap m_movieTrigger;
+    QVariant m_movieBindingValue;
+    bool m_hasMovieBindingValue = false;
+    QVariantList m_movieStates;
+    int m_movieFrameIndex = -1;
+    qreal m_commonPictureMovieValue = 0.0;
+    QByteArray m_pictureBytes;
+    QString m_fileExt;
+    QString m_lastError;
+    QByteArray m_legacyGifBytes;
+    QBuffer* m_legacyGifBuffer = NULL;
+    QMovie* m_legacyGifMovie = NULL;
+    bool m_pressedInside = false;
+    bool m_hoveredInside = false;
+    bool m_bWindowActive = false;
+    bool m_bitBlinkPhase = true;
+    bool m_bitBlinkResetPending = false;
+    bool m_bitVisualHidden = false;
+    bool m_bitImageHidden = false;
+};
+
+} // namespace
+
+QWidget* createPictureControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CPictureControl* picture = new CPictureControl(widget, parent);
+    picture->setProperty("tn_waiting_bound_value", widget.prop(QStringLiteral("tn_waiting_bound_value")).toBool());
+    applyCommonState(widget, picture);
+    return picture;
+}
+
+QWidget* createSvgControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CPictureControl* svg = new CPictureControl(widget, parent);
+    svg->setProperty("tn_waiting_bound_value", widget.prop(QStringLiteral("tn_waiting_bound_value")).toBool());
+    applyCommonState(widget, svg);
+    return svg;
+}

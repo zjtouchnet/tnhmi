@@ -1,0 +1,964 @@
+#include "document/SourceProjectDataDocument.h"
+
+#include "document/CanonicalJson.h"
+#include "document/CommonFunctionModels.h"
+#include "document/PidLoopConfig.h"
+#include "document/SourceEventDocument.h"
+#include "document/SourceProjectTransaction.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QHash>
+#include <QSet>
+
+#include <cmath>
+#include <limits>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) *errorMessage = message;
+    return false;
+}
+
+QString requiredString(const QJsonObject &object,
+                       const QString &key,
+                       const QString &context,
+                       QString *errorMessage)
+{
+    const QString value = object.value(key).toString().trimmed();
+    if (value.isEmpty()) {
+        fail(errorMessage, QStringLiteral("%1.%2 is required.").arg(context, key));
+    }
+    return value;
+}
+
+bool parseValues(const QJsonValue &value,
+                 QString *encodedValues,
+                 const QString &context,
+                 QString *errorMessage)
+{
+    if (!value.isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("%1.values must be a JSON object.").arg(context));
+    }
+    *encodedValues =
+        QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
+    return true;
+}
+
+QJsonObject valuesObject(const QString &encodedValues)
+{
+    QJsonParseError error;
+    const QJsonDocument document =
+        QJsonDocument::fromJson(encodedValues.trimmed().toUtf8(), &error);
+    return error.error == QJsonParseError::NoError && document.isObject()
+        ? document.object()
+        : QJsonObject();
+}
+
+QString normalizedRecipeDataType(const QString &dataType)
+{
+    const QString normalized = dataType.trimmed().toUpper();
+    // FLOAT is used by existing .tnp fixtures and device catalogs; the paired
+    // runtime's canonical recipe type is REAL32.
+    return normalized == QStringLiteral("FLOAT")
+        ? QStringLiteral("REAL32") : normalized;
+}
+
+QString recipeValueFormat(const QString &dataType)
+{
+    return QStringLiteral("tn-hmi-recipe-value:")
+        + normalizedRecipeDataType(dataType);
+}
+
+QJsonObject recipeValueSchemaForType(const QString &dataType)
+{
+    const QString type = normalizedRecipeDataType(dataType);
+    const QString format = recipeValueFormat(type);
+    if (type == QStringLiteral("STRING") || type == QStringLiteral("RAW")
+        || type == QStringLiteral("ASCII") || type == QStringLiteral("UNICODE")
+        || type == QStringLiteral("HIGHLOW")) {
+        return QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}};
+    }
+
+    if (type == QStringLiteral("BOOL")) {
+        return QJsonObject{{QStringLiteral("oneOf"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                        {QStringLiteral("enum"), QJsonArray{0, 1}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("format"), format}},
+        }}};
+    }
+
+    QString numericType;
+    double minimum = 0.0;
+    double maximum = 0.0;
+    bool hasBounds = false;
+    if (type == QStringLiteral("INT8")) {
+        numericType = QStringLiteral("integer"); minimum = -128; maximum = 127; hasBounds = true;
+    } else if (type == QStringLiteral("INT16")) {
+        numericType = QStringLiteral("integer"); minimum = -32768; maximum = 32767; hasBounds = true;
+    } else if (type == QStringLiteral("INT32")) {
+        numericType = QStringLiteral("integer"); minimum = -2147483648.0; maximum = 2147483647.0; hasBounds = true;
+    } else if (type == QStringLiteral("INT64")) {
+        numericType = QStringLiteral("integer");
+        minimum = -9007199254740991.0; maximum = 9007199254740991.0;
+        hasBounds = true;
+    } else if (type == QStringLiteral("UINT8")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 255; hasBounds = true;
+    } else if (type == QStringLiteral("UINT16")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 65535; hasBounds = true;
+    } else if (type == QStringLiteral("UINT32")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 4294967295.0; hasBounds = true;
+    } else if (type == QStringLiteral("UINT64")) {
+        numericType = QStringLiteral("integer"); maximum = 9007199254740991.0;
+        hasBounds = true;
+    } else if (type == QStringLiteral("BCD16")) {
+        numericType = QStringLiteral("integer"); maximum = 9999; hasBounds = true;
+    } else if (type == QStringLiteral("BCD32")) {
+        numericType = QStringLiteral("integer"); maximum = 99999999; hasBounds = true;
+    } else if (type == QStringLiteral("BCD64")) {
+        numericType = QStringLiteral("integer"); maximum = 9007199254740991.0;
+        hasBounds = true;
+    } else if (type == QStringLiteral("REAL32") || type == QStringLiteral("REAL64")) {
+        numericType = QStringLiteral("number");
+    } else if (type == QStringLiteral("HEX16")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 65535; hasBounds = true;
+    } else if (type == QStringLiteral("HEX32")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 4294967295.0; hasBounds = true;
+    } else if (type == QStringLiteral("BIN16")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 65535; hasBounds = true;
+    } else if (type == QStringLiteral("BIN32")) {
+        numericType = QStringLiteral("integer"); minimum = 0; maximum = 4294967295.0; hasBounds = true;
+    } else {
+        // Keep unsupported legacy type names visible in a full-map query while
+        // making values of that type unwritable rather than falling back to an
+        // untyped object or integer.
+        return QJsonObject{{QStringLiteral("type"), QStringLiteral("null")},
+                           {QStringLiteral("enum"), QJsonArray{}}};
+    }
+
+    QJsonObject numberSchema{{QStringLiteral("type"), numericType},
+                             {QStringLiteral("format"), format}};
+    if (hasBounds) {
+        numberSchema.insert(QStringLiteral("minimum"), minimum);
+        numberSchema.insert(QStringLiteral("maximum"), maximum);
+    }
+    QJsonObject stringSchema{{QStringLiteral("type"), QStringLiteral("string")},
+                             {QStringLiteral("format"), format}};
+    return QJsonObject{{QStringLiteral("oneOf"), QJsonArray{numberSchema, stringSchema}}};
+}
+
+bool isDecimalDigits(const QString &text, int startIndex = 0)
+{
+    if (startIndex >= text.size()) return false;
+    for (int index = startIndex; index < text.size(); ++index) {
+        if (!text.at(index).isDigit()) return false;
+    }
+    return true;
+}
+
+bool parseSignedRecipeInteger(const QJsonValue &value,
+                              qint64 minimum,
+                              qint64 maximum,
+                              qint64 *number)
+{
+    if (value.isDouble()) {
+        const double candidate = value.toDouble();
+        constexpr double kMaxExactJsonInteger = 9007199254740991.0;
+        if (!std::isfinite(candidate) || std::floor(candidate) != candidate
+            || candidate < -kMaxExactJsonInteger || candidate > kMaxExactJsonInteger
+            || candidate < static_cast<double>(minimum)
+            || candidate > static_cast<double>(maximum)) return false;
+        if (number != nullptr) *number = static_cast<qint64>(candidate);
+        return true;
+    }
+    if (!value.isString()) return false;
+    const QString text = value.toString().trimmed();
+    const int digitStart = text.startsWith(QLatin1Char('-')) ? 1 : 0;
+    if (!isDecimalDigits(text, digitStart)) return false;
+    bool ok = false;
+    const qlonglong parsed = text.toLongLong(&ok, 10);
+    if (!ok || parsed < minimum || parsed > maximum) return false;
+    if (number != nullptr) *number = parsed;
+    return true;
+}
+
+bool parseUnsignedRecipeInteger(const QJsonValue &value,
+                                quint64 maximum,
+                                quint64 *number)
+{
+    if (value.isDouble()) {
+        const double candidate = value.toDouble();
+        constexpr double kMaxExactJsonInteger = 9007199254740991.0;
+        if (!std::isfinite(candidate) || std::floor(candidate) != candidate
+            || candidate < 0.0 || candidate > kMaxExactJsonInteger
+            || candidate > static_cast<double>(maximum)) return false;
+        if (number != nullptr) *number = static_cast<quint64>(candidate);
+        return true;
+    }
+    if (!value.isString()) return false;
+    const QString text = value.toString().trimmed();
+    if (!isDecimalDigits(text)) return false;
+    bool ok = false;
+    const qulonglong parsed = text.toULongLong(&ok, 10);
+    if (!ok || parsed > maximum) return false;
+    if (number != nullptr) *number = parsed;
+    return true;
+}
+
+bool validateRecipeValueInternal(const QString &rawType,
+                                 const QJsonValue &value,
+                                 QString *errorMessage)
+{
+    const QString type = normalizedRecipeDataType(rawType);
+    const auto invalid = [errorMessage, &type]() {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Value is invalid for recipe data type %1.").arg(type);
+        }
+        return false;
+    };
+    // The existing recipe editor permits a blank cell and persists it as an
+    // empty string; runtime decoding treats that legacy sentinel as the type's
+    // default value. Keep it distinct from malformed non-empty text.
+    if (value.isString() && value.toString().trimmed().isEmpty()) return true;
+    if (type == QStringLiteral("BOOL")) {
+        if (value.isBool()) return true;
+        if (value.isDouble()) return value.toDouble() == 0.0 || value.toDouble() == 1.0
+            ? true : invalid();
+        if (value.isString()) {
+            const QString text = value.toString().trimmed();
+            if (text == QStringLiteral("0") || text == QStringLiteral("1")
+                || text.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0
+                || text.compare(QStringLiteral("false"), Qt::CaseInsensitive) == 0) return true;
+        }
+        return invalid();
+    }
+
+    qint64 signedValue = 0;
+    quint64 unsignedValue = 0;
+    if (type == QStringLiteral("INT8")) return parseSignedRecipeInteger(value, -128, 127, &signedValue) || invalid();
+    if (type == QStringLiteral("INT16")) return parseSignedRecipeInteger(value, -32768, 32767, &signedValue) || invalid();
+    if (type == QStringLiteral("INT32")) return parseSignedRecipeInteger(value, -2147483648LL, 2147483647LL, &signedValue) || invalid();
+    if (type == QStringLiteral("INT64")) return parseSignedRecipeInteger(value, std::numeric_limits<qint64>::min(), std::numeric_limits<qint64>::max(), &signedValue) || invalid();
+    if (type == QStringLiteral("UINT8")) return parseUnsignedRecipeInteger(value, 255, &unsignedValue) || invalid();
+    if (type == QStringLiteral("UINT16")) return parseUnsignedRecipeInteger(value, 65535, &unsignedValue) || invalid();
+    if (type == QStringLiteral("UINT32")) return parseUnsignedRecipeInteger(value, 4294967295ULL, &unsignedValue) || invalid();
+    if (type == QStringLiteral("UINT64")) return parseUnsignedRecipeInteger(value, std::numeric_limits<quint64>::max(), &unsignedValue) || invalid();
+    if (type == QStringLiteral("BCD16")) return parseUnsignedRecipeInteger(value, 9999, &unsignedValue) || invalid();
+    if (type == QStringLiteral("BCD32")) return parseUnsignedRecipeInteger(value, 99999999, &unsignedValue) || invalid();
+    if (type == QStringLiteral("BCD64")) return parseUnsignedRecipeInteger(value, 9999999999999999ULL, &unsignedValue) || invalid();
+
+    if (type == QStringLiteral("REAL32") || type == QStringLiteral("REAL64")) {
+        double parsed = 0.0;
+        bool ok = false;
+        if (value.isDouble()) {
+            parsed = value.toDouble();
+            ok = true;
+        } else if (value.isString()) {
+            parsed = value.toString().trimmed().toDouble(&ok);
+        }
+        const double maximum = type == QStringLiteral("REAL32")
+            ? static_cast<double>(std::numeric_limits<float>::max())
+            : std::numeric_limits<double>::max();
+        return ok && std::isfinite(parsed) && parsed >= -maximum && parsed <= maximum
+            ? true : invalid();
+    }
+
+    if (type == QStringLiteral("HEX16") || type == QStringLiteral("HEX32")) {
+        const int digitsLimit = type == QStringLiteral("HEX16") ? 4 : 8;
+        const quint64 maxValue = type == QStringLiteral("HEX16") ? 65535ULL : 4294967295ULL;
+        if (value.isDouble()) return parseUnsignedRecipeInteger(value, maxValue, &unsignedValue) || invalid();
+        if (!value.isString()) return invalid();
+        QString text = value.toString().trimmed();
+        if (text.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)) text.remove(0, 2);
+        if (text.isEmpty() || text.size() > digitsLimit) return invalid();
+        for (const QChar character : text) {
+            if (!character.isDigit() && !(character.toUpper() >= QLatin1Char('A')
+                                          && character.toUpper() <= QLatin1Char('F'))) return invalid();
+        }
+        return true;
+    }
+    if (type == QStringLiteral("BIN16") || type == QStringLiteral("BIN32")) {
+        const int digitsLimit = type == QStringLiteral("BIN16") ? 16 : 32;
+        const quint64 maxValue = type == QStringLiteral("BIN16") ? 65535ULL : 4294967295ULL;
+        if (value.isDouble()) return parseUnsignedRecipeInteger(value, maxValue, &unsignedValue) || invalid();
+        if (!value.isString()) return invalid();
+        QString text = value.toString().trimmed();
+        if (text.startsWith(QStringLiteral("0b"), Qt::CaseInsensitive)) text.remove(0, 2);
+        if (text.isEmpty() || text.size() > digitsLimit) return invalid();
+        for (const QChar character : text) {
+            if (character != QLatin1Char('0') && character != QLatin1Char('1')) return invalid();
+        }
+        return true;
+    }
+
+    if (type == QStringLiteral("STRING") || type == QStringLiteral("RAW")
+        || type == QStringLiteral("ASCII") || type == QStringLiteral("UNICODE")
+        || type == QStringLiteral("HIGHLOW")) {
+        return value.isString() ? true : invalid();
+    }
+    return invalid();
+}
+}
+
+QJsonObject SourceProjectDataDocument::recipeValuesSchema(const QJsonArray &parameters,
+                                                          QString *errorMessage)
+{
+    QJsonObject properties;
+    QSet<QString> fieldKeys;
+    for (int index = 0; index < parameters.size(); ++index) {
+        if (!parameters.at(index).isObject()) {
+            fail(errorMessage, QStringLiteral("Recipe parameter %1 must be an object.").arg(index));
+            return {};
+        }
+        const QJsonObject parameter = parameters.at(index).toObject();
+        const QString fieldName = parameter.value(QStringLiteral("fieldName")).toString().trimmed();
+        const QString dataType = parameter.value(QStringLiteral("dataType")).toString().trimmed();
+        const QString fieldKey = fieldName.toCaseFolded();
+        if (fieldName.isEmpty() || dataType.isEmpty() || fieldKeys.contains(fieldKey)) {
+            fail(errorMessage, QStringLiteral("Recipe parameters contain a missing or duplicate field name/type."));
+            return {};
+        }
+        fieldKeys.insert(fieldKey);
+        QJsonObject valueSchema = recipeValueSchemaForType(dataType);
+        valueSchema.insert(QStringLiteral("description"),
+                           QStringLiteral("Declared recipe parameter type %1; this field is scalar and dataLength does not make values an array.").arg(dataType));
+        properties.insert(fieldName, valueSchema);
+    }
+    if (errorMessage != nullptr) errorMessage->clear();
+    return QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                       {QStringLiteral("properties"), properties},
+                       {QStringLiteral("additionalProperties"), false}};
+}
+
+bool SourceProjectDataDocument::validateRecipeValue(const QString &dataType,
+                                                    const QJsonValue &value,
+                                                    QString *errorMessage)
+{
+    return validateRecipeValueInternal(dataType, value, errorMessage);
+}
+
+bool SourceProjectDataDocument::validateRecipeValues(const QJsonArray &parameters,
+                                                     const QJsonObject &values,
+                                                     QString *errorMessage)
+{
+    QHash<QString, QString> typesByField;
+    QSet<QString> fieldKeys;
+    for (int index = 0; index < parameters.size(); ++index) {
+        if (!parameters.at(index).isObject()) {
+            return fail(errorMessage, QStringLiteral("Recipe parameter %1 must be an object.").arg(index));
+        }
+        const QJsonObject parameter = parameters.at(index).toObject();
+        const QString fieldName = parameter.value(QStringLiteral("fieldName")).toString().trimmed();
+        const QString dataType = parameter.value(QStringLiteral("dataType")).toString().trimmed();
+        const QString fieldKey = fieldName.toCaseFolded();
+        if (fieldName.isEmpty() || dataType.isEmpty() || fieldKeys.contains(fieldKey)) {
+            return fail(errorMessage, QStringLiteral("Recipe parameters contain a missing or duplicate field name/type."));
+        }
+        fieldKeys.insert(fieldKey);
+        typesByField.insert(fieldName, dataType);
+    }
+    for (auto it = values.constBegin(); it != values.constEnd(); ++it) {
+        if (!typesByField.contains(it.key())) {
+            return fail(errorMessage,
+                        QStringLiteral("Unknown recipe value field: %1.").arg(it.key()));
+        }
+        QString valueError;
+        if (!validateRecipeValueInternal(typesByField.value(it.key()), it.value(), &valueError)) {
+            return fail(errorMessage,
+                        QStringLiteral("Recipe value %1 is invalid: %2")
+                            .arg(it.key(), valueError));
+        }
+    }
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+bool SourceProjectDataDocument::validateRecipeValuesSection(const QJsonArray &recipes,
+                                                            QString *errorMessage)
+{
+    for (int recipeIndex = 0; recipeIndex < recipes.size(); ++recipeIndex) {
+        if (!recipes.at(recipeIndex).isObject()) {
+            return fail(errorMessage, QStringLiteral("recipes[%1] must be an object.").arg(recipeIndex));
+        }
+        const QJsonObject recipe = recipes.at(recipeIndex).toObject();
+        const QJsonValue parametersValue = recipe.value(QStringLiteral("parameters"));
+        const QJsonValue recordsValue = recipe.value(QStringLiteral("records"));
+        if (!parametersValue.isArray() || !recordsValue.isArray()) {
+            return fail(errorMessage,
+                        QStringLiteral("recipes[%1].parameters and records must be arrays.").arg(recipeIndex));
+        }
+        const QJsonArray parameters = parametersValue.toArray();
+        const QJsonArray records = recordsValue.toArray();
+        QString parameterSchemaError;
+        if (recipeValuesSchema(parameters, &parameterSchemaError).isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("recipes[%1].parameters: %2")
+                            .arg(recipeIndex).arg(parameterSchemaError));
+        }
+        for (int recordIndex = 0; recordIndex < records.size(); ++recordIndex) {
+            if (!records.at(recordIndex).isObject()) {
+                return fail(errorMessage,
+                            QStringLiteral("recipes[%1].records[%2] must be an object.")
+                                .arg(recipeIndex).arg(recordIndex));
+            }
+            const QJsonObject record = records.at(recordIndex).toObject();
+            if (!record.value(QStringLiteral("values")).isObject()) {
+                return fail(errorMessage,
+                            QStringLiteral("recipes[%1].records[%2].values must be an object.")
+                                .arg(recipeIndex).arg(recordIndex));
+            }
+            QString valuesError;
+            if (!validateRecipeValues(parameters, record.value(QStringLiteral("values")).toObject(),
+                                      &valuesError)) {
+                return fail(errorMessage,
+                            QStringLiteral("recipes[%1].records[%2].values: %3")
+                                .arg(recipeIndex).arg(recordIndex).arg(valuesError));
+            }
+        }
+    }
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+bool SourceProjectDataDocument::load(const QString &filePath, QString *errorMessage)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage, file.errorString());
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("Invalid TNP project: %1").arg(parseError.errorString()));
+    }
+    return loadJson(document.object(), errorMessage);
+}
+
+bool SourceProjectDataDocument::loadJson(const QJsonObject &root,
+                                         QString *errorMessage)
+{
+    if (root.value(QStringLiteral("schemaVersion")).toInt() != 1
+        || !root.value(QStringLiteral("settings")).isObject()
+        || !root.value(QStringLiteral("history")).isObject()
+        || !root.value(QStringLiteral("events")).isObject()
+        || !root.value(QStringLiteral("recipes")).isArray()) {
+        return fail(errorMessage, QStringLiteral("Unsupported project data document."));
+    }
+
+    SourceProjectData loaded;
+    m_containerRoot = root;
+    loaded.settings = root.value(QStringLiteral("settings")).toObject();
+    loaded.history = root.value(QStringLiteral("history")).toObject();
+    loaded.events = root.value(QStringLiteral("events")).toObject();
+    if (root.contains(QStringLiteral("variables"))
+        && !root.value(QStringLiteral("variables")).isArray()) {
+        return fail(errorMessage,
+                    QStringLiteral("Project variables must be an array."));
+    }
+    loaded.variables = root.value(QStringLiteral("variables")).toArray();
+    if (root.contains(QStringLiteral("pidLoops"))
+        && !root.value(QStringLiteral("pidLoops")).isArray()) {
+        return fail(errorMessage, QStringLiteral("Project pidLoops must be an array."));
+    }
+    loaded.pidLoops = root.value(QStringLiteral("pidLoops")).toArray();
+    if (root.contains(QStringLiteral("collectInfoSimulations"))
+        && !root.value(QStringLiteral("collectInfoSimulations")).isArray()) {
+        return fail(errorMessage,
+                    QStringLiteral("Project collectInfoSimulations must be an array."));
+    }
+    loaded.collectInfoSimulations =
+        root.value(QStringLiteral("collectInfoSimulations")).toArray();
+    if (root.contains(QStringLiteral("commonFunctions"))
+        && !root.value(QStringLiteral("commonFunctions")).isArray()) {
+        return fail(errorMessage, QStringLiteral("Project commonFunctions must be an array."));
+    }
+    loaded.commonFunctions = root.value(QStringLiteral("commonFunctions")).toArray();
+    const QJsonArray recipes = root.value(QStringLiteral("recipes")).toArray();
+    for (int recipeIndex = 0; recipeIndex < recipes.size(); ++recipeIndex) {
+        if (!recipes.at(recipeIndex).isObject()) {
+            return fail(errorMessage, QStringLiteral("Recipe entry must be an object."));
+        }
+        const QJsonObject recipe = recipes.at(recipeIndex).toObject();
+        const QString context = QStringLiteral("recipes[%1]").arg(recipeIndex);
+        RecipeDefinitionRecord definition;
+        definition.recipeId =
+            requiredString(recipe, QStringLiteral("recipeId"), context, errorMessage);
+        if (definition.recipeId.isEmpty()) return false;
+        definition.description = recipe.value(QStringLiteral("description")).toString();
+        definition.createdAt = recipe.value(QStringLiteral("createdAt")).toString();
+        definition.updatedAt = recipe.value(QStringLiteral("updatedAt")).toString();
+        loaded.definitions.push_back(definition);
+
+        const QJsonArray parameters = recipe.value(QStringLiteral("parameters")).toArray();
+        for (int index = 0; index < parameters.size(); ++index) {
+            const QJsonObject object = parameters.at(index).toObject();
+            RecipeParameterRecord record;
+            record.recipeId = definition.recipeId;
+            record.fieldName = requiredString(
+                object, QStringLiteral("fieldName"),
+                context + QStringLiteral(".parameters[%1]").arg(index), errorMessage);
+            record.dataType = requiredString(
+                object, QStringLiteral("dataType"),
+                context + QStringLiteral(".parameters[%1]").arg(index), errorMessage);
+            if (record.fieldName.isEmpty() || record.dataType.isEmpty()) return false;
+            record.dataLength = object.value(QStringLiteral("dataLength")).toInt(1);
+            record.displayWidth = object.value(QStringLiteral("displayWidth")).toInt(70);
+            record.decimalPlaces = object.value(QStringLiteral("decimalPlaces")).toInt();
+            record.alignment =
+                object.value(QStringLiteral("alignment")).toString(QStringLiteral("left"));
+            record.description = object.value(QStringLiteral("description")).toString();
+            record.sortIndex = object.value(QStringLiteral("sortIndex")).toInt(index);
+            loaded.parameters.push_back(record);
+        }
+
+        const QJsonArray records = recipe.value(QStringLiteral("records")).toArray();
+        for (int index = 0; index < records.size(); ++index) {
+            const QJsonObject object = records.at(index).toObject();
+            RecipeDataRecord record;
+            record.recipeId = definition.recipeId;
+            record.recordName = requiredString(
+                object, QStringLiteral("recordName"),
+                context + QStringLiteral(".records[%1]").arg(index), errorMessage);
+            if (record.recordName.isEmpty()
+                || !parseValues(object.value(QStringLiteral("values")),
+                                &record.fieldValuesJson,
+                                context + QStringLiteral(".records[%1]").arg(index),
+                                errorMessage)) {
+                return false;
+            }
+            record.sortIndex = object.value(QStringLiteral("sortIndex")).toInt(index);
+            record.isSelected = object.value(QStringLiteral("selected")).toBool();
+            record.createdAt = object.value(QStringLiteral("createdAt")).toString();
+            record.updatedAt = object.value(QStringLiteral("updatedAt")).toString();
+            loaded.records.push_back(record);
+        }
+
+        const QJsonArray targets = recipe.value(QStringLiteral("plcTargets")).toArray();
+        for (int index = 0; index < targets.size(); ++index) {
+            const QJsonObject object = targets.at(index).toObject();
+            RecipePlcTargetRecord target;
+            target.recipeId = definition.recipeId;
+            target.deviceId = requiredString(
+                object, QStringLiteral("deviceId"),
+                context + QStringLiteral(".plcTargets[%1]").arg(index), errorMessage);
+            if (target.deviceId.isEmpty()) return false;
+            target.addressMode =
+                object.value(QStringLiteral("addressMode")).toString(QStringLiteral("continuous"));
+            target.startSegment = object.value(QStringLiteral("startSegment")).toString();
+            target.startAddress = object.value(QStringLiteral("startAddress")).toString();
+            target.addressUnitBytes =
+                object.value(QStringLiteral("addressUnitBytes")).toInt(2);
+            target.transferMode =
+                object.value(QStringLiteral("transferMode")).toString(QStringLiteral("direct"));
+            target.allowCondition = object.value(QStringLiteral("allowCondition")).toString();
+            target.requestSegment = object.value(QStringLiteral("requestSegment")).toString();
+            target.requestAddress = object.value(QStringLiteral("requestAddress")).toString();
+            target.completeSegment = object.value(QStringLiteral("completeSegment")).toString();
+            target.completeAddress = object.value(QStringLiteral("completeAddress")).toString();
+            target.errorSegment = object.value(QStringLiteral("errorSegment")).toString();
+            target.errorAddress = object.value(QStringLiteral("errorAddress")).toString();
+            target.timeoutSeconds = object.value(QStringLiteral("timeoutSeconds")).toInt(10);
+            target.verifyAfterWrite =
+                object.value(QStringLiteral("verifyAfterWrite")).toBool(true);
+            loaded.plcTargets.push_back(target);
+
+            const QJsonArray mappings = object.value(QStringLiteral("mappings")).toArray();
+            for (int mappingIndex = 0; mappingIndex < mappings.size(); ++mappingIndex) {
+                const QJsonObject mappingObject = mappings.at(mappingIndex).toObject();
+                RecipePlcFieldMappingRecord mapping;
+                mapping.recipeId = definition.recipeId;
+                mapping.deviceId = target.deviceId;
+                mapping.fieldName = requiredString(
+                    mappingObject, QStringLiteral("fieldName"),
+                    context + QStringLiteral(".plcTargets[%1].mappings[%2]")
+                                  .arg(index)
+                                  .arg(mappingIndex),
+                    errorMessage);
+                if (mapping.fieldName.isEmpty()) return false;
+                mapping.segment = mappingObject.value(QStringLiteral("segment")).toString();
+                mapping.address = mappingObject.value(QStringLiteral("address")).toString();
+                mapping.dataLength =
+                    mappingObject.value(QStringLiteral("dataLength")).toInt(1);
+                mapping.direction =
+                    mappingObject.value(QStringLiteral("direction")).toString(QStringLiteral("both"));
+                mapping.scale = mappingObject.value(QStringLiteral("scale")).toDouble(1.0);
+                loaded.plcMappings.push_back(mapping);
+            }
+        }
+    }
+    m_data = loaded;
+    return validate(errorMessage);
+}
+
+bool SourceProjectDataDocument::save(const QString &projectDirectory,
+                                     const QString &filePath,
+                                     QString *errorMessage) const
+{
+    if (!validate(errorMessage)) return false;
+    const QString rootDirectory = QDir(projectDirectory).absolutePath();
+    return SourceProjectTransaction::commit(
+        rootDirectory,
+        {{QDir(rootDirectory).relativeFilePath(QFileInfo(filePath).absoluteFilePath()),
+          CanonicalJson::serialize(toJson())}},
+        {},
+        errorMessage);
+}
+
+bool SourceProjectDataDocument::validate(QString *errorMessage) const
+{
+    if (!CommonFunctionModels::validate(m_data.commonFunctions, errorMessage)) return false;
+    if (!PidLoopConfig::validate(m_data.pidLoops, errorMessage)) return false;
+
+    QSet<QString> variableIds;
+    for (int index = 0; index < m_data.variables.size(); ++index) {
+        if (!m_data.variables.at(index).isObject()) {
+            return fail(errorMessage,
+                        QStringLiteral("variables[%1] must be an object.")
+                            .arg(index));
+        }
+        const QJsonObject variable = m_data.variables.at(index).toObject();
+        const QString id =
+            variable.value(QStringLiteral("id")).toString().trimmed();
+        const QString name =
+            variable.value(QStringLiteral("name")).toString().trimmed();
+        const QString scope =
+            variable.value(QStringLiteral("scope")).toString().trimmed().toLower();
+        const QString key = id.toCaseFolded();
+        if (id.isEmpty() || name.isEmpty()
+            || (scope != QStringLiteral("local")
+                && scope != QStringLiteral("global"))
+            || variableIds.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate project variable: %1")
+                            .arg(id));
+        }
+        variableIds.insert(key);
+    }
+
+    QSet<QString> simulationKeys;
+    for (int index = 0; index < m_data.collectInfoSimulations.size(); ++index) {
+        if (!m_data.collectInfoSimulations.at(index).isObject()) {
+            return fail(errorMessage,
+                        QStringLiteral("collectInfoSimulations[%1] must be an object.")
+                            .arg(index));
+        }
+        const QJsonObject simulation =
+            m_data.collectInfoSimulations.at(index).toObject();
+        const QString deviceId =
+            simulation.value(QStringLiteral("deviceId")).toString().trimmed();
+        const QString segment =
+            simulation.value(QStringLiteral("segment")).toString().trimmed();
+        const QString address =
+            simulation.value(QStringLiteral("address")).toString().trimmed();
+        const QString key = deviceId.toCaseFolded() + QStringLiteral("::")
+            + segment.toCaseFolded() + QStringLiteral("::")
+            + address.toCaseFolded();
+        if (deviceId.isEmpty() || segment.isEmpty() || address.isEmpty()
+            || simulationKeys.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate collect simulation: %1/%2/%3")
+                            .arg(deviceId, segment, address));
+        }
+        simulationKeys.insert(key);
+    }
+
+    const QJsonValue historyGroupsValue =
+        m_data.history.value(QStringLiteral("groups"));
+    if (!historyGroupsValue.isArray()) {
+        return fail(errorMessage,
+                    QStringLiteral("Project history.groups must be an array."));
+    }
+    QSet<QString> historyGroupIds;
+    QSet<QString> historyPointKeys;
+    const QJsonArray historyGroups = historyGroupsValue.toArray();
+    const QSet<QString> sampleModes{
+        QStringLiteral("periodic"),
+        QStringLiteral("change"),
+        QStringLiteral("periodicAndChange"),
+        QStringLiteral("triggered"),
+    };
+    for (int groupIndex = 0; groupIndex < historyGroups.size(); ++groupIndex) {
+        if (!historyGroups.at(groupIndex).isObject()) {
+            return fail(errorMessage,
+                        QStringLiteral("history.groups[%1] must be an object.")
+                            .arg(groupIndex));
+        }
+        const QJsonObject group = historyGroups.at(groupIndex).toObject();
+        const QString groupId =
+            group.value(QStringLiteral("groupId")).toString().trimmed();
+        const QString name =
+            group.value(QStringLiteral("name")).toString().trimmed();
+        const QString groupKey = groupId.toCaseFolded();
+        const QString sampleMode =
+            group.value(QStringLiteral("sampleMode"))
+                .toString(QStringLiteral("periodic"));
+        const int samplePeriodMs =
+            group.value(QStringLiteral("samplePeriodMs")).toInt(1000);
+        if (groupId.isEmpty() || name.isEmpty()
+            || historyGroupIds.contains(groupKey)
+            || !sampleModes.contains(sampleMode)
+            || samplePeriodMs < 100
+            || samplePeriodMs > 86400000
+            || (group.contains(QStringLiteral("enabled"))
+                && !group.value(QStringLiteral("enabled")).isBool())
+            || !group.value(QStringLiteral("points")).isArray()) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate history group: %1")
+                            .arg(groupId));
+        }
+        const QJsonObject storage =
+            group.value(QStringLiteral("storage")).toObject();
+        const int retentionDays =
+            storage.value(QStringLiteral("retentionDays")).toInt(30);
+        if (retentionDays < 1 || retentionDays > 3650) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid history retention days: %1")
+                            .arg(groupId));
+        }
+        historyGroupIds.insert(groupKey);
+
+        const QJsonArray points = group.value(QStringLiteral("points")).toArray();
+        for (int pointIndex = 0; pointIndex < points.size(); ++pointIndex) {
+            if (!points.at(pointIndex).isObject()) {
+                return fail(
+                    errorMessage,
+                    QStringLiteral("history.groups[%1].points[%2] must be an object.")
+                        .arg(groupIndex)
+                        .arg(pointIndex));
+            }
+            const QJsonObject point = points.at(pointIndex).toObject();
+            const QString deviceId =
+                point.value(QStringLiteral("deviceId")).toString().trimmed();
+            const QString pointId =
+                point.value(QStringLiteral("pointId")).toString().trimmed();
+            const QString pointKey =
+                deviceId.toCaseFolded() + QStringLiteral("::")
+                + pointId.toCaseFolded();
+            const double deadband =
+                point.value(QStringLiteral("deadband")).toDouble();
+            if (deviceId.isEmpty() || pointId.isEmpty()
+                || historyPointKeys.contains(pointKey)
+                || deadband < 0.0
+                || (point.contains(QStringLiteral("enabled"))
+                    && !point.value(QStringLiteral("enabled")).isBool())) {
+                return fail(errorMessage,
+                            QStringLiteral("Invalid or duplicate history point: %1/%2")
+                                .arg(deviceId, pointId));
+            }
+            historyPointKeys.insert(pointKey);
+        }
+    }
+    SourceEventDocument eventDocument;
+    eventDocument.setRoot(m_data.events);
+    if (!eventDocument.validate(errorMessage)) {
+        return false;
+    }
+
+    QSet<QString> recipeIds;
+    for (const RecipeDefinitionRecord &definition : m_data.definitions) {
+        const QString recipeId = definition.recipeId.trimmed();
+        if (recipeId.isEmpty() || recipeIds.contains(recipeId.toCaseFolded())) {
+            return fail(errorMessage,
+                        QStringLiteral("Recipe ID is missing or duplicated: %1").arg(recipeId));
+        }
+        recipeIds.insert(recipeId.toCaseFolded());
+    }
+
+    QSet<QString> fields;
+    for (const RecipeParameterRecord &parameter : m_data.parameters) {
+        const QString recipeKey = parameter.recipeId.trimmed().toCaseFolded();
+        const QString fieldName = parameter.fieldName.trimmed();
+        const QString key = recipeKey + QStringLiteral("::") + fieldName.toCaseFolded();
+        if (!recipeIds.contains(recipeKey)
+            || fieldName.isEmpty()
+            || parameter.dataType.trimmed().isEmpty()
+            || parameter.dataLength < 1
+            || parameter.displayWidth < 1
+            || parameter.decimalPlaces < 0
+            || fields.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate recipe parameter: %1/%2")
+                            .arg(parameter.recipeId, fieldName));
+        }
+        fields.insert(key);
+    }
+
+    QSet<QString> recordNames;
+    QSet<QString> selectedRecipes;
+    for (const RecipeDataRecord &record : m_data.records) {
+        const QString recipeKey = record.recipeId.trimmed().toCaseFolded();
+        const QString name = record.recordName.trimmed();
+        const QString key = recipeKey + QStringLiteral("::") + name.toCaseFolded();
+        if (!recipeIds.contains(recipeKey)
+            || name.isEmpty()
+            || recordNames.contains(key)
+            || valuesObject(record.fieldValuesJson).isEmpty()
+                && record.fieldValuesJson.trimmed() != QStringLiteral("{}")) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate recipe record: %1/%2")
+                            .arg(record.recipeId, name));
+        }
+        if (record.isSelected && selectedRecipes.contains(recipeKey)) {
+            return fail(errorMessage,
+                        QStringLiteral("Only one recipe record may be selected: %1")
+                            .arg(record.recipeId));
+        }
+        recordNames.insert(key);
+        if (record.isSelected) selectedRecipes.insert(recipeKey);
+    }
+    if (!validateRecipeValuesSection(
+            toJson().value(QStringLiteral("recipes")).toArray(), errorMessage)) {
+        return false;
+    }
+
+    QSet<QString> targetKeys;
+    for (const RecipePlcTargetRecord &target : m_data.plcTargets) {
+        const QString recipeKey = target.recipeId.trimmed().toCaseFolded();
+        const QString deviceId = target.deviceId.trimmed();
+        const QString key = recipeKey + QStringLiteral("::") + deviceId.toCaseFolded();
+        if (!recipeIds.contains(recipeKey)
+            || deviceId.isEmpty()
+            || target.addressUnitBytes < 1
+            || target.timeoutSeconds < 1
+            || targetKeys.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate PLC target: %1/%2")
+                            .arg(target.recipeId, deviceId));
+        }
+        targetKeys.insert(key);
+    }
+    QSet<QString> mappingKeys;
+    for (const RecipePlcFieldMappingRecord &mapping : m_data.plcMappings) {
+        const QString targetKey =
+            mapping.recipeId.trimmed().toCaseFolded()
+            + QStringLiteral("::")
+            + mapping.deviceId.trimmed().toCaseFolded();
+        const QString key =
+            targetKey + QStringLiteral("::") + mapping.fieldName.trimmed().toCaseFolded();
+        if (!targetKeys.contains(targetKey)
+            || mapping.fieldName.trimmed().isEmpty()
+            || mapping.dataLength < 1
+            || mappingKeys.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate PLC field mapping: %1")
+                            .arg(key));
+        }
+        mappingKeys.insert(key);
+    }
+    return true;
+}
+
+SourceProjectData SourceProjectDataDocument::data() const
+{
+    return m_data;
+}
+
+void SourceProjectDataDocument::setData(const SourceProjectData &data)
+{
+    m_data = data;
+}
+
+QJsonObject SourceProjectDataDocument::toJson() const
+{
+    QJsonArray recipes;
+    for (const RecipeDefinitionRecord &definition : m_data.definitions) {
+        QJsonObject recipe{
+            {QStringLiteral("recipeId"), definition.recipeId},
+            {QStringLiteral("description"), definition.description},
+            {QStringLiteral("createdAt"), definition.createdAt},
+            {QStringLiteral("updatedAt"), definition.updatedAt},
+        };
+        QJsonArray parameters;
+        for (const RecipeParameterRecord &parameter : m_data.parameters) {
+            if (parameter.recipeId != definition.recipeId) continue;
+            parameters.append(QJsonObject{
+                {QStringLiteral("fieldName"), parameter.fieldName},
+                {QStringLiteral("dataType"), parameter.dataType},
+                {QStringLiteral("dataLength"), parameter.dataLength},
+                {QStringLiteral("displayWidth"), parameter.displayWidth},
+                {QStringLiteral("decimalPlaces"), parameter.decimalPlaces},
+                {QStringLiteral("alignment"), parameter.alignment},
+                {QStringLiteral("description"), parameter.description},
+                {QStringLiteral("sortIndex"), parameter.sortIndex},
+            });
+        }
+        recipe.insert(QStringLiteral("parameters"), parameters);
+
+        QJsonArray records;
+        for (const RecipeDataRecord &record : m_data.records) {
+            if (record.recipeId != definition.recipeId) continue;
+            records.append(QJsonObject{
+                {QStringLiteral("recordName"), record.recordName},
+                {QStringLiteral("values"), valuesObject(record.fieldValuesJson)},
+                {QStringLiteral("sortIndex"), record.sortIndex},
+                {QStringLiteral("selected"), record.isSelected},
+                {QStringLiteral("createdAt"), record.createdAt},
+                {QStringLiteral("updatedAt"), record.updatedAt},
+            });
+        }
+        recipe.insert(QStringLiteral("records"), records);
+
+        QJsonArray targets;
+        for (const RecipePlcTargetRecord &target : m_data.plcTargets) {
+            if (target.recipeId != definition.recipeId) continue;
+            QJsonObject targetObject{
+                {QStringLiteral("deviceId"), target.deviceId},
+                {QStringLiteral("addressMode"), target.addressMode},
+                {QStringLiteral("startSegment"), target.startSegment},
+                {QStringLiteral("startAddress"), target.startAddress},
+                {QStringLiteral("addressUnitBytes"), target.addressUnitBytes},
+                {QStringLiteral("transferMode"), target.transferMode},
+                {QStringLiteral("allowCondition"), target.allowCondition},
+                {QStringLiteral("requestSegment"), target.requestSegment},
+                {QStringLiteral("requestAddress"), target.requestAddress},
+                {QStringLiteral("completeSegment"), target.completeSegment},
+                {QStringLiteral("completeAddress"), target.completeAddress},
+                {QStringLiteral("errorSegment"), target.errorSegment},
+                {QStringLiteral("errorAddress"), target.errorAddress},
+                {QStringLiteral("timeoutSeconds"), target.timeoutSeconds},
+                {QStringLiteral("verifyAfterWrite"), target.verifyAfterWrite},
+            };
+            QJsonArray mappings;
+            for (const RecipePlcFieldMappingRecord &mapping : m_data.plcMappings) {
+                if (mapping.recipeId != definition.recipeId
+                    || mapping.deviceId != target.deviceId) {
+                    continue;
+                }
+                mappings.append(QJsonObject{
+                    {QStringLiteral("fieldName"), mapping.fieldName},
+                    {QStringLiteral("segment"), mapping.segment},
+                    {QStringLiteral("address"), mapping.address},
+                    {QStringLiteral("dataLength"), mapping.dataLength},
+                    {QStringLiteral("direction"), mapping.direction},
+                    {QStringLiteral("scale"), mapping.scale},
+                });
+            }
+            targetObject.insert(QStringLiteral("mappings"), mappings);
+            targets.append(targetObject);
+        }
+        recipe.insert(QStringLiteral("plcTargets"), targets);
+        recipes.append(recipe);
+    }
+    QJsonObject root = m_containerRoot;
+    root.insert(QStringLiteral("schemaVersion"), 1);
+    root.insert(QStringLiteral("settings"), m_data.settings);
+    root.insert(QStringLiteral("history"), m_data.history);
+    root.insert(QStringLiteral("events"), m_data.events);
+    root.insert(QStringLiteral("variables"), m_data.variables);
+    root.insert(QStringLiteral("pidLoops"), m_data.pidLoops);
+    root.insert(QStringLiteral("commonFunctions"), m_data.commonFunctions);
+    // Simulation configuration is stored in the project-local simulation.json.
+    root.remove(QStringLiteral("collectInfoSimulations"));
+    root.insert(QStringLiteral("recipes"), recipes);
+    return root;
+}

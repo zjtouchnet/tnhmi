@@ -1,0 +1,834 @@
+// CTNHttpUtil only. Legacy cutil, CTNHttpPostUtil and CTNHttpUtilBase are not
+// routed through this implementation and retain their original contracts.
+#include "eutils_http.h"
+#include <curl/curl.h>
+#include "eutils_arm_v3.h"
+#include <openssl/evp.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <set>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using Pair = std::pair<std::string, std::string>;
+using Pairs = std::vector<Pair>;
+using Client = CTNHttpUtil;
+double ms(Clock::duration value) { return std::chrono::duration<double, std::milli>(value).count(); }
+std::string lower(std::string text) {
+    for (char& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
+    return text;
+}
+std::string upper(std::string text) {
+    for (char& ch : text) if (ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
+    return text;
+}
+std::string trim(std::string text) {
+    const auto begin=text.find_first_not_of(" \t\r\n"),end=text.find_last_not_of(" \t\r\n");
+    return begin==std::string::npos ? "" : text.substr(begin,end-begin+1);
+}
+bool controls(const std::string& value) {
+    return std::any_of(value.begin(),value.end(),[](unsigned char c){return c<32 || c==127;});
+}
+bool token(const std::string& value) {
+    if (value.empty()) return false;
+    for (unsigned char c:value)
+        if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+            (c!=0&&std::strchr("!#$%&'*+-.^_`|~",c)))) return false;
+    return true;
+}
+void checkHeader(const std::string& name,const std::string& value) {
+    if (name.size()>256||value.size()>65536||!token(name)||controls(value)) throw std::invalid_argument("invalid HTTP header");
+    const auto key=lower(name);
+    if (key=="content-length"||key=="transfer-encoding"||key=="host"||key=="connection"||key=="proxy-authorization")
+        throw std::invalid_argument("HTTP framing/proxy header is managed by client");
+}
+void replace(Pairs& headers,const std::string& name,const std::string& value) {
+    const auto key=lower(name);
+    headers.erase(std::remove_if(headers.begin(),headers.end(),[&](const Pair& item){return lower(item.first)==key;}),headers.end());
+    headers.emplace_back(name,value);
+}
+std::string find(const Pairs& headers,const std::string& name) {
+    const auto key=lower(name);
+    for (const auto& item:headers) if (lower(item.first)==key) return item.second;
+    return "";
+}
+std::string escape(const std::string& text) {
+    static const char hex[]="0123456789ABCDEF";
+    std::string out;out.reserve(text.size());
+    for (unsigned char c:text) {
+        if ((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||(c!=0&&std::strchr("-._~",c))) out.push_back(c);
+        else {out.push_back('%');out.push_back(hex[c>>4]);out.push_back(hex[c&15]);}
+    }
+    return out;
+}
+std::string encoded(const Pairs& fields) {
+    std::string out;
+    for (const auto& field:fields) {if(!out.empty())out+='&';out+=escape(field.first)+"="+escape(field.second);}
+    return out;
+}
+std::string urlPart(CURLU* url,CURLUPart part,unsigned flags=0) {
+    char* text=nullptr;
+    if (curl_url_get(url,part,&text,flags)!=CURLUE_OK) return "";
+    std::string result=text;curl_free(text);return result;
+}
+std::string canonicalUrl(const std::string& base,const std::string& input) {
+    if (controls(input)||controls(base)) throw std::invalid_argument("invalid HTTP URL");
+    std::unique_ptr<CURLU,decltype(&curl_url_cleanup)> url(curl_url(),curl_url_cleanup);
+    if (!url) throw std::bad_alloc();
+    if (!base.empty()&&curl_url_set(url.get(),CURLUPART_URL,base.c_str(),0)!=CURLUE_OK)
+        throw std::invalid_argument("invalid HTTP base URL");
+    if ((!input.empty()&&curl_url_set(url.get(),CURLUPART_URL,input.c_str(),0)!=CURLUE_OK)||
+        (input.empty()&&base.empty())) throw std::invalid_argument("invalid HTTP URL");
+    const auto scheme=lower(urlPart(url.get(),CURLUPART_SCHEME));
+    if (scheme!="http"&&scheme!="https") throw std::invalid_argument("only HTTP(S) URLs are supported");
+    if (!urlPart(url.get(),CURLUPART_USER).empty()||!urlPart(url.get(),CURLUPART_PASSWORD).empty())
+        throw std::invalid_argument("credentials in URL are not supported; use setAuth");
+    curl_url_set(url.get(),CURLUPART_FRAGMENT,nullptr,0);
+    return urlPart(url.get(),CURLUPART_URL);
+}
+std::string origin(const std::string& input) {
+    std::unique_ptr<CURLU,decltype(&curl_url_cleanup)> url(curl_url(),curl_url_cleanup);
+    if (!url||curl_url_set(url.get(),CURLUPART_URL,input.c_str(),0)!=CURLUE_OK) return "";
+    return lower(urlPart(url.get(),CURLUPART_SCHEME))+"://"+lower(urlPart(url.get(),CURLUPART_HOST))+":"+
+        urlPart(url.get(),CURLUPART_PORT,CURLU_DEFAULT_PORT);
+}
+std::string urlIdentity(const std::string& url) {
+    unsigned char digest[EVP_MAX_MD_SIZE];unsigned int length=0;
+    if(EVP_Digest(url.data(),url.size(),digest,&length,EVP_sha256(),nullptr)!=1)throw std::runtime_error("cannot identify download URL");
+    static const char hex[]="0123456789abcdef";std::string out;out.reserve(length*2);
+    for(unsigned int i=0;i<length;++i){out+=hex[digest[i]>>4];out+=hex[digest[i]&15];}return out;
+}
+TNHttpAuthType parseAuth(const std::string& value) {
+    const auto name=lower(value);
+    if(name=="none")return TN_HTTP_AUTH_NONE;if(name=="basic")return TN_HTTP_AUTH_BASIC;
+    if(name=="digest")return TN_HTTP_AUTH_DIGEST;if(name=="ntlm")return TN_HTTP_AUTH_NTLM;
+    if(name=="negotiate")return TN_HTTP_AUTH_NEGOTIATE;if(name=="any")return TN_HTTP_AUTH_ANY;
+    if(name=="bearer")return TN_HTTP_AUTH_BEARER;
+    throw std::invalid_argument("unknown authentication type");
+}
+long authMask(TNHttpAuthType value) {
+    switch(value) {
+    case TN_HTTP_AUTH_BASIC:return CURLAUTH_BASIC;
+    case TN_HTTP_AUTH_DIGEST:return CURLAUTH_DIGEST;
+    case TN_HTTP_AUTH_NTLM:return CURLAUTH_NTLM;
+    case TN_HTTP_AUTH_NEGOTIATE:return CURLAUTH_NEGOTIATE;
+    case TN_HTTP_AUTH_ANY:return CURLAUTH_ANY;
+    case TN_HTTP_AUTH_BEARER:return CURLAUTH_BEARER;
+    default:return CURLAUTH_NONE;
+    }
+}
+void replaceFile(const std::string& from,const std::string& to) {
+#ifdef _WIN32
+    if (!MoveFileExW(std::filesystem::u8path(from).c_str(),std::filesystem::u8path(to).c_str(),
+        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) throw std::runtime_error("cannot replace download target");
+#else
+    if (std::rename(from.c_str(),to.c_str())!=0) throw std::runtime_error("cannot replace download target");
+#endif
+}
+FILE* openFile(const std::string& path,const char* mode) {
+    if(path.find('\0')!=std::string::npos)return nullptr;
+#ifdef _WIN32
+    const auto wide=std::filesystem::u8path(path).wstring();
+    std::wstring flags;while(*mode)flags.push_back(*mode++);
+    return _wfopen(wide.c_str(),flags.c_str());
+#else
+    return std::fopen(path.c_str(),mode);
+#endif
+}
+void removeFile(const std::string& path) {
+    std::error_code error;
+    std::filesystem::remove(std::filesystem::u8path(path),error);
+}
+int seekFile(FILE* file,std::uint64_t offset) {
+#ifdef _WIN32
+    return _fseeki64(file,static_cast<__int64>(offset),SEEK_SET);
+#else
+    return fseeko(file,static_cast<off_t>(offset),SEEK_SET);
+#endif
+}
+std::size_t base64(const unsigned char* src,std::size_t size,char* dest) {
+    static const char table[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::size_t p=0;
+    for(std::size_t i=0;i<size;i+=3) {
+        const unsigned a=src[i],b=i+1<size?src[i+1]:0,c=i+2<size?src[i+2]:0;
+        dest[p++]=table[a>>2];dest[p++]=table[((a&3)<<4)|(b>>4)];
+        dest[p++]=i+1<size?table[((b&15)<<2)|(c>>6)]:'=';
+        dest[p++]=i+2<size?table[c&63]:'=';
+    }return p;
+}
+struct DownloadClaims {
+    static std::mutex& mutex(){static std::mutex value;return value;}
+    static std::set<std::string>& paths(){static std::set<std::string> value;return value;}
+    std::vector<std::string> owned;
+    void add(const std::string& path) {
+        if(path.find('\0')!=std::string::npos)throw std::invalid_argument("invalid download path");
+        std::error_code error;auto resolved=std::filesystem::weakly_canonical(std::filesystem::u8path(path),error);
+        if(error)throw std::invalid_argument("invalid download path");
+        auto key=resolved.u8string();
+#ifdef _WIN32
+        key=lower(key);
+#endif
+        std::lock_guard<std::mutex> lock(mutex());
+        if(paths().find(key)!=paths().end())throw std::invalid_argument("download target is already in use");
+        owned.push_back(key);paths().insert(key);
+    }
+    ~DownloadClaims(){std::lock_guard<std::mutex> lock(mutex());for(const auto& path:owned)paths().erase(path);}
+};
+}
+
+struct CTNHttpUtil::Impl {
+    struct Config {
+        std::string baseUrl,userAgent="tn-http/2",ca,cert,key,keyPassword;
+        Pairs headers;
+        TNHttpAuthType auth=TN_HTTP_AUTH_NONE,proxyAuth=TN_HTTP_AUTH_BASIC;
+        std::string user,password,token,tokenHeader,tokenPrefix,proxy,proxyUser,proxyPassword,cookieFile;
+        int timeout=120000,connectTimeout=10000,lowSpeed=1,lowSeconds=30,maxRedirects=5;
+        int cached=16,perHost=8,idleSeconds=60;
+        std::uint64_t maxResponse=16*1024*1024,maxDownload=1024ULL*1024*1024,batchMemory=64ULL*1024*1024;
+        bool follow=true,crossOrigin=false,decompress=true,verify=true,cookies=false;
+        TNHttpProgressCallback progress=nullptr;void* progressData=nullptr;
+        bool (*cancelCheck)(void*)=nullptr;void* cancelData=nullptr;
+    } config;
+    std::recursive_mutex lock;
+    std::atomic<std::uint64_t> generation{0},activeGeneration{0},cancelledGeneration{0};
+    CURLM* multi=nullptr;CURLSH* share=nullptr;
+    bool busy=false,closed=false;
+    std::string lastError,configError;
+    static CURLcode initialize() {
+        static const CURLcode code=curl_global_init(CURL_GLOBAL_DEFAULT);
+        // Process lifetime reference; no cleanup while legacy helpers use curl.
+        return code;
+    }
+    Impl() { if(initialize()!=CURLE_OK) throw std::runtime_error("HTTP global initialization failed");create(); }
+    ~Impl() {destroy();}
+    void create() {
+        if (!multi)multi=curl_multi_init();
+        if (!share) {
+            share=curl_share_init();
+            if(share)curl_share_setopt(share,CURLSHOPT_SHARE,CURL_LOCK_DATA_COOKIE);
+        }
+        if (!multi||!share) {destroy();throw std::bad_alloc();}
+        closed=false;
+    }
+    void destroy() {if(multi)curl_multi_cleanup(multi);multi=nullptr;if(share)curl_share_cleanup(share);share=nullptr;}
+    void resetConnections() {
+        if(closed)return;
+        if(multi)curl_multi_cleanup(multi);multi=curl_multi_init();
+        if(!multi){closed=true;throw std::bad_alloc();}
+    }
+    template<class F> void setting(F action) {
+        std::lock_guard<std::recursive_mutex> guard(lock);
+        if(busy){lastError="client_busy";return;}
+        try {action(config);configError.clear();lastError.clear();}
+        catch(const std::exception& ex){configError=lastError=ex.what();}
+    }
+    struct StreamPart {
+        BodyPart::Kind kind=BodyPart::TEXT;
+        const std::string* text=nullptr;
+        std::unique_ptr<FILE,decltype(&std::fclose)> file{nullptr,std::fclose};
+        std::uint64_t size=0,rawSize=0;
+    };
+    struct Transfer {
+        Impl& owner;const Request& request;Result& result;const Config& cfg;
+        std::uint64_t& budget;
+        CURL* easy=nullptr;curl_slist* headers=nullptr;curl_mime* mime=nullptr;
+        std::vector<StreamPart> parts;
+        struct MimeFile {
+            Transfer* owner=nullptr;
+            std::unique_ptr<FILE,decltype(&std::fclose)> file{nullptr,std::fclose};
+            std::uint64_t size=0,position=0;
+        };
+        std::vector<std::unique_ptr<MimeFile>> mimeFiles;
+        std::uint64_t streamSize=0,streamPos=0,offset=0,received=0,rangeBytes=0,rangeTotal=0;
+        std::unique_ptr<FILE,decltype(&std::fclose)> output{nullptr,std::fclose};
+        std::string url,method,formBody,partPath,metaPath,validator,initialOrigin;
+        Clock::time_point queued=Clock::now(),started,deadline;
+        std::array<char,CURL_ERROR_SIZE> errors{};
+        int failure=0; // allocation-free callback failure classification
+        long status=0;
+        std::size_t headerBytes=0;
+        std::size_t requestHeaderBytes=0;
+        std::uint64_t storedHeaderBudget=0;
+        bool foreign=false,dropBody=false,fileReady=false,rangeRequest=false,rangeChecked=false;
+        bool attached=false;
+        Transfer(Impl& o,const Request& req,Result& res,const Config& c,std::uint64_t& b):owner(o),request(req),result(res),cfg(c),budget(b) {}
+        ~Transfer(){cleanup();}
+        void cleanup() {
+            if(attached&&easy)curl_multi_remove_handle(owner.multi,easy);
+            attached=false;
+            if(easy&&mime)curl_easy_setopt(easy,CURLOPT_MIMEPOST,nullptr);
+            if(mime)curl_mime_free(mime);mime=nullptr;
+            mimeFiles.clear();
+            if(easy)curl_easy_cleanup(easy);easy=nullptr;
+            if(headers)curl_slist_free_all(headers);headers=nullptr;
+            output.reset();parts.clear();
+        }
+        bool aborting() noexcept {
+            const auto active=owner.activeGeneration.load();
+            if(active&&owner.cancelledGeneration.load()==active) {failure=1;return true;}
+            try {if(cfg.cancelCheck&&cfg.cancelCheck(cfg.cancelData)){failure=1;return true;}}
+            catch(...){failure=8;return true;}
+            return false;
+        }
+        template<class T> void option(CURLoption key,T value) {
+            const auto code=curl_easy_setopt(easy,key,value);
+            if(code!=CURLE_OK)throw std::runtime_error(std::string("HTTP option unavailable: ")+curl_easy_strerror(code));
+        }
+        void addHeader(const std::string& name,const std::string& value,bool managed=false) {
+            if(!managed)checkHeader(name,value);
+            if(name.size()+value.size()+4>65536-requestHeaderBytes)throw std::invalid_argument("request headers exceed 64 KiB");
+            requestHeaderBytes+=name.size()+value.size()+4;
+            const std::string line=name+": "+value;
+            auto* next=curl_slist_append(headers,line.c_str());
+            if(!next)throw std::bad_alloc();headers=next;
+        }
+        void addPart(BodyPart::Kind kind,const std::string& value) {
+            StreamPart part;part.kind=kind;
+            if(kind==BodyPart::TEXT) {part.text=&value;part.size=value.size();}
+            else {
+                std::error_code error;const auto size=std::filesystem::file_size(std::filesystem::u8path(value),error);
+                if(error||size>static_cast<std::uint64_t>(std::numeric_limits<curl_off_t>::max())/4*3-3)
+                    throw std::invalid_argument("cannot determine upload file size");
+                part.file.reset(openFile(value,"rb"));if(!part.file)throw std::invalid_argument("cannot open upload file");
+                part.rawSize=size;part.size=kind==BodyPart::FILE_BASE64?((size+2)/3)*4:size;
+            }
+            if(part.size>static_cast<std::uint64_t>(std::numeric_limits<curl_off_t>::max())-streamSize)
+                throw std::invalid_argument("upload body too large");
+            streamSize+=part.size;parts.emplace_back(std::move(part));
+        }
+        static std::size_t read(char* data,std::size_t size,std::size_t count,void* context) noexcept {
+            auto& self=*static_cast<Transfer*>(context);
+            if(self.aborting())return CURL_READFUNC_ABORT;
+            if(size&&count>std::numeric_limits<std::size_t>::max()/size){self.failure=8;return CURL_READFUNC_ABORT;}
+            std::size_t available=size*count,written=0;std::uint64_t base=0;
+            try {
+                for(auto& part:self.parts) {
+                    if(self.streamPos>=base+part.size){base+=part.size;continue;}
+                    const auto off=self.streamPos-base;
+                    auto bytes=static_cast<std::size_t>(std::min<std::uint64_t>(available,part.size-off));
+                    if(part.kind==BodyPart::TEXT)std::memcpy(data+written,part.text->data()+off,bytes);
+                    else if(part.kind==BodyPart::FILE_BYTES) {
+                        if(seekFile(part.file.get(),off)!=0||std::fread(data+written,1,bytes,part.file.get())!=bytes)
+                            {self.failure=7;return CURL_READFUNC_ABORT;}
+                    } else {
+                        std::array<unsigned char,48*1024> raw{};std::array<char,64*1024> encodedBytes{};
+                        const auto rawOffset=(off/4)*3;const auto skip=static_cast<std::size_t>(off%4);
+                        const auto want=static_cast<std::size_t>(std::min<std::uint64_t>(raw.size(),part.rawSize-rawOffset));
+                        if(seekFile(part.file.get(),rawOffset)!=0||std::fread(raw.data(),1,want,part.file.get())!=want)
+                            {self.failure=7;return CURL_READFUNC_ABORT;}
+                        const auto encodedLength=base64(raw.data(),want,encodedBytes.data());
+                        bytes=std::min(bytes,encodedLength-skip);std::memcpy(data+written,encodedBytes.data()+skip,bytes);
+                    }
+                    self.streamPos+=bytes;written+=bytes;available-=bytes;
+                    if(!available||self.streamPos<base+part.size)break;
+                    base+=part.size;
+                }
+                return written;
+            }catch(...){self.failure=8;return CURL_READFUNC_ABORT;}
+        }
+        static int seek(void* context,curl_off_t offset,int whence) noexcept {
+            auto& self=*static_cast<Transfer*>(context);
+            if(whence!=SEEK_SET||offset<0||static_cast<std::uint64_t>(offset)>self.streamSize)return CURL_SEEKFUNC_CANTSEEK;
+            self.streamPos=static_cast<std::uint64_t>(offset);return CURL_SEEKFUNC_OK;
+        }
+        static std::size_t mimeRead(char* data,std::size_t size,std::size_t count,void* context) noexcept {
+            auto& source=*static_cast<MimeFile*>(context);
+            if(source.owner->aborting())return CURL_READFUNC_ABORT;
+            if(size&&count>std::numeric_limits<std::size_t>::max()/size){source.owner->failure=7;return CURL_READFUNC_ABORT;}
+            const auto wanted=static_cast<std::size_t>(std::min<std::uint64_t>(size*count,source.size-source.position));
+            if(!wanted)return 0;
+            const auto read=std::fread(data,1,wanted,source.file.get());
+            if(read!=wanted){source.owner->failure=7;return CURL_READFUNC_ABORT;}
+            source.position+=read;return read;
+        }
+        static int mimeSeek(void* context,curl_off_t offset,int whence) noexcept {
+            auto& source=*static_cast<MimeFile*>(context);
+            if(whence!=SEEK_SET||offset<0||static_cast<std::uint64_t>(offset)>source.size||
+                seekFile(source.file.get(),static_cast<std::uint64_t>(offset))!=0)return CURL_SEEKFUNC_CANTSEEK;
+            source.position=static_cast<std::uint64_t>(offset);return CURL_SEEKFUNC_OK;
+        }
+        bool prepareFile() {
+            if(fileReady)return true;
+            if(status>=300&&status<400)return false;
+            if(status<200||status>=300)return false;
+            if(rangeRequest&&status==206) {
+                unsigned long long start=0,end=0,total=0;int parsed=0;
+                const auto contentRange=result.header("content-range");
+                if(std::sscanf(contentRange.c_str(),"bytes %llu-%llu/%llu%n",&start,&end,&total,&parsed)!=3||
+                    parsed!=static_cast<int>(contentRange.size())||start!=offset||end<start||end>=total) {failure=5;return false;}
+                const auto newTag=result.header("etag");
+                if(!validator.empty()&&((validator.front()=='"'&&newTag!=validator)||
+                    (validator.front()!='"'&&result.header("last-modified")!=validator))) {failure=5;return false;}
+                rangeBytes=end-start+1;rangeTotal=total;
+                output.reset(openFile(partPath,"ab"));result.resumed=true;
+            } else if(status>=200&&status<300&&status!=206) {offset=0;output.reset(openFile(partPath,"wb"));}
+            else {failure=5;return false;}
+            if(!output){failure=7;return false;}
+            if(request.resume) {
+                std::string tag=result.header("etag");
+                if(tag.empty()||tag.compare(0,2,"W/")==0) {
+                    tag=result.header("last-modified");
+                    const auto modified=curl_getdate(tag.c_str(),nullptr),date=curl_getdate(result.header("date").c_str(),nullptr);
+                    // RFC 9110 strong Last-Modified date heuristic. Same-second
+                    // timestamps do not establish representation identity.
+                    if(modified<0||date<0||date<modified||date-modified<60)tag.clear();
+                }
+                if(!controls(tag)&&!tag.empty()) {
+                    std::ofstream meta(std::filesystem::u8path(metaPath),std::ios::binary|std::ios::trunc);
+                    meta<<urlIdentity(url)<<'\n'<<tag<<'\n';
+                    if(!meta){failure=7;return false;}
+                }else std::remove(metaPath.c_str());
+            }
+            fileReady=true;rangeChecked=true;return true;
+        }
+        static std::size_t write(char* data,std::size_t size,std::size_t count,void* context) noexcept {
+            auto& self=*static_cast<Transfer*>(context);
+            if(self.aborting())return 0;
+            if(size&&count>std::numeric_limits<std::size_t>::max()/size){self.failure=8;return 0;}
+            const auto bytes=size*count;
+            try {
+                if(!self.request.downloadFile.empty()) {
+                    if(!self.prepareFile())return self.failure?0:bytes;
+                    const auto limit=self.request.maxDownloadBytes?self.request.maxDownloadBytes:self.cfg.maxDownload;
+                    if(bytes>limit||self.offset>limit-bytes||self.received>limit-bytes-self.offset){self.failure=3;return 0;}
+                    if(std::fwrite(data,1,bytes,self.output.get())!=bytes){self.failure=7;return 0;}
+                } else {
+                    const auto limit=self.request.maxResponseBytes?self.request.maxResponseBytes:self.cfg.maxResponse;
+                    if(bytes>limit||self.result.body.size()>limit-bytes||bytes>self.budget){self.failure=3;return 0;}
+                    self.result.body.append(data,bytes);self.budget-=bytes;
+                }
+                self.received+=bytes;return bytes;
+            }catch(...){self.failure=4;return 0;}
+        }
+        static std::size_t header(char* data,std::size_t size,std::size_t count,void* context) noexcept {
+            auto& self=*static_cast<Transfer*>(context);
+            if(size&&count>std::numeric_limits<std::size_t>::max()/size){self.failure=8;return 0;}
+            const auto bytes=size*count;
+            if(self.aborting())return 0;
+            if(bytes>65536||self.headerBytes>65536-bytes){self.failure=3;return 0;}self.headerBytes+=bytes;
+            try {
+                const std::string line(data,bytes);
+                if(line.compare(0,5,"HTTP/")==0) {
+                    auto pos=line.find(' ');self.status=pos==std::string::npos?0:std::strtol(line.c_str()+pos+1,nullptr,10);
+                    self.result.statusCode=self.status;self.result.headers.clear();self.result.headerValues.clear();
+                    // Discard any intermediate authentication response body.
+                    self.budget+=self.result.body.size();self.result.body.clear();self.received=0;
+                    self.budget+=self.storedHeaderBudget;self.storedHeaderBudget=0;
+                }else {
+                    const auto colon=line.find(':');
+                    if(colon!=std::string::npos) {
+                        const auto cost=static_cast<std::uint64_t>(bytes)*2+256;
+                        if(cost>self.budget){self.failure=3;return 0;}
+                        self.budget-=cost;self.storedHeaderBudget+=cost;
+                        const auto name=lower(trim(line.substr(0,colon))),value=trim(line.substr(colon+1));
+                        self.result.headerValues.emplace_back(name,value);
+                        auto found=self.result.headers.find(name);
+                        if(found==self.result.headers.end())self.result.headers[name]=value;
+                        else if(name!="set-cookie")found->second+=", "+value;
+                    }
+                }return bytes;
+            }catch(...){self.failure=4;return 0;}
+        }
+        static int progress(void* context,curl_off_t downTotal,curl_off_t downNow,curl_off_t upTotal,curl_off_t upNow) noexcept {
+            auto& self=*static_cast<Transfer*>(context);if(self.aborting())return 1;
+            try {if(self.cfg.progress){const int action=self.cfg.progress(self.cfg.progressData,static_cast<double>(downTotal),
+                static_cast<double>(downNow),static_cast<double>(upTotal),static_cast<double>(upNow));if(action){self.failure=action<0?8:1;return 1;}}}
+            catch(...){self.failure=8;return 1;}return 0;
+        }
+        void prepare() {
+            easy=curl_easy_init();if(!easy)throw std::bad_alloc();
+            option(CURLOPT_URL,url.c_str());
+            option(CURLOPT_PROTOCOLS_STR,"http,https");
+            option(CURLOPT_REDIR_PROTOCOLS_STR,"http,https");
+            option(CURLOPT_FOLLOWLOCATION,0L);option(CURLOPT_NOSIGNAL,1L);
+            const auto remaining=static_cast<long>(std::max(1.0,ms(deadline-Clock::now())));
+            option(CURLOPT_TIMEOUT_MS,remaining);
+            option(CURLOPT_CONNECTTIMEOUT_MS,static_cast<long>(request.connectTimeoutMs>0?request.connectTimeoutMs:cfg.connectTimeout));
+            option(CURLOPT_LOW_SPEED_LIMIT,static_cast<long>(cfg.lowSpeed));
+            option(CURLOPT_LOW_SPEED_TIME,static_cast<long>(cfg.lowSeconds));
+            option(CURLOPT_TCP_KEEPALIVE,1L);option(CURLOPT_MAXAGE_CONN,static_cast<long>(cfg.idleSeconds));
+            option(CURLOPT_SSL_VERIFYPEER,cfg.verify?1L:0L);option(CURLOPT_SSL_VERIFYHOST,cfg.verify?2L:0L);
+#ifdef _WIN32
+            // Trust Windows roots by default with the OpenSSL backend. An
+            // explicit CA file is a separate trust policy. Policy setters clear
+            // the connection cache, so native-CA settings are never mixed in a
+            // single pool, including on older bundled libcurl versions.
+            option(CURLOPT_SSL_OPTIONS,static_cast<long>(cfg.ca.empty()?CURLSSLOPT_NATIVE_CA:0));
+#endif
+            if(!cfg.ca.empty())option(CURLOPT_CAINFO,cfg.ca.c_str());
+            // A client certificate is a credential too; do not disclose it on a
+            // manually allowed cross-origin redirect.
+            if(!foreign) {
+                if(!cfg.cert.empty())option(CURLOPT_SSLCERT,cfg.cert.c_str());
+                if(!cfg.key.empty())option(CURLOPT_SSLKEY,cfg.key.c_str());
+                if(!cfg.keyPassword.empty())option(CURLOPT_KEYPASSWD,cfg.keyPassword.c_str());
+            }
+            option(CURLOPT_PROXY,cfg.proxy.c_str()); // no ambient proxy variables
+            option(CURLOPT_NOPROXY,"");
+            if(!cfg.proxy.empty()) {
+                option(CURLOPT_PROXYUSERNAME,cfg.proxyUser.c_str());option(CURLOPT_PROXYPASSWORD,cfg.proxyPassword.c_str());
+                option(CURLOPT_PROXYAUTH,authMask(cfg.proxyAuth));
+                option(CURLOPT_PROXY_SSL_VERIFYPEER,cfg.verify?1L:0L);option(CURLOPT_PROXY_SSL_VERIFYHOST,cfg.verify?2L:0L);
+#ifdef _WIN32
+                option(CURLOPT_PROXY_SSL_OPTIONS,static_cast<long>(cfg.ca.empty()?CURLSSLOPT_NATIVE_CA:0));
+#endif
+                if(!cfg.ca.empty())option(CURLOPT_PROXY_CAINFO,cfg.ca.c_str());
+            }
+            if(!cfg.userAgent.empty())option(CURLOPT_USERAGENT,cfg.userAgent.c_str());
+            if(cfg.decompress&&request.downloadFile.empty())option(CURLOPT_ACCEPT_ENCODING,"");
+            else option(CURLOPT_ACCEPT_ENCODING,"identity");
+            if(cfg.cookies&&!foreign) {option(CURLOPT_SHARE,owner.share);option(CURLOPT_COOKIEFILE,"");}
+            option(CURLOPT_ERRORBUFFER,errors.data());
+            option(CURLOPT_WRITEFUNCTION,&Transfer::write);option(CURLOPT_WRITEDATA,this);
+            option(CURLOPT_HEADERFUNCTION,&Transfer::header);option(CURLOPT_HEADERDATA,this);
+            option(CURLOPT_XFERINFOFUNCTION,&Transfer::progress);option(CURLOPT_XFERINFODATA,this);option(CURLOPT_NOPROGRESS,0L);
+            Pairs effective=cfg.headers;
+            for(const auto& name:request.removeHeaders) {
+                const auto key=lower(name);
+                effective.erase(std::remove_if(effective.begin(),effective.end(),[&](const Pair& p){return lower(p.first)==key;}),effective.end());
+            }
+            for(const auto& p:request.headers){checkHeader(p.first,p.second);replace(effective,p.first,p.second);}
+            for(const auto& p:effective)checkHeader(p.first,p.second);
+            // Body-specific helpers override a client's default Content-Type
+            // without changing that default. An explicit per-request type wins
+            // for forms; multipart's boundary is always libcurl-owned.
+            const auto requestType=find(request.headers,"content-type");
+            if(!dropBody&&request.bodyKind==Request::FORM&&requestType.empty())
+                replace(effective,"Content-Type","application/x-www-form-urlencoded;charset=UTF-8");
+            if(!dropBody&&request.bodyKind==Request::MULTIPART&&requestType.empty())
+                effective.erase(std::remove_if(effective.begin(),effective.end(),[](const Pair& p){return lower(p.first)=="content-type";}),effective.end());
+            const auto authType=request.authOverride?parseAuth(request.authType):cfg.auth;
+            const auto& authUser=request.authOverride?request.authUser:cfg.user;
+            const auto& authPassword=request.authOverride?request.authPassword:cfg.password;
+            const auto& authToken=request.authOverride?request.authToken:cfg.token;
+            const auto& authHeader=request.authOverride?request.authHeader:cfg.tokenHeader;
+            const auto& authPrefix=request.authOverride?request.authPrefix:cfg.tokenPrefix;
+            if(authType<TN_HTTP_AUTH_NONE||authType>TN_HTTP_AUTH_BEARER||controls(authUser)||controls(authPassword)||controls(authToken)||controls(authPrefix))
+                throw std::invalid_argument("invalid request authentication");
+            if(!authHeader.empty())checkHeader(authHeader,authToken);
+            if(!foreign&&authType!=TN_HTTP_AUTH_NONE&&!find(effective,"authorization").empty())
+                throw std::invalid_argument("Authorization header conflicts with configured authentication");
+            if(!foreign&&!authHeader.empty()&&!find(effective,authHeader).empty())
+                throw std::invalid_argument("token header conflicts with configured authentication");
+            // All user headers are origin-bound. The safe presentation headers
+            // below may cross origins; arbitrary private token names may not.
+            for(const auto& p:effective) {
+                const auto name=lower(p.first);
+                if(foreign&&name!="accept"&&name!="content-type"&&name!="accept-language")continue;
+                addHeader(p.first,p.second);
+            }
+            if(!foreign) {
+                if(authType==TN_HTTP_AUTH_BEARER) {option(CURLOPT_HTTPAUTH,static_cast<long>(CURLAUTH_BEARER));option(CURLOPT_XOAUTH2_BEARER,authToken.c_str());}
+                else if(authType!=TN_HTTP_AUTH_NONE) {
+                    option(CURLOPT_HTTPAUTH,authMask(authType));option(CURLOPT_USERNAME,authUser.c_str());option(CURLOPT_PASSWORD,authPassword.c_str());
+                }
+                if(!authHeader.empty())addHeader(authHeader,authPrefix.empty()?authToken:authPrefix+" "+authToken);
+            }
+            if(!request.downloadFile.empty()) {
+                if(method!="GET")throw std::invalid_argument("download requires GET");
+                partPath=request.downloadFile+".part";metaPath=partPath+".meta";
+                if(request.resume&&!foreign) {
+                    std::ifstream meta(std::filesystem::u8path(metaPath),std::ios::binary);std::string storedUrl,tag;
+                    std::getline(meta,storedUrl);std::getline(meta,tag);
+                    std::error_code ec;
+                    const auto size=std::filesystem::file_size(std::filesystem::u8path(partPath),ec);
+                    if(!ec&&size&&storedUrl==urlIdentity(url)&&!tag.empty()&&!controls(tag)&&tag.compare(0,2,"W/")!=0) {
+                        offset=size;validator=tag;rangeRequest=true;
+                        addHeader("Range","bytes="+std::to_string(offset)+"-",true);addHeader("If-Range",validator,true);
+                    }
+                }
+            }
+            if(method=="HEAD")option(CURLOPT_NOBODY,1L);
+            else if(method=="GET")option(CURLOPT_HTTPGET,1L);
+            else if(!dropBody&&request.bodyKind==Request::MULTIPART) {
+                mime=curl_mime_init(easy);if(!mime)throw std::bad_alloc();
+                for(const auto& p:request.fields) {
+                    if(controls(p.first))throw std::invalid_argument("invalid multipart field name");
+                    auto* item=curl_mime_addpart(mime);if(!item)throw std::bad_alloc();
+                    if(curl_mime_name(item,p.first.c_str())!=CURLE_OK||curl_mime_data(item,p.second.data(),p.second.size())!=CURLE_OK)throw std::bad_alloc();
+                }
+                for(const auto& p:request.files) {
+                    if(p.name.empty()||controls(p.name)||controls(p.filename)||controls(p.contentType))throw std::invalid_argument("invalid multipart file metadata");
+                    auto source=std::make_unique<MimeFile>();source->owner=this;source->file.reset(openFile(p.path,"rb"));
+                    if(!source->file)throw std::invalid_argument("cannot open multipart file");
+                    std::error_code error;source->size=std::filesystem::file_size(std::filesystem::u8path(p.path),error);
+                    if(error||source->size>static_cast<std::uint64_t>(std::numeric_limits<curl_off_t>::max()))throw std::invalid_argument("cannot determine multipart file size");
+                    auto* item=curl_mime_addpart(mime);if(!item)throw std::bad_alloc();
+                    if(curl_mime_name(item,p.name.c_str())!=CURLE_OK||curl_mime_data_cb(item,static_cast<curl_off_t>(source->size),mimeRead,mimeSeek,nullptr,source.get())!=CURLE_OK)throw std::bad_alloc();
+                    mimeFiles.emplace_back(std::move(source));
+                    const auto filename=p.filename.empty()?std::filesystem::u8path(p.path).filename().u8string():p.filename;
+                    if(curl_mime_filename(item,filename.c_str())!=CURLE_OK)throw std::bad_alloc();
+                    if(!p.contentType.empty()&&curl_mime_type(item,p.contentType.c_str())!=CURLE_OK)throw std::bad_alloc();
+                }
+                if(!find(effective,"content-type").empty())throw std::invalid_argument("multipart Content-Type and boundary are managed by client");
+                option(CURLOPT_MIMEPOST,mime);option(CURLOPT_CUSTOMREQUEST,method.c_str());
+            }else if(!dropBody) {
+                if(request.bodyKind==Request::SEGMENTS) {
+                    if(request.parts.size()>1024)throw std::invalid_argument("too many stream parts");
+                    for(const auto& p:request.parts)addPart(p.kind,p.value);
+                }else if(request.bodyKind==Request::FORM) {
+                    formBody=encoded(request.fields);addPart(BodyPart::TEXT,formBody);
+                    if(find(effective,"content-type").empty())addHeader("Content-Type","application/x-www-form-urlencoded;charset=UTF-8",true);
+                }else addPart(BodyPart::TEXT,request.body);
+                option(CURLOPT_READFUNCTION,&Transfer::read);option(CURLOPT_READDATA,this);
+                option(CURLOPT_SEEKFUNCTION,&Transfer::seek);option(CURLOPT_SEEKDATA,this);
+                if(method=="POST") {option(CURLOPT_POST,1L);option(CURLOPT_POSTFIELDSIZE_LARGE,static_cast<curl_off_t>(streamSize));}
+                else {option(CURLOPT_UPLOAD,1L);option(CURLOPT_INFILESIZE_LARGE,static_cast<curl_off_t>(streamSize));option(CURLOPT_CUSTOMREQUEST,method.c_str());}
+            }else if(method!="GET"&&method!="HEAD")option(CURLOPT_CUSTOMREQUEST,method.c_str());
+            if(headers)option(CURLOPT_HTTPHEADER,headers);
+            option(CURLOPT_PRIVATE,this);
+            const auto code=curl_multi_add_handle(owner.multi,easy);
+            if(code!=CURLM_OK)throw std::runtime_error(curl_multi_strerror(code));attached=true;
+        }
+        void fail(const std::string& kind,const std::string& error,CURLcode code=CURLE_BAD_FUNCTION_ARGUMENT) {
+            result.errorKind=kind;result.error=error;result.transportCode=code;
+        }
+        bool finish(CURLcode code) {
+            long http=0;curl_easy_getinfo(easy,CURLINFO_RESPONSE_CODE,&http);result.statusCode=http;
+            char* finalUrl=nullptr;curl_easy_getinfo(easy,CURLINFO_EFFECTIVE_URL,&finalUrl);if(finalUrl)result.effectiveUrl=finalUrl;
+            double value=0;curl_easy_getinfo(easy,CURLINFO_CONNECT_TIME,&value);result.connectMs+=value*1000;
+            curl_easy_getinfo(easy,CURLINFO_STARTTRANSFER_TIME,&value);result.firstByteMs+=value*1000;
+            curl_off_t bytes=0;curl_easy_getinfo(easy,CURLINFO_SIZE_UPLOAD_T,&bytes);result.uploadedBytes+=static_cast<std::uint64_t>(std::max<curl_off_t>(bytes,0));
+            curl_easy_getinfo(easy,CURLINFO_SIZE_DOWNLOAD_T,&bytes);result.downloadedBytes+=static_cast<std::uint64_t>(std::max<curl_off_t>(bytes,0));
+            long connections=0;curl_easy_getinfo(easy,CURLINFO_NUM_CONNECTS,&connections);result.newConnections+=connections;
+            const auto diagnostic=lower(errors.data());
+            const bool tlsFailure=code==CURLE_PEER_FAILED_VERIFICATION||code==CURLE_SSL_CONNECT_ERROR||code==CURLE_SSL_CERTPROBLEM||
+                code==CURLE_SSL_CIPHER||code==CURLE_SSL_CACERT_BADFILE||code==CURLE_SSL_ISSUER_ERROR||
+                ((code==CURLE_RECV_ERROR||code==CURLE_SEND_ERROR)&&diagnostic.find("alert")!=std::string::npos&&
+                (diagnostic.find("ssl")!=std::string::npos||diagnostic.find("tls")!=std::string::npos));
+            if(code==CURLE_OK&&cfg.follow&&(http==301||http==302||http==303||http==307||http==308)) {
+                char* next=nullptr;curl_easy_getinfo(easy,CURLINFO_REDIRECT_URL,&next);
+                if(next) {
+                    if(result.redirects>=cfg.maxRedirects){fail("redirect_limit","too many redirects",CURLE_TOO_MANY_REDIRECTS);return false;}
+                    std::string target=canonicalUrl("",next);
+                    const bool changed=origin(target)!=initialOrigin;
+                    if(changed&&!cfg.crossOrigin){fail("redirect_origin","cross-origin redirect is disabled",CURLE_TOO_MANY_REDIRECTS);return false;}
+                    foreign=foreign||changed;url=target;++result.redirects;
+                    if((http==303&&method!="HEAD")||((http==301||http==302)&&method=="POST")){method="GET";dropBody=true;}
+                    budget+=result.body.size()+storedHeaderBudget;storedHeaderBudget=0;result.body.clear();result.headers.clear();result.headerValues.clear();
+                    cleanup();received=0;streamSize=streamPos=offset=0;status=0;headerBytes=requestHeaderBytes=0;failure=0;
+                    rangeRequest=rangeChecked=fileReady=false;rangeBytes=rangeTotal=0;errors.fill(0);
+                    prepare();return true;
+                }
+            }
+            if(code!=CURLE_OK&&request.maxRetries>0&&result.attempts<=request.maxRetries&&
+                !failure&&!tlsFailure&&(code==CURLE_COULDNT_CONNECT||code==CURLE_RECV_ERROR||code==CURLE_SEND_ERROR||code==CURLE_GOT_NOTHING||code==CURLE_PARTIAL_FILE)&&
+                Clock::now()<deadline) {
+                const bool safe=method=="GET"||method=="HEAD"||method=="OPTIONS";
+                if(safe||(request.allowUnsafeRetry&&!find(request.headers,"idempotency-key").empty())) {
+                    budget+=result.body.size()+storedHeaderBudget;storedHeaderBudget=0;result.body.clear();result.headers.clear();result.headerValues.clear();
+                    cleanup();received=0;streamSize=streamPos=offset=0;status=0;headerBytes=requestHeaderBytes=0;
+                    rangeRequest=rangeChecked=fileReady=false;rangeBytes=rangeTotal=0;errors.fill(0);++result.attempts;prepare();return true;
+                }
+            }
+            result.transportCode=code;
+            if(failure) {
+                static const char* names[]={"","cancelled","timeout","response_limit","out_of_memory","resume_mismatch","redirect_origin","file_io","callback_error"};
+                const int index=failure>=0&&failure<9?failure:8;
+                fail(names[index],names[index],failure==1?CURLE_ABORTED_BY_CALLBACK:failure==2?CURLE_OPERATION_TIMEDOUT:CURLE_WRITE_ERROR);
+            }else if(code!=CURLE_OK) {
+                std::string kind="transport";
+                if(code==CURLE_OPERATION_TIMEDOUT)kind="timeout";
+                else if(code==CURLE_COULDNT_RESOLVE_HOST)kind="dns";
+                else if(code==CURLE_COULDNT_CONNECT)kind="connect";
+                else if(tlsFailure)kind="tls";
+                fail(kind,errors[0]?errors.data():curl_easy_strerror(code),code);
+            }
+            if(!request.downloadFile.empty()) {
+                if(result.transportOk()&&result.ok()&&!fileReady&&!prepareFile()&&failure)
+                    fail(failure==5?"resume_mismatch":"file_io","cannot prepare download",CURLE_WRITE_ERROR);
+                if(output) {
+                    FILE* file=output.release();const bool closedOk=std::fclose(file)==0;
+                    if(!closedOk)fail("file_io","cannot close download file",CURLE_WRITE_ERROR);
+                }
+                if(result.resumed&&(received!=rangeBytes||offset+received!=rangeTotal))
+                    fail("resume_mismatch","incomplete resumed representation",CURLE_PARTIAL_FILE);
+                if(result.transportOk()&&result.ok()&&fileReady) {
+                    replaceFile(partPath,request.downloadFile);removeFile(metaPath);result.downloadComplete=true;
+                }else if(!request.resume) {removeFile(partPath);removeFile(metaPath);}
+                if(result.statusCode==416&&result.errorKind.empty())fail("resume_mismatch","range is not satisfiable",CURLE_RANGE_ERROR);
+            }
+            if(result.transportOk()&&!result.ok()&&result.errorKind.empty()) {result.errorKind="http";result.error="HTTP "+std::to_string(result.statusCode);}
+            result.totalMs=ms(Clock::now()-started);return false;
+        }
+    };
+    bool run(const std::vector<const Request*>& requests,std::vector<Result>& results,int concurrency,int batchTimeout) {
+        std::lock_guard<std::recursive_mutex> guard(lock);
+        if(requests.size()>10000){results.clear();lastError="batch exceeds 10000 requests";return false;}
+        results.clear();results.resize(requests.size());
+        if(busy||closed||!configError.empty()||requests.size()>10000||concurrency<1||concurrency>32||batchTimeout<1) {
+            lastError=busy?"client_busy":closed?"client_closed":!configError.empty()?configError:"invalid batch limits";
+            for(auto& r:results){r.transportCode=CURLE_BAD_FUNCTION_ARGUMENT;r.error=lastError;r.errorKind="configuration";}return false;
+        }
+        busy=true;activeGeneration.store(++generation);
+        struct Guard {Impl& self;~Guard(){self.activeGeneration.store(0);self.busy=false;}} reset{*this};
+        lastError.clear();const auto entered=Clock::now(),batchEnd=entered+std::chrono::milliseconds(batchTimeout);
+        std::uint64_t budget=config.batchMemory;
+        std::vector<std::unique_ptr<Transfer>> active;
+        DownloadClaims claims;
+        std::size_t next=0;bool all=true;
+        curl_multi_setopt(multi,CURLMOPT_MAXCONNECTS,static_cast<long>(config.cached));
+        curl_multi_setopt(multi,CURLMOPT_MAX_TOTAL_CONNECTIONS,static_cast<long>(std::max(concurrency,config.perHost)));
+        curl_multi_setopt(multi,CURLMOPT_MAX_HOST_CONNECTIONS,static_cast<long>(config.perHost));
+        auto finishError=[&](Transfer& t,const std::exception& ex){t.fail("configuration",ex.what());t.result.totalMs=ms(Clock::now()-t.started);all=false;};
+        try {
+            for(const auto* request:requests)if(!request->downloadFile.empty())claims.add(request->downloadFile);
+            while(next<requests.size()||!active.empty()) {
+                while(next<requests.size()&&active.size()<static_cast<std::size_t>(concurrency)&&Clock::now()<batchEnd&&
+                    cancelledGeneration.load()!=activeGeneration.load()) {
+                    const auto index=next++;auto task=std::make_unique<Transfer>(*this,*requests[index],results[index],config,budget);
+                    task->started=Clock::now();task->result.queueMs=ms(task->started-entered);task->result.attempts=1;
+                    try {
+                        const auto& req=*requests[index];
+                        if(req.timeoutMs<0||req.connectTimeoutMs<0)throw std::invalid_argument("request timeouts cannot be negative");
+                        if(req.headers.size()>256||req.query.size()>4096||req.fields.size()>4096||req.files.size()>256||req.maxRetries<0||req.maxRetries>3)
+                            throw std::invalid_argument("request collection/retry limit exceeded");
+                        task->method=upper(req.method);if(!token(task->method))throw std::invalid_argument("invalid HTTP method");
+                        if((task->method=="GET"||task->method=="HEAD")&&
+                            (!req.body.empty()||req.bodyKind!=Request::BYTES||!req.files.empty()))
+                            throw std::invalid_argument("GET/HEAD body is not supported; use query parameters");
+                        if(req.allowUnsafeRetry&&req.maxRetries&&find(req.headers,"idempotency-key").empty())
+                            throw std::invalid_argument("unsafe retry requires request Idempotency-Key");
+                        task->url=canonicalUrl(config.baseUrl,req.url);
+                        if(!req.query.empty()) {const auto query=encoded(req.query);task->url+=(task->url.find('?')==std::string::npos?"?":"&")+query;}
+                        task->initialOrigin=origin(task->url);
+                        task->deadline=std::min(batchEnd,task->started+std::chrono::milliseconds(req.timeoutMs>0?req.timeoutMs:config.timeout));
+                        task->prepare();active.emplace_back(std::move(task));
+                    }catch(const std::exception& ex){finishError(*task,ex);}
+                }
+                int running=0;const auto code=curl_multi_perform(multi,&running);
+                if(code!=CURLM_OK)throw std::runtime_error(curl_multi_strerror(code));
+                int remaining=0;
+                while(auto* message=curl_multi_info_read(multi,&remaining)) {
+                    if(message->msg!=CURLMSG_DONE)continue;
+                    auto found=std::find_if(active.begin(),active.end(),[&](const auto& t){return t->easy==message->easy_handle;});
+                    if(found==active.end())continue;
+                    auto& task=**found;
+                    try {
+                        if(task.attached){curl_multi_remove_handle(multi,task.easy);task.attached=false;}
+                        if(task.finish(message->data.result))continue;
+                    }catch(const std::exception& ex){finishError(task,ex);}
+                    all=all&&task.result.transportOk();if(!task.result.transportOk())lastError=task.result.error;
+                    active.erase(found);
+                }
+                const auto now=Clock::now();
+                for(auto it=active.begin();it!=active.end();) {
+                    auto& task=**it;
+                    if(now>=task.deadline||task.aborting()) {
+                        task.failure=task.failure?task.failure:2;
+                        if(task.attached){curl_multi_remove_handle(multi,task.easy);task.attached=false;}
+                        task.finish(task.failure==1?CURLE_ABORTED_BY_CALLBACK:CURLE_OPERATION_TIMEDOUT);
+                        lastError=task.result.error;all=false;it=active.erase(it);
+                    }else ++it;
+                }
+                if(now>=batchEnd||cancelledGeneration.load()==activeGeneration.load()) {
+                    for(;next<requests.size();++next) {auto& r=results[next];r.transportCode=CURLE_ABORTED_BY_CALLBACK;r.errorKind=now>=batchEnd?"timeout":"cancelled";r.error=r.errorKind;all=false;}
+                }
+                if(!active.empty()) {int fds=0;curl_multi_poll(multi,nullptr,0,50,&fds);}
+            }
+        }catch(const std::exception& ex) {
+            lastError=ex.what();all=false;
+            const char* kind=dynamic_cast<const std::invalid_argument*>(&ex)?"configuration":"internal";
+            for(auto& task:active){task->fail(kind,lastError,CURLE_FAILED_INIT);task->result.totalMs=ms(Clock::now()-task->started);}
+            for(;next<requests.size();++next){results[next].transportCode=CURLE_FAILED_INIT;results[next].errorKind=kind;results[next].error=lastError;}
+        }
+        return all;
+    }
+    void cookies(const char* command,bool flush=false) {
+        if(closed||busy){lastError=closed?"client_closed":"client_busy";return;}
+        std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> control(curl_easy_init(),curl_easy_cleanup);
+        if(!control){lastError="out_of_memory";return;}
+        curl_easy_setopt(control.get(),CURLOPT_SHARE,share);curl_easy_setopt(control.get(),CURLOPT_COOKIEFILE,"");
+        if(std::strcmp(command,"RELOAD")==0&&!config.cookieFile.empty())curl_easy_setopt(control.get(),CURLOPT_COOKIEFILE,config.cookieFile.c_str());
+        if(flush&&!config.cookieFile.empty())curl_easy_setopt(control.get(),CURLOPT_COOKIEJAR,config.cookieFile.c_str());
+        const auto code=curl_easy_setopt(control.get(),CURLOPT_COOKIELIST,command);
+        if(code!=CURLE_OK)lastError=curl_easy_strerror(code);
+    }
+};
+
+std::vector<std::string> CTNHttpUtil::Result::allHeaders(const std::string& name) const {
+    std::vector<std::string> out;for(const auto& p:headerValues)if(lower(p.first)==lower(name))out.push_back(p.second);return out;
+}
+void CTNHttpUtil::Result::toIntent(CIntent& response) const {
+    response.clear();
+    response.setInt("code",transportOk()&&ok()?1:-1);
+    response.setInt("transportOk",transportOk()?1:0);response.setInt("ok",ok()?1:0);
+    response.setInt("statusCode",static_cast<int>(statusCode));response.setInt("transportCode",transportCode);
+    response.set("body",body);response.set("error",error);response.set("errorKind",errorKind);response.set("effectiveUrl",effectiveUrl);
+    response.setInt("downloadComplete",downloadComplete?1:0);response.setInt("resumed",resumed?1:0);
+    CSelectHelp help;help.addField("name");help.addField("value");
+    if(!headerValues.empty()) {
+        for(const auto& p:headerValues){table_line row{p.first,p.second};help.addValue(row);}
+    }else {
+        for(const auto& p:headers){table_line row{p.first,p.second};help.addValue(row);}
+    }
+    response.setHelp("help",help);
+    CIntent stats;stats.setFloat("totalMs",totalMs);stats.setFloat("connectMs",connectMs);stats.setFloat("firstByteMs",firstByteMs);
+    stats.setFloat("queueMs",queueMs);stats.set("uploadedBytes",std::to_string(uploadedBytes));stats.set("downloadedBytes",std::to_string(downloadedBytes));
+    stats.setInt("newConnections",static_cast<int>(newConnections));stats.setInt("redirects",redirects);stats.setInt("attempts",attempts);
+    response.setIntent("stats",stats);
+}
+std::string CTNHttpUtil::getBody(CIntent& response) const {return response.get("body");}
+CTNHttpUtil::CTNHttpUtil():m_impl(new Impl) {}
+CTNHttpUtil::~CTNHttpUtil(){delete m_impl;}
+#define TN_HTTP_SETTING(expression) m_impl->setting([&](Impl::Config& c){expression;})
+void CTNHttpUtil::setBaseUrl(const std::string& value){TN_HTTP_SETTING(if(!value.empty())canonicalUrl("",value);c.baseUrl=value);}
+void CTNHttpUtil::setTimeout(int total,int connect){TN_HTTP_SETTING(if(total<1||connect<1)throw std::invalid_argument("timeouts must be positive milliseconds");c.timeout=total;c.connectTimeout=connect);}
+void CTNHttpUtil::setHeader(const std::string& name,const std::string& value){TN_HTTP_SETTING(checkHeader(name,value);replace(c.headers,name,value));}
+void CTNHttpUtil::delHeader(const std::string& name){TN_HTTP_SETTING(const auto key=lower(name);c.headers.erase(std::remove_if(c.headers.begin(),c.headers.end(),[&](const Pair& p){return lower(p.first)==key;}),c.headers.end()));}
+void CTNHttpUtil::clearHeaders(){TN_HTTP_SETTING(c.headers.clear());}
+void CTNHttpUtil::setUserAgent(const std::string& value){TN_HTTP_SETTING(if(controls(value))throw std::invalid_argument("invalid User-Agent");c.userAgent=value);}
+void CTNHttpUtil::enableFollowRedirect(bool enabled,int count){TN_HTTP_SETTING(if(count<0||count>20)throw std::invalid_argument("redirect limit must be 0..20");c.follow=enabled;c.maxRedirects=count);}
+void CTNHttpUtil::allowCrossOriginRedirect(bool enabled){TN_HTTP_SETTING(c.crossOrigin=enabled);}
+void CTNHttpUtil::enableAutoDecompress(bool enabled){TN_HTTP_SETTING(c.decompress=enabled);}
+void CTNHttpUtil::enableSSLVerify(bool enabled){TN_HTTP_SETTING(m_impl->resetConnections();c.verify=enabled);}
+void CTNHttpUtil::setCAFile(const std::string& value){TN_HTTP_SETTING(m_impl->resetConnections();c.ca=value);}
+void CTNHttpUtil::setClientCertificate(const std::string& cert,const std::string& key,const std::string& password){TN_HTTP_SETTING(m_impl->resetConnections();c.cert=cert;c.key=key;c.keyPassword=password);}
+void CTNHttpUtil::setAuth(const std::string& name,const std::string& user,const std::string& password){TN_HTTP_SETTING(const auto type=parseAuth(name);if(controls(user)||controls(password))throw std::invalid_argument("invalid authentication");c.auth=type;c.user=user;c.password=password;c.tokenHeader.clear();c.tokenPrefix.clear();c.token=type==TN_HTTP_AUTH_BEARER?(password.empty()?user:password):"");}
+void CTNHttpUtil::setBearerToken(const std::string& value){TN_HTTP_SETTING(if(controls(value))throw std::invalid_argument("invalid bearer token");c.auth=TN_HTTP_AUTH_BEARER;c.user.clear();c.password.clear();c.tokenHeader.clear();c.tokenPrefix.clear();c.token=value);}
+void CTNHttpUtil::setToken(const std::string& name,const std::string& value,const std::string& prefix){TN_HTTP_SETTING(checkHeader(name,value);if(controls(prefix))throw std::invalid_argument("invalid token prefix");c.auth=TN_HTTP_AUTH_NONE;c.user.clear();c.password.clear();c.tokenHeader=name;c.token=value;c.tokenPrefix=prefix);}
+void CTNHttpUtil::setApiKey(const std::string& name,const std::string& value){setToken(name,value);}
+void CTNHttpUtil::clearAuth(){TN_HTTP_SETTING(c.auth=TN_HTTP_AUTH_NONE;c.user.clear();c.password.clear();c.token.clear();c.tokenHeader.clear();c.tokenPrefix.clear());}
+void CTNHttpUtil::enableCookie(bool enabled){TN_HTTP_SETTING(c.cookies=enabled);if(!enabled)clearCookies();}
+void CTNHttpUtil::setCookieJar(const std::string& file){TN_HTTP_SETTING(c.cookies=true;c.cookieFile=file);std::lock_guard<std::recursive_mutex> guard(m_impl->lock);m_impl->cookies("ALL");if(!file.empty())m_impl->cookies("RELOAD");}
+bool CTNHttpUtil::flushCookies(){std::lock_guard<std::recursive_mutex> guard(m_impl->lock);m_impl->lastError.clear();m_impl->cookies("FLUSH",true);return m_impl->lastError.empty();}
+void CTNHttpUtil::clearCookies(){std::lock_guard<std::recursive_mutex> guard(m_impl->lock);m_impl->lastError.clear();m_impl->cookies("ALL");}
+void CTNHttpUtil::setProgressCallback(TNHttpProgressCallback cb,void* data){TN_HTTP_SETTING(c.progress=cb;c.progressData=data);}
+void CTNHttpUtil::setCancellationCallback(bool(*cb)(void*),void* data){std::lock_guard<std::recursive_mutex> guard(m_impl->lock);if(m_impl->busy){m_impl->lastError="client_busy";return;}m_impl->config.cancelCheck=cb;m_impl->config.cancelData=data;}
+void CTNHttpUtil::cancel(){const auto active=m_impl->activeGeneration.load();if(active)m_impl->cancelledGeneration.store(active);}
+void CTNHttpUtil::setProxy(const std::string& url,const std::string& user,const std::string& password,const std::string& auth){TN_HTTP_SETTING(const auto type=parseAuth(auth);if(controls(url)||controls(user)||controls(password))throw std::invalid_argument("invalid proxy");c.proxy=url;c.proxyUser=user;c.proxyPassword=password;c.proxyAuth=type);}
+void CTNHttpUtil::setLowSpeed(int bytes,int seconds){TN_HTTP_SETTING(if(bytes<0||seconds<0)throw std::invalid_argument("invalid low speed limit");c.lowSpeed=bytes;c.lowSeconds=seconds);}
+void CTNHttpUtil::setMaxResponseSize(std::uint64_t value){TN_HTTP_SETTING(if(!value)throw std::invalid_argument("response limit must be positive");c.maxResponse=value);}
+void CTNHttpUtil::setMaxDownloadSize(std::uint64_t value){TN_HTTP_SETTING(if(!value)throw std::invalid_argument("download limit must be positive");c.maxDownload=value);}
+void CTNHttpUtil::setBatchMemoryLimit(std::uint64_t value){TN_HTTP_SETTING(if(!value)throw std::invalid_argument("batch memory limit must be positive");c.batchMemory=value);}
+void CTNHttpUtil::setConnectionLimits(int cached,int perHost,int idle){TN_HTTP_SETTING(if(cached<1||cached>128||perHost<1||perHost>32||idle<1)throw std::invalid_argument("invalid connection limits");c.cached=cached;c.perHost=perHost;c.idleSeconds=idle);}
+void CTNHttpUtil::close(){std::lock_guard<std::recursive_mutex> guard(m_impl->lock);if(m_impl->busy){m_impl->lastError="client_busy";return;}m_impl->lastError.clear();if(!m_impl->closed){m_impl->cookies("FLUSH",true);m_impl->destroy();m_impl->closed=true;}}
+std::string CTNHttpUtil::error(){std::lock_guard<std::recursive_mutex> guard(m_impl->lock);return m_impl->lastError;}
+bool CTNHttpUtil::execute(const Request& request,Result& response){std::lock_guard<std::recursive_mutex> guard(m_impl->lock);std::vector<const Request*> input{&request};std::vector<Result> output;const bool ok=m_impl->run(input,output,1,request.timeoutMs>0?request.timeoutMs:m_impl->config.timeout);if(!output.empty())response=std::move(output[0]);return ok;}
+bool CTNHttpUtil::batch(const std::vector<Request>& requests,std::vector<Result>& responses,int concurrency,int timeout){std::vector<const Request*> input;input.reserve(requests.size());for(const auto& r:requests)input.push_back(&r);return m_impl->run(input,responses,concurrency,timeout);}
+bool CTNHttpUtil::request(const std::string& method,const std::string& url,const std::string& body,TNHttpResponse& response){Request req;req.method=method;req.url=url;req.body=body;Result result;const bool ok=execute(req,result);response=std::move(static_cast<TNHttpResponse&>(result));return ok;}
+bool CTNHttpUtil::request(const std::string& method,const std::string& url,const std::string& body,CIntent& response){Request req;req.method=method;req.url=url;req.body=body;Result result;const bool ok=execute(req,result);result.toIntent(response);return ok;}
+#define TN_HTTP_VERB(name,verb) bool CTNHttpUtil::name(const std::string& url,CIntent& response){return request(verb,url,"",response);}
+TN_HTTP_VERB(get,"GET") TN_HTTP_VERB(head,"HEAD") TN_HTTP_VERB(del,"DELETE") TN_HTTP_VERB(options,"OPTIONS")
+#define TN_HTTP_BODY_VERB(name,verb) bool CTNHttpUtil::name(const std::string& url,const std::string& body,CIntent& response){return request(verb,url,body,response);}
+TN_HTTP_BODY_VERB(post,"POST") TN_HTTP_BODY_VERB(put,"PUT") TN_HTTP_BODY_VERB(patch,"PATCH")
+bool CTNHttpUtil::download(const std::string& url,const std::string& path,CIntent& response){Request req;req.url=url;req.downloadFile=path;Result result;execute(req,result);const bool ok=result.downloadComplete;result.toIntent(response);return ok;}
+bool CTNHttpUtil::upload(const std::string& url,const std::string& path,CIntent& response,const std::string& field){Request req;req.url=url;req.method="POST";req.bodyKind=Request::MULTIPART;req.files.push_back(FilePart{field,path,"",""});Result result;const bool ok=execute(req,result);result.toIntent(response);return ok;}
+bool CTNHttpUtil::uploadRaw(const std::string& url,const std::string& path,CIntent& response,const std::string& method){Request req;req.url=url;req.method=method;req.bodyKind=Request::SEGMENTS;req.parts.push_back(BodyPart{BodyPart::FILE_BYTES,path});Result result;const bool ok=execute(req,result);result.toIntent(response);return ok;}
+#undef TN_HTTP_SETTING
+#undef TN_HTTP_VERB
+#undef TN_HTTP_BODY_VERB

@@ -1,0 +1,933 @@
+#include "workspace/HmiPictureLibraryDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "workspace/StateImageGroupEditorDialog.h"
+#include "workspace/PictureGridPagination.h"
+#include "hmi_draw.h"
+
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QClipboard>
+#include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QEvent>
+#include <QFont>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QListWidgetItem>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QStyledItemDelegate>
+#include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QTreeWidget>
+#include <QTimer>
+#include <QUrl>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kThumbnailIconEdge = 68;
+constexpr int kThumbnailGridWidth = 76;
+constexpr int kThumbnailGridHeight = 74;
+constexpr int kItemTypeRole = Qt::UserRole + 20;
+constexpr int kItemIdRole = Qt::UserRole + 21;
+constexpr int kItemNameRole = Qt::UserRole + 22;
+constexpr int kItemDirIdRole = Qt::UserRole + 23;
+
+const char *kPictureItemType = "picture";
+const char *kStateGroupItemType = "state_group";
+
+class PureIconItemDelegate : public QStyledItemDelegate
+{
+public:
+    explicit PureIconItemDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem viewOption(option);
+        initStyleOption(&viewOption, index);
+        viewOption.text.clear();
+        painter->save();
+        painter->setClipRect(viewOption.rect);
+        painter->fillRect(viewOption.rect, Qt::transparent);
+        if (viewOption.state.testFlag(QStyle::State_Selected)) {
+            painter->fillRect(viewOption.rect, QColor(0xD9, 0xEB, 0xFA));
+        }
+        painter->restore();
+
+        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+        if (icon.isNull()) {
+            return;
+        }
+
+        const QSize availableSize = viewOption.decorationSize.isValid()
+            ? viewOption.decorationSize
+            : viewOption.rect.size();
+        const QSize actualSize = icon.actualSize(availableSize, QIcon::Normal, QIcon::Off);
+        const QRect iconRect(QPoint(0, 0), actualSize);
+        const QRect alignedRect = QStyle::alignedRect(viewOption.direction,
+                                                      Qt::AlignCenter,
+                                                      iconRect.size(),
+                                                      viewOption.rect);
+        icon.paint(painter, alignedRect, Qt::AlignCenter, QIcon::Normal, QIcon::Off);
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        Q_UNUSED(index);
+        return option.decorationSize.isValid() ? option.decorationSize : option.rect.size();
+    }
+};
+
+QString formatFileSize(int bytes)
+{
+    if (bytes >= 1024 * 1024) {
+        return QString::number(bytes / 1024.0 / 1024.0, 'f', 1) + QStringLiteral(" MB");
+    }
+    if (bytes >= 1024) {
+        return QString::number(bytes / 1024.0, 'f', 1) + QStringLiteral(" KB");
+    }
+    return QString::number(bytes) + QStringLiteral(" B");
+}
+
+QString imageFileFilter()
+{
+    return trs("Image Files") + QStringLiteral(" (*.png *.jpg *.jpeg *.bmp *.gif *.svg *.webp)");
+}
+
+QString previewSourceForGroup(const HmiStateImageGroup &group)
+{
+    for (const QVariant &entry : group.states) {
+        const QVariantMap state = entry.toMap();
+        if (!state.value(QStringLiteral("isDefault")).toBool()) {
+            continue;
+        }
+        const QString source = state.value(QStringLiteral("imageSource")).toString().trimmed();
+        if (!source.isEmpty()) {
+            return source;
+        }
+    }
+    if (!group.defaultImageSource.trimmed().isEmpty()) {
+        return group.defaultImageSource.trimmed();
+    }
+    for (const QVariant &entry : group.states) {
+        const QVariantMap state = entry.toMap();
+        const QString source = state.value(QStringLiteral("imageSource")).toString().trimmed();
+        if (!source.isEmpty()) {
+            return source;
+        }
+    }
+    return {};
+}
+
+QString displayNameForGroup(const HmiStateImageGroup &group)
+{
+    return group.name.trimmed().isEmpty() ? QStringLiteral("state_image.tpl")
+                                          : group.name.trimmed() + QStringLiteral(".tpl");
+}
+
+QSize thumbnailContentSize(const QSize &previewSize)
+{
+    constexpr int kThumbnailInnerMargin = 4;
+    const int innerMargin = qMin(kThumbnailInnerMargin,
+                                 qMax(1, qMin(previewSize.width(), previewSize.height()) / 2));
+    return QSize(qMax(1, previewSize.width() - innerMargin * 2),
+                 qMax(1, previewSize.height() - innerMargin * 2));
+}
+
+QIcon buildThumbnailIcon(const QPixmap &sourcePixmap, const QSize &previewSize, int badgeCount, qreal devicePixelRatio)
+{
+    constexpr int kThumbnailInnerMargin = 4;
+    const qreal effectiveDevicePixelRatio = qMax<qreal>(1.0, devicePixelRatio);
+    const QSize physicalCanvasSize(qMax(1, qRound(previewSize.width() * effectiveDevicePixelRatio)),
+                                   qMax(1, qRound(previewSize.height() * effectiveDevicePixelRatio)));
+    QPixmap canvas(physicalCanvasSize);
+    canvas.setDevicePixelRatio(effectiveDevicePixelRatio);
+    canvas.fill(Qt::transparent);
+
+    QPainter painter(&canvas);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    const int innerMargin = qMin(kThumbnailInnerMargin,
+                                 qMax(1, qMin(previewSize.width(), previewSize.height()) / 2));
+    const QSize contentSize = thumbnailContentSize(previewSize);
+    const QRect targetRect(innerMargin, innerMargin, contentSize.width(), contentSize.height());
+    if (!sourcePixmap.isNull()) {
+        const qreal sourceWidth = sourcePixmap.width() / sourcePixmap.devicePixelRatioF();
+        const qreal sourceHeight = sourcePixmap.height() / sourcePixmap.devicePixelRatioF();
+        const QPointF topLeft(targetRect.center().x() - sourceWidth / 2.0,
+                              targetRect.center().y() - sourceHeight / 2.0);
+        painter.drawPixmap(topLeft, sourcePixmap);
+    } else {
+        painter.setPen(QPen(QColor("#94A3B8"), 1.0, Qt::DashLine));
+        painter.setBrush(Qt::NoBrush);
+        const int placeholderInset = qMax(1, innerMargin / 2);
+        const qreal placeholderRadius = qMin<qreal>(4.0, qMin(previewSize.width(), previewSize.height()) / 4.0);
+        painter.drawRoundedRect(targetRect.adjusted(placeholderInset, placeholderInset, -placeholderInset, -placeholderInset),
+                                placeholderRadius,
+                                placeholderRadius);
+        painter.setPen(QColor("#64748B"));
+        QFont font = painter.font();
+        font.setBold(true);
+        font.setPointSize(previewSize.width() <= 32 ? 6 : 9);
+        painter.setFont(font);
+        painter.drawText(targetRect, Qt::AlignCenter, trs("STATE"));
+    }
+
+    if (badgeCount > 0) {
+        const int diameter = qMin(previewSize.width() <= 32 ? 12 : 24, previewSize.width() - 4);
+        const QRect badgeRect(previewSize.width() - diameter - 2, 2, diameter, diameter);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor("#2563EB"));
+        painter.drawEllipse(badgeRect);
+        painter.setPen(Qt::white);
+        QFont badgeFont = painter.font();
+        badgeFont.setBold(true);
+        badgeFont.setPointSize(previewSize.width() <= 32 ? 6 : 9);
+        painter.setFont(badgeFont);
+        painter.drawText(badgeRect, Qt::AlignCenter, QString::number(badgeCount));
+    }
+
+    return QIcon(canvas);
+}
+
+void updateSelectedNameLabel(QLabel *label, const QString &name)
+{
+    if (label == nullptr) {
+        return;
+    }
+
+    const QString trimmedName = name.trimmed();
+    const QString text = trimmedName.isEmpty()
+        ? trs("Selected") + QStringLiteral(": -")
+        : trs("Selected") + QStringLiteral(": %1").arg(trimmedName);
+    label->setText(text);
+    label->setToolTip(trimmedName);
+}
+
+} // namespace
+
+HmiPictureLibraryDialog::HmiPictureLibraryDialog(Mode mode, QWidget *parent)
+    : QDialog(parent)
+    , m_mode(mode)
+{
+    buildUi();
+    loadFolders();
+}
+
+void HmiPictureLibraryDialog::openEditor(QWidget *parent)
+{
+    HmiPictureLibraryDialog dialog(Mode::Editor, parent);
+    dialog.exec();
+}
+
+HmiPictureLibraryDialog::SelectionResult HmiPictureLibraryDialog::chooseLibraryItem(QWidget *parent,
+                                                                                    const QString &initialDirId,
+                                                                                    const QString &initialFileName)
+{
+    HmiPictureLibraryDialog dialog(Mode::Chooser, parent);
+
+    QString resolvedDirId = initialDirId.trimmed();
+    if (resolvedDirId.isEmpty() && !initialFileName.trimmed().isEmpty()) {
+        dialog.m_repository.locatePicture(initialFileName.trimmed(), &resolvedDirId, nullptr, nullptr);
+    }
+    if (!resolvedDirId.isEmpty()) {
+        dialog.selectDirectory(resolvedDirId);
+    }
+    if (!initialFileName.trimmed().isEmpty()) {
+        dialog.restoreSelectionByFileName(initialFileName.trimmed());
+        dialog.updateSelectionState();
+    }
+
+    if (dialog.exec() == QDialog::Accepted) {
+        return dialog.m_selectionResult;
+    }
+    return {};
+}
+
+void HmiPictureLibraryDialog::buildUi()
+{
+    setWindowTitle(trs("Image Library"));
+    resize(UiScale::dialogSize(1120, 760, this));
+
+    auto *layout = new QVBoxLayout(this);
+
+    auto *splitLayout = new QHBoxLayout();
+    splitLayout->setSpacing(UiScale::px(8, this));
+
+    m_folderTree = new QTreeWidget(this);
+    m_folderTree->setHeaderHidden(true);
+    m_folderTree->setMinimumWidth(UiScale::px(280, this));
+    m_folderTree->setIndentation(UiScale::px(18, this));
+    m_folderTree->setAnimated(true);
+    m_folderTree->setUniformRowHeights(true);
+    splitLayout->addWidget(m_folderTree, 0);
+
+    auto *rightPanel = new QWidget(this);
+    auto *rightLayout = new QVBoxLayout(rightPanel);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+
+    auto *searchLayout = new QHBoxLayout();
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setMinimumWidth(UiScale::px(420, this));
+    m_searchEdit->setPlaceholderText(trs("Search the whole library by file name or info"));
+    m_selectedNameLabel = new QLabel(this);
+    m_selectedNameLabel->setMinimumWidth(UiScale::px(260, this));
+    auto *searchButton = new QPushButton(trs("Search"), this);
+    auto *clearButton = new QPushButton(trs("Clear"), this);
+    searchLayout->addWidget(new QLabel(trs("Keyword"), this));
+    searchLayout->addWidget(m_searchEdit, 1);
+    searchLayout->addWidget(m_selectedNameLabel);
+    searchLayout->addWidget(searchButton);
+    searchLayout->addWidget(clearButton);
+    rightLayout->addLayout(searchLayout);
+
+    auto *actionLayout = new QHBoxLayout();
+    m_importButton = new QPushButton(trs("Add Pictures"), this);
+    m_stateGroupsButton = new QPushButton(trs("Add State Image"), this);
+    m_deleteButton = new QPushButton(trs("Delete"), this);
+    m_refreshButton = new QPushButton(trs("Refresh"), this);
+    m_copyFileNameButton = new QPushButton(trs("Copy File Name"), this);
+    actionLayout->addWidget(m_importButton);
+    actionLayout->addWidget(m_stateGroupsButton);
+    actionLayout->addWidget(m_deleteButton);
+    actionLayout->addWidget(m_refreshButton);
+    actionLayout->addWidget(m_copyFileNameButton);
+    actionLayout->addStretch(1);
+    rightLayout->addLayout(actionLayout);
+
+    m_pictureList = new QListWidget(this);
+    m_pictureList->setViewMode(QListView::IconMode);
+    m_pictureList->setResizeMode(QListView::Adjust);
+    m_pictureList->setMovement(QListView::Static);
+    m_pictureList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_pictureList->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_pictureList->setItemDelegate(new PureIconItemDelegate(m_pictureList));
+    m_pictureList->setIconSize(UiScale::size(kThumbnailIconEdge, kThumbnailIconEdge, this));
+    m_pictureList->setGridSize(UiScale::size(kThumbnailGridWidth, kThumbnailGridHeight, this));
+    m_pictureList->setSpacing(UiScale::px(1, this));
+    m_pictureList->setWordWrap(false);
+    m_pictureList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_pageResizeTimer = new QTimer(this);
+    m_pageResizeTimer->setSingleShot(true);
+    m_pageResizeTimer->setInterval(80);
+    connect(m_pageResizeTimer, &QTimer::timeout, this, [this]() {
+        if (updatePageCapacity(true)) refreshPictures();
+    });
+    m_pictureList->viewport()->installEventFilter(this);
+    rightLayout->addWidget(m_pictureList, 1);
+
+    auto *pageLayout = new QHBoxLayout();
+    m_statusLabel = new QLabel(this);
+    m_pageLabel = new QLabel(trs("Page 0 / 0"), this);
+    m_prevPageButton = new QPushButton(trs("Prev"), this);
+    m_nextPageButton = new QPushButton(trs("Next"), this);
+    pageLayout->addWidget(m_statusLabel, 1);
+    pageLayout->addWidget(m_prevPageButton);
+    pageLayout->addWidget(m_pageLabel);
+    pageLayout->addWidget(m_nextPageButton);
+    rightLayout->addLayout(pageLayout);
+
+    splitLayout->addWidget(rightPanel, 1);
+    layout->addLayout(splitLayout, 1);
+
+    if (m_mode == Mode::Chooser) {
+        m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        if (QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok)) {
+            okButton->setText(trs("Confirm"));
+        }
+        if (QPushButton *cancelButton = m_buttonBox->button(QDialogButtonBox::Cancel)) {
+            cancelButton->setText(trs("Cancel"));
+        }
+    } else {
+        m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Close, this);
+        if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close)) {
+            closeButton->setText(trs("Close"));
+        }
+    }
+    layout->addWidget(m_buttonBox);
+
+    if (m_mode == Mode::Chooser) {
+        m_importButton->hide();
+        m_deleteButton->hide();
+        m_refreshButton->hide();
+        m_copyFileNameButton->hide();
+        m_stateGroupsButton->hide();
+    }
+
+    connect(m_folderTree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *, QTreeWidgetItem *) {
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(m_folderTree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *, int) {
+        if (m_mode == Mode::Chooser) {
+            acceptCurrentChooserSelection();
+        }
+    });
+    connect(searchButton, &QPushButton::clicked, this, [this]() {
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(clearButton, &QPushButton::clicked, this, [this]() {
+        m_searchEdit->clear();
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(m_searchEdit, &QLineEdit::returnPressed, this, [this]() {
+        m_currentPage = 1;
+        refreshPictures();
+    });
+    connect(m_prevPageButton, &QPushButton::clicked, this, [this]() {
+        if (m_currentPage > 1) {
+            --m_currentPage;
+            refreshPictures();
+        }
+    });
+    connect(m_nextPageButton, &QPushButton::clicked, this, [this]() {
+        const int totalPages = qMax(1, (m_totalCount + m_pageSize - 1) / m_pageSize);
+        if (m_currentPage < totalPages) {
+            ++m_currentPage;
+            refreshPictures();
+        }
+    });
+    connect(m_pictureList, &QListWidget::itemSelectionChanged, this, &HmiPictureLibraryDialog::updateSelectionState);
+    connect(m_pictureList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) {
+        if (m_mode == Mode::Chooser) {
+            acceptCurrentChooserSelection();
+            return;
+        }
+        editCurrentItem();
+    });
+    connect(m_importButton, &QPushButton::clicked, this, &HmiPictureLibraryDialog::importPictures);
+    connect(m_deleteButton, &QPushButton::clicked, this, &HmiPictureLibraryDialog::deleteCurrentPicture);
+    connect(m_refreshButton, &QPushButton::clicked, this, [this]() {
+        refreshPictures();
+    });
+    connect(m_stateGroupsButton, &QPushButton::clicked, this, &HmiPictureLibraryDialog::addStateImageGroup);
+    connect(m_copyFileNameButton, &QPushButton::clicked, this, [this]() {
+        updateSelectionState();
+        if (!m_selectedFileName.isEmpty()) {
+            QApplication::clipboard()->setText(QLatin1Char('@') + m_selectedFileName);
+        }
+    });
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    if (m_mode == Mode::Chooser) {
+        connect(m_buttonBox, &QDialogButtonBox::accepted, this, &HmiPictureLibraryDialog::acceptCurrentChooserSelection);
+    }
+
+    updateSelectionState();
+}
+
+void HmiPictureLibraryDialog::loadFolders()
+{
+    QString errorMessage;
+    const QVector<HmiPictureFolder> folders = m_repository.loadFolders(&errorMessage, true);
+    QSignalBlocker blocker(m_folderTree);
+    m_folderTree->clear();
+    m_folderItemMap.clear();
+    m_folderNameMap.clear();
+
+    if (!errorMessage.isEmpty() && folders.isEmpty()) {
+        m_statusLabel->setText(errorMessage);
+        return;
+    }
+
+    const QIcon folderIcon(QStringLiteral(":/app/icons/ribbon/folder_open.svg"));
+    QHash<QString, QTreeWidgetItem *> itemMap;
+    for (const HmiPictureFolder &folder : folders) {
+        auto *item = new QTreeWidgetItem(QStringList{folder.dirName});
+        item->setData(0, Qt::UserRole, folder.dirId);
+        item->setIcon(0, folderIcon);
+        itemMap.insert(folder.dirId, item);
+        m_folderItemMap.insert(folder.dirId, item);
+        m_folderNameMap.insert(folder.dirId, folder.dirName);
+    }
+
+    for (const HmiPictureFolder &folder : folders) {
+        QTreeWidgetItem *parentItem = itemMap.value(folder.parentDirId, nullptr);
+        if (parentItem != nullptr) {
+            parentItem->addChild(itemMap.value(folder.dirId));
+        } else {
+            m_folderTree->addTopLevelItem(itemMap.value(folder.dirId));
+        }
+    }
+
+    for (int index = 0; index < m_folderTree->topLevelItemCount(); ++index) {
+        if (QTreeWidgetItem *topLevelItem = m_folderTree->topLevelItem(index); topLevelItem != nullptr) {
+            topLevelItem->setExpanded(true);
+        }
+    }
+    if (m_folderTree->topLevelItemCount() > 0) {
+        m_folderTree->setCurrentItem(m_folderTree->topLevelItem(0));
+    }
+    blocker.unblock();
+
+    m_totalCount = 0;
+    m_pictureList->clear();
+    m_selectedItemType.clear();
+    m_selectedItemId.clear();
+    m_selectedFileId.clear();
+    m_selectedFileName.clear();
+    m_pageLabel->setText(trs("Page 0 / 0"));
+    m_statusLabel->setText(trs("Select a folder to browse pictures."));
+    m_prevPageButton->setEnabled(false);
+    m_nextPageButton->setEnabled(false);
+    updateSelectionState();
+}
+
+void HmiPictureLibraryDialog::refreshPictures()
+{
+    m_pictureList->setVerticalScrollBarPolicy(m_searchEdit->text().trimmed().isEmpty() ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
+    updatePageCapacity();
+    const QString keyword = m_searchEdit->text().trimmed();
+    const bool globalSearch = !keyword.isEmpty();
+    const QStringList dirIds = globalSearch ? QStringList() : selectedDirIds();
+    if (!globalSearch && dirIds.isEmpty()) {
+        m_totalCount = 0;
+        m_pictureList->clear();
+        m_selectedItemType.clear();
+        m_selectedItemId.clear();
+        m_selectedFileId.clear();
+        m_selectedFileName.clear();
+        m_pageLabel->setText(trs("Page 0 / 0"));
+        m_statusLabel->setText(trs("Select a folder to browse pictures."));
+        m_prevPageButton->setEnabled(false);
+        m_nextPageButton->setEnabled(false);
+        updateSelectionState();
+        return;
+    }
+
+    const QString keepItemType = m_selectedItemType;
+    const QString keepItemId = m_selectedItemId;
+    const QString selectedDirId = currentDirId();
+    QString errorMessage;
+    QString stateGroupError;
+    QVector<HmiStateImageGroup> filteredGroups;
+    if (m_mode != Mode::Chooser) {
+        const QVector<HmiStateImageGroup> allGroups = m_repository.loadStateImageGroups(&stateGroupError);
+        filteredGroups.reserve(allGroups.size());
+        for (const HmiStateImageGroup &group : allGroups) {
+            if (!globalSearch && group.dirId != selectedDirId) {
+                continue;
+            }
+            if (!keyword.isEmpty()) {
+                const QString haystack = (group.name + QLatin1Char('\n') + group.description).trimmed();
+                if (!haystack.contains(keyword, Qt::CaseInsensitive)) {
+                    continue;
+                }
+            }
+            filteredGroups.push_back(group);
+        }
+    }
+
+    // State groups and individual images share the same visible-page budget.
+    // Read at most two adjacent image chunks when the groups shift the offset.
+    const auto loadImagePage = [&]() {
+        const int groupCount = globalSearch ? 0 : int(filteredGroups.size());
+        const int offset = (m_currentPage - 1) * m_pageSize;
+        const int groupSlots = qMin(groupCount, offset + m_pageSize) - qMin(groupCount, offset);
+        const int imageOffset = qMax(0, offset - groupCount);
+        const int imageSlots = m_pageSize - groupSlots;
+        const int dataPage = groupCount ? imageOffset / m_pageSize + 1 : m_currentPage;
+        HmiPicturePage result = m_repository.loadPictures(dirIds, keyword, dataPage, imageSlots ? m_pageSize : 1, QString(), &errorMessage, true);
+        if (groupCount && !result.globalSearch) {
+            result.records = result.records.mid(imageOffset % m_pageSize, imageSlots);
+            if (result.records.size() < imageSlots && imageOffset + result.records.size() < result.totalCount) {
+                const auto next = m_repository.loadPictures(dirIds, keyword, dataPage + 1, m_pageSize, QString(), &errorMessage, true);
+                result.records += next.records.mid(0, imageSlots - result.records.size());
+            }
+        }
+        return result;
+    };
+    HmiPicturePage page = loadImagePage();
+    m_totalCount = page.totalCount + filteredGroups.size();
+    const int validPage = page.globalSearch ? 1 : qMin(m_currentPage, qMax(1, (m_totalCount + m_pageSize - 1) / m_pageSize));
+    if (validPage != m_currentPage) { m_currentPage = validPage; page = loadImagePage(); }
+    m_pictureList->clear();
+    m_selectedItemType.clear();
+    m_selectedItemId.clear();
+    m_selectedFileId.clear();
+    m_selectedFileName.clear();
+    const QSize previewSize = m_pictureList != nullptr
+        ? m_pictureList->iconSize()
+        : UiScale::size(kThumbnailIconEdge, kThumbnailIconEdge, this);
+    const qreal previewDevicePixelRatio = m_pictureList != nullptr
+        ? m_pictureList->devicePixelRatioF()
+        : devicePixelRatioF();
+
+    {
+        const int firstGroup = page.globalSearch ? 0 : qMin(int(filteredGroups.size()), (m_currentPage - 1) * m_pageSize);
+        const int lastGroup = page.globalSearch ? int(filteredGroups.size()) : qMin(int(filteredGroups.size()), m_currentPage * m_pageSize);
+        for (int groupIndex = firstGroup; groupIndex < lastGroup; ++groupIndex) {
+            const HmiStateImageGroup &group = filteredGroups.at(groupIndex);
+            auto *item = new QListWidgetItem();
+            item->setData(kItemTypeRole, QString::fromLatin1(kStateGroupItemType));
+            item->setData(kItemIdRole, group.groupId);
+            item->setData(kItemNameRole, displayNameForGroup(group));
+            item->setData(kItemDirIdRole, group.dirId);
+            item->setData(Qt::DisplayRole, QVariant());
+            const QString previewSource = previewSourceForGroup(group);
+            const QPixmap pixmap = previewSource.isEmpty()
+                ? QPixmap()
+                : HmiPictureRepository::loadPixmapByFileName(previewSource,
+                                                             thumbnailContentSize(previewSize),
+                                                             nullptr,
+                                                             previewDevicePixelRatio);
+            item->setIcon(buildThumbnailIcon(pixmap, previewSize, group.states.size(), previewDevicePixelRatio));
+            item->setToolTip(QStringLiteral("%1\n%2: %3\n%4")
+                                 .arg(displayNameForGroup(group),
+                                      trs("Configured States"),
+                                      QString::number(group.states.size()),
+                                      group.description.trimmed().isEmpty() ? trs("State image resource") : group.description.trimmed()));
+            m_pictureList->addItem(item);
+        }
+    }
+
+    for (const HmiPictureRecord &record : page.records) {
+        if (HmiDraw::decode(record.fileContent, record.fileExt).native()) continue;
+        auto *item = new QListWidgetItem();
+        item->setData(kItemTypeRole, QString::fromLatin1(kPictureItemType));
+        item->setData(kItemIdRole, record.fileId);
+        item->setData(kItemNameRole, record.fileName);
+        item->setData(kItemDirIdRole, record.dirId);
+        item->setData(Qt::UserRole, record.fileId);
+        item->setData(Qt::UserRole + 1, record.fileName);
+        item->setData(Qt::DisplayRole, QVariant());
+        item->setToolTip(QStringLiteral("%1\n%2\n%3")
+            .arg(record.fileName)
+            .arg(record.fileExt)
+            .arg(formatFileSize(record.fileSize)));
+
+        const QPixmap pixmap = HmiPictureRepository::pixmapFromContent(record.fileContent,
+                                                                       record.fileExt,
+                                                                       thumbnailContentSize(previewSize),
+                                                                       previewDevicePixelRatio);
+        item->setIcon(buildThumbnailIcon(pixmap, previewSize, 0, previewDevicePixelRatio));
+        m_pictureList->addItem(item);
+    }
+
+    const int totalPages = page.globalSearch ? 1 : qMax(1, (m_totalCount + m_pageSize - 1) / m_pageSize);
+    m_pageLabel->setText(trs("Page") + QStringLiteral(" %1 / %2").arg(page.globalSearch ? 1 : m_currentPage).arg(totalPages));
+    if (!errorMessage.isEmpty()) {
+        m_statusLabel->setText(errorMessage);
+    } else if (!stateGroupError.isEmpty()) {
+        m_statusLabel->setText(stateGroupError);
+    } else {
+        m_statusLabel->setText((page.globalSearch ? trs("Global Search Total") : trs("Total"))
+                               + QStringLiteral(": %1").arg(m_totalCount));
+    }
+    m_prevPageButton->setEnabled(!page.globalSearch && m_currentPage > 1);
+    m_nextPageButton->setEnabled(!page.globalSearch && m_currentPage < totalPages);
+
+    if (!keepItemId.isEmpty()) {
+        restoreSelection(keepItemType, keepItemId);
+    }
+    updateSelectionState();
+}
+
+QString HmiPictureLibraryDialog::currentDirId() const
+{
+    QTreeWidgetItem *item = m_folderTree->currentItem();
+    return item == nullptr ? QString() : item->data(0, Qt::UserRole).toString();
+}
+
+bool HmiPictureLibraryDialog::eventFilter(QObject *watched, QEvent *event)
+{
+    if (m_pictureList && watched == m_pictureList->viewport() && m_pageResizeTimer
+        && (event->type() == QEvent::Resize || event->type() == QEvent::Show)) m_pageResizeTimer->start();
+    return QDialog::eventFilter(watched, event);
+}
+
+bool HmiPictureLibraryDialog::updatePageCapacity(bool keepSelection)
+{
+    const int capacity = pictureGridPageCapacity(m_pictureList);
+    if (capacity == m_pageSize) return false;
+    m_currentPage = pictureGridPageForAnchor(m_currentPage, m_pageSize, capacity,
+        keepSelection ? m_pictureList->currentRow() : 0, m_totalCount);
+    m_pageSize = capacity;
+    m_pictureList->setProperty("picturePageSize", capacity);
+    return true;
+}
+
+QString HmiPictureLibraryDialog::currentDirName() const
+{
+    QTreeWidgetItem *item = m_folderTree->currentItem();
+    return item == nullptr ? QString() : item->text(0).trimmed();
+}
+
+QStringList HmiPictureLibraryDialog::selectedDirIds() const
+{
+    const QString dirId = currentDirId();
+    if (dirId.isEmpty()) {
+        return {};
+    }
+    return {dirId};
+}
+
+void HmiPictureLibraryDialog::updateSelectionState()
+{
+    QListWidgetItem *item = m_pictureList->currentItem();
+    const bool hasSelection = item != nullptr;
+    m_selectedItemType = hasSelection ? item->data(kItemTypeRole).toString() : QString();
+    m_selectedItemId = hasSelection ? item->data(kItemIdRole).toString() : QString();
+    m_selectedFileId = hasSelection && m_selectedItemType == QString::fromLatin1(kPictureItemType)
+        ? item->data(Qt::UserRole).toString()
+        : QString();
+    m_selectedFileName = hasSelection ? item->data(kItemNameRole).toString() : QString();
+    const bool protectedFolder = m_repository.isProtectedFolder(currentDirId());
+    m_deleteButton->setEnabled(hasSelection && !protectedFolder);
+    m_importButton->setEnabled(!protectedFolder);
+    m_stateGroupsButton->setEnabled(!protectedFolder);
+    m_copyFileNameButton->setEnabled(!m_selectedFileName.isEmpty());
+    updateSelectedNameLabel(m_selectedNameLabel, m_selectedFileName);
+    if (m_mode == Mode::Chooser && m_buttonBox != nullptr) {
+        QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok);
+        if (okButton != nullptr) {
+            const bool canAcceptPicture = hasSelection
+                && m_selectedItemType == QString::fromLatin1(kPictureItemType)
+                && !m_selectedFileName.isEmpty();
+            okButton->setEnabled(canAcceptPicture || !currentDirId().isEmpty());
+        }
+    }
+}
+
+void HmiPictureLibraryDialog::restoreSelectionByFileName(const QString &fileName)
+{
+    for (int row = 0; row < m_pictureList->count(); ++row) {
+        QListWidgetItem *item = m_pictureList->item(row);
+        if (item != nullptr && item->data(Qt::UserRole + 1).toString() == fileName) {
+            m_pictureList->setCurrentItem(item);
+            return;
+        }
+    }
+}
+
+void HmiPictureLibraryDialog::restoreSelection(const QString &itemType, const QString &itemId)
+{
+    for (int row = 0; row < m_pictureList->count(); ++row) {
+        QListWidgetItem *item = m_pictureList->item(row);
+        if (item != nullptr
+            && item->data(kItemTypeRole).toString() == itemType
+            && item->data(kItemIdRole).toString() == itemId) {
+            m_pictureList->setCurrentItem(item);
+            return;
+        }
+    }
+}
+
+void HmiPictureLibraryDialog::selectDirectory(const QString &dirId)
+{
+    if (dirId.trimmed().isEmpty() || m_folderTree == nullptr) {
+        return;
+    }
+
+    if (QTreeWidgetItem *item = m_folderItemMap.value(dirId.trimmed(), nullptr); item != nullptr) {
+        m_folderTree->setCurrentItem(item);
+    }
+}
+
+void HmiPictureLibraryDialog::acceptCurrentChooserSelection()
+{
+    if (m_mode != Mode::Chooser) {
+        return;
+    }
+
+    SelectionResult result;
+    QListWidgetItem *item = m_pictureList != nullptr ? m_pictureList->currentItem() : nullptr;
+    const QString selectedType = item != nullptr ? item->data(kItemTypeRole).toString() : QString();
+    if (item != nullptr && selectedType == QString::fromLatin1(kPictureItemType)) {
+        result.type = SelectionResult::Type::Picture;
+        result.fileName = item->data(kItemNameRole).toString().trimmed();
+        result.dirId = item->data(kItemDirIdRole).toString().trimmed();
+        result.dirName = m_folderNameMap.value(result.dirId);
+    } else {
+        result.type = SelectionResult::Type::Directory;
+        result.dirId = currentDirId().trimmed();
+        result.dirName = currentDirName().trimmed();
+    }
+
+    if (!result.isValid() || result.dirId.isEmpty()) {
+        return;
+    }
+
+    m_selectionResult = result;
+    accept();
+}
+
+void HmiPictureLibraryDialog::importPictures()
+{
+    const QStringList dirIds = selectedDirIds();
+    if (dirIds.isEmpty()) {
+        QMessageBox::information(this, trs("Image Library"), trs("Please select a target folder first."));
+        return;
+    }
+
+    const QStringList filePaths = QFileDialog::getOpenFileNames(this,
+                                                                trs("Add Pictures"),
+                                                                QString(),
+                                                                imageFileFilter());
+    if (filePaths.isEmpty()) {
+        return;
+    }
+
+    int successCount = 0;
+    QString lastFileName;
+    QStringList failureMessages;
+    for (const QString &filePath : filePaths) {
+        const QString fileName = QFileInfo(filePath).fileName();
+        QString duplicateError;
+        const QString existingFileId = m_repository.findPictureIdByFileName(fileName, &duplicateError);
+        if (!duplicateError.isEmpty()) {
+            failureMessages.push_back(QStringLiteral("%1: %2").arg(fileName, duplicateError));
+            continue;
+        }
+
+        bool overwrite = false;
+        if (!existingFileId.isEmpty()) {
+            const QMessageBox::StandardButton choice = QMessageBox::question(
+                this,
+                trs("Image Library"),
+                trs("Picture already exists. Overwrite it?") + QStringLiteral("\n%1").arg(fileName),
+                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+                QMessageBox::Yes);
+            if (choice == QMessageBox::Cancel) {
+                break;
+            }
+            if (choice == QMessageBox::No) {
+                continue;
+            }
+            overwrite = true;
+        }
+
+        QString savedFileName;
+        QString errorMessage;
+        if (!m_repository.savePictureFile(dirIds.front(), filePath, overwrite, &savedFileName, &errorMessage)) {
+            failureMessages.push_back(QStringLiteral("%1: %2").arg(fileName, errorMessage));
+            continue;
+        }
+
+        ++successCount;
+        lastFileName = savedFileName;
+    }
+
+    refreshPictures();
+    if (!lastFileName.isEmpty()) {
+        restoreSelectionByFileName(lastFileName);
+    }
+    updateSelectionState();
+
+    if (!failureMessages.isEmpty()) {
+        QMessageBox::warning(this,
+                             trs("Image Library"),
+                             trs("Some pictures were not imported.") + QStringLiteral("\n\n") + failureMessages.join(QStringLiteral("\n")));
+    } else if (successCount > 0) {
+        m_statusLabel->setText(trs("Imported") + QStringLiteral(": %1").arg(successCount));
+    }
+}
+
+void HmiPictureLibraryDialog::deleteCurrentPicture()
+{
+    updateSelectionState();
+    if (m_selectedItemId.isEmpty()) {
+        return;
+    }
+
+    QString errorMessage;
+    if (m_selectedItemType == QString::fromLatin1(kStateGroupItemType)) {
+        const QMessageBox::StandardButton choice = QMessageBox::question(
+            this,
+            trs("Delete State Image"),
+            trs("Delete the selected state image from the library?") + QStringLiteral("\n%1").arg(m_selectedFileName),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+        if (!m_repository.deleteStateImageGroup(m_selectedItemId, &errorMessage)) {
+            QMessageBox::warning(this, trs("Delete State Image"), errorMessage);
+            return;
+        }
+    } else {
+        const QMessageBox::StandardButton choice = QMessageBox::question(
+            this,
+            trs("Delete Picture"),
+            trs("Delete the selected picture from the library?") + QStringLiteral("\n%1").arg(m_selectedFileName),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (choice != QMessageBox::Yes) {
+            return;
+        }
+        if (!m_repository.deletePicture(m_selectedFileId, &errorMessage)) {
+            QMessageBox::warning(this, trs("Delete Picture"), errorMessage);
+            return;
+        }
+    }
+
+    refreshPictures();
+}
+
+void HmiPictureLibraryDialog::addStateImageGroup()
+{
+    const QString dirId = currentDirId();
+    if (dirId.isEmpty()) {
+        QMessageBox::information(this, trs("Image Library"), trs("Please select a target folder first."));
+        return;
+    }
+
+    HmiStateImageGroup group;
+    group.dirId = dirId;
+    if (!StateImageGroupEditorDialog::editGroup(&group, this)) {
+        return;
+    }
+
+    QString savedGroupId;
+    QString errorMessage;
+    if (!m_repository.saveStateImageGroup(group, &savedGroupId, &errorMessage)) {
+        QMessageBox::warning(this, trs("Image Library"), errorMessage);
+        return;
+    }
+
+    m_currentPage = 1;
+    refreshPictures();
+    restoreSelection(QString::fromLatin1(kStateGroupItemType), savedGroupId);
+    updateSelectionState();
+}
+
+void HmiPictureLibraryDialog::editCurrentItem()
+{
+    updateSelectionState();
+    if (m_selectedItemType != QString::fromLatin1(kStateGroupItemType) || m_selectedItemId.isEmpty()) {
+        return;
+    }
+
+    HmiStateImageGroup group;
+    QString errorMessage;
+    if (!m_repository.loadStateImageGroup(m_selectedItemId, &group, &errorMessage)) {
+        QMessageBox::warning(this, trs("Image Library"), errorMessage.isEmpty() ? trs("State image group not found.") : errorMessage);
+        return;
+    }
+    if (!StateImageGroupEditorDialog::editGroup(&group, this)) {
+        return;
+    }
+    QString savedGroupId;
+    if (!m_repository.saveStateImageGroup(group, &savedGroupId, &errorMessage)) {
+        QMessageBox::warning(this, trs("Image Library"), errorMessage);
+        return;
+    }
+
+    m_currentPage = 1;
+    refreshPictures();
+    restoreSelection(QString::fromLatin1(kStateGroupItemType), savedGroupId);
+    updateSelectionState();
+}

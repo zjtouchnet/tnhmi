@@ -1,0 +1,372 @@
+#include "document/SourceProjectBuilder.h"
+#include "document/LuaTextEncoding.h"
+
+#include "document/AcquisitionDocument.h"
+#include "document/AtomicBuildArtifact.h"
+#include "database/DesignerSQLiteDatabase.h"
+#include "document/DeviceDefinition.h"
+#include "document/DevicePoint.h"
+#include "document/ProjectDocument.h"
+#include "document/SourceEventCompiler.h"
+#include "document/SourceProjectDataCompiler.h"
+#include "document/SourceProjectManifest.h"
+#include "document/SourceProjectStorage.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QSet>
+#include <QTemporaryDir>
+#include <QUuid>
+
+#include <memory>
+
+namespace
+{
+bool isSchemaStructureError(const QString &errorText)
+{
+    const QString normalized = errorText.toLower();
+    return normalized.contains(QStringLiteral("no such table"))
+        || normalized.contains(QStringLiteral("no such column"))
+        || normalized.contains(QStringLiteral("has no column named"))
+        || (normalized.contains(QStringLiteral(" has "))
+            && normalized.contains(QStringLiteral(" columns but "))
+            && normalized.contains(QStringLiteral(" values were supplied")));
+}
+
+#ifdef Q_OS_WIN
+constexpr qsizetype kWindowsSqlitePathLimit = 260;
+constexpr qsizetype kSqliteJournalSuffixLength = sizeof("-journal") - 1;
+
+bool needsShortSqliteStagingDirectory(const QString &stagingPath)
+{
+    // MAX_PATH includes the terminating NUL. SQLite may append -journal while
+    // opening a staged database, so reserve room for that longest sidecar.
+    return stagingPath.size() + kSqliteJournalSuffixLength + 1
+        > kWindowsSqlitePathLimit;
+}
+#endif
+
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) *errorMessage = message;
+    return false;
+}
+
+bool cancelled(
+    const ProjectStorage::BuildCancellationCallback &cancellationRequested,
+    QString *errorMessage)
+{
+    if (!cancellationRequested || !cancellationRequested()) return false;
+    return fail(errorMessage, QStringLiteral("Build cancelled."));
+}
+
+bool checkpointRuntimeProjectDatabase(const QString &databasePath,
+                                     QString *errorMessage)
+{
+    QString openError;
+    if (!openDesignerSQLiteDatabase(databasePath, false, &openError)) {
+        return fail(errorMessage,
+                    openError.isEmpty()
+                        ? QStringLiteral("Cannot open staged runtime project database.")
+                        : openError);
+    }
+
+    DesignerSqlQuery checkpointQuery;
+    const bool checkpointed = checkpointQuery.exec(
+        QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+    const QString checkpointError = checkpointQuery.lastError().text().trimmed();
+    closeDesignerSQLiteDatabase();
+    if (!checkpointed) {
+        return fail(errorMessage,
+                    checkpointError.isEmpty()
+                        ? QStringLiteral("Failed to checkpoint staged runtime project database.")
+                        : checkpointError);
+    }
+
+    // The runtime project is uploaded as one SQLite file.  Do not leave a
+    // staged WAL/SHM file whose contents could be mistaken for part of the
+    // next project when the artifact is copied or uploaded.
+    const QString walPath = databasePath + QStringLiteral("-wal");
+    const QString shmPath = databasePath + QStringLiteral("-shm");
+    if ((QFileInfo::exists(walPath) && !QFile::remove(walPath))
+        || (QFileInfo::exists(shmPath) && !QFile::remove(shmPath))) {
+        return fail(errorMessage,
+                    QStringLiteral("Staged runtime project SQLite sidecar files could not be removed."));
+    }
+    if (QFileInfo::exists(walPath) || QFileInfo::exists(shmPath)) {
+        return fail(errorMessage,
+                    QStringLiteral("Staged runtime project still has SQLite WAL/SHM sidecar files."));
+    }
+    return true;
+}
+
+void report(const ProjectStorage::BuildProgressCallback &progressCallback,
+            const QString &message)
+{
+    if (progressCallback) progressCallback(message);
+}
+
+bool compileCommonLuaModules(const SourceProjectManifest &manifest,
+                             const QString &manifestFilePath,
+                             QString *errorMessage)
+{
+    const QString pagesDirectory =
+        manifest.resolvePath(manifestFilePath, manifest.paths.pages);
+    DesignerSqlQuery deleteQuery;
+    if (!deleteQuery.exec(QStringLiteral(
+            "DELETE FROM tn_ui WHERE sys_type='tn_lua_module'"))) {
+        return fail(errorMessage, deleteQuery.lastError().text());
+    }
+
+    QSet<QString> moduleCodes;
+    DesignerSqlQuery insertQuery;
+    insertQuery.prepare(QStringLiteral(
+        "INSERT INTO tn_ui (ui_code, ui_name, ui_cont, lua_cont, update_time, sys_type, folder_id, "
+        "fast_link, show_seq, pic_path, right_id, enable, file_path, site_id, right_type) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+    QDirIterator iterator(pagesDirectory, {QStringLiteral("*.lua")}, QDir::Files,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        const QFileInfo scriptInfo(iterator.next());
+        if (QFileInfo(scriptInfo.dir().filePath(
+                          scriptInfo.completeBaseName() + QStringLiteral(".tui")))
+                .exists()) {
+            continue;
+        }
+        QString moduleCode = QDir(pagesDirectory).relativeFilePath(
+            scriptInfo.absoluteFilePath());
+        moduleCode = QDir::fromNativeSeparators(moduleCode);
+        moduleCode.chop(QStringLiteral(".lua").size());
+        if (moduleCode.isEmpty() || moduleCode.startsWith(QStringLiteral("../"))) {
+            return fail(errorMessage, QStringLiteral("Invalid common Lua module path: %1")
+                                          .arg(scriptInfo.absoluteFilePath()));
+        }
+        const QString uniqueCode = moduleCode.toCaseFolded();
+        if (moduleCodes.contains(uniqueCode)) {
+            return fail(errorMessage, QStringLiteral("Duplicate common Lua module: %1")
+                                          .arg(moduleCode));
+        }
+        moduleCodes.insert(uniqueCode);
+
+        QFile scriptFile(scriptInfo.absoluteFilePath());
+        if (!scriptFile.open(QIODevice::ReadOnly)) {
+            return fail(errorMessage, QStringLiteral("Cannot read common Lua module %1: %2")
+                                          .arg(moduleCode, scriptFile.errorString()));
+        }
+        const QString script = LuaTextEncoding::decode(scriptFile.readAll());
+        insertQuery.bindValue(0, moduleCode);
+        insertQuery.bindValue(1, moduleCode);
+        insertQuery.bindValue(2, QStringLiteral("{\"launcherVisible\":false}"));
+        insertQuery.bindValue(3, script);
+        insertQuery.bindValue(4, QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+        insertQuery.bindValue(5, QStringLiteral("tn_lua_module"));
+        insertQuery.bindValue(6, QStringLiteral("folder.pages.root"));
+        insertQuery.bindValue(7, 0);
+        insertQuery.bindValue(8, 0);
+        insertQuery.bindValue(9, QString());
+        insertQuery.bindValue(10, QString());
+        insertQuery.bindValue(11, 0);
+        insertQuery.bindValue(12, QDir(pagesDirectory).relativeFilePath(
+                                      scriptInfo.absoluteFilePath()));
+        insertQuery.bindValue(13, QStringLiteral("0"));
+        insertQuery.bindValue(14, QStringLiteral("lua_module"));
+        if (!insertQuery.exec()) {
+            return fail(errorMessage, insertQuery.lastError().text());
+        }
+    }
+    return true;
+}
+}
+
+bool SourceProjectBuilder::build(
+    const QString &manifestFilePath,
+    const QString &outputFilePath,
+    SourceProjectBuildResult *result,
+    QString *errorMessage,
+    const ProjectStorage::BuildProgressCallback &progressCallback,
+    const ProjectStorage::BuildCancellationCallback &cancellationRequested)
+{
+    const QString normalizedManifest =
+        QFileInfo(manifestFilePath).absoluteFilePath();
+    SourceProjectManifest manifest;
+    if (!SourceProjectManifest::load(
+            normalizedManifest, &manifest, errorMessage)) {
+        return false;
+    }
+    const QString normalizedOutput =
+        outputFilePath.trimmed().isEmpty()
+            ? manifest.resolvePath(
+                  normalizedManifest, manifest.paths.buildOutput)
+            : QFileInfo(outputFilePath).absoluteFilePath();
+    if (normalizedOutput.isEmpty()) {
+        return fail(errorMessage,
+                    QStringLiteral("Project build output is not configured."));
+    }
+
+    ProjectDocument sourceProject;
+    report(progressCallback, QStringLiteral("Loading source project."));
+    if (!SourceProjectStorage::loadProject(
+            &sourceProject, normalizedManifest, nullptr, errorMessage)) {
+        return false;
+    }
+    if (cancelled(cancellationRequested, errorMessage)) return false;
+
+    if (!QDir().mkpath(QFileInfo(normalizedOutput).absolutePath())) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create build output directory."));
+    }
+
+    AtomicBuildArtifact::cleanupStale(normalizedOutput);
+    QString stagingPath =
+        AtomicBuildArtifact::stagingPath(normalizedOutput);
+#ifdef Q_OS_WIN
+    std::unique_ptr<QTemporaryDir> temporaryStageDirectory;
+    if (needsShortSqliteStagingDirectory(stagingPath)) {
+        temporaryStageDirectory = std::make_unique<QTemporaryDir>(
+            QDir(QDir::tempPath()).filePath(
+                QStringLiteral("tn-hmi-build-XXXXXX")));
+        if (!temporaryStageDirectory->isValid()) {
+            return fail(errorMessage,
+                        QStringLiteral("Cannot create a short temporary SQLite build staging directory."));
+        }
+        stagingPath = QDir(temporaryStageDirectory->path()).filePath(
+            QFileInfo(stagingPath).fileName());
+        if (needsShortSqliteStagingDirectory(stagingPath)) {
+            return fail(errorMessage,
+                        QStringLiteral("Temporary SQLite build staging path still exceeds the Windows SQLite path limit."));
+        }
+        report(progressCallback,
+               QStringLiteral("Using a short temporary directory for the staged SQLite artifact."));
+    }
+#endif
+    const QString projectDataPath = normalizedManifest;
+    report(progressCallback, QStringLiteral("Writing staged runtime project."));
+    QElapsedTimer stageTimer;
+    stageTimer.start();
+    bool built = ProjectStorage::saveProject(
+        &sourceProject, stagingPath, errorMessage);
+    report(progressCallback,
+           QStringLiteral("Staged project database written in %1 ms.")
+               .arg(stageTimer.restart()));
+    if (built) {
+        built = compileCommonLuaModules(
+            manifest, normalizedManifest, errorMessage);
+    }
+    if (built && cancelled(cancellationRequested, errorMessage)) built = false;
+    if (built) {
+        built = SourceProjectDataCompiler::compile(
+            projectDataPath, stagingPath, errorMessage);
+        report(progressCallback,
+               QStringLiteral("Source project data compiled in %1 ms.")
+                   .arg(stageTimer.restart()));
+    }
+    if (built && cancelled(cancellationRequested, errorMessage)) built = false;
+    if (built) {
+        built = SourceEventCompiler::compile(
+            projectDataPath,
+            stagingPath,
+            [&sourceProject](const QString &deviceId,
+                             const QString &pointId,
+                             SourceEventResolvedAddress *address) {
+                if (address == nullptr
+                    || sourceProject.acquisitionDocument() == nullptr) {
+                    return false;
+                }
+                DeviceDefinition *device =
+                    sourceProject.acquisitionDocument()->findDevice(deviceId);
+                DevicePoint *point =
+                    device != nullptr ? device->findPoint(pointId) : nullptr;
+                if (point == nullptr) return false;
+                address->segment =
+                    point->fieldValue(
+                             QStringLiteral("dc_addr_map_name"))
+                        .toString();
+                address->address = point->addressText();
+                address->dataType = point->dataType();
+                address->length = qMax(
+                    1,
+                    point->fieldValue(
+                             QStringLiteral("data_length"),
+                             point->fieldValue(
+                                 QStringLiteral("data_len"), 1))
+                        .toInt());
+                address->bitStart =
+                    point->fieldValue(QStringLiteral("bit_start"), -1).toInt();
+                return true;
+            },
+            errorMessage);
+        report(progressCallback,
+               QStringLiteral("Source events compiled in %1 ms.")
+                   .arg(stageTimer.restart()));
+    }
+    if (built && cancelled(cancellationRequested, errorMessage)) built = false;
+    if (built) {
+        built = ProjectStorage::buildProjectArtifacts(
+            &sourceProject,
+            stagingPath,
+            errorMessage,
+            progressCallback,
+            cancellationRequested);
+        report(progressCallback,
+               QStringLiteral("Runtime artifacts compiled in %1 ms.")
+                   .arg(stageTimer.restart()));
+    }
+    if (!built
+        && errorMessage != nullptr
+        && isSchemaStructureError(*errorMessage)) {
+        const QString originalError = *errorMessage;
+        report(progressCallback,
+               QStringLiteral("The current project database structure is incomplete; synchronizing it from template_model.xdp and rebuilding once."));
+        QString repairError;
+        if (ProjectStorage::repairProjectSchemaFromTemplate(stagingPath, &repairError)) {
+            errorMessage->clear();
+            built = ProjectStorage::buildProjectArtifacts(
+                &sourceProject,
+                stagingPath,
+                errorMessage,
+                progressCallback,
+                cancellationRequested);
+            report(progressCallback,
+                   QStringLiteral("Runtime artifacts rebuilt after project schema synchronization in %1 ms.")
+                       .arg(stageTimer.restart()));
+        } else {
+            *errorMessage = QStringLiteral("%1\nSchema repair failed: %2")
+                                .arg(originalError, repairError);
+        }
+    }
+    closeDesignerSQLiteDatabase();
+    sourceProject.setProjectFilePath(normalizedOutput);
+    if (!built) {
+        AtomicBuildArtifact::discard(stagingPath);
+        return false;
+    }
+
+    report(progressCallback,
+           QStringLiteral("Checkpointing staged runtime project database."));
+    if (!checkpointRuntimeProjectDatabase(stagingPath, errorMessage)) {
+        AtomicBuildArtifact::discard(stagingPath);
+        return false;
+    }
+
+    if (cancelled(cancellationRequested, errorMessage)) {
+        AtomicBuildArtifact::discard(stagingPath);
+        return false;
+    }
+
+    report(progressCallback, QStringLiteral("Publishing runtime project atomically."));
+    if (!AtomicBuildArtifact::publish(
+            stagingPath, normalizedOutput, errorMessage)) {
+        AtomicBuildArtifact::discard(stagingPath);
+        return false;
+    }
+    if (result != nullptr) {
+        result->manifestFilePath = normalizedManifest;
+        result->outputFilePath = normalizedOutput;
+    }
+    report(progressCallback, QStringLiteral("Source project build completed."));
+    return true;
+}

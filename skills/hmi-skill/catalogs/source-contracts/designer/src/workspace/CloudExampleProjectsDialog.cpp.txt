@@ -1,0 +1,508 @@
+#include "workspace/CloudExampleProjectsDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+
+#include <QAbstractItemView>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QListWidget>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QProgressDialog>
+#include <QPushButton>
+#include <QPixmap>
+#include <QSaveFile>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QTabBar>
+#include <QUrlQuery>
+#include <QVBoxLayout>
+
+#include <utility>
+
+namespace {
+
+const QUrl kServerBase(QStringLiteral("http://app.zjtouchnet.com:9999"));
+const QString kProjectRoot = QStringLiteral("/project");
+
+QString normalizedRemotePath(const QString &path)
+{
+    QString normalized = QDir::cleanPath(path);
+    if (!normalized.startsWith(QLatin1Char('/'))) {
+        normalized.prepend(QLatin1Char('/'));
+    }
+    return normalized;
+}
+
+QString networkErrorText(QNetworkReply *reply)
+{
+    if (reply == nullptr) {
+        return trs("Network request failed");
+    }
+    const QString detail = reply->errorString().trimmed();
+    return detail.isEmpty() ? trs("Network request failed") : detail;
+}
+
+} // namespace
+
+CloudExampleProjectsDialog::CloudExampleProjectsDialog(
+    const QString &defaultProjectDirectory,
+    QWidget *parent)
+    : QDialog(parent)
+    , m_network(new QNetworkAccessManager(this))
+    , m_defaultProjectDirectory(QDir::cleanPath(defaultProjectDirectory))
+{
+    setWindowTitle(trs("Cloud Example Projects"));
+    QWidget *hostWindow = parentWidget() != nullptr ? parentWidget()->window() : nullptr;
+    if (auto *mainWindow = qobject_cast<QMainWindow *>(hostWindow);
+        mainWindow != nullptr && mainWindow->centralWidget() != nullptr) {
+        QWidget *workspace = mainWindow->centralWidget();
+        const QRect windowRect(hostWindow->mapToGlobal(QPoint(0, 0)), hostWindow->size());
+        const QRect workspaceRect(workspace->mapToGlobal(QPoint(0, 0)), workspace->size());
+        const int horizontalMargin = UiScale::px(12, this);
+        const int verticalMargin = UiScale::px(8, this);
+        setGeometry(windowRect.left() + horizontalMargin,
+                    workspaceRect.top() + verticalMargin,
+                    windowRect.width() - horizontalMargin * 2,
+                    workspaceRect.height() - verticalMargin * 2);
+    } else {
+        resize(UiScale::dialogSize(1440, 820, this));
+    }
+
+    auto *rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(UiScale::px(12, this),
+                                   UiScale::px(10, this),
+                                   UiScale::px(12, this),
+                                   UiScale::px(10, this));
+    rootLayout->setSpacing(UiScale::px(8, this));
+
+    m_categories = new QTabBar(this);
+    m_categories->setExpanding(false);
+    m_categories->setMovable(false);
+    rootLayout->addWidget(m_categories);
+
+    m_examples = new QListWidget(this);
+    m_examples->setObjectName(QStringLiteral("cloudExampleProjectsList"));
+    m_examples->setViewMode(QListView::IconMode);
+    m_examples->setResizeMode(QListView::Adjust);
+    m_examples->setMovement(QListView::Static);
+    m_examples->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_examples->setUniformItemSizes(true);
+    m_examples->setIconSize(UiScale::size(300, 190, m_examples));
+    m_examples->setGridSize(UiScale::size(330, 235, m_examples));
+    m_examples->setSpacing(UiScale::px(8, m_examples));
+    m_examples->setWordWrap(false);
+    rootLayout->addWidget(m_examples, 1);
+
+    auto *bottomLayout = new QHBoxLayout();
+    m_statusLabel = new QLabel(trs("Loading..."), this);
+    bottomLayout->addWidget(m_statusLabel);
+    bottomLayout->addStretch(1);
+
+    m_downloadButton = new QPushButton(trs("Download and Open"), this);
+    m_downloadButton->setEnabled(false);
+    auto *closeButton = new QPushButton(trs("Close"), this);
+    bottomLayout->addWidget(m_downloadButton);
+    bottomLayout->addWidget(closeButton);
+    rootLayout->addLayout(bottomLayout);
+
+    connect(m_categories, &QTabBar::currentChanged, this, [this](int index) {
+        if (index >= 0) {
+            loadCategory(m_categories->tabData(index).toString());
+        }
+    });
+    connect(m_examples, &QListWidget::itemSelectionChanged,
+            this, &CloudExampleProjectsDialog::updateSelectionState);
+    connect(m_examples, &QListWidget::itemDoubleClicked,
+            this, [this](QListWidgetItem *) { downloadSelectedProject(); });
+    connect(m_downloadButton, &QPushButton::clicked,
+            this, &CloudExampleProjectsDialog::downloadSelectedProject);
+    connect(closeButton, &QPushButton::clicked, this, &QDialog::reject);
+
+    loadCategories();
+}
+
+CloudExampleProjectsDialog::~CloudExampleProjectsDialog() = default;
+
+QString CloudExampleProjectsDialog::selectedProjectPath() const
+{
+    return m_selectedProjectPath;
+}
+
+QUrl CloudExampleProjectsDialog::listUrl(const QString &remotePath) const
+{
+    QUrl url = kServerBase;
+    url.setPath(QStringLiteral("/chfs/files"));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("filepath"), normalizedRemotePath(remotePath));
+    url.setQuery(query);
+    return url;
+}
+
+QUrl CloudExampleProjectsDialog::sharedFileUrl(const QString &remotePath) const
+{
+    QUrl url = kServerBase;
+    url.setPath(QStringLiteral("/chfs/shared") + normalizedRemotePath(remotePath));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("download"), QStringLiteral("1"));
+    url.setQuery(query);
+    return url;
+}
+
+void CloudExampleProjectsDialog::loadCategories()
+{
+    m_statusLabel->setText(trs("Loading..."));
+    QNetworkReply *reply = m_network->get(QNetworkRequest(listUrl(kProjectRoot)));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString message = networkErrorText(reply);
+            reply->deleteLater();
+            showLoadError(message);
+            return;
+        }
+        const QJsonDocument document = QJsonDocument::fromJson(reply->readAll());
+        reply->deleteLater();
+        if (!document.isObject()) {
+            showLoadError(trs("Invalid server response"));
+            return;
+        }
+
+        const QSignalBlocker blocker(m_categories);
+        const QJsonArray files = document.object().value(QStringLiteral("files")).toArray();
+        for (const QJsonValue &value : files) {
+            const QJsonObject entry = value.toObject();
+            if (!entry.value(QStringLiteral("dir")).toBool()) {
+                continue;
+            }
+            const QString category = entry.value(QStringLiteral("name")).toString().trimmed();
+            if (category.isEmpty()) {
+                continue;
+            }
+            const int index = m_categories->addTab(category);
+            m_categories->setTabData(index, category);
+        }
+        if (m_categories->count() == 0) {
+            m_statusLabel->setText(trs("No example projects are available"));
+            return;
+        }
+        m_categories->setCurrentIndex(0);
+        loadCategory(m_categories->tabData(0).toString());
+    });
+}
+
+void CloudExampleProjectsDialog::loadCategory(const QString &category)
+{
+    for (QNetworkReply *reply : m_thumbnailReplies.keys()) {
+        if (reply != nullptr) {
+            reply->abort();
+        }
+    }
+    m_thumbnailReplies.clear();
+    m_examples->clear();
+    m_downloadButton->setEnabled(false);
+    m_statusLabel->setText(trs("Loading..."));
+
+    const QString categoryPath = kProjectRoot + QLatin1Char('/') + category;
+    QNetworkReply *reply = m_network->get(QNetworkRequest(listUrl(categoryPath)));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, category, categoryPath]() {
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString message = networkErrorText(reply);
+            reply->deleteLater();
+            showLoadError(message);
+            return;
+        }
+        const QJsonDocument document = QJsonDocument::fromJson(reply->readAll());
+        reply->deleteLater();
+        const int currentCategoryIndex = m_categories->currentIndex();
+        if (currentCategoryIndex < 0
+            || m_categories->tabData(currentCategoryIndex).toString() != category) {
+            return;
+        }
+        if (!document.isObject()) {
+            showLoadError(trs("Invalid server response"));
+            return;
+        }
+
+        QSet<QString> pngNames;
+        QSet<QString> zipNames;
+        const QJsonArray files = document.object().value(QStringLiteral("files")).toArray();
+        for (const QJsonValue &value : files) {
+            const QJsonObject entry = value.toObject();
+            if (entry.value(QStringLiteral("dir")).toBool()) {
+                continue;
+            }
+            const QFileInfo info(entry.value(QStringLiteral("name")).toString());
+            if (info.suffix().compare(QStringLiteral("png"), Qt::CaseInsensitive) == 0) {
+                pngNames.insert(info.completeBaseName());
+            } else if (info.suffix().compare(QStringLiteral("zip"), Qt::CaseInsensitive) == 0) {
+                zipNames.insert(info.completeBaseName());
+            }
+        }
+
+        QStringList baseNames;
+        for (const QString &baseName : std::as_const(pngNames)) {
+            if (zipNames.contains(baseName)) {
+                baseNames.push_back(baseName);
+            }
+        }
+        baseNames.sort(Qt::CaseInsensitive);
+        for (const QString &baseName : std::as_const(baseNames)) {
+            auto *item = new QListWidgetItem(baseName, m_examples);
+            item->setTextAlignment(Qt::AlignHCenter);
+            item->setData(CategoryRole, category);
+            item->setData(BaseNameRole, baseName);
+            item->setData(ZipUrlRole,
+                          sharedFileUrl(categoryPath + QLatin1Char('/')
+                                        + baseName + QStringLiteral(".zip")));
+            item->setSizeHint(m_examples->gridSize());
+            requestThumbnail(baseName,
+                             sharedFileUrl(categoryPath + QLatin1Char('/')
+                                           + baseName + QStringLiteral(".png")));
+        }
+        m_statusLabel->setText(trs("Total") + QStringLiteral(": ")
+                               + QString::number(baseNames.size()));
+        if (!baseNames.isEmpty()) {
+            m_examples->setCurrentRow(0);
+        }
+    });
+}
+
+void CloudExampleProjectsDialog::requestThumbnail(const QString &baseName, const QUrl &url)
+{
+    QNetworkReply *reply = m_network->get(QNetworkRequest(url));
+    m_thumbnailReplies.insert(reply, baseName);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QString baseName = m_thumbnailReplies.take(reply);
+        if (reply->error() == QNetworkReply::NoError && !baseName.isEmpty()) {
+            QPixmap pixmap;
+            if (pixmap.loadFromData(reply->readAll())) {
+                pixmap = pixmap.scaled(m_examples->iconSize(),
+                                       Qt::IgnoreAspectRatio,
+                                       Qt::SmoothTransformation);
+                for (int i = 0; i < m_examples->count(); ++i) {
+                    QListWidgetItem *item = m_examples->item(i);
+                    if (item->data(BaseNameRole).toString() == baseName) {
+                        item->setIcon(QIcon(pixmap));
+                        break;
+                    }
+                }
+            }
+        }
+        reply->deleteLater();
+    });
+}
+
+void CloudExampleProjectsDialog::updateSelectionState()
+{
+    m_downloadButton->setEnabled(m_examples->currentItem() != nullptr
+                                 && m_downloadReply == nullptr);
+}
+
+void CloudExampleProjectsDialog::downloadSelectedProject()
+{
+    QListWidgetItem *item = m_examples->currentItem();
+    if (item == nullptr || m_downloadReply != nullptr) {
+        return;
+    }
+
+    const QString saveRoot = QFileDialog::getExistingDirectory(
+        this, trs("Select Save Folder"), m_defaultProjectDirectory);
+    if (saveRoot.isEmpty()) {
+        return;
+    }
+
+    const QString baseName = item->data(BaseNameRole).toString();
+    const QString targetDirectory = QDir(saveRoot).filePath(baseName);
+    if (QFileInfo::exists(targetDirectory)) {
+        QMessageBox::warning(this,
+                             trs("Folder Already Exists"),
+                             trs("Choose another folder because the target folder already exists"));
+        return;
+    }
+    if (!QDir().mkpath(targetDirectory)) {
+        QMessageBox::warning(this, trs("Download Failed"), trs("Failed to create folder"));
+        return;
+    }
+
+    m_downloadBaseName = baseName;
+    m_downloadTargetDirectory = targetDirectory;
+    m_downloadArchivePath = QDir(targetDirectory).filePath(baseName + QStringLiteral(".zip"));
+    m_downloadFile = std::make_unique<QSaveFile>(m_downloadArchivePath);
+    if (!m_downloadFile->open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, trs("Download Failed"), m_downloadFile->errorString());
+        m_downloadFile.reset();
+        QDir().rmdir(targetDirectory);
+        return;
+    }
+
+    m_downloadReply = m_network->get(QNetworkRequest(item->data(ZipUrlRole).toUrl()));
+    m_downloadProgress = new QProgressDialog(
+        trs("Downloading..."), trs("Cancel"), 0, 0, this);
+    m_downloadProgress->setWindowModality(Qt::WindowModal);
+    m_downloadProgress->setAutoClose(false);
+    m_downloadProgress->setAutoReset(false);
+    m_downloadProgress->show();
+    m_downloadButton->setEnabled(false);
+
+    connect(m_downloadProgress, &QProgressDialog::canceled,
+            m_downloadReply, &QNetworkReply::abort);
+    connect(m_downloadReply, &QNetworkReply::downloadProgress,
+            this, [this](qint64 received, qint64 total) {
+        if (m_downloadProgress == nullptr || total <= 0) {
+            return;
+        }
+        m_downloadProgress->setRange(0, 1000);
+        m_downloadProgress->setValue(static_cast<int>((received * 1000) / total));
+    });
+    connect(m_downloadReply, &QIODevice::readyRead, this, [this]() {
+        if (m_downloadReply != nullptr && m_downloadFile != nullptr) {
+            m_downloadFile->write(m_downloadReply->readAll());
+        }
+    });
+    connect(m_downloadReply, &QNetworkReply::finished,
+            this, [this]() { finishDownload(m_downloadReply); });
+}
+
+void CloudExampleProjectsDialog::finishDownload(QNetworkReply *reply)
+{
+    if (reply == nullptr) {
+        return;
+    }
+    if (m_downloadFile != nullptr) {
+        m_downloadFile->write(reply->readAll());
+    }
+    const bool downloaded = reply->error() == QNetworkReply::NoError
+        && m_downloadFile != nullptr && m_downloadFile->commit();
+    const QString downloadError = downloaded
+        ? QString()
+        : (reply->error() == QNetworkReply::NoError
+               ? (m_downloadFile != nullptr ? m_downloadFile->errorString()
+                                            : trs("Download Failed"))
+               : networkErrorText(reply));
+
+    reply->deleteLater();
+    m_downloadReply = nullptr;
+    m_downloadFile.reset();
+    if (m_downloadProgress != nullptr) {
+        m_downloadProgress->close();
+        m_downloadProgress->deleteLater();
+        m_downloadProgress = nullptr;
+    }
+    updateSelectionState();
+
+    if (!downloaded) {
+        QFile::remove(m_downloadArchivePath);
+        QDir().rmdir(m_downloadTargetDirectory);
+        QMessageBox::warning(this, trs("Download Failed"), downloadError);
+        return;
+    }
+
+    QString extractError;
+    const QString extractRoot = QFileInfo(m_downloadTargetDirectory).absolutePath();
+    if (!extractArchive(m_downloadArchivePath, extractRoot, &extractError)) {
+        QMessageBox::warning(this, trs("Extract Failed"), extractError);
+        return;
+    }
+    QFile::remove(m_downloadArchivePath);
+    const QString projectPath = findProjectFile(m_downloadTargetDirectory,
+                                                m_downloadBaseName);
+    if (projectPath.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            trs("Open Project Failed"),
+            trs("Project file was not found in the downloaded archive"));
+        return;
+    }
+
+    m_selectedProjectPath = projectPath;
+    accept();
+}
+
+bool CloudExampleProjectsDialog::extractArchive(const QString &archivePath,
+                                                const QString &targetDirectory,
+                                                QString *errorMessage) const
+{
+    const auto powerShellLiteral = [](QString value) {
+        value.replace(QLatin1Char('\''), QStringLiteral("''"));
+        return QLatin1Char('\'') + value + QLatin1Char('\'');
+    };
+    QProcess extractProcess;
+    const QString script = QStringLiteral(
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        "$archive=[IO.Path]::GetFullPath(%1); "
+        "$target=[IO.Path]::GetFullPath(%2); "
+        "$root=$target.TrimEnd('\\')+'\\'; "
+        "$zip=[IO.Compression.ZipFile]::OpenRead($archive); "
+        "try { "
+        "foreach($entry in $zip.Entries) { "
+        "$destination=[IO.Path]::GetFullPath([IO.Path]::Combine($root,$entry.FullName)); "
+        "if(-not $destination.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) "
+        "{ throw 'Unsafe archive path.' } "
+        "}; "
+        "$zip.Dispose(); $zip=$null; "
+        "[IO.Compression.ZipFile]::ExtractToDirectory($archive,$target) "
+        "} finally { if($null -ne $zip) { $zip.Dispose() } }")
+        .arg(powerShellLiteral(QDir::toNativeSeparators(archivePath)),
+             powerShellLiteral(QDir::toNativeSeparators(targetDirectory)));
+    extractProcess.start(QStringLiteral("powershell.exe"),
+                         {QStringLiteral("-NoProfile"),
+                          QStringLiteral("-NonInteractive"),
+                          QStringLiteral("-Command"),
+                          script});
+    if (!extractProcess.waitForStarted(5000)
+        || !extractProcess.waitForFinished(120000)
+        || extractProcess.exitStatus() != QProcess::NormalExit
+        || extractProcess.exitCode() != 0) {
+        if (errorMessage != nullptr) {
+            const QString detail = QString::fromLocal8Bit(extractProcess.readAllStandardError())
+                .trimmed();
+            *errorMessage = detail.isEmpty() ? trs("Failed to extract the downloaded project")
+                                             : detail;
+        }
+        return false;
+    }
+    return true;
+}
+
+QString CloudExampleProjectsDialog::findProjectFile(const QString &targetDirectory,
+                                                    const QString &baseName) const
+{
+    QString fallback;
+    QDirIterator iterator(targetDirectory,
+                          QStringList{QStringLiteral("*.tnp")},
+                          QDir::Files,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        const QString path = iterator.next();
+        if (fallback.isEmpty()) {
+            fallback = path;
+        }
+        if (QFileInfo(path).completeBaseName().compare(baseName, Qt::CaseInsensitive) == 0) {
+            return path;
+        }
+    }
+    return fallback;
+}
+
+void CloudExampleProjectsDialog::showLoadError(const QString &message)
+{
+    m_examples->clear();
+    m_downloadButton->setEnabled(false);
+    m_statusLabel->setText(trs("Failed to load cloud examples"));
+    QMessageBox::warning(this, trs("Cloud Example Projects"), message);
+}

@@ -1,0 +1,474 @@
+#include "document/SourceEventCompiler.h"
+
+#include "common/ComparisonOperator.h"
+
+#include "database/DesignerSQLiteDatabase.h"
+#include "document/SourceEventDocument.h"
+
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
+#include <QVariant>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) *errorMessage = message;
+    return false;
+}
+
+int eventTypeNumber(const QJsonValue &value)
+{
+    if (value.isDouble()) return qBound(0, value.toInt(), 50);
+    bool ok = false;
+    const int result = value.toString().toInt(&ok);
+    return ok ? qBound(0, result, 50) : 16;
+}
+
+std::string localBytes(const QString &value)
+{
+    const QByteArray bytes = value.toLocal8Bit();
+    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+}
+
+QString databaseError()
+{
+    std::string message = g_designerSQLiteDatabase.lastError();
+    if (message.empty()) message = g_designerSQLiteDatabase.error();
+    return QString::fromLocal8Bit(message.data(), static_cast<int>(message.size()));
+}
+
+QString sqlValue(const QVariant &value)
+{
+    if (!value.isValid() || value.isNull()) return QStringLiteral("NULL");
+    switch (value.typeId()) {
+    case QMetaType::Bool:
+        return value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    case QMetaType::Int:
+    case QMetaType::UInt:
+    case QMetaType::LongLong:
+    case QMetaType::ULongLong:
+        return value.toString();
+    case QMetaType::Double:
+        return QString::number(value.toDouble(), 'g', 17);
+    case QMetaType::QByteArray:
+        return QStringLiteral("X'%1'")
+            .arg(QString::fromLatin1(value.toByteArray().toHex()));
+    default:
+        return QStringLiteral("CAST(X'%1' AS TEXT)")
+            .arg(QString::fromLatin1(value.toString().toUtf8().toHex()));
+    }
+}
+
+QString bindSql(QString sql, const QList<QVariant> &values)
+{
+    for (const QVariant &value : values) {
+        const qsizetype placeholder = sql.indexOf(QLatin1Char('?'));
+        if (placeholder < 0) break;
+        sql.replace(placeholder, 1, sqlValue(value));
+    }
+    return sql;
+}
+
+bool executeSql(const QString &sql, QString *errorMessage)
+{
+    if (g_designerSQLiteDatabase.execSQL(localBytes(sql), "")) return true;
+    return fail(errorMessage, databaseError());
+}
+
+bool executePrepared(const QString &sql,
+                     const QList<QVariant> &values,
+                     QString *errorMessage)
+{
+    return executeSql(bindSql(sql, values), errorMessage);
+}
+
+bool ensureColumn(const QString &tableName, const QString &columnName,
+                  const QString &definition, QString *errorMessage)
+{
+    DesignerSqlQuery query;
+    if (!query.exec(QStringLiteral("PRAGMA table_info(%1)").arg(tableName)))
+        return fail(errorMessage, query.lastError().text());
+    while (query.next()) {
+        if (query.value(1).toString().compare(columnName, Qt::CaseInsensitive) == 0)
+            return true;
+    }
+    return executeSql(QStringLiteral("ALTER TABLE %1 ADD COLUMN %2 %3")
+                          .arg(tableName, columnName, definition), errorMessage);
+}
+
+bool migrateEventTypeRange(const QString &tableName, QString *errorMessage)
+{
+    DesignerSqlQuery schemaQuery;
+    schemaQuery.prepare(QStringLiteral(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?"));
+    schemaQuery.addBindValue(tableName);
+    if (!schemaQuery.exec()) return fail(errorMessage, schemaQuery.lastError().text());
+    if (!schemaQuery.next()) return true;
+
+    QString createSql = schemaQuery.value(0).toString();
+    const QRegularExpression oldRange(
+        QStringLiteral("BETWEEN\\s+0\\s+AND\\s+19"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!createSql.contains(oldRange)) return true;
+    createSql.replace(oldRange, QStringLiteral("BETWEEN 0 AND 50"));
+
+    QStringList dependentSql;
+    DesignerSqlQuery dependentQuery;
+    dependentQuery.prepare(QStringLiteral(
+        "SELECT sql FROM sqlite_master "
+        "WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL "
+        "ORDER BY type,name"));
+    dependentQuery.addBindValue(tableName);
+    if (!dependentQuery.exec()) {
+        return fail(errorMessage, dependentQuery.lastError().text());
+    }
+    while (dependentQuery.next()) {
+        dependentSql.push_back(dependentQuery.value(0).toString());
+    }
+
+    const QString legacyTable = tableName + QStringLiteral("_event_range_legacy");
+    bool success = executeSql(
+        QStringLiteral("ALTER TABLE %1 RENAME TO %2")
+            .arg(tableName, legacyTable),
+        errorMessage);
+    success = success && executeSql(createSql, errorMessage);
+    success = success && executeSql(
+        QStringLiteral("INSERT INTO %1 SELECT * FROM %2")
+            .arg(tableName, legacyTable),
+        errorMessage);
+    success = success && executeSql(
+        QStringLiteral("DROP TABLE %1").arg(legacyTable), errorMessage);
+    for (const QString &sql : dependentSql) {
+        success = success && executeSql(sql, errorMessage);
+    }
+    if (!success && errorMessage != nullptr && !errorMessage->isEmpty()) {
+        *errorMessage = QStringLiteral("Failed to expand %1 event type range: %2")
+                            .arg(tableName, *errorMessage);
+    }
+    return success;
+}
+
+bool writeSetting(const QString &name,
+                  const QString &value,
+                  QString *errorMessage)
+{
+    if (!executePrepared(
+            QStringLiteral("DELETE FROM site_sys_setting_l WHERE set_name=?"),
+            {name}, errorMessage)) {
+        return false;
+    }
+    return executePrepared(QStringLiteral(
+        "INSERT INTO site_sys_setting_l(set_id,site_id,set_name,set_value,"
+        "default_value,description,group_id,is_local,group_name) "
+        "VALUES((SELECT COALESCE(MAX(set_id),0)+1 FROM site_sys_setting_l),"
+        "'0',?,?,?,'Source event setting',4,1,'Event Settings')"),
+        {name, value, value}, errorMessage);
+}
+
+QVariant jsonVariant(const QJsonObject &object,
+                     const QString &key,
+                     const QVariant &fallback = {})
+{
+    return object.contains(key) ? object.value(key).toVariant() : fallback;
+}
+
+QString jsonString(const QJsonObject &object,
+                   const QString &key,
+                   const QString &fallback = QStringLiteral(""))
+{
+    if (!object.value(key).isString()) return fallback;
+    const QString value = object.value(key).toString();
+    return value.isNull() ? fallback : value;
+}
+}
+
+bool SourceEventCompiler::compile(const QString &sourceFilePath,
+                                  const QString &xdpFilePath,
+                                  const PointResolver &pointResolver,
+                                  QString *errorMessage)
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    SourceEventDocument sourceDocument;
+    if (!sourceDocument.load(sourceFilePath, errorMessage)) return false;
+    const QJsonObject root = sourceDocument.root();
+    if (!openDesignerSQLiteDatabase(xdpFilePath, false, errorMessage)) return false;
+    g_designerSQLiteDatabase.commit();
+    bool success = g_designerSQLiteDatabase.beginImmediate();
+    success = success && migrateEventTypeRange(
+        QStringLiteral("bs_event_type"), errorMessage);
+    success = success && migrateEventTypeRange(
+        QStringLiteral("bs_sub_event_type"), errorMessage);
+    success = success && migrateEventTypeRange(
+        QStringLiteral("bs_event"), errorMessage);
+    success = success && ensureColumn(QStringLiteral("bs_event"),
+                                      QStringLiteral("read_bit_start"),
+                                      QStringLiteral("INTEGER NOT NULL DEFAULT -1"), errorMessage);
+    success = success && ensureColumn(QStringLiteral("bs_event"),
+                                      QStringLiteral("trigger_source_bit_start"),
+                                      QStringLiteral("INTEGER NOT NULL DEFAULT -1"), errorMessage);
+    success = success && ensureColumn(QStringLiteral("bs_event"),
+                                      QStringLiteral("notify_bit_start"),
+                                      QStringLiteral("INTEGER NOT NULL DEFAULT -1"), errorMessage);
+    success = success && executeSql(QStringLiteral("DELETE FROM bs_event"), errorMessage);
+    success = success && executeSql(
+        QStringLiteral("DELETE FROM bs_sub_event_type WHERE event_type_id BETWEEN 16 AND 50"),
+        errorMessage);
+    success = success && executeSql(
+        QStringLiteral("DELETE FROM bs_event_type WHERE event_type_id BETWEEN 16 AND 50"),
+        errorMessage);
+
+    QHash<QString, int> typeIds;
+    QSet<int> usedRuntimeTypeIds;
+    int nextRuntimeTypeId = 16;
+    for (const QJsonValue &value : root.value(QStringLiteral("customEventTypes")).toArray()) {
+        if (!success) break;
+        const QJsonObject type = value.toObject();
+        const QString sourceId =
+            type.value(QStringLiteral("eventTypeId")).toVariant().toString();
+        int runtimeId = -1;
+        if (!type.value(QStringLiteral("runtimeId")).isUndefined()) {
+            runtimeId = eventTypeNumber(type.value(QStringLiteral("runtimeId")));
+        } else {
+            while (usedRuntimeTypeIds.contains(nextRuntimeTypeId)
+                   && nextRuntimeTypeId <= 50) {
+                ++nextRuntimeTypeId;
+            }
+            runtimeId = nextRuntimeTypeId++;
+        }
+        if (sourceId.trimmed().isEmpty()
+            || runtimeId < 16
+            || runtimeId > 50
+            || usedRuntimeTypeIds.contains(runtimeId)) {
+            success = fail(
+                errorMessage,
+                QStringLiteral("Custom event type %1 has an invalid or duplicate runtime ID.")
+                    .arg(sourceId));
+            break;
+        }
+        usedRuntimeTypeIds.insert(runtimeId);
+        typeIds.insert(sourceId, runtimeId);
+        success = executePrepared(
+            QStringLiteral(
+                "INSERT OR REPLACE INTO bs_event_type(event_type_id,name_cn,name_en) VALUES(?,?,?)"),
+            {runtimeId,
+             type.value(QStringLiteral("nameCn")).toString(sourceId),
+             type.value(QStringLiteral("nameEn")).toString(sourceId)},
+            errorMessage);
+    }
+
+    for (const QJsonValue &value : root.value(QStringLiteral("customSubEventTypes")).toArray()) {
+        if (!success) break;
+        const QJsonObject type = value.toObject();
+        const QString sourceTypeId =
+            type.value(QStringLiteral("eventTypeId")).toVariant().toString();
+        const int runtimeTypeId =
+            typeIds.value(sourceTypeId, eventTypeNumber(type.value(QStringLiteral("eventTypeId"))));
+        success = executePrepared(QStringLiteral(
+            "INSERT OR REPLACE INTO bs_sub_event_type("
+            "sub_event_type_id,name_cn,name_en,event_type_id,severity) VALUES(?,?,?,?,?)"),
+            {type.value(QStringLiteral("subEventTypeId")).toString(),
+             type.value(QStringLiteral("nameCn")).toString(),
+             type.value(QStringLiteral("nameEn")).toString(),
+             runtimeTypeId,
+             qBound(0, type.value(QStringLiteral("severity")).toInt(), 5)},
+            errorMessage);
+    }
+
+    const QString insertEventSql = QStringLiteral(
+        "INSERT INTO bs_event("
+        "event_id,sub_event_type_id,event_no,event_type_id,event_name,enabled,"
+        "sort_order,level,monitor_delay_ms,value_type,read_device_id,read_segment,"
+        "read_address,read_data_type,read_length,read_bit_start,trigger_operator,trigger_value,"
+        "trigger_value_mode,"
+        "trigger_source_device_id,trigger_source_segment,trigger_source_address,"
+        "trigger_source_data_type,trigger_source_length,trigger_source_bit_start,notify_enabled,"
+        "notify_device_id,notify_segment,notify_address,notify_data_type,notify_length,notify_bit_start,"
+        "notify_write_mode,notify_reset_enabled,message_text,"
+        "sound_enabled,sound_id,sound_repeat,stats_count_enabled,stats_duration_enabled,"
+        "schema_version,create_time,modified_time) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    const QJsonArray events = root.value(QStringLiteral("events")).toArray();
+    for (int index = 0; success && index < events.size(); ++index) {
+        const QJsonObject event = events.at(index).toObject();
+        const QJsonObject source = event.value(QStringLiteral("source")).toObject();
+        const QJsonObject trigger = event.value(QStringLiteral("trigger")).toObject();
+        const QJsonObject triggerSource =
+            trigger.value(QStringLiteral("source")).toObject();
+        const QJsonObject notification =
+            event.value(QStringLiteral("notification")).toObject();
+        const QJsonObject sound = event.value(QStringLiteral("sound")).toObject();
+        const QJsonObject statistics =
+            event.value(QStringLiteral("statistics")).toObject();
+        QString segment = source.value(QStringLiteral("segment")).toString();
+        QString address = source.value(QStringLiteral("address")).toString();
+        QString dataType = source.value(QStringLiteral("dataType")).toString();
+        int length = qMax(1, source.value(QStringLiteral("length")).toInt(1));
+        int bitStart = source.value(QStringLiteral("bitStart")).toInt(-1);
+        const QString deviceId = source.value(QStringLiteral("deviceId")).toString();
+        if (source.value(QStringLiteral("sourceKind")).toString() == QStringLiteral("point")) {
+            SourceEventResolvedAddress resolvedAddress;
+            const QString pointId = source.value(QStringLiteral("pointId")).toString();
+            if (!pointResolver
+                || !pointResolver(deviceId, pointId, &resolvedAddress)) {
+                success = fail(errorMessage,
+                               QStringLiteral("Event %1 references a missing point.")
+                                   .arg(event.value(QStringLiteral("eventId")).toString()));
+                break;
+            }
+            segment = resolvedAddress.segment;
+            address = resolvedAddress.address;
+            dataType = resolvedAddress.dataType;
+            length = qMax(1, resolvedAddress.length);
+            bitStart = resolvedAddress.bitStart;
+        }
+        const QString sourceTypeId =
+            event.value(QStringLiteral("eventTypeId")).toVariant().toString();
+        int runtimeTypeId = typeIds.value(sourceTypeId, -1);
+        if (runtimeTypeId < 0) {
+            bool numericType = false;
+            const int numericRuntimeTypeId = sourceTypeId.toInt(&numericType);
+            if (numericType) {
+                runtimeTypeId = qBound(0, numericRuntimeTypeId, 50);
+            } else {
+                while (usedRuntimeTypeIds.contains(nextRuntimeTypeId)
+                       && nextRuntimeTypeId <= 50) {
+                    ++nextRuntimeTypeId;
+                }
+                if (nextRuntimeTypeId > 50) {
+                    success = fail(
+                        errorMessage,
+                        QStringLiteral("Event type %1 cannot be assigned to runtime slots 16-50.")
+                            .arg(sourceTypeId));
+                    break;
+                }
+                runtimeTypeId = nextRuntimeTypeId++;
+                usedRuntimeTypeIds.insert(runtimeTypeId);
+                typeIds.insert(sourceTypeId, runtimeTypeId);
+            }
+        }
+        const QString subTypeId =
+            event.value(QStringLiteral("subEventTypeId")).toString();
+        if (runtimeTypeId >= 16) {
+            success = executePrepared(
+                QStringLiteral(
+                    "INSERT OR IGNORE INTO bs_event_type(event_type_id,name_cn,name_en) VALUES(?,?,?)"),
+                {runtimeTypeId, sourceTypeId, sourceTypeId},
+                errorMessage);
+            success = success && executePrepared(QStringLiteral(
+                "INSERT OR IGNORE INTO bs_sub_event_type("
+                "sub_event_type_id,name_cn,name_en,event_type_id,severity) VALUES(?,?,?,?,?)"),
+                {subTypeId,
+                 event.value(QStringLiteral("name")).toString(),
+                 event.value(QStringLiteral("nameEn")).toString().trimmed().isEmpty()
+                     ? event.value(QStringLiteral("name")).toString()
+                     : event.value(QStringLiteral("nameEn")).toString(),
+                 runtimeTypeId,
+                 qBound(0, event.value(QStringLiteral("level")).toInt(), 5)},
+                errorMessage);
+        }
+        if (!success) break;
+        const bool bitValue =
+            dataType.compare(QStringLiteral("BOOL"), Qt::CaseInsensitive) == 0
+            || segment.compare(QStringLiteral("LB"), Qt::CaseInsensitive) == 0
+            || segment.contains(QStringLiteral("bit"), Qt::CaseInsensitive);
+        const QList<QVariant> values{
+            jsonString(event, QStringLiteral("eventId")), subTypeId,
+            qMax(1, event.value(QStringLiteral("eventNo")).toInt(index + 1)),
+            runtimeTypeId, jsonString(event, QStringLiteral("name")),
+            event.value(QStringLiteral("enabled")).toBool(true) ? 1 : 0,
+            event.value(QStringLiteral("sortOrder")).toInt(index),
+            event.value(QStringLiteral("level")).toInt(),
+            event.value(QStringLiteral("monitorDelayMs")).toInt(),
+            bitValue ? QStringLiteral("bit") : QStringLiteral("word"),
+            deviceId, segment, address, dataType, length, bitStart,
+            ComparisonOperator::symbol(
+                jsonString(trigger, QStringLiteral("operator"))),
+            jsonVariant(trigger, QStringLiteral("value")),
+            jsonString(trigger, QStringLiteral("valueMode"), QStringLiteral("fixed")),
+            jsonString(triggerSource, QStringLiteral("deviceId")),
+            jsonString(triggerSource, QStringLiteral("segment")),
+            jsonString(triggerSource, QStringLiteral("address")),
+            jsonString(triggerSource, QStringLiteral("dataType")),
+            qMax(1, triggerSource.value(QStringLiteral("length")).toInt(1)),
+            triggerSource.value(QStringLiteral("bitStart")).toInt(-1),
+            notification.value(QStringLiteral("enabled")).toBool() ? 1 : 0,
+            jsonString(notification, QStringLiteral("deviceId")),
+            jsonString(notification, QStringLiteral("segment")),
+            jsonString(notification, QStringLiteral("address")),
+            jsonString(notification, QStringLiteral("dataType")),
+            qMax(1, notification.value(QStringLiteral("length")).toInt(1)),
+            notification.value(QStringLiteral("bitStart")).toInt(-1),
+            jsonString(notification, QStringLiteral("writeMode"), QStringLiteral("fixed")),
+            notification.value(QStringLiteral("resetEnabled")).toBool() ? 1 : 0,
+            jsonString(event, QStringLiteral("message")),
+            sound.value(QStringLiteral("enabled")).toBool() ? 1 : 0,
+            jsonString(sound, QStringLiteral("soundId")),
+            sound.value(QStringLiteral("repeat")).toBool() ? 1 : 0,
+            statistics.value(QStringLiteral("count")).toBool() ? 1 : 0,
+            statistics.value(QStringLiteral("duration")).toBool() ? 1 : 0,
+            1, QStringLiteral(""), QStringLiteral("")
+        };
+        success = executePrepared(insertEventSql, values, errorMessage);
+    }
+
+    if (success) {
+        const QJsonObject settings = root.value(QStringLiteral("settings")).toObject();
+        const QJsonObject history = settings.value(QStringLiteral("history")).toObject();
+        const QJsonObject presentation =
+            settings.value(QStringLiteral("presentation")).toObject();
+        success =
+            writeSetting(QStringLiteral("event_history_enabled"),
+                         history.value(QStringLiteral("enabled")).toBool(true) ? QStringLiteral("1") : QStringLiteral("0"),
+                         errorMessage)
+            && writeSetting(QStringLiteral("event_history_save_hmi"),
+                            history.value(QStringLiteral("saveHmi")).toBool() ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("event_history_save_usb1"),
+                            history.value(QStringLiteral("saveUsb1")).toBool() ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("event_history_save_usb2"),
+                            history.value(QStringLiteral("saveUsb2")).toBool() ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("event_file_retention_enabled"),
+                            history.value(QStringLiteral("retentionEnabled")).toBool(true) ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("event_file_retention_days"),
+                            QString::number(history.value(QStringLiteral("retentionDays")).toInt(7)),
+                            errorMessage)
+            && writeSetting(QStringLiteral("event_history_database_path"),
+                            history.value(QStringLiteral("databasePath"))
+                                .toString(QStringLiteral("data/event_log.db")),
+                            errorMessage)
+            && writeSetting(QStringLiteral("sys_alarm_backlight_enabled"),
+                            presentation.value(QStringLiteral("alarmBacklight")).toBool() ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("alarm_presentation_enabled"),
+                            presentation.value(QStringLiteral("alarmPresentationEnabled")).toBool(true) ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("alarm_presentation_style"),
+                            presentation.value(QStringLiteral("alarmPresentationStyle")).toString(QStringLiteral("bottom_banner")),
+                            errorMessage)
+            && writeSetting(QStringLiteral("alarm_presentation_category_mode"),
+                            presentation.value(QStringLiteral("alarmPresentationCategoryMode")).toBool(false) ? QStringLiteral("1") : QStringLiteral("0"),
+                            errorMessage)
+            && writeSetting(QStringLiteral("alarm_presentation_categories"),
+                            QString::fromUtf8(QJsonDocument(
+                                presentation.value(QStringLiteral("alarmPresentationCategories")).toArray())
+                                .toJson(QJsonDocument::Compact)),
+                            errorMessage)
+            && writeSetting(QStringLiteral("event_default_level"),
+                            QString::number(presentation.value(QStringLiteral("defaultLevel")).toInt(2)),
+                            errorMessage);
+    }
+    if (success) success = g_designerSQLiteDatabase.commit();
+    else g_designerSQLiteDatabase.rollback();
+    if (!success && errorMessage != nullptr && errorMessage->isEmpty()) {
+        *errorMessage = databaseError();
+    }
+    return success;
+}

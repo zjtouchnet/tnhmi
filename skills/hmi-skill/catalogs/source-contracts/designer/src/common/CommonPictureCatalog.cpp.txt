@@ -1,0 +1,1436 @@
+#include "common/CommonPictureCatalog.h"
+
+#include "common/TranslationManager.h"
+#include "hmi_draw_catalog.h"
+#include "hmi_draw.h"
+
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QCryptographicHash>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QPainter>
+#include <QPixmap>
+#include <QRegularExpression>
+#include <QSet>
+#include <QStringList>
+
+#include <algorithm>
+
+namespace CommonPictureCatalog {
+namespace {
+
+void appendCommPicDebugLog(const QString &message)
+{
+    Q_UNUSED(message);
+}
+
+struct PicListEntry
+{
+    QString key;
+    QString title;
+    int stateCount = -1;
+};
+
+PicListEntry parsePicListEntry(const QString &rawEntry);
+
+void collectPictureEntries(const QString &topCategory,
+                            const QString &groupKey,
+                            int depth,
+                            QSet<QString> *visited,
+                            QVector<PictureCatalogEntry> *entries)
+{
+    if (visited == nullptr || entries == nullptr || groupKey.isEmpty() || depth > 5
+        || visited->contains(groupKey)) return;
+    visited->insert(groupKey);
+    const QVector<GroupEntry> children = groupEntriesForCategory(groupKey);
+    for (const GroupEntry &child : children) {
+        const QString childKey = child.key.trimmed();
+        if (childKey.isEmpty()) continue;
+        const QVector<GroupEntry> descendants = groupEntriesForCategory(childKey);
+        if (!descendants.isEmpty() && depth < 5) {
+            collectPictureEntries(topCategory, childKey, depth + 1, visited, entries);
+            continue;
+        }
+        PictureCatalogEntry entry;
+        entry.categoryKey = topCategory;
+        entry.groupKey = groupKey;
+        entry.pictureKey = childKey;
+        entry.title = child.title.trimmed().isEmpty() ? childKey : child.title.trimmed();
+        entries->push_back(entry);
+    }
+}
+
+const QVector<PictureCatalogEntry> &pictureIndex()
+{
+    static const QVector<PictureCatalogEntry> entries = []() {
+        QVector<PictureCatalogEntry> result;
+        QSet<QString> visited;
+        for (const CategoryEntry &category : categories()) {
+            collectPictureEntries(category.key, category.key, 0, &visited, &result);
+        }
+        return result;
+    }();
+    return entries;
+}
+
+bool isCompileTimeExcludedPicture(const PictureCatalogEntry &entry)
+{
+    // This old source-only group is not a drawable leaf. Original SVG defects
+    // are repaired in the shared renderer and must not remain excluded here.
+    static const QSet<QString> excludedIdentities{
+        // The deployed FullDraw/common_pic catalog exposes this as a leaf even
+        // though it is only a machine-local source group and has no compiled
+        // drawable state.  Hiding it prevents the designer and AI catalog from
+        // offering a selection that renders as an empty picture.
+        QStringLiteral("component|component|component.fire")
+    };
+    const QString identity = entry.categoryKey + QLatin1Char('|') + entry.groupKey
+        + QLatin1Char('|') + entry.pictureKey;
+    return excludedIdentities.contains(identity);
+}
+
+QString commonPictureTypeKey(const QString &groupKey)
+{
+    const QStringList parts = groupKey.trimmed().split(QLatin1Char('.'), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) {
+        return QString();
+    }
+    return parts.last().compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0
+            && parts.size() >= 2
+        ? parts.at(parts.size() - 2).trimmed()
+        : parts.last().trimmed();
+}
+
+// Matches fulldraw demo/shape_editor_model.cpp.  Polygon, star and ring variants
+// intentionally have no fixed points so their count/radius parameters continue
+// to control the geometry.
+QString flattenedPointsForShapeGroup(const QString &groupKey)
+{
+    static const QHash<QString, QString> table = {
+        // Five percent leaves room for the 2 px antialiased stroke in a 48 px
+        // thumbnail without making the shape look inset.
+        {QStringLiteral("line"),              QStringLiteral("0.05:0.5;0.95:0.5")},
+        {QStringLiteral("polyline"),          QStringLiteral("0.05:0.90;0.32:0.08;0.62:0.86;0.95:0.14")},
+        {QStringLiteral("closed_polyline"),   QStringLiteral("0.05:0.86;0.23:0.08;0.77:0.05;0.95:0.56;0.54:0.95")},
+        {QStringLiteral("chamfered_rectangle"), QStringLiteral("0.14:0.05;0.86:0.05;0.95:0.14;0.95:0.86;0.86:0.95;0.14:0.95;0.05:0.86;0.05:0.14")},
+        {QStringLiteral("diamond"),           QStringLiteral("0.50:0.05;0.95:0.50;0.50:0.95;0.05:0.50")},
+        {QStringLiteral("parallelogram"),     QStringLiteral("0.19:0.05;0.95:0.05;0.81:0.95;0.05:0.95")},
+        {QStringLiteral("trapezoid"),         QStringLiteral("0.19:0.05;0.81:0.05;0.95:0.95;0.05:0.95")},
+        {QStringLiteral("triangle"),          QStringLiteral("0.50:0.05;0.95:0.95;0.05:0.95")},
+        {QStringLiteral("circle"),            QStringLiteral("0.5:0.5;1:0.5")},
+        {QStringLiteral("ellipse"),           QStringLiteral("0.50:0.05;0.95:0.50;0.50:0.95;0.05:0.50")},
+        {QStringLiteral("arc"),               QStringLiteral("0.50:0.50;0.95:0.18")},
+        {QStringLiteral("sector"),            QStringLiteral("0.50:0.50;0.95:0.18")},
+        {QStringLiteral("pie"),               QStringLiteral("0.50:0.50;0.95:0.18")},
+        {QStringLiteral("semi_circle"),       QStringLiteral("0.05:0.50;0.95:0.50")},
+        {QStringLiteral("quadratic_bezier"),  QStringLiteral("0.05:0.92;0.50:0.08;0.95:0.92")},
+        {QStringLiteral("cubic_bezier"),      QStringLiteral("0.05:0.88;0.32:0.08;0.66:0.88;0.95:0.12")},
+    };
+    return table.value(groupKey.trimmed());
+}
+
+QVariantMap normalizeShapeOptions(const QString &groupKey,
+                                  QVariantMap options,
+                                  const QVariantMap &props)
+{
+    const QString shapeLeaf = commonPictureTypeKey(groupKey);
+    const bool boxOnlyShape = shapeLeaf == QStringLiteral("rectangle")
+        || shapeLeaf == QStringLiteral("rounded_rectangle")
+        || shapeLeaf == QStringLiteral("circle")
+        || shapeLeaf == QStringLiteral("ellipse");
+    if (boxOnlyShape) {
+        // These shapes are sized solely by their editor bounding box.
+        options.remove(QStringLiteral("points"));
+        options.insert(QStringLiteral("rotation"), 0.0);
+    }
+
+    const bool parameterDrivenShape = shapeLeaf == QStringLiteral("chamfered_rectangle")
+        || shapeLeaf == QStringLiteral("regular_polygon")
+        || shapeLeaf == QStringLiteral("star_polygon")
+        || shapeLeaf == QStringLiteral("ring");
+    const bool hasExplicitPoints = props.contains(QStringLiteral("points"))
+        && !props.value(QStringLiteral("points")).toString().trimmed().isEmpty();
+    if (parameterDrivenShape && !hasExplicitPoints) {
+        // These shapes expose a dedicated geometry parameter.  fulldraw uses
+        // an explicit points list first, so retaining its registration default
+        // silently makes chamfer/side-count/radius controls ineffective.  An
+        // explicit point list remains the user's manual geometry edit.
+        options.remove(QStringLiteral("points"));
+    }
+    return options;
+}
+
+QString defaultTitleForCategory(const QString &categoryKey)
+{
+    const QString trimmedCategory = commonPictureTypeKey(categoryKey);
+    if (trimmedCategory == QStringLiteral("button_svg")) {
+        return trs("Switch");
+    }
+    if (trimmedCategory == QStringLiteral("web_button")) {
+        return trs("Web Button");
+    }
+    if (trimmedCategory == QStringLiteral("svg_fan")) {
+        return trs("Fan");
+    }
+    if (trimmedCategory == QStringLiteral("button_ico")) {
+        return trs("Common Icon Button");
+    }
+    if (trimmedCategory == QStringLiteral("material_icons")) {
+        return trs("Material Icons");
+    }
+    return trimmedCategory;
+}
+
+const QVector<PicListEntry> &cachedCategoryEntries()
+{
+    static const QVector<PicListEntry> cache = []() {
+        QElapsedTimer timer;
+        timer.start();
+        QVector<PicListEntry> result;
+        const QStringList rawCategories = queryPicGroup().split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        appendCommPicDebugLog(QStringLiteral("[comm_pic][CommonPictureCatalog] queryPicGroup raw count=%1")
+                                  .arg(rawCategories.size()));
+        for (int index = 0; index < rawCategories.size(); ++index) {
+            appendCommPicDebugLog(QStringLiteral("[comm_pic][CommonPictureCatalog] queryPicGroup raw[%1]=%2")
+                                      .arg(index)
+                                      .arg(rawCategories.at(index).trimmed()));
+        }
+        result.reserve(rawCategories.size());
+        for (const QString &rawCategory : rawCategories) {
+            const PicListEntry entry = parsePicListEntry(rawCategory);
+            if (!entry.key.isEmpty()) {
+                result.push_back(entry);
+            }
+        }
+        for (int index = 0; index < result.size(); ++index) {
+            const PicListEntry &entry = result.at(index);
+            appendCommPicDebugLog(QStringLiteral("[comm_pic][CommonPictureCatalog] queryPicGroup parsed[%1] key=%2 title=%3 stateCount=%4")
+                                      .arg(index)
+                                      .arg(entry.key)
+                                      .arg(entry.title)
+                                      .arg(entry.stateCount));
+        }
+        return result;
+    }();
+    return cache;
+}
+
+QVector<CategoryEntry> loadCategories()
+{
+    QVector<CategoryEntry> result;
+    const QVector<PicListEntry> categoryEntries = cachedCategoryEntries();
+    result.reserve(categoryEntries.size());
+    for (const PicListEntry &entry : categoryEntries) {
+        result.push_back({entry.key, entry.title.isEmpty() ? defaultTitleForCategory(entry.key) : entry.title});
+    }
+    return result;
+}
+
+PicListEntry parsePicListEntry(const QString &rawEntry)
+{
+    PicListEntry entry;
+    const QString trimmedEntry = rawEntry.trimmed();
+    if (trimmedEntry.isEmpty()) {
+        return entry;
+    }
+
+    const QStringList parts = trimmedEntry.split(QLatin1Char(','), Qt::KeepEmptyParts);
+    if (parts.isEmpty()) {
+        return entry;
+    }
+    entry.key = parts.first().trimmed();
+    if (entry.key.isEmpty() || parts.size() == 1) {
+        return entry;
+    }
+    bool ok = false;
+    const int stateCount = parts.last().trimmed().toInt(&ok);
+    if (ok) {
+        if (parts.size() > 2) {
+            entry.title = parts.mid(1, parts.size() - 2).join(QStringLiteral(",")).trimmed();
+        }
+        entry.stateCount = stateCount;
+        return entry;
+    }
+    entry.title = parts.mid(1).join(QStringLiteral(",")).trimmed();
+    return entry;
+}
+
+QVector<PicListEntry> loadPicListEntries(const QString &groupKey)
+{
+    QElapsedTimer timer;
+    timer.start();
+    QVector<PicListEntry> result;
+    const QStringList rawEntries = queryPic(groupKey.trimmed());
+    result.reserve(rawEntries.size());
+    for (const QString &rawEntry : rawEntries) {
+        const PicListEntry entry = parsePicListEntry(rawEntry);
+        if (!entry.key.isEmpty()) {
+            result.push_back(entry);
+        }
+    }
+    return result;
+}
+
+int requestedStateCountForEntry(const QString &categoryKey, const QString &groupKey)
+{
+    const QString trimmedCategory = categoryKey.trimmed();
+    const QString trimmedGroup = groupKey.trimmed();
+    if (trimmedCategory.isEmpty() || trimmedGroup.isEmpty()) {
+        return -1;
+    }
+
+    const QVector<PicListEntry> entries = loadPicListEntries(trimmedCategory);
+    for (const PicListEntry &entry : entries) {
+        if (entry.key.trimmed() == trimmedGroup) {
+            return entry.stateCount;
+        }
+    }
+    return -1;
+}
+
+QVector<ParamDefinition> loadParamDefinitions(const QString &groupKey)
+{
+    QElapsedTimer timer;
+    timer.start();
+    QVector<ParamDefinition> result;
+    const QStringList lines = queryPicParams(groupKey).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    result.reserve(lines.size());
+    for (const QString &line : lines) {
+        const QStringList parts = line.split(QLatin1Char(','), Qt::KeepEmptyParts);
+        if (parts.size() < 4) {
+            continue;
+        }
+
+        ParamDefinition definition;
+        definition.name = parts.at(0).trimmed();
+        definition.type = parts.at(1).trimmed();
+        definition.defaultValue = parts.at(2).trimmed();
+        definition.options = parts.at(3).split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        for (QString &option : definition.options) {
+            option = option.trimmed();
+        }
+        if (!definition.name.isEmpty()) {
+            result.push_back(definition);
+        }
+    }
+    return result;
+}
+
+QVariant valueFromDefinition(const ParamDefinition &definition, const QString &overrideValue = QString())
+{
+    const QString value = overrideValue.trimmed().isEmpty() ? definition.defaultValue : overrideValue.trimmed();
+    if (definition.name == QStringLiteral("color") && value.trimmed().isEmpty()) {
+        return QStringLiteral("-1");
+    }
+    if (definition.type == QStringLiteral("int")) {
+        return value.toInt();
+    }
+    return value;
+}
+
+QVariantList buildLegacyStates(const QString &groupKey)
+{
+    QVariantList states;
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(groupKey);
+    QVariantMap defaults;
+    QStringList valueOptions;
+    QStringList idOptions;
+    QStringList stateOptions;
+    for (const ParamDefinition &definition : definitions) {
+        defaults.insert(definition.name, valueFromDefinition(definition));
+        if (definition.name == QStringLiteral("value")) {
+            valueOptions = definition.options;
+        }
+        if (definition.name == QStringLiteral("id")) {
+            idOptions = definition.options;
+        }
+        if (definition.name == QStringLiteral("state")) {
+            stateOptions = definition.options;
+        }
+    }
+
+    const int explicitStateCount = stateOptions.size();
+    if (valueOptions.isEmpty() && explicitStateCount <= 0) {
+        valueOptions.push_back(QStringLiteral("0"));
+    }
+
+    const int stateCount = qMax(valueOptions.size(), explicitStateCount);
+    for (int index = 0; index < stateCount; ++index) {
+        const QString valueText = index < valueOptions.size() && !valueOptions.at(index).trimmed().isEmpty()
+            ? valueOptions.at(index).trimmed()
+            : QString::number(index);
+        QVariantMap options = defaults;
+        options.insert(QStringLiteral("value"), valueText.toInt());
+        if (index >= 0 && index < idOptions.size()) {
+            const QString idValue = idOptions.at(index).trimmed();
+            if (!idValue.isEmpty()) {
+                options.insert(QStringLiteral("id"), idValue);
+            }
+        }
+        if (index >= 0 && index < stateOptions.size()) {
+            const QString stateValue = stateOptions.at(index).trimmed();
+            if (!stateValue.isEmpty()) {
+                options.insert(QStringLiteral("state"), stateValue);
+            }
+        }
+
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), valueText);
+        state.insert(QStringLiteral("isDefault"), index == 0);
+        state.insert(QStringLiteral("useImage"), true);
+        state.insert(QStringLiteral("color"), QStringLiteral("-1"));
+        state.insert(QStringLiteral("pic_options"), options);
+        states.push_back(state);
+    }
+    return states;
+}
+
+QVariantList expandStatesToRequestedCount(const QVariantList &states, int requestedStateCount)
+{
+    if (requestedStateCount <= 0 || states.isEmpty()) {
+        return states;
+    }
+
+    QVariantList expandedStates;
+    expandedStates.reserve(requestedStateCount);
+    const QVariantMap fallbackState = states.first().toMap();
+    for (int index = 0; index < requestedStateCount; ++index) {
+        QVariantMap state = (index < states.size() ? states.at(index).toMap() : fallbackState);
+        QVariantMap options = state.value(QStringLiteral("pic_options")).toMap();
+        const QString stateText = QString::number(index);
+        state.insert(QStringLiteral("value"), QString::number(index));
+        state.insert(QStringLiteral("isDefault"), index == 0);
+        state.insert(QStringLiteral("useImage"), true);
+        options.insert(QStringLiteral("value"), index);
+        options.insert(QStringLiteral("state"), stateText);
+        state.insert(QStringLiteral("pic_options"), options);
+        expandedStates.push_back(state);
+    }
+    return expandedStates;
+}
+
+QStringList paramOptions(const QString &picName, const QString &paramName)
+{
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(picName);
+    for (const ParamDefinition &def : definitions)
+    {
+        if (def.name == paramName)
+        {
+            return def.options;
+        }
+    }
+    return QStringList();
+}
+
+QString paramDefaultValue(const QString &picName, const QString &paramName)
+{
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(picName);
+    for (const ParamDefinition &def : definitions)
+    {
+        if (def.name == paramName)
+        {
+            return def.defaultValue;
+        }
+    }
+    return QString();
+}
+
+bool hasParam(const QString &picName, const QString &paramName)
+{
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(picName);
+    for (const ParamDefinition &def : definitions)
+    {
+        if (def.name == paramName)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList effectiveStates(const QString &picName, int declaredStateCount = 1)
+{
+    QStringList states = paramOptions(picName, QStringLiteral("state"));
+    if (states.isEmpty())
+    {
+        if (declaredStateCount > 1)
+        {
+            for (int i = 0; i < declaredStateCount; ++i)
+                states << QString::number(i);
+        }
+        else
+        {
+            states << QStringLiteral("normal");
+        }
+    }
+    return states;
+}
+
+QVariantList buildNormalPicStates(const QString &groupKey, const QString &picId, int declaredStateCount)
+{
+    QElapsedTimer timer;
+    timer.start();
+    QVariantList states;
+    const bool isIdBasedGroup = hasParam(groupKey.trimmed(), QStringLiteral("id"));
+    const QString drawPicName = isIdBasedGroup ? groupKey.trimmed() : picId.trimmed();
+    const QStringList stateOptions = effectiveStates(drawPicName, declaredStateCount);
+
+    QVariantMap defaults;
+    // ????? group ?? params??????? pic ?? params??pic ????? group ???
+    const QVector<ParamDefinition> groupDefs = loadParamDefinitions(groupKey);
+    for (const ParamDefinition &def : groupDefs)
+    {
+        defaults.insert(def.name, valueFromDefinition(def));
+    }
+    const QVector<ParamDefinition> picDefs = loadParamDefinitions(picId);
+    for (const ParamDefinition &def : picDefs)
+    {
+        defaults.insert(def.name, valueFromDefinition(def));
+    }
+
+    int defaultStateIndex = -1;
+    for (int i = 0; i < stateOptions.size(); ++i)
+    {
+        const QString stateName = stateOptions.at(i).trimmed();
+        QVariantMap options = defaults;
+        if (isIdBasedGroup)
+        {
+            options.insert(QStringLiteral("id"), picId.trimmed());
+        }
+        options.insert(QStringLiteral("state"), stateName);
+
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), QString::number(i));
+        state.insert(QStringLiteral("isDefault"), false);
+        state.insert(QStringLiteral("useImage"), true);
+        state.insert(QStringLiteral("color"), QStringLiteral("-1"));
+        state.insert(QStringLiteral("pic_options"), options);
+        states.push_back(state);
+
+        if (stateName.compare(QStringLiteral("normal"), Qt::CaseInsensitive) == 0)
+        {
+            defaultStateIndex = i;
+        }
+        else if (i == 0 && defaultStateIndex < 0)
+        {
+            defaultStateIndex = i;
+        }
+    }
+
+    if (states.isEmpty())
+    {
+        QVariantMap options = defaults;
+        if (isIdBasedGroup)
+        {
+            options.insert(QStringLiteral("id"), picId.trimmed());
+        }
+        options.insert(QStringLiteral("state"), QStringLiteral("normal"));
+
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), QStringLiteral("0"));
+        state.insert(QStringLiteral("isDefault"), true);
+        state.insert(QStringLiteral("useImage"), true);
+        state.insert(QStringLiteral("color"), QStringLiteral("-1"));
+        state.insert(QStringLiteral("pic_options"), options);
+        states.push_back(state);
+        return states;
+    }
+
+    if (defaultStateIndex >= 0 && defaultStateIndex < states.size())
+    {
+        QVariantMap state = states.at(defaultStateIndex).toMap();
+        state.insert(QStringLiteral("isDefault"), true);
+        states[defaultStateIndex] = state;
+    }
+    return states;
+}
+
+QVariantList buildModernStates(const QString &groupKey)
+{
+    QVariantMap options = defaultOptionsForGroup(groupKey);
+    QVariantMap state;
+    state.insert(QStringLiteral("value"), QStringLiteral("0"));
+    state.insert(QStringLiteral("isDefault"), true);
+    state.insert(QStringLiteral("useImage"), true);
+    state.insert(QStringLiteral("color"), QStringLiteral("-1"));
+    state.insert(QStringLiteral("pic_options"), options);
+    return QVariantList{state};
+}
+
+QRectF fittedTargetRect(const QRectF &rect, const QSizeF &preferredSize)
+{
+    if (rect.isEmpty()) {
+        return QRectF();
+    }
+
+    if (!preferredSize.isValid() || preferredSize.width() <= 0.0 || preferredSize.height() <= 0.0) {
+        return rect;
+    }
+
+    const QSizeF scaled = preferredSize.scaled(rect.size(), Qt::KeepAspectRatio);
+    return QRectF(rect.center().x() - scaled.width() / 2.0,
+                  rect.center().y() - scaled.height() / 2.0,
+                  scaled.width(),
+                  scaled.height());
+}
+
+bool drawCommonPictureDirect(QPainter *painter,
+                             const QRectF &rect,
+                             const QString &groupKey,
+                             const QVariantMap &options)
+{
+    if (painter == nullptr || rect.isEmpty() || groupKey.trimmed().isEmpty()) {
+        return false;
+    }
+    return drawPic(painter, rect, groupKey.trimmed(), options);
+}
+
+qreal effectivePainterScale(const QTransform &transform)
+{
+    const qreal scaleX = std::hypot(transform.m11(), transform.m21());
+    const qreal scaleY = std::hypot(transform.m22(), transform.m12());
+    const qreal scale = qMax(scaleX, scaleY);
+    return std::isfinite(scale) && scale > 0.0 ? scale : 1.0;
+}
+
+} // namespace
+
+QString libraryKey()
+{
+    return QStringLiteral("hmi_picture");
+}
+
+QString libraryDisplayName()
+{
+    return QStringLiteral(u"\u7EC4\u4EF6");
+}
+
+bool isCommonPictureLibrary(const QVariantMap &props)
+{
+    const QString directSource = props.value(QStringLiteral("imageSource")).toString().trimmed();
+    if (!directSource.isEmpty() && containsPicFileName(directSource)) {
+        return true;
+    }
+    for (const QVariant &stateValue : props.value(QStringLiteral("imageStates")).toList()) {
+        const QString source = stateValue.toMap().value(QStringLiteral("imageSource")).toString().trimmed();
+        if (!source.isEmpty() && containsPicFileName(source)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QVector<CategoryEntry> categories()
+{
+    return loadCategories();
+}
+
+QVector<GroupEntry> groupEntriesForCategory(const QString &categoryKey)
+{
+    QVector<GroupEntry> result;
+    const QVector<PicListEntry> entries = loadPicListEntries(categoryKey.trimmed());
+    result.reserve(entries.size());
+    for (const PicListEntry &entry : entries) {
+        if (!entry.key.isEmpty()) {
+            const QString resolvedTitle = entry.title.trimmed().isEmpty()
+                ? defaultTitleForCategory(entry.key)
+                : entry.title;
+            result.push_back({entry.key, resolvedTitle});
+        }
+    }
+    return result;
+}
+
+QStringList groupsForCategory(const QString &categoryKey)
+{
+    QStringList result;
+    const QVector<GroupEntry> entries = groupEntriesForCategory(categoryKey);
+    result.reserve(entries.size());
+    for (const GroupEntry &entry : entries) {
+        if (!entry.key.isEmpty()) {
+            result.push_back(entry.key);
+        }
+    }
+    return result;
+}
+
+QStringList optionValuesForGroup(const QString &groupKey, const QString &optionName)
+{
+    QStringList result;
+    const QString trimmedOptionName = optionName.trimmed();
+    if (trimmedOptionName.isEmpty()) {
+        return result;
+    }
+
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(groupKey.trimmed());
+    for (const ParamDefinition &definition : definitions) {
+        if (definition.name != trimmedOptionName) {
+            continue;
+        }
+        for (const QString &option : definition.options) {
+            const QString trimmedOption = option.trimmed();
+            if (!trimmedOption.isEmpty()) {
+                result.push_back(trimmedOption);
+            }
+        }
+        break;
+    }
+    return result;
+}
+
+QVector<ParamDefinition> paramDefinitionsForGroup(const QString &groupKey)
+{
+    return loadParamDefinitions(groupKey.trimmed());
+}
+
+QVariantMap defaultOptionsForGroup(const QString &groupKey)
+{
+    QVariantMap options;
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(groupKey);
+    for (const ParamDefinition &definition : definitions) {
+        options.insert(definition.name, valueFromDefinition(definition));
+    }
+    return options;
+}
+
+QVariantMap optionsFromProps(const QString &groupKey, const QVariantMap &props)
+{
+    QVariantMap options = defaultOptionsForGroup(groupKey);
+    const QVector<ParamDefinition> definitions = loadParamDefinitions(groupKey);
+    for (const ParamDefinition &definition : definitions) {
+        if (!props.contains(definition.name)) {
+            continue;
+        }
+        const QVariant value = props.value(definition.name);
+        if (!value.isValid()) {
+            continue;
+        }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        const bool isString = value.typeId() == QMetaType::QString;
+#else
+        const bool isString = value.type() == QVariant::String;
+#endif
+        if (isString && value.toString().trimmed().isEmpty()) {
+            continue;
+        }
+        options.insert(definition.name, value);
+    }
+    return normalizeShapeOptions(groupKey, options, props);
+}
+
+QString categoryForProps(const QVariantMap &props)
+{
+    const QVariantMap state = resolveState(props);
+    const QString fileName = groupForState(props, state);
+    PictureCatalogEntry entry;
+    return findPictureByFileName(fileName, &entry) ? entry.groupKey : QString();
+}
+
+QString groupForProps(const QVariantMap &props)
+{
+    const QString directSource = props.value(QStringLiteral("imageSource")).toString().trimmed();
+    if (!directSource.isEmpty()) {
+        return directSource;
+    }
+    const QVariantList states = props.value(QStringLiteral("imageStates")).toList();
+    return states.isEmpty()
+        ? QString()
+        : states.first().toMap().value(QStringLiteral("imageSource")).toString().trimmed();
+}
+
+QString categoryForState(const QVariantMap &props, const QVariantMap &state)
+{
+    Q_UNUSED(state);
+    return categoryForProps(props);
+}
+
+QString groupForState(const QVariantMap &props, const QVariantMap &state)
+{
+    const QString source = state.value(QStringLiteral("imageSource")).toString().trimmed();
+    return source.isEmpty() ? groupForProps(props) : source;
+}
+
+QSizeF preferredSizeForCategory(const QString &categoryKey)
+{
+    const QString trimmedCategory = commonPictureTypeKey(categoryKey);
+    if (trimmedCategory == QStringLiteral("web_button")) {
+        return QSizeF(140.0, 72.0);
+    }
+    if (trimmedCategory == QStringLiteral("container")) {
+        return QSizeF(120.0, 220.0);
+    }
+    return QSizeF(64.0, 64.0);
+}
+
+QSizeF preferredSizeForProps(const QVariantMap &props)
+{
+    return preferredSizeForCategory(categoryForProps(props));
+}
+
+QVariantMap buildPresetProps(const QString &categoryKey, const QString &groupKey)
+{
+    QVariantMap presetProps;
+    const QString trimmedCategory = categoryKey.trimmed();
+    const QString trimmedGroup = groupKey.trimmed();
+    const QString categoryType = commonPictureTypeKey(trimmedCategory);
+    const QVariantMap pictureInfo = queryPicInfo(trimmedGroup);
+    if (pictureInfo.isEmpty()) {
+        return presetProps;
+    }
+
+    presetProps.insert(QStringLiteral("fitMode"), QStringLiteral("contain"));
+
+    const QSizeF preferredSize = preferredSizeForCategory(trimmedCategory);
+    if (preferredSize.isValid()) {
+        presetProps.insert(QStringLiteral("insertDefaultSize"), preferredSize);
+    }
+
+    if (trimmedCategory == QStringLiteral("component.shape")) {
+        const QVariantMap defaultOptions = defaultOptionsForGroup(trimmedGroup);
+        for (auto it = defaultOptions.constBegin(); it != defaultOptions.constEnd(); ++it) {
+            presetProps.insert(it.key(), it.value());
+        }
+        // Use the same initial geometry and style as fulldraw's shape demo.
+        const QString shapeLeaf = QFileInfo(trimmedGroup).completeBaseName();
+        const QString flatPoints = flattenedPointsForShapeGroup(shapeLeaf);
+        const bool parameterDrivenShape = shapeLeaf == QStringLiteral("chamfered_rectangle")
+            || shapeLeaf == QStringLiteral("regular_polygon")
+            || shapeLeaf == QStringLiteral("star_polygon")
+            || shapeLeaf == QStringLiteral("ring");
+        if (!parameterDrivenShape && !flatPoints.isEmpty()) {
+            presetProps.insert(QStringLiteral("points"), flatPoints);
+        } else if (parameterDrivenShape) {
+            // These compute geometry from side_count/point_count/inner_radius_ratio;
+            // remove default points so fulldraw fallback fills the rect.
+            presetProps.remove(QStringLiteral("points"));
+        }
+    }
+
+    QVariantList states;
+    const QVariantList catalogStates = pictureInfo.value(QStringLiteral("states")).toList();
+    for (const QVariant &catalogStateValue : catalogStates) {
+        const QVariantMap catalogState = catalogStateValue.toMap();
+        const QString source = catalogState.value(QStringLiteral("fileName")).toString().trimmed();
+        if (source.isEmpty()) {
+            continue;
+        }
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), catalogState.value(QStringLiteral("value")));
+        state.insert(QStringLiteral("isDefault"), catalogState.value(QStringLiteral("isDefault")));
+        state.insert(QStringLiteral("useImage"), true);
+        state.insert(QStringLiteral("color"), QStringLiteral("-1"));
+        state.insert(QStringLiteral("imageSource"), source);
+        state.insert(QStringLiteral("pic_options"), defaultOptionsForGroup(source));
+        states.append(state);
+    }
+    if (states.isEmpty()) {
+        return QVariantMap();
+    }
+
+    if (categoryType == QStringLiteral("container")) {
+        // A container's `value` parameter is its continuous liquid level, not
+        // the image-state selector. Keep the catalog defaults at the props
+        // root and in each render state so designer and runtime start aligned.
+        const QVariantMap defaultOptions = defaultOptionsForGroup(trimmedGroup);
+        for (auto it = defaultOptions.constBegin(); it != defaultOptions.constEnd(); ++it) {
+            QVariant controlValue = it.value();
+            if (it.key() == QStringLiteral("value")
+                || it.key() == QStringLiteral("wallThickness")) {
+                bool ok = false;
+                const double normalizedValue = controlValue.toDouble(&ok);
+                if (ok && normalizedValue >= 0.0 && normalizedValue <= 1.0) {
+                    controlValue = normalizedValue * 100.0;
+                }
+            }
+            presetProps.insert(it.key(), controlValue);
+        }
+        for (int index = 0; index < states.size(); ++index) {
+            QVariantMap state = states.at(index).toMap();
+            QVariantMap options = state.value(QStringLiteral("pic_options")).toMap();
+            for (auto it = defaultOptions.constBegin(); it != defaultOptions.constEnd(); ++it) {
+                options.insert(it.key(), it.value());
+            }
+            state.insert(QStringLiteral("pic_options"), options);
+            states[index] = state;
+        }
+    } else {
+        const bool multiState = pictureInfo.value(QStringLiteral("isMultiState")).toBool();
+        presetProps.insert(QStringLiteral("value"), multiState
+            ? states.first().toMap().value(QStringLiteral("value"))
+            : QVariant(QStringLiteral("0")));
+    }
+    presetProps.insert(QStringLiteral("imageStates"), states);
+    if (states.size() == 2) {
+        // Two-state Common Pic controls use state 0 as the released artwork
+        // and state 1 as the pressed artwork.  Persist the default in the
+        // generated preset itself so drag/drop and AI-created controls behave
+        // like the checked property shown by the editor.
+        presetProps.insert(QStringLiteral("hoverDarken"), true);
+    }
+    return presetProps;
+}
+
+QVariantMap buildNormalPicPresetProps(const QString &groupKey, const QString &picId)
+{
+    return buildPresetProps(groupKey, picId);
+}
+
+QVector<PictureCatalogEntry> allPictures()
+{
+    // The fulldraw catalog and its default presets are compiled resources.
+    // Renderability is validated by CommonPictureCatalogTest during the build;
+    // repeating that full render pass during every application startup blocks
+    // the GUI thread for several seconds.
+    static const QVector<PictureCatalogEntry> compiledEntries = []() {
+        QVector<PictureCatalogEntry> result;
+        const QVector<PictureCatalogEntry> entries = pictureIndex();
+        result.reserve(entries.size());
+        for (const PictureCatalogEntry &entry : entries) {
+            if (!isCompileTimeExcludedPicture(entry)) {
+                result.push_back(entry);
+            }
+        }
+        return result;
+    }();
+    return compiledEntries;
+}
+
+bool findPictureByFileName(const QString &fileName, PictureCatalogEntry *entry)
+{
+    static const QHash<QString, PictureCatalogEntry> entriesByFileName = []() {
+        QHash<QString, PictureCatalogEntry> result;
+        for (const PictureCatalogEntry &picture : allPictures()) {
+            result.insert(picture.pictureKey.trimmed().toCaseFolded(), picture);
+            const QVariantList states = queryPicInfo(picture.pictureKey)
+                                            .value(QStringLiteral("states")).toList();
+            for (const QVariant &stateValue : states) {
+                const QString stateFileName = stateValue.toMap()
+                                                  .value(QStringLiteral("fileName"))
+                                                  .toString().trimmed();
+                if (!stateFileName.isEmpty())
+                    result.insert(stateFileName.toCaseFolded(), picture);
+            }
+        }
+        return result;
+    }();
+
+    const auto found = entriesByFileName.constFind(HmiDraw::shortName(fileName).toCaseFolded());
+    if (found == entriesByFileName.constEnd()) {
+        if (entry != nullptr) *entry = PictureCatalogEntry();
+        return false;
+    }
+    if (entry != nullptr) *entry = found.value();
+    return true;
+}
+
+void warmUp()
+{
+    // Keep the entry point for callers, but only build the fixed text index and
+    // version. Preview pixmaps are rendered on demand by the visible gallery.
+    (void)pictureIndex();
+    (void)catalogVersion();
+}
+
+bool hasVisiblePixels(const QPixmap &pixmap)
+{
+    return visiblePixelCount(pixmap) > 0;
+}
+
+int visiblePixelCount(const QPixmap &pixmap)
+{
+    if (pixmap.isNull()) return 0;
+    const QImage image = pixmap.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    int count = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        const QRgb *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            if (qAlpha(row[x]) > 0) ++count;
+        }
+    }
+    return count;
+}
+
+QString catalogVersion()
+{
+    static const QString version = []() {
+        QByteArray canonical;
+        const QVector<PictureCatalogEntry> entries = allPictures();
+        for (const PictureCatalogEntry &entry : entries) {
+            QJsonObject row{{QStringLiteral("category"), entry.categoryKey},
+                            {QStringLiteral("group"), entry.groupKey},
+                            {QStringLiteral("picture"), entry.pictureKey},
+                            {QStringLiteral("title"), entry.title},
+                            {QStringLiteral("preset"), QJsonObject::fromVariantMap(
+                                 entry.categoryKey == QStringLiteral("normal")
+                                     ? buildNormalPicPresetProps(entry.groupKey, entry.pictureKey)
+                                     : buildPresetProps(entry.groupKey, entry.pictureKey))},
+                            {QStringLiteral("parameterDefaults"), QJsonObject::fromVariantMap(defaultOptionsForGroup(entry.groupKey))}};
+            canonical += QJsonDocument(row).toJson(QJsonDocument::Compact);
+            canonical += '\n';
+        }
+        return QString::fromLatin1(QCryptographicHash::hash(
+            canonical, QCryptographicHash::Sha256).toHex());
+    }();
+    return version;
+}
+
+QVariantMap catalogDiagnostics()
+{
+    const int registered = pictureIndex().size();
+    const int renderable = allPictures().size();
+    return QVariantMap{{QStringLiteral("catalogVersion"), catalogVersion()},
+                       {QStringLiteral("registeredEntryCount"), registered},
+                       {QStringLiteral("renderableEntryCount"), renderable},
+                       {QStringLiteral("excludedEntryCount"), qMax(0, registered - renderable)},
+                       {QStringLiteral("renderabilityValidated"), true},
+                       {QStringLiteral("searchBackend"), QStringLiteral("display_name_filter")}};
+}
+
+bool resolveSemanticSelection(const QString &requestedSelectionId, PictureCatalogEntry *entry)
+{
+    Q_UNUSED(requestedSelectionId);
+    Q_UNUSED(entry);
+    // Picture AI selection is intentionally unavailable until the designer
+    // owns a separate, explicit AI picture definition.
+    return false;
+}
+
+QVector<PictureCatalogEntry> searchPictures(const QString &query,
+                                            const QString &categoryKey,
+                                            int limit)
+{
+    const QString normalizedQuery = query.trimmed();
+    const QString categoryFilter = categoryKey.trimmed();
+    const int maxEntries = qBound(1, limit, 100);
+    QVector<PictureCatalogEntry> result;
+    result.reserve(maxEntries);
+    for (const PictureCatalogEntry &entry : allPictures()) {
+        if (!categoryFilter.isEmpty() && entry.categoryKey != categoryFilter) continue;
+        if (!normalizedQuery.isEmpty()
+            && !entry.pictureKey.contains(normalizedQuery, Qt::CaseInsensitive)
+            && !entry.title.contains(normalizedQuery, Qt::CaseInsensitive)) {
+            continue;
+        }
+        result.push_back(entry);
+        if (result.size() >= maxEntries) break;
+    }
+    return result;
+}
+
+QVariantMap buildPresetProps(const PictureCatalogEntry &entry)
+{
+    return entry.categoryKey == QStringLiteral("normal")
+        ? buildNormalPicPresetProps(entry.groupKey, entry.pictureKey)
+        : buildPresetProps(entry.groupKey, entry.pictureKey);
+}
+
+bool buildConfiguredPreset(const PictureCatalogEntry &entry,
+                           const QString &stateValue,
+                           const QVariantMap &overrides,
+                           QVariantMap *preset,
+                           QString *errorMessage)
+{
+    if (preset == nullptr) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("No preset output was supplied.");
+        return false;
+    }
+    QVariantMap configured = buildPresetProps(entry);
+    QHash<QString, ParamDefinition> definitions;
+    const auto addDefinitions = [&definitions](const QVector<ParamDefinition> &items) {
+        for (const ParamDefinition &definition : items) definitions.insert(definition.name, definition);
+    };
+    addDefinitions(paramDefinitionsForGroup(entry.groupKey));
+    addDefinitions(paramDefinitionsForGroup(entry.pictureKey));
+
+    QSet<QString> configurableKeys;
+    for (auto it = definitions.constBegin(); it != definitions.constEnd(); ++it)
+        configurableKeys.insert(it.key());
+    for (const QVariant &stateVariant : configured.value(QStringLiteral("imageStates")).toList()) {
+        const QVariantMap options = stateVariant.toMap().value(QStringLiteral("pic_options")).toMap();
+        for (auto it = options.constBegin(); it != options.constEnd(); ++it) configurableKeys.insert(it.key());
+    }
+    for (auto it = configured.constBegin(); it != configured.constEnd(); ++it) {
+        if (definitions.contains(it.key())) configurableKeys.insert(it.key());
+    }
+
+    const QVariantMap effectiveOverrides = overrides;
+
+    QVariantMap validatedOverrides;
+    for (auto it = effectiveOverrides.constBegin(); it != effectiveOverrides.constEnd(); ++it) {
+        const QString key = it.key().trimmed();
+        if (!configurableKeys.contains(key)) {
+            if (errorMessage != nullptr) *errorMessage = QStringLiteral("Unsupported Common Pic parameter: %1").arg(key);
+            return false;
+        }
+        QVariant value = it.value();
+        const auto definition = definitions.constFind(key);
+        if (definition != definitions.constEnd()) {
+            if (definition->type == QStringLiteral("int")) {
+                bool integerOk = false;
+                const int integerValue = value.toString().toInt(&integerOk);
+                if (!integerOk) {
+                    if (errorMessage != nullptr) *errorMessage = QStringLiteral("Common Pic parameter %1 must be an integer.").arg(key);
+                    return false;
+                }
+                value = integerValue;
+            }
+            if (!definition->options.isEmpty()
+                && !definition->options.contains(value.toString().trimmed())) {
+                if (errorMessage != nullptr) *errorMessage = QStringLiteral("Unsupported value for Common Pic parameter %1.").arg(key);
+                return false;
+            }
+        }
+        validatedOverrides.insert(key, value);
+    }
+
+    const QString requestedState = stateValue.trimmed();
+    QVariantList states = configured.value(QStringLiteral("imageStates")).toList();
+    if (!requestedState.isEmpty()) {
+        bool found = false;
+        for (const QVariant &stateVariant : states) {
+            if (stateVariant.toMap().value(QStringLiteral("value")).toString().trimmed() == requestedState) {
+                found = true;
+                break;
+            }
+        }
+        if (!states.isEmpty() && !found) {
+            if (errorMessage != nullptr) *errorMessage = QStringLiteral("Unsupported Common Pic state: %1").arg(requestedState);
+            return false;
+        }
+        if (!states.isEmpty()
+            && commonPictureTypeKey(categoryForProps(configured)) != QStringLiteral("container")) {
+            configured.insert(QStringLiteral("value"), requestedState);
+        }
+    }
+
+    for (auto it = validatedOverrides.constBegin(); it != validatedOverrides.constEnd(); ++it) {
+        if (configured.contains(it.key())) configured.insert(it.key(), it.value());
+    }
+    for (int index = 0; index < states.size(); ++index) {
+        QVariantMap state = states.at(index).toMap();
+        QVariantMap options = state.value(QStringLiteral("pic_options")).toMap();
+        for (auto it = validatedOverrides.constBegin(); it != validatedOverrides.constEnd(); ++it) {
+            if (options.contains(it.key())) options.insert(it.key(), it.value());
+        }
+        state.insert(QStringLiteral("pic_options"), options);
+        states[index] = state;
+    }
+    if (!states.isEmpty()) configured.insert(QStringLiteral("imageStates"), states);
+    *preset = configured;
+    return true;
+}
+
+bool buildReplacementPropertyChanges(const QVariantMap &existingProps,
+                                     const PictureCatalogEntry &entry,
+                                     const QString &stateValue,
+                                     const QVariantMap &overrides,
+                                     QVariantMap *propertyChanges,
+                                     QVariantList *removedProperties,
+                                     QString *errorMessage)
+{
+    if (propertyChanges == nullptr || removedProperties == nullptr) {
+        if (errorMessage != nullptr)
+            *errorMessage = QStringLiteral("No Common Pic replacement output was supplied.");
+        return false;
+    }
+
+    QVariantMap preset;
+    if (!buildConfiguredPreset(entry, stateValue, overrides, &preset, errorMessage))
+        return false;
+    preset.remove(QStringLiteral("insertDefaultSize"));
+    preset.remove(QStringLiteral("widgetId"));
+    const QString existingFitMode = existingProps.value(QStringLiteral("fitMode"))
+        .toString().trimmed();
+    if (!existingFitMode.isEmpty()) preset.insert(QStringLiteral("fitMode"), existingFitMode);
+
+    QSet<QString> picturePropertyKeys{
+        QStringLiteral("pic_lib"), QStringLiteral("pic_category"),
+        QStringLiteral("pic_group"), QStringLiteral("pic_options"),
+        QStringLiteral("imageSource"), QStringLiteral("iconSource"),
+        QStringLiteral("imageStates"), QStringLiteral("value")
+    };
+    const auto addParameterKeys = [&picturePropertyKeys](const QString &group) {
+        for (const ParamDefinition &definition : paramDefinitionsForGroup(group))
+            picturePropertyKeys.insert(definition.name);
+    };
+    addParameterKeys(groupForProps(existingProps));
+    for (const QVariant &stateVariant : existingProps.value(QStringLiteral("imageStates")).toList())
+        addParameterKeys(groupForState(existingProps, stateVariant.toMap()));
+
+    QVariantList removed;
+    for (const QString &key : picturePropertyKeys) {
+        if (existingProps.contains(key) && !preset.contains(key))
+            removed.append(key);
+    }
+    *propertyChanges = preset;
+    *removedProperties = removed;
+    return true;
+}
+
+QVariantMap describePicture(const PictureCatalogEntry &entry)
+{
+    QVariantMap preset;
+    QString presetError;
+    if (!buildConfiguredPreset(entry, QString(), QVariantMap(), &preset, &presetError))
+        preset = buildPresetProps(entry);
+    QVariantMap description;
+    description.insert(QStringLiteral("category"), entry.categoryKey);
+    description.insert(QStringLiteral("group"), entry.groupKey);
+    description.insert(QStringLiteral("picture"), entry.pictureKey);
+    description.insert(QStringLiteral("title"), entry.title);
+    description.insert(QStringLiteral("catalogVersion"), catalogVersion());
+    const bool interactive = entry.groupKey.contains(QStringLiteral("button"), Qt::CaseInsensitive)
+        || entry.pictureKey.contains(QStringLiteral("button"), Qt::CaseInsensitive);
+    description.insert(QStringLiteral("recommendedWidgetType"),
+                       interactive ? QStringLiteral("button") : QStringLiteral("picture"));
+    description.insert(QStringLiteral("interactiveCandidate"), interactive);
+
+    const QSizeF size = preferredSizeForProps(preset);
+    description.insert(QStringLiteral("preferredSize"),
+                       QVariantMap{{QStringLiteral("width"), size.width()},
+                                   {QStringLiteral("height"), size.height()}});
+
+    QVariantList parameters;
+    const QVariantMap defaults = defaultOptionsForGroup(entry.groupKey);
+    for (const ParamDefinition &definition : paramDefinitionsForGroup(entry.groupKey)) {
+        QVariantMap parameter;
+        parameter.insert(QStringLiteral("name"), definition.name);
+        parameter.insert(QStringLiteral("type"), definition.type);
+        parameter.insert(QStringLiteral("default"),
+                         defaults.value(definition.name, definition.defaultValue));
+        if (!definition.options.isEmpty()) parameter.insert(QStringLiteral("options"), definition.options);
+        parameters.append(parameter);
+    }
+    description.insert(QStringLiteral("parameters"), parameters);
+
+    QVariantList states;
+    const QVariantList presetStates = preset.value(QStringLiteral("imageStates")).toList();
+    for (const QVariant &variant : presetStates) {
+        const QVariantMap source = variant.toMap();
+        if (source.isEmpty()) continue;
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), source.value(QStringLiteral("value")));
+        state.insert(QStringLiteral("isDefault"), source.value(QStringLiteral("isDefault")).toBool());
+        state.insert(QStringLiteral("category"), categoryForState(preset, source));
+        state.insert(QStringLiteral("group"), groupForState(preset, source));
+        states.append(state);
+    }
+    description.insert(QStringLiteral("states"), states);
+    description.insert(QStringLiteral("defaultValue"), preset.value(QStringLiteral("value")));
+    return description;
+}
+
+bool isDecorativePipePicture(const PictureCatalogEntry &entry)
+{
+    const QString identity = (entry.categoryKey + QLatin1Char('|') + entry.groupKey
+                              + QLatin1Char('|') + entry.pictureKey).toLower();
+    return identity.contains(QStringLiteral("company.pipes_1"))
+            || identity.contains(QStringLiteral("company.pipes_2"))
+            || identity.contains(QStringLiteral("company.pipes_3"));
+}
+
+bool isFormalStateBindingAllowed(const PictureCatalogEntry &entry)
+{
+    const QVariantList states = buildPresetProps(entry)
+                                    .value(QStringLiteral("imageStates"))
+                                    .toList();
+    if (states.size() < 2) return false;
+    QSet<int> numericValues;
+    for (const QVariant &stateValue : states) {
+        const QString value = stateValue.toMap()
+                                  .value(QStringLiteral("value"))
+                                  .toString().trimmed();
+        bool ok = false;
+        const int numericValue = value.toInt(&ok);
+        if (!ok || numericValues.contains(numericValue)) return false;
+        numericValues.insert(numericValue);
+    }
+    return numericValues.contains(0) && numericValues.contains(1);
+}
+
+QVariantMap resolveState(const QVariantMap &props)
+{
+    const QString currentValue = props.value(QStringLiteral("value")).toString().trimmed();
+    QVariantMap defaultState;
+    QVariantMap matchedState;
+    QVariantMap firstState;
+    const QVariantList states = props.value(QStringLiteral("imageStates")).toList();
+    for (const QVariant &entry : states) {
+        const QVariantMap state = entry.toMap();
+        if (state.isEmpty()) {
+            continue;
+        }
+        if (firstState.isEmpty()) {
+            firstState = state;
+        }
+        if (defaultState.isEmpty() && state.value(QStringLiteral("isDefault")).toBool()) {
+            defaultState = state;
+        }
+        if (!currentValue.isEmpty()
+            && state.value(QStringLiteral("value")).toString().trimmed() == currentValue) {
+            matchedState = state;
+        }
+    }
+
+    if (!matchedState.isEmpty()) {
+        return matchedState;
+    }
+    if (!defaultState.isEmpty()) {
+        return defaultState;
+    }
+    return firstState;
+}
+
+QVariantMap stateOptions(const QVariantMap &state)
+{
+    return state.value(QStringLiteral("pic_options")).toMap();
+}
+
+QVariantMap resolvedStateOptions(const QVariantMap &props, const QVariantMap &state)
+{
+    const QString categoryKey = categoryForState(props, state);
+    const QString groupKey = groupForState(props, state);
+    const auto normalizedOptions = [&](QVariantMap options) {
+        if (categoryKey != QStringLiteral("component.shape")) {
+            return options;
+        }
+
+        // Standard-shape geometry is edited on the control itself (including
+        // direct manipulation by the canvas handles).  The catalog state still
+        // contains the library registration defaults, so letting it win here
+        // turns diamond/parallelogram/trapezoid into the same inset rectangle
+        // and ignores every subsequently edited point.  Root properties are
+        // the persisted, current shape values and must override those defaults.
+        for (const ParamDefinition &definition : paramDefinitionsForGroup(groupKey)) {
+            if (!props.contains(definition.name)) {
+                continue;
+            }
+            const QVariant value = props.value(definition.name);
+            if (!value.isValid()) {
+                continue;
+            }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            const bool isString = value.typeId() == QMetaType::QString;
+#else
+            const bool isString = value.type() == QVariant::String;
+#endif
+            if (isString && value.toString().trimmed().isEmpty()) {
+                continue;
+            }
+            options.insert(definition.name, value);
+        }
+        return normalizeShapeOptions(groupKey, options, props);
+    };
+    const QVariantMap savedOptions = stateOptions(state);
+    const QString pictureState = state.value(QStringLiteral("pic_state")).toString().trimmed();
+    if (pictureState.isEmpty()) {
+        return normalizedOptions(savedOptions);
+    }
+
+    const QVariantMap sourcePreset = buildPresetProps(categoryForState(props, state),
+                                                       groupForState(props, state));
+    QVariantMap sourceState;
+    const QVariantList sourceStates = sourcePreset.value(QStringLiteral("imageStates")).toList();
+    for (const QVariant &entry : sourceStates) {
+        const QVariantMap candidate = entry.toMap();
+        if (candidate.value(QStringLiteral("value")).toString().trimmed() == pictureState) {
+            sourceState = candidate;
+            break;
+        }
+    }
+    QVariantMap options = stateOptions(sourceState);
+    if (options.isEmpty()) {
+        return normalizedOptions(savedOptions);
+    }
+
+    // The catalog uses these keys to choose the concrete visual state. Other
+    // saved options are user styling overrides and must remain authoritative.
+    static const QSet<QString> stateSelectorKeys{
+        QStringLiteral("id"), QStringLiteral("state"), QStringLiteral("value")};
+    for (auto it = savedOptions.constBegin(); it != savedOptions.constEnd(); ++it) {
+        if (!stateSelectorKeys.contains(it.key())) {
+            options.insert(it.key(), it.value());
+        }
+    }
+    return normalizedOptions(options);
+}
+
+bool paint(QPainter *painter,
+           const QRectF &rect,
+           const QString &categoryKey,
+           const QString &groupKey,
+           const QVariantMap &options)
+{
+    if (painter == nullptr || rect.isEmpty() || groupKey.trimmed().isEmpty()) {
+        return false;
+    }
+    Q_UNUSED(categoryKey);
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setRenderHint(QPainter::TextAntialiasing, true);
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const bool ok = drawCommonPictureDirect(painter, rect, groupKey, options);
+    painter->restore();
+    return ok;
+}
+
+bool paint(QPainter *painter, const QRectF &rect, const QVariantMap &props)
+{
+    if (!isCommonPictureLibrary(props)) {
+        return false;
+    }
+
+    const QVariantMap state = resolveState(props);
+    return paint(painter,
+                 rect,
+                 categoryForState(props, state),
+                 groupForState(props, state),
+                 resolvedStateOptions(props, state));
+}
+
+QPixmap renderPreviewPixmap(const QString &categoryKey,
+                            const QString &groupKey,
+                            const QVariantMap &options,
+                            const QSize &canvasSize,
+                            qreal devicePixelRatio)
+{
+    QElapsedTimer timer;
+    timer.start();
+    if (!canvasSize.isValid() || canvasSize.width() <= 0 || canvasSize.height() <= 0) {
+        return QPixmap();
+    }
+
+    const QSize backingSize(qMax(1, qRound(canvasSize.width() * devicePixelRatio)),
+                            qMax(1, qRound(canvasSize.height() * devicePixelRatio)));
+    QPixmap canvas(backingSize);
+    canvas.setDevicePixelRatio(devicePixelRatio);
+    canvas.fill(Qt::transparent);
+
+    QRectF drawRect(QPointF(0.0, 0.0), QSizeF(canvasSize));
+    if (categoryKey.trimmed() == QStringLiteral("component.shape")) {
+        // Geometry presets are not uniform: rectangles and circles are
+        // generated directly from the target box, whereas paths use points.
+        // Give every standard-shape preview the same physical safety inset so
+        // its stroke cannot cross a cell edge or be clipped by QIcon.
+        constexpr qreal kShapePreviewInset = 3.0;
+        drawRect.adjust(kShapePreviewInset,
+                        kShapePreviewInset,
+                        -kShapePreviewInset,
+                        -kShapePreviewInset);
+    }
+
+    QPainter painter(&canvas);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    if (!drawCommonPictureDirect(&painter, drawRect, groupKey, options)) {
+        return QPixmap();
+    }
+    return canvas;
+}
+
+} // namespace CommonPictureCatalog

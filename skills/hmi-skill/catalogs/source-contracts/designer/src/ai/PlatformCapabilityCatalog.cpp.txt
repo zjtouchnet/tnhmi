@@ -1,0 +1,1104 @@
+#include "ai/PlatformCapabilityCatalog.h"
+#include "ai/PlatformCapabilityRules.h"
+#include "ai/ProjectDataCapabilityCatalog.h"
+
+#include "common/CommonPictureCatalog.h"
+#include "device/DevicePluginCatalogService.h"
+#include "editor/PipeControl.h"
+#include "editor/WidgetDefaults.h"
+#include "editor/bcg_chart_gauge/BCGChartGaugeCatalog.h"
+#include "editor/lua/LuaApiCatalog.h"
+
+#include <QCryptographicHash>
+#include <QColor>
+#include <QFile>
+#include <QJsonDocument>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QSaveFile>
+#include <QSet>
+
+#include <cmath>
+
+namespace {
+
+double colorLuminance(const QColor &color)
+{
+    const auto linear = [](int channel) {
+        const double value = channel / 255.0;
+        return value <= 0.04045 ? value / 12.92
+                               : std::pow((value + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(color.red())
+        + 0.7152 * linear(color.green())
+        + 0.0722 * linear(color.blue());
+}
+
+double colorContrastRatio(const QColor &first, const QColor &second)
+{
+    const double firstLuminance = colorLuminance(first);
+    const double secondLuminance = colorLuminance(second);
+    return (std::max(firstLuminance, secondLuminance) + 0.05)
+        / (std::min(firstLuminance, secondLuminance) + 0.05);
+}
+
+QVariantMap mergedStyle(const QVariantMap &defaults,
+                        const QVariantMap &properties,
+                        const QString &propertyName)
+{
+    QVariantMap style = defaults.value(propertyName).toMap();
+    const QVariantMap overrideStyle = properties.value(propertyName).toMap();
+    for (auto it = overrideStyle.cbegin(); it != overrideStyle.cend(); ++it)
+        style.insert(it.key(), it.value());
+    return style;
+}
+
+QString jsonType(const QVariant &value)
+{
+    switch (value.typeId()) {
+    case QMetaType::Bool: return QStringLiteral("boolean");
+    case QMetaType::Int: case QMetaType::UInt: case QMetaType::LongLong:
+    case QMetaType::ULongLong: return QStringLiteral("integer");
+    case QMetaType::Double: return QStringLiteral("number");
+    case QMetaType::QVariantList: case QMetaType::QStringList: return QStringLiteral("array");
+    case QMetaType::QVariantMap: return QStringLiteral("object");
+    default: return QStringLiteral("string");
+    }
+}
+
+QJsonObject numericConstraint(double minimum, double maximum, int decimals,
+                              double step, const QString &unit = {})
+{
+    QJsonObject result{{QStringLiteral("minimum"), minimum},
+                       {QStringLiteral("maximum"), maximum},
+                       {QStringLiteral("decimals"), decimals},
+                       {QStringLiteral("multipleOf"), step}};
+    if (!unit.isEmpty()) result.insert(QStringLiteral("unit"), unit);
+    return result;
+}
+
+void mergeSchema(QJsonObject *target, const QJsonObject &addition)
+{
+    if (target == nullptr) return;
+    for (auto it = addition.constBegin(); it != addition.constEnd(); ++it)
+        target->insert(it.key(), it.value());
+}
+
+QJsonObject enrichPropertySchema(const QString &widgetType,
+                                 const QString &propertyName,
+                                 QJsonObject schema)
+{
+    schema.insert(QStringLiteral("constraintSource"),
+                  QStringLiteral("runtime-editor-shared-contract"));
+    if (propertyName == QStringLiteral("rightLevel")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("integer"));
+        mergeSchema(&schema, numericConstraint(0, 9, 0, 1));
+        schema.insert(QStringLiteral("unit"), QStringLiteral("permission-level"));
+    } else if (propertyName == QStringLiteral("decimalPlaces")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("integer"));
+        mergeSchema(&schema, numericConstraint(0, 6, 0, 1));
+    }
+
+    if (propertyName == QStringLiteral("security")) {
+        QJsonObject nested = schema.value(QStringLiteral("properties")).toObject();
+        const auto constrainNested = [&nested](const QString &name,
+                                               const QJsonObject &constraint) {
+            QJsonObject item = nested.value(name).toObject();
+            mergeSchema(&item, constraint);
+            item.insert(QStringLiteral("constraintSource"),
+                        QStringLiteral("CommonSecurityPropertiesPage"));
+            nested.insert(name, item);
+        };
+        constrainNested(QStringLiteral("minimumPressTimeSeconds"),
+                        numericConstraint(0.1, 60.0, 1, 0.1, QStringLiteral("s")));
+        constrainNested(QStringLiteral("confirmTimeoutSeconds"),
+                        numericConstraint(1, 999, 0, 1, QStringLiteral("s")));
+        QJsonObject disabledBehavior = nested.value(QStringLiteral("disabledBehavior")).toObject();
+        disabledBehavior.insert(QStringLiteral("enum"),
+                                QJsonArray{QStringLiteral("ignore"), QStringLiteral("disable")});
+        disabledBehavior.insert(QStringLiteral("constraintSource"),
+                                QStringLiteral("CommonSecurityPropertiesPage"));
+        nested.insert(QStringLiteral("disabledBehavior"), disabledBehavior);
+        schema.insert(QStringLiteral("properties"), nested);
+        schema.insert(QStringLiteral("allOf"), QJsonArray{
+            QJsonObject{{QStringLiteral("not"), QJsonObject{
+                {QStringLiteral("properties"), QJsonObject{
+                    {QStringLiteral("minimumPressTime"), QJsonObject{{QStringLiteral("const"), true}}},
+                    {QStringLiteral("confirmBeforeOperation"), QJsonObject{{QStringLiteral("const"), true}}}}},
+                {QStringLiteral("required"), QJsonArray{
+                    QStringLiteral("minimumPressTime"), QStringLiteral("confirmBeforeOperation")}}}}}});
+    }
+
+    if (widgetType != QStringLiteral("pipe")) return schema;
+    if (propertyName == QStringLiteral("pipe.type")) {
+        QJsonArray values;
+        QSet<QString> seen;
+        for (const PipeGalleryEntry &entry : pipeGalleryEntries()) {
+            const QString value = entry.presetProps.value(QStringLiteral("pipe.type")).toString();
+            if (!value.isEmpty() && !seen.contains(value)) {
+                seen.insert(value);
+                values.append(value);
+            }
+        }
+        schema.insert(QStringLiteral("enum"), values);
+    } else if (propertyName == QStringLiteral("pipe.rotation.orientation")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("integer"));
+        schema.insert(QStringLiteral("enum"), QJsonArray{0, 1, 2, 3});
+    } else if (propertyName == QStringLiteral("pipe.fluid_type")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("integer"));
+        schema.insert(QStringLiteral("enum"), QJsonArray{0, 1, 2, 3, 4, 5, 6});
+    } else if (propertyName == QStringLiteral("pipe.flow_direction")
+               || propertyName == QStringLiteral("pipe.main_run_flow_direction")
+               || propertyName == QStringLiteral("pipe.branch_run_flow_direction")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("integer"));
+        schema.insert(QStringLiteral("enum"), QJsonArray{-1, 1});
+    } else if (propertyName == QStringLiteral("pipe.endpoint_flow_directions")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("object"));
+        schema.insert(QStringLiteral("additionalProperties"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("integer")},
+            {QStringLiteral("enum"), QJsonArray{-1, 0, 1}}});
+        schema.insert(QStringLiteral("description"), QStringLiteral(
+            "Optional per-port directions for tee/cross: -1 flows away from the junction, "
+            "0 is stopped, and 1 flows toward the junction. Keys are the stable local "
+            "endpoint IDs published in pipeSchema. Missing keys preserve the legacy "
+            "main/branch direction."));
+    } else if (propertyName == QStringLiteral("pipe.state")) {
+        schema.insert(QStringLiteral("type"), QStringLiteral("integer"));
+        schema.insert(QStringLiteral("enum"), QJsonArray{0, 1, 2, 3, 4});
+    } else if (propertyName == QStringLiteral("pipe.fluid_width_ratio")) {
+        mergeSchema(&schema, numericConstraint(0.2, 2.0, 2, 0.05));
+    } else if (propertyName == QStringLiteral("pipe.flow_speed")) {
+        mergeSchema(&schema, numericConstraint(0.0, 100.0, 1, 1.0));
+    } else if (propertyName == QStringLiteral("pipe.flow_particle_size_scale")) {
+        mergeSchema(&schema, numericConstraint(0.0, 10.0, 2, 0.05));
+    } else if (propertyName == QStringLiteral("pipe.flow_particle_length")
+               || propertyName == QStringLiteral("pipe.flow_particle_spacing")) {
+        mergeSchema(&schema, numericConstraint(0.0, 500.0, 1, 1.0));
+    } else if (propertyName == QStringLiteral("pipe.outer_width_override")
+               || propertyName == QStringLiteral("pipe.main_run_outer_width_override")
+               || propertyName == QStringLiteral("pipe.branch_run_outer_width_override")) {
+        mergeSchema(&schema, numericConstraint(0.0, 1000.0, 1, 1.0));
+    }
+    if (propertyName.startsWith(QStringLiteral("pipe.flow_"))
+        && propertyName != QStringLiteral("pipe.flow_direction")
+        && propertyName != QStringLiteral("pipe.flow_phase")) {
+        schema.insert(QStringLiteral("enabledWhen"), QJsonObject{
+            {QStringLiteral("property"), QStringLiteral("pipe.enable_flow")},
+            {QStringLiteral("equals"), true}});
+    }
+    return schema;
+}
+
+QJsonObject schemaFor(const QVariant &value)
+{
+    QJsonObject schema{{QStringLiteral("type"), jsonType(value)},
+                       {QStringLiteral("default"), QJsonValue::fromVariant(value)}};
+    if (value.typeId() == QMetaType::QVariantMap) {
+        QJsonObject properties;
+        const QVariantMap values = value.toMap();
+        for (auto it = values.cbegin(); it != values.cend(); ++it)
+            properties.insert(it.key(), schemaFor(it.value()));
+        schema.insert(QStringLiteral("properties"), properties);
+    } else if (value.typeId() == QMetaType::QVariantList && !value.toList().isEmpty()) {
+        schema.insert(QStringLiteral("items"), schemaFor(value.toList().first()));
+    } else if (value.typeId() == QMetaType::QStringList) {
+        schema.insert(QStringLiteral("items"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    }
+    return schema;
+}
+
+bool jsonValueMatchesSchema(const QJsonValue &value,
+                            const QJsonObject &schema,
+                            const QString &path,
+                            QString *reason)
+{
+    const QString type = schema.value(QStringLiteral("type")).toString();
+    const bool integer = value.isDouble()
+        && std::isfinite(value.toDouble())
+        && std::floor(value.toDouble()) == value.toDouble();
+    const bool typeMatches = type.isEmpty()
+        || (type == QStringLiteral("boolean") && value.isBool())
+        || (type == QStringLiteral("string") && value.isString())
+        || (type == QStringLiteral("integer") && integer)
+        || (type == QStringLiteral("number") && value.isDouble()
+            && std::isfinite(value.toDouble()))
+        || (type == QStringLiteral("array") && value.isArray())
+        || (type == QStringLiteral("object") && value.isObject());
+    if (!typeMatches) {
+        if (reason) *reason = QStringLiteral("%1 must be JSON type '%2'.").arg(path, type);
+        return false;
+    }
+
+    const QJsonArray allowed = schema.value(QStringLiteral("enum")).toArray();
+    if (!allowed.isEmpty() && !allowed.contains(value)) {
+        if (reason) *reason = QStringLiteral("%1 is not in the published enum.").arg(path);
+        return false;
+    }
+    if (value.isDouble()) {
+        const double number = value.toDouble();
+        if (schema.contains(QStringLiteral("minimum"))
+            && number < schema.value(QStringLiteral("minimum")).toDouble()) {
+            if (reason) *reason = QStringLiteral("%1 is below the published minimum.").arg(path);
+            return false;
+        }
+        if (schema.contains(QStringLiteral("maximum"))
+            && number > schema.value(QStringLiteral("maximum")).toDouble()) {
+            if (reason) *reason = QStringLiteral("%1 exceeds the published maximum.").arg(path);
+            return false;
+        }
+        const double multiple = schema.value(QStringLiteral("multipleOf")).toDouble();
+        if (multiple > 0.0) {
+            const double quotient = number / multiple;
+            if (std::abs(quotient - std::round(quotient)) > 1e-8) {
+                if (reason) *reason = QStringLiteral("%1 does not match the published step.").arg(path);
+                return false;
+            }
+        }
+    }
+    if (value.isObject()) {
+        const QJsonObject published = schema.value(QStringLiteral("properties")).toObject();
+        const QJsonObject object = value.toObject();
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            const QString nestedPath = path + QLatin1Char('.') + it.key();
+            if (!published.contains(it.key())) {
+                if (reason) *reason = QStringLiteral("%1 is not published by the property schema.")
+                                          .arg(nestedPath);
+                return false;
+            }
+            if (!jsonValueMatchesSchema(it.value(), published.value(it.key()).toObject(),
+                                        nestedPath, reason)) {
+                return false;
+            }
+        }
+    }
+    if (value.isArray() && schema.value(QStringLiteral("items")).isObject()) {
+        const QJsonObject itemSchema = schema.value(QStringLiteral("items")).toObject();
+        const QJsonArray array = value.toArray();
+        for (int index = 0; index < array.size(); ++index) {
+            if (!jsonValueMatchesSchema(array.at(index), itemSchema,
+                                        QStringLiteral("%1[%2]").arg(path).arg(index), reason)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const QStringList &canonicalTypes()
+{
+    static const QStringList values{
+        QStringLiteral("label"), QStringLiteral("button"), QStringLiteral("color_button"),
+        QStringLiteral("color_brush"), QStringLiteral("edit"), QStringLiteral("mult_edit"),
+        QStringLiteral("sci_edit"),
+        QStringLiteral("checkbox"), QStringLiteral("radiobutton"), QStringLiteral("switch"),
+        QStringLiteral("combobox"), QStringLiteral("listbox"), QStringLiteral("list_view"),
+        QStringLiteral("ui_list"), QStringLiteral("picture"),
+        QStringLiteral("svg"), QStringLiteral("bit_lamp"), QStringLiteral("word_lamp"),
+        QStringLiteral("set_bit"), QStringLiteral("set_word"), QStringLiteral("toggle_switch"),
+        QStringLiteral("multi_state_switch"), QStringLiteral("combo_button"),
+        QStringLiteral("function_key"), QStringLiteral("grid"), QStringLiteral("recipe_view"),
+        QStringLiteral("event_view"),
+        QStringLiteral("gant"), QStringLiteral("state_timeline"),
+        QStringLiteral("event_timeline"), QStringLiteral("mileston"),
+        QStringLiteral("tree"), QStringLiteral("breadcrumb"),
+        QStringLiteral("tab"), QStringLiteral("group"), QStringLiteral("frame"),
+        QStringLiteral("container"),
+        QStringLiteral("chart"), QStringLiteral("calendar"), QStringLiteral("date"),
+        QStringLiteral("slider"), QStringLiteral("barcode"), QStringLiteral("lcd"),
+        QStringLiteral("pdf"), QStringLiteral("cad"), QStringLiteral("web"),
+        QStringLiteral("map_view"),
+        QStringLiteral("rect"), QStringLiteral("ellipse"), QStringLiteral("circle"),
+        QStringLiteral("line"), QStringLiteral("shape"), QStringLiteral("toolbar"),
+        QStringLiteral("dock"), QStringLiteral("spliter"), QStringLiteral("pro_v"),
+        QStringLiteral("pro_h"), QStringLiteral("pipev"), QStringLiteral("pipeh"),
+        QStringLiteral("line_wait"), QStringLiteral("time-gauge"), QStringLiteral("prograss"),
+        QStringLiteral("thermo"), QStringLiteral("pipe")};
+    return values;
+}
+
+QJsonObject actionCatalog()
+{
+    QFile file(QStringLiteral(":/app/config/interaction_actions_v2.json"));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
+
+QJsonObject installedDeviceCapabilities()
+{
+    QString error;
+    const QVector<DevicePluginCatalogEntry> entries = DevicePluginCatalogService().loadCatalog(&error);
+    QJsonArray models;
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        for (const QString &protocol : entry.protocols) {
+            QJsonArray segments;
+            for (const DevicePluginSegmentDefinition &segment : entry.segmentsByProtocol.value(protocol)) {
+                segments.append(QJsonObject{{QStringLiteral("name"), segment.name},
+                                            {QStringLiteral("startAddress"), segment.startAddress},
+                                            {QStringLiteral("endAddress"), segment.endAddress},
+                                            {QStringLiteral("dotRange"), segment.dotRange},
+                                            {QStringLiteral("valueType"), segment.valueType},
+                                            {QStringLiteral("accessMode"), segment.rwMode},
+                                            {QStringLiteral("addressGrammar"),
+                                             DevicePluginCatalogService::addressGrammar(segment)}});
+            }
+            QJsonArray parameters;
+            for (const DevicePluginParamDefinition &parameter : entry.parameters) {
+                parameters.append(QJsonObject{{QStringLiteral("name"), parameter.name},
+                                              {QStringLiteral("displayName"), parameter.displayName},
+                                              {QStringLiteral("defaultValue"), QJsonValue::fromVariant(parameter.defaultValue)},
+                                              {QStringLiteral("options"), QJsonArray::fromStringList(parameter.options)}});
+            }
+            const DevicePluginTransferLimits limits = entry.transferLimitsByProtocol.value(protocol);
+            models.append(QJsonObject{{QStringLiteral("driverFile"), entry.driverFile},
+                                      {QStringLiteral("pluginVersion"), entry.pluginVersion},
+                                      {QStringLiteral("driver"), entry.driverName},
+                                      {QStringLiteral("companyCode"), entry.companyCode},
+                                      {QStringLiteral("company"), entry.companyName},
+                                      {QStringLiteral("modelId"), entry.modelName},
+                                      {QStringLiteral("modelName"), entry.modelDisplayName},
+                                      {QStringLiteral("interfaceKind"), protocol},
+                                      {QStringLiteral("connectionDefaults"), QJsonObject::fromVariantMap(entry.defaultCommByProtocol.value(protocol))},
+                                      {QStringLiteral("connectionSchema"),
+                                       DevicePluginCatalogService::connectionSchema(entry, protocol)},
+                                      {QStringLiteral("parameters"), parameters},
+                                      {QStringLiteral("segments"), segments},
+                                      {QStringLiteral("maxReadBytes"), limits.maxReadBytes},
+                                      {QStringLiteral("maxWriteBytes"), limits.maxWriteBytes},
+                                      {QStringLiteral("runtimeLoadable"), true}});
+        }
+    }
+    return QJsonObject{{QStringLiteral("catalogVersion"), DevicePluginCatalogService::catalogVersion(entries)},
+                       {QStringLiteral("source"), QStringLiteral("currently loadable deployed DC plugin meta()")},
+                       {QStringLiteral("loadError"), error},
+                       {QStringLiteral("addressGrammarDiagnostics"),
+                        DevicePluginCatalogService::addressGrammarDiagnostics(entries)},
+                       {QStringLiteral("modelInterfaceCount"), models.size()},
+                       {QStringLiteral("models"), models}};
+}
+
+QByteArray resourceContent(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+QJsonValue propertyShape(const QVariant &value)
+{
+    if (value.typeId() == QMetaType::QVariantMap) {
+        QJsonObject properties;
+        const QVariantMap map = value.toMap();
+        for (auto it = map.cbegin(); it != map.cend(); ++it)
+            properties.insert(it.key(), propertyShape(it.value()));
+        return QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                           {QStringLiteral("properties"), properties}};
+    }
+    if (value.typeId() == QMetaType::QVariantList) {
+        const QVariantList list = value.toList();
+        return QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                           {QStringLiteral("items"), list.isEmpty()
+                                ? QJsonObject() : propertyShape(list.first())}};
+    }
+    if (value.typeId() == QMetaType::QStringList)
+        return QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                           {QStringLiteral("items"), QJsonObject{
+                                {QStringLiteral("type"), QStringLiteral("string")}}}};
+    return QJsonObject{{QStringLiteral("type"), jsonType(value)}};
+}
+
+QJsonObject platformVersionMaterial()
+{
+    QJsonArray controls;
+    for (const QString &type : canonicalTypes()) {
+        const WidgetRenderState state = makeWidgetSchemaState(type);
+        QJsonObject propertyShapes;
+        for (auto it = state.props.cbegin(); it != state.props.cend(); ++it)
+            propertyShapes.insert(it.key(),
+                                  enrichPropertySchema(type, it.key(), schemaFor(it.value())));
+        const QSizeF minimum = minimumWidgetSize(type);
+        controls.append(QJsonObject{
+            {QStringLiteral("type"), type},
+            {QStringLiteral("defaultWidth"), state.size.width()},
+            {QStringLiteral("defaultHeight"), state.size.height()},
+            {QStringLiteral("minimumWidth"), minimum.width()},
+            {QStringLiteral("minimumHeight"), minimum.height()},
+            {QStringLiteral("propertyShapes"), propertyShapes},
+            {QStringLiteral("capabilities"), QJsonObject{
+                 {QStringLiteral("readBinding"), widgetSupportsReadBinding(type)},
+                 {QStringLiteral("writeBinding"), widgetSupportsWriteBinding(type)},
+                 {QStringLiteral("action"), widgetSupportsAction(type)},
+                 {QStringLiteral("targetNavigation"), supportsTargetCapability(type)}}}});
+    }
+    const auto appendBcg = [&controls](const QList<BCGChartGaugeCatalog::PaletteSection> &sections) {
+        for (const auto &section : sections) {
+            for (const QString &command : section.commandKeys) {
+                controls.append(QJsonObject{
+                    {QStringLiteral("type"), command},
+                    {QStringLiteral("canonicalType"),
+                     BCGChartGaugeCatalog::editorType(command)},
+                    {QStringLiteral("defaultProperties"),
+                     QJsonObject::fromVariantMap(
+                         BCGChartGaugeCatalog::defaultProps(command))}});
+            }
+        }
+    };
+    appendBcg(BCGChartGaugeCatalog::chartSections());
+    appendBcg(BCGChartGaugeCatalog::gaugeSections());
+
+    QJsonArray pipes;
+    for (const PipeGalleryEntry &entry : pipeGalleryEntries()) {
+        pipes.append(QJsonObject{
+            {QStringLiteral("presetId"), entry.id},
+            {QStringLiteral("properties"),
+             QJsonObject::fromVariantMap(entry.presetProps)}});
+    }
+    const QJsonObject devices = installedDeviceCapabilities();
+    return QJsonObject{
+        {QStringLiteral("catalogSchema"), QStringLiteral("tn-hmi-platform-capability-material-v2")},
+        {QStringLiteral("defaultChartCommand"), QStringLiteral("line-chart")},
+        {QStringLiteral("chartSeriesProperty"), QStringLiteral("chart.series:string-array")},
+        {QStringLiteral("chartTitleProperty"), QStringLiteral("chart.title:string")},
+        {QStringLiteral("widgetDefaultsSha256"), QString::fromLatin1(
+             QCryptographicHash::hash(
+                 resourceContent(QStringLiteral(":/app/config/widget_default_props.json")),
+                 QCryptographicHash::Sha256).toHex())},
+        {QStringLiteral("interactionRegistrySha256"), QString::fromLatin1(
+             QCryptographicHash::hash(
+                 resourceContent(QStringLiteral(":/app/config/interaction_actions_v2.json")),
+                 QCryptographicHash::Sha256).toHex())},
+        {QStringLiteral("controls"), controls},
+        {QStringLiteral("deviceCatalogVersion"),
+         devices.value(QStringLiteral("catalogVersion"))},
+        {QStringLiteral("projectDataCatalogVersion"),
+         ProjectDataCapabilityCatalog::catalogVersion()},
+        {QStringLiteral("commonPictureCatalogVersion"),
+         CommonPictureCatalog::catalogVersion()},
+        {QStringLiteral("luaCatalogVersion"),
+         LuaCapabilityCatalogV2::instance().catalogVersion()},
+        {QStringLiteral("pipePresets"), pipes}};
+}
+
+thread_local QString g_platformCatalogVersionOverride;
+
+class PlatformCatalogVersionScope
+{
+public:
+    explicit PlatformCatalogVersionScope(const QString &version)
+        : m_previous(g_platformCatalogVersionOverride)
+    {
+        g_platformCatalogVersionOverride = version;
+    }
+    ~PlatformCatalogVersionScope()
+    {
+        g_platformCatalogVersionOverride = m_previous;
+    }
+private:
+    QString m_previous;
+};
+
+} // namespace
+
+QString PlatformCapabilityCatalog::catalogVersion()
+{
+    if (!g_platformCatalogVersionOverride.isEmpty())
+        return g_platformCatalogVersionOverride;
+    static QMutex cacheMutex;
+    static quint64 cachedDeviceRevision = 0;
+    static QString cachedVersion;
+    const quint64 deviceRevision = DevicePluginCatalogService::cacheRevision();
+    const QMutexLocker locker(&cacheMutex);
+    if (cachedVersion.isEmpty() || cachedDeviceRevision != deviceRevision) {
+        const QByteArray material = QJsonDocument(platformVersionMaterial())
+                                        .toJson(QJsonDocument::Compact);
+        cachedVersion = QStringLiteral("tn-hmi-platform-capabilities-v2-")
+            + QString::fromLatin1(QCryptographicHash::hash(
+                material, QCryptographicHash::Sha256).toHex());
+        cachedDeviceRevision = DevicePluginCatalogService::cacheRevision();
+    }
+    return cachedVersion;
+}
+
+QString PlatformCapabilityCatalog::normalizedWidgetType(const QString &type)
+{
+    if (BCGChartGaugeCatalog::isKnownCommand(type.trimmed().toLower()))
+        return BCGChartGaugeCatalog::editorType(type.trimmed().toLower());
+    const QString key = type.trimmed().toLower().replace(QLatin1Char('-'), QLatin1Char('_'));
+    static const QHash<QString, QString> aliases{
+        {QStringLiteral("text"), QStringLiteral("label")},
+        {QStringLiteral("text_input"), QStringLiteral("edit")},
+        {QStringLiteral("input"), QStringLiteral("edit")},
+        {QStringLiteral("check_box"), QStringLiteral("checkbox")},
+        {QStringLiteral("radio_button"), QStringLiteral("radiobutton")},
+        {QStringLiteral("combo_box"), QStringLiteral("combobox")},
+        {QStringLiteral("image"), QStringLiteral("picture")},
+        {QStringLiteral("lcd_display"), QStringLiteral("lcd")},
+        {QStringLiteral("digital_instrument"), QStringLiteral("lcd")},
+        {QStringLiteral("digital_meter"), QStringLiteral("lcd")},
+        {QStringLiteral("numeric_meter"), QStringLiteral("lcd")},
+        {QStringLiteral("numeric_indicator"), QStringLiteral("numeric-indicator")},
+        {QStringLiteral("numeric_display"), QStringLiteral("numeric-indicator")},
+        {QStringLiteral("progress"), QStringLiteral("prograss")},
+        {QStringLiteral("progress_bar"), QStringLiteral("prograss")},
+        {QStringLiteral("progressbar"), QStringLiteral("prograss")},
+        {QStringLiteral("gauge"), QStringLiteral("circular-gauge")},
+        {QStringLiteral("line_gauge"), QStringLiteral("linear-gauge")},
+        {QStringLiteral("bit_lamp"), QStringLiteral("bit_lamp")},
+        {QStringLiteral("word_lamp"), QStringLiteral("word_lamp")},
+        {QStringLiteral("temperature"), QStringLiteral("thermo")},
+        {QStringLiteral("temperature_meter"), QStringLiteral("thermo")},
+        {QStringLiteral("thermometer"), QStringLiteral("thermo")},
+        {QStringLiteral("time_gauge"), QStringLiteral("time-gauge")},
+        {QStringLiteral("milestone"), QStringLiteral("mileston")},
+        {QStringLiteral("state_timeline"), QStringLiteral("state_timeline")},
+        {QStringLiteral("event_timeline"), QStringLiteral("event_timeline")},
+        {QStringLiteral("progress_indicator"), QStringLiteral("prograss")}};
+    const QString normalized = aliases.value(key, key);
+    if (BCGChartGaugeCatalog::isKnownCommand(normalized))
+        return BCGChartGaugeCatalog::editorType(normalized);
+    return canonicalTypes().contains(normalized) ? normalized : QString();
+}
+
+QJsonArray PlatformCapabilityCatalog::widgetTypes()
+{
+    QJsonArray result;
+    for (const QString &type : canonicalTypes()) {
+        const bool pipe = type == QStringLiteral("pipe");
+        QJsonObject entry{{QStringLiteral("type"), type},
+                          {QStringLiteral("canonicalType"), type},
+                          {QStringLiteral("displayName"), widgetTypeDisplayName(type)},
+                          {QStringLiteral("category"), pipe ? QStringLiteral("dedicated-pipe")
+                                                           : QStringLiteral("control")},
+                          {QStringLiteral("runtimeSupported"), true}};
+        result.append(entry);
+    }
+    const auto appendBcg = [&result](const QList<BCGChartGaugeCatalog::PaletteSection> &sections,
+                                     const QString &category) {
+        for (const auto &section : sections) {
+            for (const QString &command : section.commandKeys) {
+                result.append(QJsonObject{{QStringLiteral("type"), command},
+                                          {QStringLiteral("canonicalType"), BCGChartGaugeCatalog::editorType(command)},
+                                          {QStringLiteral("displayName"), BCGChartGaugeCatalog::displayName(command)},
+                                          {QStringLiteral("category"), category},
+                                          {QStringLiteral("section"), section.title},
+                                          {QStringLiteral("runtimeSupported"), true}});
+            }
+        }
+    };
+    appendBcg(BCGChartGaugeCatalog::chartSections(), QStringLiteral("chart"));
+    appendBcg(BCGChartGaugeCatalog::gaugeSections(), QStringLiteral("gauge"));
+    return result;
+}
+
+QJsonObject PlatformCapabilityCatalog::widgetSchema(const QString &type)
+{
+    const QString canonical = normalizedWidgetType(type);
+    if (canonical.isEmpty()) return {};
+    WidgetRenderState state = makeWidgetSchemaState(canonical);
+    // A chart without a native command uses the runtime's line-chart fallback.
+    // Publish its data contract as well as the generic surface properties.
+    const QString command = type.trimmed().toLower() == QStringLiteral("chart")
+        ? QStringLiteral("line-chart") : type.trimmed().toLower();
+    if (BCGChartGaugeCatalog::isKnownCommand(command)) {
+        const QVariantMap preset = BCGChartGaugeCatalog::defaultProps(command);
+        for (auto it = preset.cbegin(); it != preset.cend(); ++it) state.props.insert(it.key(), it.value());
+    }
+    if (canonical == QStringLiteral("chart")) {
+        state.props.insert(QStringLiteral("chart.series"), QStringList{});
+        state.props.insert(QStringLiteral("chart.title"), QString());
+    }
+    QJsonObject properties;
+    for (auto it = state.props.cbegin(); it != state.props.cend(); ++it)
+        properties.insert(it.key(), enrichPropertySchema(canonical, it.key(), schemaFor(it.value())));
+    if (canonical == QStringLiteral("chart")) {
+        QJsonObject valueSchema = properties.value(QStringLiteral("value")).toObject();
+        QJsonObject itemSchema = valueSchema.value(QStringLiteral("items")).toObject();
+        QJsonObject rowProperties = itemSchema.value(QStringLiteral("properties")).toObject();
+        const bool numericX = command == QStringLiteral("bubble-chart")
+            || command == QStringLiteral("polar-chart")
+            || command == QStringLiteral("ternary-chart");
+        for (auto it = rowProperties.begin(); it != rowProperties.end(); ++it) {
+            QJsonObject fieldSchema = it.value().toObject();
+            fieldSchema.insert(QStringLiteral("type"),
+                               it.key() == QStringLiteral("x") && !numericX
+                                   ? QStringLiteral("string") : QStringLiteral("number"));
+            it.value() = fieldSchema;
+        }
+        // Preset rows are examples, not the complete editable data surface.
+        // BCGChartPropertyDialog::dataColumns and both preview/runtime
+        // populateMultiSeries accept up to five populated value series.
+        static const QSet<QString> multiSeriesCommands{
+            QStringLiteral("line-chart"), QStringLiteral("line3d-chart"),
+            QStringLiteral("area-chart"), QStringLiteral("area3d-chart"),
+            QStringLiteral("column-chart"), QStringLiteral("column3d-chart"),
+            QStringLiteral("bar-chart"), QStringLiteral("bar3d-chart"),
+            QStringLiteral("smart-bar-chart"), QStringLiteral("smart-bar3d-chart")};
+        if (multiSeriesCommands.contains(command)) {
+            for (int column = 2; column <= 5; ++column) {
+                rowProperties.insert(QStringLiteral("y%1").arg(column),
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}});
+            }
+        }
+        if (command == QStringLiteral("stock-chart")) {
+            rowProperties.insert(QStringLiteral("y5"),
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}});
+        }
+        if (BCGChartGaugeCatalog::supportsAxisOptions(command) && !numericX
+            && command != QStringLiteral("stock-chart")
+            && command != QStringLiteral("boxplot-chart")) {
+            rowProperties.insert(QStringLiteral("xValue"),
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}});
+        }
+        itemSchema.insert(QStringLiteral("properties"), rowProperties);
+        valueSchema.insert(QStringLiteral("items"), itemSchema);
+        valueSchema.insert(QStringLiteral("description"), QStringLiteral(
+            "Static chart rows. Use the fields declared for this requested chart type; "
+            "optional y2..y5 fields are independent series only for multi-series variants, "
+            "and y2 is the upper endpoint in range mode. Numeric fields accept integer "
+            "or decimal JSON numbers; preset row fields are not all mandatory."));
+        properties.insert(QStringLiteral("value"), valueSchema);
+        QJsonObject titleSchema = properties.value(QStringLiteral("chart.title")).toObject();
+        titleSchema.insert(QStringLiteral("description"), QStringLiteral(
+            "Visible chart title. Empty text hides the title. Use the literal flat key "
+            "'chart.title' inside properties; the control displayName is not a visible title."));
+        properties.insert(QStringLiteral("chart.title"), titleSchema);
+        QJsonObject seriesSchema = properties.value(QStringLiteral("chart.series")).toObject();
+        seriesSchema.insert(QStringLiteral("description"), QStringLiteral(
+            "Series display names in data-series order. Use the literal flat key 'chart.series' "
+            "inside properties, not a nested chart object. To display names in the legend, "
+            "also set legend.enabled=true."));
+        properties.insert(QStringLiteral("chart.series"), seriesSchema);
+    }
+    if (canonical == QStringLiteral("grid")) {
+        QJsonObject valueSchema = properties.value(QStringLiteral("value")).toObject();
+        valueSchema.remove(QStringLiteral("items"));
+        valueSchema.insert(QStringLiteral("description"), QStringLiteral(
+            "Static table rows. Prefer an array of row objects whose keys match the column "
+            "field/name values. A natural two-dimensional row array is also accepted and is "
+            "normalized by column order. Unbound cell text is preserved at runtime."));
+        properties.insert(QStringLiteral("value"), valueSchema);
+        QJsonObject columnsSchema = properties.value(QStringLiteral("columns")).toObject();
+        columnsSchema.insert(QStringLiteral("description"), QStringLiteral(
+            "Table columns in display order. Legacy string names and detailed column objects "
+            "are supported; row object keys must use each column field, or its name for a "
+            "legacy string column."));
+        properties.insert(QStringLiteral("columns"), columnsSchema);
+    }
+    properties.insert(QStringLiteral("interactions"),
+                      schemaFor(QVariantMap{{QStringLiteral("schemaVersion"), 2},
+                                            {QStringLiteral("events"), QVariantList{}}}));
+    if (canonical == QStringLiteral("picture")) {
+    }
+    const QSizeF minimum = minimumWidgetSize(canonical);
+    QJsonObject schema{
+        {QStringLiteral("schemaVersion"), QStringLiteral("tn-hmi-widget-schema-v2")},
+        {QStringLiteral("catalogVersion"), catalogVersion()},
+        {QStringLiteral("requestedType"), type},
+        {QStringLiteral("widgetType"), canonical},
+        {QStringLiteral("displayName"), state.displayName},
+        {QStringLiteral("defaultSize"), QJsonObject{{QStringLiteral("width"), state.size.width()}, {QStringLiteral("height"), state.size.height()}}},
+        {QStringLiteral("minimumSize"), QJsonObject{{QStringLiteral("width"), minimum.width()}, {QStringLiteral("height"), minimum.height()}}},
+        {QStringLiteral("propertySchema"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}, {QStringLiteral("properties"), properties}}},
+        {QStringLiteral("defaultProperties"), QJsonObject::fromVariantMap(state.props)},
+        {QStringLiteral("capabilities"), QJsonObject{{QStringLiteral("readBinding"), widgetSupportsReadBinding(canonical)},
+                                                      {QStringLiteral("writeBinding"), widgetSupportsWriteBinding(canonical)},
+                                                      {QStringLiteral("action"), widgetSupportsAction(canonical)},
+                                                      {QStringLiteral("targetNavigation"), supportsTargetCapability(canonical)},
+                                                      {QStringLiteral("interactionV2"), true},
+                                                      {QStringLiteral("dedicatedPipe"), canonical == QStringLiteral("pipe")}}}};
+    return schema;
+}
+
+QJsonObject PlatformCapabilityCatalog::normalizedWidgetProperties(
+    const QString &type,
+    const QJsonObject &properties,
+    const QJsonObject &existingProperties)
+{
+    if (normalizedWidgetType(type) != QStringLiteral("grid")
+        || !properties.value(QStringLiteral("value")).isArray()) {
+        return properties;
+    }
+
+    QJsonArray columns = properties.value(QStringLiteral("columns")).toArray();
+    if (columns.isEmpty())
+        columns = existingProperties.value(QStringLiteral("columns")).toArray();
+    QStringList fields;
+    for (int index = 0; index < columns.size(); ++index) {
+        const QJsonValue columnValue = columns.at(index);
+        QString field;
+        if (columnValue.isString()) {
+            field = columnValue.toString().trimmed();
+        } else if (columnValue.isObject()) {
+            const QJsonObject column = columnValue.toObject();
+            field = column.value(QStringLiteral("field")).toString().trimmed();
+            if (field.isEmpty())
+                field = column.value(QStringLiteral("name")).toString().trimmed();
+        }
+        if (field.isEmpty()) field = QStringLiteral("column_%1").arg(index + 1);
+        fields.push_back(field);
+    }
+    if (fields.isEmpty()) return properties;
+
+    const QJsonArray sourceRows = properties.value(QStringLiteral("value")).toArray();
+    QJsonArray normalizedRows;
+    bool changed = false;
+    for (const QJsonValue &rowValue : sourceRows) {
+        if (rowValue.isObject()) {
+            normalizedRows.append(rowValue);
+            continue;
+        }
+        if (!rowValue.isArray()) {
+            normalizedRows = QJsonArray();
+            break;
+        }
+        const QJsonArray row = rowValue.toArray();
+        QJsonObject rowObject;
+        for (int column = 0; column < fields.size() && column < row.size(); ++column)
+            rowObject.insert(fields.at(column), row.at(column));
+        normalizedRows.append(rowObject);
+        changed = true;
+    }
+    if (!changed && normalizedRows.isEmpty() && !sourceRows.isEmpty()
+        && sourceRows.size() % fields.size() == 0) {
+        for (int offset = 0; offset < sourceRows.size(); offset += fields.size()) {
+            QJsonObject rowObject;
+            for (int column = 0; column < fields.size(); ++column)
+                rowObject.insert(fields.at(column), sourceRows.at(offset + column));
+            normalizedRows.append(rowObject);
+        }
+        changed = true;
+    }
+    if (!changed) return properties;
+    QJsonObject normalized = properties;
+    normalized.insert(QStringLiteral("value"), normalizedRows);
+    return normalized;
+}
+
+bool PlatformCapabilityCatalog::validateWidgetProperty(const QString &type,
+                                                       const QString &propertyName,
+                                                       const QJsonValue &value,
+                                                       QString *reason)
+{
+    const QJsonObject schema = widgetSchema(type);
+    const QJsonObject properties = schema.value(QStringLiteral("propertySchema"))
+                                       .toObject().value(QStringLiteral("properties")).toObject();
+    if (schema.isEmpty() || !properties.contains(propertyName)) {
+        if (reason) *reason = QStringLiteral("Property '%1' is not published by control type '%2'.")
+                                  .arg(propertyName, type);
+        return false;
+    }
+    return jsonValueMatchesSchema(value, properties.value(propertyName).toObject(),
+                                  propertyName, reason);
+}
+
+bool PlatformCapabilityCatalog::validateWidgetProperties(const QString &type,
+                                                         const QJsonObject &properties,
+                                                         QString *invalidProperty,
+                                                         QString *reason)
+{
+    const QJsonObject schema = widgetSchema(type);
+    const QJsonObject published = schema.value(QStringLiteral("propertySchema"))
+        .toObject().value(QStringLiteral("properties")).toObject();
+    if (schema.isEmpty()) {
+        if (reason) *reason = QStringLiteral(
+            "Control type '%1' has no published schema.").arg(type);
+        return false;
+    }
+    for (auto it = properties.constBegin(); it != properties.constEnd(); ++it) {
+        if (it.key() == QStringLiteral("widgetId")
+            || it.key() == QStringLiteral("displayName")) {
+            continue;
+        }
+        QString propertyReason;
+        if (!published.contains(it.key())) {
+            propertyReason = QStringLiteral(
+                "Property '%1' is not published by control type '%2'.")
+                                 .arg(it.key(), type);
+        } else if (jsonValueMatchesSchema(
+                       it.value(), published.value(it.key()).toObject(),
+                       it.key(), &propertyReason)) {
+            continue;
+        }
+        {
+            if (invalidProperty) *invalidProperty = it.key();
+            if (reason) *reason = propertyReason;
+            return false;
+        }
+    }
+    return true;
+}
+
+QJsonArray PlatformCapabilityCatalog::widgetVisualDiagnostics(
+    const QString &type, const QJsonObject &properties)
+{
+    QJsonArray diagnostics;
+    if (normalizedWidgetType(type) != QStringLiteral("grid")) return diagnostics;
+
+    const QJsonObject schema = widgetSchema(type);
+    const QVariantMap defaults = schema.value(QStringLiteral("defaultProperties")).toObject().toVariantMap();
+    const QVariantMap supplied = properties.toVariantMap();
+    const auto inspectSurface = [&diagnostics, &defaults, &supplied](
+                                    const QString &surface,
+                                    const QString &propertyName) {
+        const QVariantMap style = mergedStyle(defaults, supplied, propertyName);
+        const QColor foreground(style.value(QStringLiteral("color")).toString());
+        const QColor background(style.value(QStringLiteral("backgroundColor")).toString());
+        if (!foreground.isValid() || !background.isValid()) return;
+        const double ratio = colorContrastRatio(foreground, background);
+        if (ratio >= 4.5) return;
+        diagnostics.append(QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("grid_text_contrast_low")},
+            {QStringLiteral("surface"), surface},
+            {QStringLiteral("foregroundProperty"), propertyName + QStringLiteral(".color")},
+            {QStringLiteral("backgroundProperty"), propertyName + QStringLiteral(".backgroundColor")},
+            {QStringLiteral("foreground"), foreground.name(QColor::HexArgb)},
+            {QStringLiteral("background"), background.name(QColor::HexArgb)},
+            {QStringLiteral("contrastRatio"), ratio},
+            {QStringLiteral("minimumContrastRatio"), 4.5},
+            {QStringLiteral("message"), QStringLiteral(
+                 "Grid %1 text and background colors do not provide readable contrast.").arg(surface)}});
+    };
+    inspectSurface(QStringLiteral("header"), QStringLiteral("headerTextStyle"));
+    inspectSurface(QStringLiteral("body"), QStringLiteral("bodyTextStyle"));
+    return diagnostics;
+}
+
+QJsonObject PlatformCapabilityCatalog::recommendControlForBinding(const QJsonObject &point)
+{
+    const QString dataType = point.value(QStringLiteral("dataType")).toString().trimmed().toUpper();
+    const QString requestedAccess = point.value(QStringLiteral("accessMode")).toString();
+    const QString access = BindingAccessMode::canonical(requestedAccess);
+    const bool readable = BindingAccessMode::allowsRead(access);
+    const bool writable = BindingAccessMode::allowsWrite(access);
+    if (access.isEmpty()) {
+        return QJsonObject{{QStringLiteral("catalogVersion"), catalogVersion()},
+                           {QStringLiteral("compatible"), false},
+                           {QStringLiteral("errorCode"), QStringLiteral("invalid_access_mode")},
+                           {QStringLiteral("message"), QStringLiteral(
+                                "accessMode must be read, write, or readWrite.")}};
+    }
+    QStringList candidates;
+    QString family;
+    if (dataType == QStringLiteral("BOOL") || dataType == QStringLiteral("BIT")) {
+        family = QStringLiteral("boolean");
+        candidates = writable
+            ? QStringList{QStringLiteral("switch"), QStringLiteral("set_bit"), QStringLiteral("checkbox"),
+                          QStringLiteral("button"), QStringLiteral("color_button"),
+                          QStringLiteral("toggle_switch"), QStringLiteral("multi_state_switch"),
+                          QStringLiteral("bit_lamp")}
+            : QStringList{QStringLiteral("bit_lamp"), QStringLiteral("picture"),
+                          QStringLiteral("svg"), QStringLiteral("set_bit"),
+                          QStringLiteral("switch"), QStringLiteral("checkbox"),
+                          QStringLiteral("toggle_switch"), QStringLiteral("multi_state_switch"),
+                          QStringLiteral("line_wait")};
+        if (readable && writable) candidates.append(QStringLiteral("picture"));
+    } else if (point.contains(QStringLiteral("enumValues")) || dataType == QStringLiteral("ENUM")) {
+        family = QStringLiteral("enum");
+        candidates = writable ? QStringList{QStringLiteral("combobox"), QStringLiteral("word_lamp")}
+                              : QStringList{QStringLiteral("word_lamp"), QStringLiteral("label")};
+        if (readable && writable) candidates.append(QStringLiteral("label"));
+    } else if (dataType.contains(QStringLiteral("FLOAT")) || dataType == QStringLiteral("DOUBLE")) {
+        family = QStringLiteral("floating-point");
+        candidates = writable ? QStringList{QStringLiteral("edit"), QStringLiteral("slider")}
+                              : QStringList{QStringLiteral("lcd"), QStringLiteral("numeric-indicator"),
+                                            QStringLiteral("circular-gauge"),
+                                            QStringLiteral("linear-gauge"), QStringLiteral("chart"),
+                                            QStringLiteral("thermo"), QStringLiteral("prograss"),
+                                            QStringLiteral("pro_h"), QStringLiteral("pro_v")};
+        if (readable && writable) candidates.append(
+            QStringList{QStringLiteral("lcd"), QStringLiteral("numeric-indicator"),
+                        QStringLiteral("circular-gauge"),
+                        QStringLiteral("linear-gauge"), QStringLiteral("chart"),
+                        QStringLiteral("thermo"), QStringLiteral("prograss"),
+                        QStringLiteral("pro_h"), QStringLiteral("pro_v")});
+    } else if (dataType.contains(QStringLiteral("STRING")) || dataType == QStringLiteral("CHAR")) {
+        family = QStringLiteral("string");
+        candidates = writable ? QStringList{QStringLiteral("edit")}
+                              : QStringList{QStringLiteral("label"), QStringLiteral("edit"),
+                                            QStringLiteral("barcode")};
+        if (readable && writable) candidates.append(QStringLiteral("label"));
+    } else {
+        family = QStringLiteral("integer");
+        candidates = writable ? QStringList{QStringLiteral("edit"), QStringLiteral("slider")}
+                              : QStringList{QStringLiteral("lcd"), QStringLiteral("numeric-indicator"),
+                                            QStringLiteral("circular-gauge"),
+                                            QStringLiteral("linear-gauge"), QStringLiteral("prograss"),
+                                            QStringLiteral("pro_h"), QStringLiteral("pro_v"),
+                                            QStringLiteral("label")};
+        if (readable && writable) candidates.append(
+            QStringList{QStringLiteral("lcd"), QStringLiteral("numeric-indicator"),
+                        QStringLiteral("circular-gauge"),
+                        QStringLiteral("linear-gauge"), QStringLiteral("prograss"),
+                        QStringLiteral("pro_h"), QStringLiteral("pro_v"),
+                        QStringLiteral("label")});
+    }
+    QJsonArray recommended;
+    QJsonArray supplementary;
+    QJsonArray details;
+    for (const QString &candidate : candidates) {
+        const bool supportsRead = widgetSupportsReadBinding(candidate);
+        const bool supportsWrite = widgetSupportsWriteBinding(candidate);
+        const bool exact = (!readable || supportsRead) && (!writable || supportsWrite);
+        if (exact) recommended.append(candidate);
+        else if ((readable && supportsRead) || (writable && supportsWrite))
+            supplementary.append(candidate);
+        details.append(QJsonObject{{QStringLiteral("type"), candidate},
+                                   {QStringLiteral("readBinding"), supportsRead},
+                                   {QStringLiteral("writeBinding"), supportsWrite},
+                                   {QStringLiteral("compatibleForRequestedAccess"), exact},
+                                   {QStringLiteral("role"), exact
+                                        ? QStringLiteral("primary")
+                                        : (supportsRead ? QStringLiteral("monitor-only")
+                                                        : QStringLiteral("write-only"))}});
+    }
+    return QJsonObject{{QStringLiteral("catalogVersion"), catalogVersion()},
+                       {QStringLiteral("dataFamily"), family},
+                       {QStringLiteral("accessMode"), access},
+                       {QStringLiteral("readable"), readable},
+                       {QStringLiteral("writable"), writable},
+                       {QStringLiteral("compatible"), !recommended.isEmpty()},
+                       {QStringLiteral("recommendedTypes"), recommended},
+                       {QStringLiteral("supplementaryTypes"), supplementary},
+                       {QStringLiteral("recommendations"), details},
+                       {QStringLiteral("requiresSchemaRead"), true}};
+}
+
+QJsonArray PlatformCapabilityCatalog::pipePresets()
+{
+    QJsonArray result;
+    for (const PipeGalleryEntry &entry : pipeGalleryEntries()) {
+        QVariantMap publicProperties = entry.presetProps;
+        const QSizeF defaultSize =
+            publicProperties.take(QStringLiteral("insertDefaultSize")).toSizeF();
+        QJsonArray endpoints;
+        for (const TnDrawPipeEndpointMetadata &endpoint :
+             tnDrawPipeNormalizedGeometryMetadata(
+                 pipeMainTypeFromProps(entry.presetProps)).endpoints) {
+            endpoints.append(endpoint.key);
+        }
+        result.append(QJsonObject{{QStringLiteral("presetId"), entry.id},
+                                  {QStringLiteral("name"), entry.label},
+                                  {QStringLiteral("widgetType"), QStringLiteral("pipe")},
+                                  {QStringLiteral("defaultSize"), QJsonObject{
+                                      {QStringLiteral("width"), defaultSize.width()},
+                                      {QStringLiteral("height"), defaultSize.height()}}},
+                                  {QStringLiteral("properties"), QJsonObject::fromVariantMap(publicProperties)},
+                                  {QStringLiteral("endpoints"), endpoints}});
+    }
+    return result;
+}
+
+QJsonObject PlatformCapabilityCatalog::pipeSchema()
+{
+    QJsonObject result = widgetSchema(QStringLiteral("pipe"));
+    result.insert(QStringLiteral("pipeCatalogVersion"), QStringLiteral("tn-hmi-pipe-v2"));
+    result.insert(QStringLiteral("presets"), pipePresets());
+    result.insert(QStringLiteral("creationPolicy"), QStringLiteral("designer.pipe tools only"));
+    return result;
+}
+
+QJsonObject PlatformCapabilityCatalog::capabilities(bool includeCommonPictures)
+{
+    const QString currentCatalogVersion = catalogVersion();
+    const PlatformCatalogVersionScope versionScope(currentCatalogVersion);
+    const QString versionMaterialSha256 = currentCatalogVersion.section(QLatin1Char('-'), -1);
+    QJsonObject result{{QStringLiteral("catalogVersion"), currentCatalogVersion},
+                       {QStringLiteral("catalogVersionAlgorithm"),
+                        QStringLiteral("canonical-json-sha256")},
+                       {QStringLiteral("versionMaterialSha256"), versionMaterialSha256},
+                       {QStringLiteral("schemaVersions"), QJsonObject{
+                           {QStringLiteral("projectSpec"), QStringLiteral("touchnet-generation-v2")},
+                           {QStringLiteral("project"), QStringLiteral("tnp-source-v2")},
+                           {QStringLiteral("page"), QStringLiteral("tui")},
+                           {QStringLiteral("device"), QStringLiteral("tn-hmi-device-v2")},
+                           {QStringLiteral("point"), QStringLiteral("tn-hmi-point-v2")},
+                           {QStringLiteral("interaction"), QStringLiteral("v2")},
+                           {QStringLiteral("alarm"), QStringLiteral("tn-hmi-alarm-v2")},
+                           {QStringLiteral("history"), QStringLiteral("tn-hmi-history-v2")},
+                           {QStringLiteral("recipe"), QStringLiteral("tn-hmi-recipe-v2")},
+                           {QStringLiteral("permissions"), QStringLiteral("tn-hmi-permissions-v2")},
+                           {QStringLiteral("customPicture"), QStringLiteral("tn-hmi-custom-picture-v2")},
+                           {QStringLiteral("delivery"), QStringLiteral("tn-hmi-delivery-v2")}}},
+                       {QStringLiteral("binding"), QJsonObject{
+                           {QStringLiteral("dataTypes"), QJsonArray{
+                               QStringLiteral("BOOL"), QStringLiteral("BIT"), QStringLiteral("ENUM"),
+                               QStringLiteral("INT8"), QStringLiteral("UINT8"), QStringLiteral("INT16"),
+                               QStringLiteral("UINT16"), QStringLiteral("INT32"), QStringLiteral("UINT32"),
+                               QStringLiteral("INT64"), QStringLiteral("UINT64"), QStringLiteral("FLOAT"),
+                               QStringLiteral("DOUBLE"), QStringLiteral("STRING")}},
+                           {QStringLiteral("accessModes"), QJsonArray{
+                               QStringLiteral("read"), QStringLiteral("write"), QStringLiteral("readwrite")}},
+                           {QStringLiteral("compatibilityPolicy"), QStringLiteral("designer.control.recommend_for_binding + exact widget schema + exact point definition")},
+                           {QStringLiteral("preservedNumericFields"), QJsonArray{
+                               QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("unit"),
+                               QStringLiteral("precision"), QStringLiteral("scale"), QStringLiteral("offset"),
+                               QStringLiteral("byteOrder"), QStringLiteral("wordOrder"), QStringLiteral("length")}}}},
+                       {QStringLiteral("controls"), widgetTypes()},
+                       {QStringLiteral("devices"), installedDeviceCapabilities()},
+                       {QStringLiteral("projectData"), QJsonObject{
+                           {QStringLiteral("catalogVersion"), ProjectDataCapabilityCatalog::catalogVersion()},
+                           {QStringLiteral("alarms"), ProjectDataCapabilityCatalog::alarmCapabilities()},
+                           {QStringLiteral("history"), ProjectDataCapabilityCatalog::historyCapabilities()},
+                           {QStringLiteral("recipes"), ProjectDataCapabilityCatalog::recipeCapabilities()}}},
+                       {QStringLiteral("pipe"), pipeSchema()},
+                       {QStringLiteral("pictures"), QJsonObject{
+                           {QStringLiteral("kinds"), QJsonArray{QStringLiteral("commonPic"), QStringLiteral("custom"), QStringLiteral("ordinaryExisting")}},
+                           {QStringLiteral("custom"), QJsonObject{
+                               {QStringLiteral("database"), QStringLiteral("hmi_picture.db")},
+                               {QStringLiteral("sharedRoot"), QStringLiteral("user_custom")},
+                               {QStringLiteral("stableFileName"), QStringLiteral("custom_<sha256[0:16]>_<semantic-slug>.<ext>")},
+                               {QStringLiteral("commonPicIdentityAllowed"), false}}},
+                           {QStringLiteral("fulldrawDecorativePipeImages"), QJsonObject{
+                               {QStringLiteral("identities"), QJsonArray{QStringLiteral("company.pipes_1"), QStringLiteral("company.pipes_2"), QStringLiteral("company.pipes_3")}},
+                               {QStringLiteral("visualRole"), QStringLiteral("decorative_pipe_image")},
+                               {QStringLiteral("topologyCapable"), false},
+                               {QStringLiteral("supportsMedium"), false},
+                               {QStringLiteral("supportsEndpoints"), false},
+                               {QStringLiteral("supportsFlowDirection"), false},
+                               {QStringLiteral("supportsFlowAnimation"), false},
+                               {QStringLiteral("requiresDedicatedPipeForProcessNetwork"), true}}}}},
+                       {QStringLiteral("interactionV2"), QJsonObject{
+                           {QStringLiteral("modelSchema"), ProjectDataCapabilityCatalog::interactionModelSchema()},
+                           {QStringLiteral("registry"), actionCatalog()}}},
+                       {QStringLiteral("lua"), QJsonObject{
+                           {QStringLiteral("schemaVersion"), QStringLiteral("tn-hmi-lua-capability-v2")},
+                           {QStringLiteral("catalogVersion"), LuaCapabilityCatalogV2::instance().catalogVersion()},
+                           {QStringLiteral("entryCount"), LuaCapabilityCatalogV2::instance().entryCount()},
+                           {QStringLiteral("ownerCount"), LuaCapabilityCatalogV2::instance().ownerCount()},
+                           {QStringLiteral("queryPolicy"), QStringLiteral("search top-10 then exact apiId read")},
+                           {QStringLiteral("riskCategories"), QJsonArray{
+                               QStringLiteral("pure"), QStringLiteral("project_read"),
+                               QStringLiteral("project_write"), QStringLiteral("database_read"),
+                               QStringLiteral("database_write"), QStringLiteral("file_read"),
+                               QStringLiteral("file_write"), QStringLiteral("network_access"),
+                               QStringLiteral("process_execution"), QStringLiteral("thread_or_gui"),
+                               QStringLiteral("credential_or_security")}}}},
+                       {QStringLiteral("commonPictureCatalogVersion"), CommonPictureCatalog::catalogVersion()}};
+    if (includeCommonPictures) {
+        QJsonArray pictures;
+        for (const auto &entry : CommonPictureCatalog::allPictures())
+            pictures.append(QJsonObject::fromVariantMap(CommonPictureCatalog::describePicture(entry)));
+        result.insert(QStringLiteral("commonPictures"), pictures);
+    }
+    QJsonArray schemas;
+    for (const QString &type : canonicalTypes()) schemas.append(widgetSchema(type));
+    result.insert(QStringLiteral("controlSchemas"), schemas);
+    const QByteArray canonical = QJsonDocument(result).toJson(QJsonDocument::Compact);
+    result.insert(QStringLiteral("sha256"), QString::fromLatin1(
+        QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex()));
+    return result;
+}
+
+bool PlatformCapabilityCatalog::exportCapabilities(const QString &filePath, QString *errorMessage)
+{
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly)) {
+        if (errorMessage) *errorMessage = file.errorString();
+        return false;
+    }
+    if (file.write(QJsonDocument(capabilities(true)).toJson(QJsonDocument::Indented)) < 0
+        || !file.commit()) {
+        if (errorMessage) *errorMessage = file.errorString();
+        return false;
+    }
+    if (errorMessage) errorMessage->clear();
+    return true;
+}

@@ -1,0 +1,5155 @@
+#include "service/virtual_plc_service.h"
+
+#include "service/recipe_runtime_service.h"
+#include "service/runtime_rw_memory_store.h"
+
+#include "app/runtime_service_registry.h"
+#include "database/project_db.h"
+#include "document/runtime_address_descriptor.h"
+#include "document/runtime_page.h"
+#include "document/runtime_project.h"
+#include "document/runtime_variable_result.h"
+#include "service/collected_io_runtime_service.h"
+#include "service/collected_variable_registry.h"
+#include "service/virtual_plc_runtime.h"
+#include "runtime/runtime_kernel.h"
+#include "runtime/runtime_fault_reporter.h"
+#include "runtime/runtime_log_store.h"
+#include "runtime/runtime_page_host.h"
+#include "runtime/runtime_user_session.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaType>
+#include <QMap>
+#include <QRandomGenerator>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QTextStream>
+#include <QtEndian>
+#include <vector>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cstdio>
+#include <limits>
+#include <random>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace
+{
+constexpr int kLbBitCount = 1024 * 1024;
+constexpr int kLwWordCount = 512 * 1024;
+
+QJsonValue recipeValueJsonForVariant(const QVariant& value)
+{
+    constexpr qlonglong kMaxExactJsonInteger = 9007199254740991LL;
+    const int typeId = value.metaType().id();
+    if (typeId == QMetaType::LongLong)
+    {
+        const qlonglong number = value.toLongLong();
+        if (number > kMaxExactJsonInteger || number < -kMaxExactJsonInteger)
+        {
+            return QJsonValue(QString::number(number));
+        }
+    }
+    else if (typeId == QMetaType::ULongLong)
+    {
+        const qulonglong number = value.toULongLong();
+        if (number > static_cast<qulonglong>(kMaxExactJsonInteger))
+        {
+            return QJsonValue(QString::number(number));
+        }
+    }
+    return QJsonValue::fromVariant(value);
+}
+
+QJsonObject recipeValuesObject(const QVariantMap& values)
+{
+    QJsonObject result;
+    for (auto it = values.constBegin(); it != values.constEnd(); ++it)
+    {
+        result.insert(it.key(), recipeValueJsonForVariant(it.value()));
+    }
+    return result;
+}
+
+void traceCollectedSimulation(const QString& message)
+{
+    if (!qEnvironmentVariableIsSet("TN_APP_V2_SIMULATION_TRACE"))
+    {
+        return;
+    }
+
+    QFile file(QDir::temp().filePath(QStringLiteral("tn_app_v2-simulation-trace.log")));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+    {
+        QTextStream(&file) << QDateTime::currentDateTime().toString(Qt::ISODateWithMs)
+                           << QStringLiteral(" | ") << message << Qt::endl;
+    }
+}
+
+bool parseLocalMemoryAddress(const QString& rawSegment,
+                             const QString& rawAddress,
+                             int& outWordOrBitAddress,
+                             int& outBit,
+                             QString& outCanonicalAddress)
+{
+    const QString segment = rawSegment.trimmed().toUpper();
+    QString address = rawAddress.trimmed();
+    if (address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = address.mid(segment.size()).trimmed();
+    }
+    if (address.startsWith(QLatin1Char(':')))
+    {
+        address.remove(0, 1);
+    }
+
+    const bool bitView = segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT");
+    QString numberText = address;
+    outBit = -1;
+    if (bitView)
+    {
+        const int separator = address.indexOf(QLatin1Char('.'));
+        if (separator <= 0 || separator == address.size() - 1
+            || address.indexOf(QLatin1Char('.'), separator + 1) >= 0)
+        {
+            return false;
+        }
+        numberText = address.left(separator);
+        bool bitOk = false;
+        outBit = address.mid(separator + 1).toInt(&bitOk, 10);
+        if (!bitOk || outBit < 0 || outBit > 15)
+        {
+            return false;
+        }
+    }
+
+    bool addressOk = false;
+    const int parsedAddress = numberText.toInt(&addressOk, 10);
+    const int limit = segment == QStringLiteral("LB")
+        ? kLbBitCount
+        : kLwWordCount;
+    if (!addressOk || parsedAddress < 0 || parsedAddress >= limit
+        || (segment != QStringLiteral("LB")
+            && segment != QStringLiteral("LW")
+            && segment != QStringLiteral("LW_BIT")
+            && segment != QStringLiteral("RW")
+            && segment != QStringLiteral("RW_BIT")))
+    {
+        return false;
+    }
+
+    outWordOrBitAddress = parsedAddress;
+    outCanonicalAddress = bitView
+        ? QStringLiteral("%1.%2").arg(parsedAddress).arg(outBit)
+        : QString::number(parsedAddress);
+    return true;
+}
+
+QString normalizedSegmentText(const std::string& segment)
+{
+    return QString::fromStdString(segment).trimmed().toUpper();
+}
+
+QString normalizedAddressText(const std::string& address)
+{
+    return QString::fromStdString(address).trimmed();
+}
+
+QString normalizedVariableAddressText(const std::string& address)
+{
+    return QString::fromStdString(address).trimmed().toUpper();
+}
+
+QString collectedSimulationAddressKey(const QString& deviceId,
+                                      const QString& segment,
+                                      const QString& address,
+                                      int bitStart = -1,
+                                      int dataLength = 1)
+{
+    QString normalizedDeviceId = deviceId.trimmed().toUpper();
+    if (normalizedDeviceId.isEmpty() || normalizedDeviceId == QStringLiteral("LOCAL"))
+    {
+        normalizedDeviceId = QStringLiteral("0");
+    }
+    return QStringLiteral("%1:%2:%3:%4:%5")
+        .arg(normalizedDeviceId,
+             segment.trimmed().toUpper(),
+             address.trimmed().toUpper(),
+             QString::number(bitStart),
+             QString::number(qMax(1, dataLength)));
+}
+
+void appendRecipeAuditLog(const QString& level,
+                          const QString& summary,
+                          const QString& detail)
+{
+    RuntimeLogStore::append(level,
+                            QStringLiteral("recipe"),
+                            summary,
+                            detail,
+                            QStringLiteral("recipe_command"),
+                            QString(),
+                            QString(),
+                            RuntimeUserSession::currentUserName());
+}
+
+std::string normalizedVariableKeyText(const std::string& segment, const std::string& address)
+{
+    const QString normalizedSegment = normalizedSegmentText(segment);
+    const QString normalizedAddress = normalizedVariableAddressText(address);
+    if (normalizedAddress.isEmpty())
+    {
+        return std::string();
+    }
+
+    if (normalizedSegment.isEmpty())
+    {
+        return normalizedAddress.toStdString();
+    }
+
+    if (normalizedSegment == QStringLiteral("RECIPE"))
+    {
+        return normalizedAddress.toStdString();
+    }
+
+    if (normalizedAddress.startsWith(normalizedSegment, Qt::CaseInsensitive))
+    {
+        return normalizedAddress.toStdString();
+    }
+
+    return QStringLiteral("%1%2").arg(normalizedSegment, normalizedAddress).toStdString();
+}
+
+std::string collectedSimulationKey(const RuntimeCollectedSimulationRecord& record)
+{
+    QString key = QStringLiteral("%1:%2:%3:%4")
+        .arg(record.deviceId.trimmed().toUpper(),
+             record.segment.trimmed().toUpper(),
+             record.address.trimmed().toUpper(),
+             record.dataType.trimmed().toUpper());
+    if (record.bitStart >= 0)
+        key += QStringLiteral(":%1:%2").arg(qMax(1, record.dataLength)).arg(record.bitStart);
+    return key.toStdString();
+}
+
+std::string localCollectedSimulationKey(const RuntimeCollectedSimulationRecord& record)
+{
+    QString key = QString::fromStdString(normalizedVariableKeyText(
+        record.segment.toStdString(), record.address.toStdString()));
+    if (record.bitStart >= 0)
+        key += QStringLiteral(":%1:%2").arg(qMax(1, record.dataLength)).arg(record.bitStart);
+    return key.toStdString();
+}
+
+bool simulationAddressFromBinding(const QString& variableId,
+                                  QString& outDeviceId,
+                                  QString& outSegment,
+                                  QString& outAddress,
+                                  QString& outDataType,
+                                  int& outDataLength)
+{
+    outDeviceId.clear();
+    outSegment.clear();
+    outAddress.clear();
+    outDataType.clear();
+    outDataLength = 1;
+    const QString text = variableId.trimmed();
+    if (text.isEmpty()
+        || text.startsWith(QStringLiteral("LSYSVAR."), Qt::CaseInsensitive))
+    {
+        return false;
+    }
+    if (text.startsWith(QStringLiteral("EXTERNAL:"), Qt::CaseInsensitive))
+    {
+        const QStringList parts = text.mid(QStringLiteral("EXTERNAL:").size())
+                                      .split(QLatin1Char('|'));
+        if (parts.size() != 5 && parts.size() != 6)
+        {
+            return false;
+        }
+        bool lengthOk = false;
+        outDataLength = parts.at(4).trimmed().toInt(&lengthOk);
+        if (parts.size() == 6) outDataLength = 1;
+        outDeviceId = parts.at(0).trimmed();
+        outSegment = parts.at(1).trimmed().toUpper();
+        outAddress = parts.at(2).trimmed().toUpper();
+        outDataType = parts.at(3).trimmed().toUpper();
+        return lengthOk && outDataLength > 0 && !outDeviceId.isEmpty()
+            && !outSegment.isEmpty() && !outAddress.isEmpty() && !outDataType.isEmpty();
+    }
+    outDeviceId = QStringLiteral("0");
+    if (text.startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive))
+    {
+        outSegment = QStringLiteral("RECIPE");
+        outAddress = text.toUpper();
+        return true;
+    }
+    const QString upper = text.toUpper();
+    const QStringList segments{QStringLiteral("LW_BIT"), QStringLiteral("RW_BIT"),
+                               QStringLiteral("LB"), QStringLiteral("LW"),
+                               QStringLiteral("RW")};
+    for (const QString& segment : segments)
+    {
+        if (upper.startsWith(segment) && upper.size() > segment.size())
+        {
+            outSegment = segment;
+            outAddress = upper.mid(segment.size()).trimmed();
+            return !outAddress.isEmpty();
+        }
+    }
+    return false;
+}
+
+QString simulationTypeForValue(const QVariant& value)
+{
+    switch (value.userType())
+    {
+    case QMetaType::Bool: return QStringLiteral("BOOL");
+    case QMetaType::Float:
+    case QMetaType::Double: return QStringLiteral("REAL64");
+    case QMetaType::QString:
+    case QMetaType::QByteArray: return QStringLiteral("STRING");
+    default: return QStringLiteral("INT64");
+    }
+}
+
+bool parseIntegerValue(const QString& text, qlonglong& outValue)
+{
+    bool ok = false;
+    const qlonglong value = text.trimmed().toLongLong(&ok);
+    if (!ok)
+    {
+        return false;
+    }
+    outValue = value;
+    return true;
+}
+
+bool parseDoubleValue(const QString& text, double& outValue)
+{
+    bool ok = false;
+    const double value = text.trimmed().toDouble(&ok);
+    if (!ok)
+    {
+        return false;
+    }
+    outValue = value;
+    return true;
+}
+
+QString normalizedCollectedDataTypeText(const QString& dataType)
+{
+    return dataType.trimmed().toUpper();
+}
+
+bool isCollectedBooleanType(const RuntimeCollectedSimulationRecord& record)
+{
+    const QString normalized = normalizedCollectedDataTypeText(record.dataType);
+    if (normalized.isEmpty())
+    {
+        return normalizedSegmentText(record.segment.toStdString()) == QStringLiteral("LB");
+    }
+
+    return normalized.contains(QStringLiteral("BOOL"))
+        || normalized == QStringLiteral("BIT")
+        || normalized.endsWith(QStringLiteral("_BIT"));
+}
+
+bool isCollectedFloatType(const RuntimeCollectedSimulationRecord& record)
+{
+    const QString normalized = normalizedCollectedDataTypeText(record.dataType);
+    return normalized.contains(QStringLiteral("REAL"))
+        || normalized.contains(QStringLiteral("FLOAT"))
+        || normalized.contains(QStringLiteral("DOUBLE"));
+}
+
+bool isCollectedStringType(const RuntimeCollectedSimulationRecord& record)
+{
+    const QString normalized = normalizedCollectedDataTypeText(record.dataType);
+    if (normalized.isEmpty())
+    {
+        const QString segment = normalizedSegmentText(record.segment.toStdString());
+        return segment == QStringLiteral("LB")
+            || segment == QStringLiteral("LW_BIT")
+            || segment == QStringLiteral("RW_BIT");
+    }
+
+    return normalized.contains(QStringLiteral("STRING"))
+        || normalized.contains(QStringLiteral("CHAR"))
+        || normalized.contains(QStringLiteral("TEXT"))
+        || normalized.contains(QStringLiteral("RAW"));
+}
+
+QVariant defaultCollectedValue(const RuntimeCollectedSimulationRecord& record)
+{
+    if (isCollectedBooleanType(record))
+    {
+        return QVariant(false);
+    }
+    if (isCollectedStringType(record))
+    {
+        return QVariant(QString());
+    }
+    if (isCollectedFloatType(record))
+    {
+        return QVariant(0.0);
+    }
+    return QVariant(static_cast<qlonglong>(0));
+}
+
+bool parseCollectedBoolValue(const QString& text, bool& outValue)
+{
+    const QString trimmed = text.trimmed();
+    if (trimmed == QStringLiteral("0"))
+    {
+        outValue = false;
+        return true;
+    }
+    if (trimmed == QStringLiteral("1"))
+    {
+        outValue = true;
+        return true;
+    }
+    return false;
+}
+
+bool resolveCollectedInitialValue(
+    const RuntimeCollectedSimulationRecord& record,
+    QVariant& outValue,
+    std::string& outError)
+{
+    outValue.clear();
+    outError.clear();
+
+    const QString trimmedDefault = record.defaultValue.trimmed();
+    if (trimmedDefault.isEmpty())
+    {
+        outValue = defaultCollectedValue(record);
+        return true;
+    }
+
+    if (isCollectedBooleanType(record))
+    {
+        bool boolValue = false;
+        if (!parseCollectedBoolValue(trimmedDefault, boolValue))
+        {
+            outError = QStringLiteral("invalid_bool_default_value:%1:%2:%3")
+                           .arg(record.segment.trimmed().toUpper(),
+                                record.address.trimmed(),
+                                trimmedDefault)
+                           .toStdString();
+            return false;
+        }
+        outValue = QVariant(boolValue);
+        return true;
+    }
+
+    if (isCollectedStringType(record))
+    {
+        outValue = QVariant(record.defaultValue);
+        return true;
+    }
+
+    if (isCollectedFloatType(record))
+    {
+        double doubleValue = 0.0;
+        if (!parseDoubleValue(trimmedDefault, doubleValue))
+        {
+            outError = QStringLiteral("invalid_float_default_value:%1:%2:%3")
+                           .arg(record.segment.trimmed().toUpper(),
+                                record.address.trimmed(),
+                                trimmedDefault)
+                           .toStdString();
+            return false;
+        }
+        outValue = QVariant(doubleValue);
+        return true;
+    }
+
+    qlonglong integerValue = 0;
+    if (!parseIntegerValue(trimmedDefault, integerValue))
+    {
+        outError = QStringLiteral("invalid_integer_default_value:%1:%2:%3")
+                       .arg(record.segment.trimmed().toUpper(),
+                            record.address.trimmed(),
+                            trimmedDefault)
+                       .toStdString();
+        return false;
+    }
+
+    outValue = QVariant(static_cast<qlonglong>(integerValue));
+    return true;
+}
+
+double roundedDouble(double value, int digits)
+{
+    if (digits <= 0)
+    {
+        return std::round(value);
+    }
+
+    const double scale = std::pow(10.0, static_cast<double>(digits));
+    return std::round(value * scale) / scale;
+}
+
+template<typename TValue>
+void appendVariableEntries(
+    QVector<CVirtualPlcService::VariableEntry>& outEntries,
+    const std::map<std::string, TValue>& values,
+    const QString& deviceName,
+    const QString& segment)
+{
+    for (const auto& pair : values)
+    {
+        CVirtualPlcService::VariableEntry entry;
+        entry.deviceName = deviceName;
+        entry.segment = segment;
+        entry.address = QString::fromStdString(pair.first);
+        entry.value = QVariant::fromValue(pair.second);
+        outEntries.push_back(entry);
+    }
+}
+
+void appendVariantVariableEntries(
+    QVector<CVirtualPlcService::VariableEntry>& outEntries,
+    const std::map<std::string, QVariant>& values,
+    const QString& deviceName,
+    const QString& segment)
+{
+    for (const auto& pair : values)
+    {
+        CVirtualPlcService::VariableEntry entry;
+        entry.deviceName = deviceName;
+        entry.segment = segment;
+        entry.address = QString::fromStdString(pair.first);
+        entry.value = pair.second;
+        outEntries.push_back(entry);
+    }
+}
+
+bool resolveLocalPlcParts(
+    const QString& rawText,
+    QString& outSegment,
+    QString& outAddress)
+{
+    const QString trimmedText = rawText.trimmed();
+    const QString upperText = trimmedText.toUpper();
+    static const QStringList segments = {
+        QStringLiteral("LW_BIT"),
+        QStringLiteral("RW_BIT"),
+        QStringLiteral("LB"),
+        QStringLiteral("LW"),
+        QStringLiteral("RW")
+    };
+    QString segment;
+    for (const QString& candidate : segments)
+    {
+        if (upperText.startsWith(candidate))
+        {
+            segment = candidate;
+            break;
+        }
+    }
+    if (segment.isEmpty())
+    {
+        return false;
+    }
+
+    const QString address = trimmedText.mid(segment.size()).trimmed();
+    if (address.isEmpty())
+    {
+        return false;
+    }
+
+    outSegment = segment;
+    outAddress = address.toUpper();
+    return true;
+}
+
+std::string deviceAddressSourceKey(const RuntimeAddressDescriptor& descriptor)
+{
+    const QString base = QStringLiteral("%1|%2|%3|%4|%5")
+        .arg(QString::fromStdString(descriptor.deviceId).trimmed(),
+             QString::fromStdString(descriptor.segment).trimmed(),
+             QString::fromStdString(descriptor.address).trimmed(),
+             QString::fromStdString(descriptor.dataType).trimmed(),
+             QString::number(descriptor.dataLength));
+    return (descriptor.bitStart >= 0
+        ? base + QStringLiteral("|%1").arg(descriptor.bitStart) : base).toStdString();
+}
+
+int runtimeIntegerTypeBits(const std::string& dataType)
+{
+    const QString type = QString::fromStdString(dataType).trimmed().toUpper();
+    if (type == QStringLiteral("INT8") || type == QStringLiteral("UINT8")) return 8;
+    if (type == QStringLiteral("INT16") || type == QStringLiteral("UINT16")) return 16;
+    if (type == QStringLiteral("INT32") || type == QStringLiteral("UINT32")) return 32;
+    if (type == QStringLiteral("INT64") || type == QStringLiteral("UINT64")) return 64;
+    return 0;
+}
+
+int runtimeLocalPhysicalTypeBits(const std::string& dataType)
+{
+    const int integerBits = runtimeIntegerTypeBits(dataType);
+    if (integerBits > 0) return integerBits;
+
+    const QString type = QString::fromStdString(dataType).trimmed().toUpper();
+    if (type == QStringLiteral("BCD16")) return 16;
+    if (type == QStringLiteral("BCD32")) return 32;
+    if (type == QStringLiteral("BCD64")) return 64;
+    if (type == QStringLiteral("FLOAT") || type == QStringLiteral("FLOAT32")
+        || type == QStringLiteral("REAL") || type == QStringLiteral("REAL32")) return 32;
+    if (type == QStringLiteral("DOUBLE") || type == QStringLiteral("FLOAT64")
+        || type == QStringLiteral("REAL64")) return 64;
+    return 0;
+}
+
+bool isRuntimeLocalFloatType(const std::string& dataType)
+{
+    const QString type = QString::fromStdString(dataType).trimmed().toUpper();
+    return type == QStringLiteral("FLOAT") || type == QStringLiteral("FLOAT32")
+        || type == QStringLiteral("REAL") || type == QStringLiteral("REAL32")
+        || type == QStringLiteral("DOUBLE") || type == QStringLiteral("FLOAT64")
+        || type == QStringLiteral("REAL64");
+}
+
+bool isRuntimeLocalByteType(const std::string& dataType)
+{
+    const QString type = QString::fromStdString(dataType).trimmed().toUpper();
+    return type == QStringLiteral("STRING") || type == QStringLiteral("RAW");
+}
+
+bool extractRuntimeBitField(const RuntimeAddressDescriptor& descriptor,
+                            const QVariant& rawValue, QVariant& outValue)
+{
+    if (descriptor.bitStart < 0) { outValue = rawValue; return true; }
+    const int width = descriptor.dataLength;
+    const int typeBits = runtimeIntegerTypeBits(descriptor.dataType);
+    if (typeBits <= 0 || width <= 0 || descriptor.bitStart >= typeBits
+        || width > typeBits - descriptor.bitStart)
+        return false;
+    bool ok = false;
+    qulonglong raw = rawValue.toULongLong(&ok);
+    if (!ok) {
+        const qlonglong signedRaw = rawValue.toLongLong(&ok);
+        raw = static_cast<qulonglong>(signedRaw);
+    }
+    if (!ok) return false;
+    const qulonglong mask = width == 64
+        ? ~qulonglong(0) : ((qulonglong(1) << width) - 1);
+    outValue = QVariant::fromValue((raw >> descriptor.bitStart) & mask);
+    return true;
+}
+
+bool mergeRuntimeBitField(const RuntimeAddressDescriptor& descriptor,
+                          const QVariant& rawValue, const QVariant& fieldValue,
+                          QVariant& outValue)
+{
+    if (descriptor.bitStart < 0) { outValue = fieldValue; return true; }
+    const int width = descriptor.dataLength;
+    const int typeBits = runtimeIntegerTypeBits(descriptor.dataType);
+    if (typeBits <= 0 || width <= 0 || descriptor.bitStart >= typeBits
+        || width > typeBits - descriptor.bitStart)
+        return false;
+    bool rawOk = false;
+    bool fieldOk = false;
+    qulonglong raw = rawValue.toULongLong(&rawOk);
+    if (!rawOk) {
+        const qlonglong signedRaw = rawValue.toLongLong(&rawOk);
+        raw = static_cast<qulonglong>(signedRaw);
+    }
+    const qulonglong field = fieldValue.toULongLong(&fieldOk);
+    if (!rawOk || !fieldOk) return false;
+    const qulonglong valueMask = width == 64
+        ? ~qulonglong(0) : ((qulonglong(1) << width) - 1);
+    if ((field & ~valueMask) != 0) return false;
+    const qulonglong shiftedMask = valueMask << descriptor.bitStart;
+    outValue = QVariant::fromValue((raw & ~shiftedMask)
+                                   | ((field & valueMask) << descriptor.bitStart));
+    return true;
+}
+
+bool readLocalTypedPhysical(const CVirtualPlcService* service,
+                            const RuntimeAddressDescriptor& descriptor,
+                            QVariant& outValue)
+{
+    if (service == NULL) return false;
+    const QString segment = QString::fromStdString(descriptor.segment).trimmed().toUpper();
+    const int typeBits = runtimeLocalPhysicalTypeBits(descriptor.dataType);
+    const QString dataType = QString::fromStdString(descriptor.dataType).trimmed().toUpper();
+    const bool byteValue = dataType == QStringLiteral("STRING") || dataType == QStringLiteral("RAW");
+    if ((segment != QStringLiteral("LW") && segment != QStringLiteral("RW"))
+        || (!byteValue && typeBits <= 0)) return false;
+    QString addressText = QString::fromStdString(descriptor.address).trimmed();
+    if (addressText.startsWith(segment, Qt::CaseInsensitive))
+        addressText.remove(0, segment.size());
+    if (addressText.startsWith(QLatin1Char(':'))) addressText.remove(0, 1);
+    bool addressOk = false;
+    const qlonglong baseAddress = addressText.trimmed().toLongLong(&addressOk);
+    const int byteCount = byteValue ? descriptor.dataLength : (typeBits + 7) / 8;
+    if (!addressOk || baseAddress < 0 || byteCount <= 0 || byteCount > kLwWordCount * 2) return false;
+    const int wordCount = (byteCount + 1) / 2;
+    if (baseAddress > kLwWordCount - wordCount) return false;
+    QByteArray bytes(byteValue ? byteCount : 0, '\0');
+    qulonglong raw = 0;
+    for (int index = 0; index < wordCount; ++index) {
+        QVariant wordValue;
+        if (!service->readValue(segment.toStdString(),
+                                QString::number(baseAddress + index).toStdString(), wordValue))
+            return false;
+        if (byteValue) {
+            bytes[index * 2] = static_cast<char>(wordValue.toUInt() & 0xffu);
+            if (index * 2 + 1 < byteCount) bytes[index * 2 + 1] = static_cast<char>((wordValue.toUInt() >> 8) & 0xffu);
+        } else raw |= (static_cast<qulonglong>(wordValue.toUInt()) & 0xffffu) << (index * 16);
+    }
+    if (byteValue) {
+        outValue = dataType == QStringLiteral("RAW") ? QVariant(bytes)
+            : QVariant(QString::fromLocal8Bit(bytes.constData(), bytes.indexOf('\0') >= 0 ? bytes.indexOf('\0') : bytes.size()));
+        return true;
+    }
+    if (dataType.startsWith(QStringLiteral("BCD"))) {
+        qulonglong decimal = 0, multiplier = 1;
+        for (int shift = 0; shift < typeBits; shift += 4) {
+            const qulonglong digit = (raw >> shift) & 0xfu;
+            if (digit > 9) return false;
+            decimal += digit * multiplier;
+            multiplier *= 10;
+        }
+        outValue = QVariant::fromValue(decimal);
+        return true;
+    }
+    if (isRuntimeLocalFloatType(descriptor.dataType)) {
+        if (typeBits == 32) {
+            const quint32 bits = static_cast<quint32>(raw);
+            float number = 0.0f;
+            std::memcpy(&number, &bits, sizeof(number));
+            outValue = QVariant(double(number));
+        } else {
+            double number = 0.0;
+            std::memcpy(&number, &raw, sizeof(number));
+            outValue = QVariant(number);
+        }
+        return true;
+    }
+    const bool unsignedType = dataType.startsWith(QStringLiteral("UINT"));
+    if (unsignedType) {
+        const qulonglong mask = typeBits == 64
+            ? ~qulonglong(0) : ((qulonglong(1) << typeBits) - 1);
+        outValue = QVariant::fromValue(raw & mask);
+    } else {
+        if (typeBits < 64 && (raw & (qulonglong(1) << (typeBits - 1))) != 0)
+            raw |= ~((qulonglong(1) << typeBits) - 1);
+        outValue = QVariant::fromValue(static_cast<qlonglong>(raw));
+    }
+    return true;
+}
+
+bool writeLocalTypedPhysical(CVirtualPlcService* service,
+                             const RuntimeAddressDescriptor& descriptor,
+                             const QVariant& value)
+{
+    if (service == NULL) return false;
+    const QString segment = QString::fromStdString(descriptor.segment).trimmed().toUpper();
+    const int typeBits = runtimeLocalPhysicalTypeBits(descriptor.dataType);
+    const QString dataType = QString::fromStdString(descriptor.dataType).trimmed().toUpper();
+    const bool byteValue = dataType == QStringLiteral("STRING") || dataType == QStringLiteral("RAW");
+    if ((segment != QStringLiteral("LW") && segment != QStringLiteral("RW"))
+        || (!byteValue && typeBits <= 0)) return false;
+    QString addressText = QString::fromStdString(descriptor.address).trimmed();
+    if (addressText.startsWith(segment, Qt::CaseInsensitive))
+        addressText.remove(0, segment.size());
+    if (addressText.startsWith(QLatin1Char(':'))) addressText.remove(0, 1);
+    bool addressOk = false;
+    const qlonglong baseAddress = addressText.trimmed().toLongLong(&addressOk);
+    const int byteCount = byteValue ? descriptor.dataLength : (typeBits + 7) / 8;
+    if (!addressOk || baseAddress < 0 || byteCount <= 0 || byteCount > kLwWordCount * 2) return false;
+    const int wordCount = (byteCount + 1) / 2;
+    if (baseAddress > kLwWordCount - wordCount) return false;
+    QByteArray bytes;
+    bool valueOk = false;
+    qulonglong raw = 0;
+    if (byteValue) {
+        bytes = dataType == QStringLiteral("RAW") ? value.toByteArray() : value.toString().toLocal8Bit();
+        if (dataType == QStringLiteral("RAW") && bytes.size() != byteCount) return false;
+        bytes.truncate(byteCount);
+        bytes.append(QByteArray(byteCount - bytes.size(), '\0'));
+        valueOk = true;
+    } else if (dataType.startsWith(QStringLiteral("BCD"))) {
+        QString digits = value.toString().trimmed();
+        if (digits.startsWith(QLatin1Char('+'))) digits.remove(0, 1);
+        if (digits.isEmpty() || digits.size() > typeBits / 4) return false;
+        for (const QChar digit : digits) {
+            if (digit < QLatin1Char('0') || digit > QLatin1Char('9')) return false;
+            raw = (raw << 4) | static_cast<qulonglong>(digit.digitValue());
+        }
+        valueOk = true;
+    } else if (isRuntimeLocalFloatType(descriptor.dataType)) {
+        const double number = value.toDouble(&valueOk);
+        valueOk = valueOk && std::isfinite(number);
+        if (valueOk && typeBits == 32) {
+            const float floatNumber = static_cast<float>(number);
+            valueOk = std::isfinite(floatNumber);
+            quint32 bits = 0;
+            if (valueOk) std::memcpy(&bits, &floatNumber, sizeof(bits));
+            raw = bits;
+        } else if (valueOk) {
+            std::memcpy(&raw, &number, sizeof(number));
+        }
+    } else {
+        raw = value.toULongLong(&valueOk);
+        if (!valueOk) raw = static_cast<qulonglong>(value.toLongLong(&valueOk));
+        if (valueOk && descriptor.bitStart < 0) {
+            // Scalar integer writes must fit their declared type before any
+            // physical word changes. Bit-field RMW already validates its field
+            // width and deliberately passes a complete raw bit pattern here.
+            if (dataType.startsWith(QStringLiteral("UINT"))) {
+                if (value.toString().trimmed().startsWith(QLatin1Char('-'))
+                    || (typeBits < 64
+                        && raw > ((qulonglong(1) << typeBits) - 1))) {
+                    valueOk = false;
+                }
+            } else {
+                bool signedOk = false;
+                const qlonglong signedValue = value.toLongLong(&signedOk);
+                const int valueType = value.metaType().id();
+                if ((valueType == QMetaType::ULongLong || valueType == QMetaType::ULong)
+                    && raw > static_cast<qulonglong>(std::numeric_limits<qlonglong>::max())) {
+                    signedOk = false;
+                }
+                if (signedOk && typeBits < 64) {
+                    const qlonglong limit = qlonglong(1) << (typeBits - 1);
+                    signedOk = signedValue >= -limit && signedValue < limit;
+                }
+                valueOk = signedOk;
+            }
+        }
+    }
+    if (!addressOk || baseAddress < 0 || !valueOk) return false;
+    for (int index = 0; index < wordCount; ++index) {
+        quint16 word = static_cast<quint16>(byteValue ? static_cast<quint8>(bytes.at(index * 2)) : ((raw >> (index * 16)) & 0xffffu));
+        if (byteValue && index * 2 + 1 < byteCount) word |= static_cast<quint16>(static_cast<quint8>(bytes.at(index * 2 + 1))) << 8;
+        else if (byteValue) {
+            QVariant oldWord;
+            if (!service->readValue(segment.toStdString(), QString::number(baseAddress + index).toStdString(), oldWord)) return false;
+            word |= static_cast<quint16>(oldWord.toUInt() & 0xff00u);
+        }
+        if (!service->writeValue(segment.toStdString(),
+                                 QString::number(baseAddress + index).toStdString(), word))
+            return false;
+    }
+    return true;
+}
+
+bool virtualPlcTraceEnabled()
+{
+    const QString value =
+        qEnvironmentVariable("TN_APP_V2_VIRTUAL_PLC_TRACE").trimmed().toLower();
+    return !value.isEmpty()
+        && value != QStringLiteral("0")
+        && value != QStringLiteral("false")
+        && value != QStringLiteral("off")
+        && value != QStringLiteral("no");
+}
+
+bool runtimeBindingDebugEnabled()
+{
+    const QString rawValue = qEnvironmentVariable("TN_APP_V2_RUNTIME_BINDING_DEBUG").trimmed();
+    if (rawValue.isEmpty())
+    {
+        return false;
+    }
+
+    const QString normalizedValue = rawValue.toLower();
+    return normalizedValue != QStringLiteral("0")
+        && normalizedValue != QStringLiteral("false")
+        && normalizedValue != QStringLiteral("off")
+        && normalizedValue != QStringLiteral("no");
+}
+
+void ensureTraceConsole()
+{
+#ifdef _WIN32
+    if (!QCoreApplication::arguments().contains(QStringLiteral("--console"), Qt::CaseInsensitive))
+    {
+        return;
+    }
+
+    static bool initialized = false;
+    if (initialized)
+    {
+        return;
+    }
+
+    initialized = true;
+    if (GetConsoleWindow() == NULL)
+    {
+        if (!AttachConsole(ATTACH_PARENT_PROCESS))
+        {
+            AllocConsole();
+        }
+    }
+    FILE* stream = NULL;
+    freopen_s(&stream, "CONOUT$", "w", stdout);
+    freopen_s(&stream, "CONOUT$", "w", stderr);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+#endif
+}
+
+void virtualPlcTraceLog(const QString& message)
+{
+    if (!virtualPlcTraceEnabled())
+    {
+        return;
+    }
+
+    QFile file(QDir::temp().filePath(QStringLiteral("tn_app_v2_ui_io_trace.log")));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+    {
+        QTextStream stream(&file);
+        stream << "[virtual-plc] " << message << '\n';
+    }
+    ensureTraceConsole();
+    const QByteArray utf8 = QStringLiteral("[virtual-plc] %1\n").arg(message).toUtf8();
+    std::printf("%s", utf8.constData());
+    std::fflush(stdout);
+}
+
+QString runtimeAddressInfoText(const QVariantMap& addressInfo)
+{
+    return QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(addressInfo))
+            .toJson(QJsonDocument::Compact));
+}
+
+QString missingExternalAddressFieldsText(const QString& deviceId,
+                                         const QString& segment,
+                                         const QString& address,
+                                         const QString& dataType,
+                                         int dataLength)
+{
+    QStringList missingFields;
+    if (deviceId.isEmpty())
+    {
+        missingFields.push_back(QStringLiteral("deviceId"));
+    }
+    if (segment.isEmpty())
+    {
+        missingFields.push_back(QStringLiteral("segment"));
+    }
+    if (address.isEmpty())
+    {
+        missingFields.push_back(QStringLiteral("address"));
+    }
+    if (dataType.isEmpty())
+    {
+        missingFields.push_back(QStringLiteral("type"));
+    }
+    if (dataLength <= 0)
+    {
+        missingFields.push_back(QStringLiteral("length"));
+    }
+    return missingFields.join(QStringLiteral(","));
+}
+
+QString friendlyWriteErrorText(
+    const std::string& errorCode,
+    const QString& detail = QString())
+{
+    const QString trimmedDetail = detail.trimmed();
+    if (!trimmedDetail.isEmpty())
+    {
+        return trimmedDetail;
+    }
+
+    const QString code = QString::fromStdString(errorCode).trimmed();
+    if (code == QStringLiteral("local_plc_address_invalid"))
+    {
+        return QStringLiteral("Local HMI address is invalid");
+    }
+    if (code == QStringLiteral("external_device_address_incomplete"))
+    {
+        return QStringLiteral("External device address is incomplete");
+    }
+    if (code == QStringLiteral("external_device_address_invalid"))
+    {
+        return QStringLiteral("External device address is invalid");
+    }
+    if (code == QStringLiteral("virtual_plc_service_not_ready"))
+    {
+        return QStringLiteral("Virtual PLC service is not ready");
+    }
+    if (code == QStringLiteral("virtual_plc_router_not_ready"))
+    {
+        return QStringLiteral("Virtual PLC write router is not ready");
+    }
+    if (code == QStringLiteral("service_registry_not_ready"))
+    {
+        return QStringLiteral("Service registry is not ready");
+    }
+    if (code == QStringLiteral("collected_runtime_route_not_ready"))
+    {
+        return QStringLiteral("Collected device write route is not ready");
+    }
+    if (code == QStringLiteral("collected_variable_not_found"))
+    {
+        return QStringLiteral("Collected variable was not found");
+    }
+    if (code == QStringLiteral("collected_device_session_not_found"))
+    {
+        return QStringLiteral("Collected device session was not found");
+    }
+    if (code == QStringLiteral("plugin_connection_open_failed"))
+    {
+        return QStringLiteral("Device connection open failed");
+    }
+    if (code == QStringLiteral("plugin_write_failed"))
+    {
+        return QStringLiteral("Device write failed");
+    }
+    if (code == QStringLiteral("runtime_address_update_failed"))
+    {
+        return QStringLiteral("Runtime cache update failed after device write");
+    }
+    if (code == QStringLiteral("virtual_plc_write_failed"))
+    {
+        return QStringLiteral("Virtual PLC write failed");
+    }
+    if (code == QStringLiteral("virtual_plc_runtime_not_inited"))
+    {
+        return QStringLiteral("Virtual PLC runtime is not initialized");
+    }
+    if (code == QStringLiteral("virtual_plc_runtime_project_not_loaded"))
+    {
+        return QStringLiteral("Virtual PLC runtime project is not loaded");
+    }
+    if (code == QStringLiteral("virtual_plc_runtime_variable_not_found"))
+    {
+        return QStringLiteral("Runtime variable was not found");
+    }
+    if (code == QStringLiteral("virtual_plc_runtime_cache_update_failed"))
+    {
+        return QStringLiteral("Runtime cache update failed");
+    }
+
+    return code;
+}
+
+std::string runtimeLatestValueCacheKey(const RuntimeAddressDescriptor& descriptor)
+{
+    if (descriptor.isLocalPlc)
+    {
+        return QStringLiteral("LOCAL:%1:%2")
+            .arg(QString::fromStdString(descriptor.segment).trimmed().toUpper(),
+                 QString::fromStdString(descriptor.address).trimmed().toUpper())
+            .toStdString();
+    }
+
+    const QString base = QStringLiteral("%1:%2:%3:%4:%5")
+        .arg(QString::fromStdString(descriptor.deviceId).trimmed().toUpper(),
+             QString::fromStdString(descriptor.segment).trimmed().toUpper(),
+             QString::fromStdString(descriptor.address).trimmed(),
+             QString::fromStdString(descriptor.dataType).trimmed().toUpper(),
+             QString::number(descriptor.dataLength));
+    return (descriptor.bitStart >= 0
+        ? base + QStringLiteral(":%1").arg(descriptor.bitStart) : base).toStdString();
+}
+
+bool parseRuntimeLatestValueCacheKey(
+    const std::string& cacheKey,
+    CVirtualPlcService::VariableEntry& outEntry)
+{
+    outEntry = CVirtualPlcService::VariableEntry();
+
+    const QString keyText = QString::fromStdString(cacheKey).trimmed();
+    if (keyText.isEmpty())
+    {
+        return false;
+    }
+
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    const QStringList parts = keyText.split(QLatin1Char(':'), Qt::KeepEmptyParts);
+#else
+    const QStringList parts = keyText.split(QLatin1Char(':'), QString::KeepEmptyParts);
+#endif
+    if (parts.size() == 3 && parts.at(0).compare(QStringLiteral("LOCAL"), Qt::CaseInsensitive) == 0)
+    {
+        outEntry.deviceName = QStringLiteral("Virtual PLC");
+        outEntry.segment = parts.at(1).trimmed().toUpper();
+        outEntry.address = parts.at(2).trimmed().toUpper();
+        return !outEntry.segment.isEmpty() && !outEntry.address.isEmpty();
+    }
+
+    if (parts.size() == 5 || parts.size() == 6)
+    {
+        bool ok = false;
+        outEntry.deviceName = parts.at(0).trimmed();
+        outEntry.segment = parts.at(1).trimmed().toUpper();
+        outEntry.address = parts.at(2).trimmed();
+        outEntry.dataType = parts.at(3).trimmed().toUpper();
+        outEntry.dataLength = parts.at(4).trimmed().toInt(&ok);
+        if (parts.size() == 6)
+        {
+            bool bitOk = false;
+            outEntry.bitStart = parts.at(5).trimmed().toInt(&bitOk);
+            ok = ok && bitOk && outEntry.bitStart >= 0;
+        }
+        return !outEntry.deviceName.isEmpty()
+            && !outEntry.segment.isEmpty()
+            && !outEntry.address.isEmpty()
+            && !outEntry.dataType.isEmpty()
+            && ok
+            && outEntry.dataLength > 0;
+    }
+
+    if (parts.size() == 4)
+    {
+        bool ok = false;
+        outEntry.deviceName = parts.at(0).trimmed();
+        outEntry.segment = parts.at(1).trimmed().toUpper();
+        outEntry.address = parts.at(2).trimmed();
+        outEntry.dataLength = parts.at(3).trimmed().toInt(&ok);
+        return !outEntry.deviceName.isEmpty()
+            && !outEntry.segment.isEmpty()
+            && !outEntry.address.isEmpty()
+            && ok
+            && outEntry.dataLength > 0;
+    }
+
+    return false;
+}
+
+bool normalizeRuntimeAddressDescriptor(
+    const QVariantMap& addressInfo,
+    RuntimeAddressDescriptor& outDescriptor,
+    std::string& outError)
+{
+    outDescriptor = RuntimeAddressDescriptor();
+    outError.clear();
+
+    const QString deviceId = addressInfo.value(QStringLiteral("deviceId")).toString().trimmed();
+    const QString rawSegment = addressInfo.value(QStringLiteral("segment")).toString().trimmed();
+    const QString segment = rawSegment.toUpper();
+    const QString address = addressInfo.value(QStringLiteral("address")).toString().trimmed();
+    const QString dataType = addressInfo.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    const int dataLength = addressInfo.value(QStringLiteral("length")).toInt();
+    const int bitStart = addressInfo.value(QStringLiteral("bitStart"), -1).toInt();
+    const int bitTypeWidth = runtimeIntegerTypeBits(dataType.toStdString());
+    if (bitStart < -1 || (bitStart >= 0
+        && (bitTypeWidth <= 0 || dataLength <= 0 || bitStart >= bitTypeWidth
+            || dataLength > bitTypeWidth - bitStart))) {
+        outError = "bit_field_invalid";
+        return false;
+    }
+
+    const bool localDevice = deviceId.isEmpty()
+        || deviceId == QStringLiteral("0")
+        || deviceId.compare(QStringLiteral("LOCAL"), Qt::CaseInsensitive) == 0
+        || deviceId.compare(QStringLiteral("LOCAL HMI"), Qt::CaseInsensitive) == 0;
+    if (localDevice)
+    {
+        QString localSegment = segment;
+        QString localAddress = address;
+        if (localSegment.isEmpty())
+        {
+            if (!resolveLocalPlcParts(address, localSegment, localAddress))
+            {
+                outError = "local_plc_address_invalid";
+                return false;
+            }
+        }
+        else
+        {
+            if (localAddress.startsWith(localSegment, Qt::CaseInsensitive))
+            {
+                localAddress = localAddress.mid(localSegment.size()).trimmed();
+            }
+            if (localAddress.startsWith(QLatin1Char(':')))
+            {
+                localAddress.remove(0, 1);
+            }
+            if (localAddress.isEmpty())
+            {
+                outError = "local_plc_address_invalid";
+                return false;
+            }
+        }
+
+        outDescriptor.isLocalPlc = true;
+        outDescriptor.segment = localSegment.toStdString();
+        outDescriptor.address = localAddress.toStdString();
+        outDescriptor.dataType = dataType.toStdString();
+        outDescriptor.dataLength = dataLength;
+        outDescriptor.bitStart = bitStart;
+        outDescriptor.localAddressText =
+            QStringLiteral("%1%2").arg(localSegment, localAddress).toStdString();
+        outDescriptor.sourceKey = outDescriptor.localAddressText;
+        return true;
+    }
+
+    if (segment.isEmpty() || address.isEmpty() || dataType.isEmpty() || dataLength <= 0)
+    {
+        outError = "external_device_address_incomplete";
+        virtualPlcTraceLog(QStringLiteral(
+            "normalizeRuntimeAddressDescriptor failed | error=%1 missingFields=%2 addressInfo=%3")
+            .arg(QString::fromStdString(outError),
+                 missingExternalAddressFieldsText(deviceId, rawSegment, address, dataType, dataLength),
+                 runtimeAddressInfoText(addressInfo)));
+        return false;
+    }
+
+    QString normalizedAddress = address;
+    if (normalizedAddress.startsWith(segment, Qt::CaseInsensitive))
+    {
+        normalizedAddress = normalizedAddress.mid(segment.size()).trimmed();
+    }
+    if (normalizedAddress.startsWith(QLatin1Char(':')))
+    {
+        normalizedAddress.remove(0, 1);
+    }
+    if (normalizedAddress.isEmpty())
+    {
+        outError = "external_device_address_invalid";
+        return false;
+    }
+
+    outDescriptor.isLocalPlc = false;
+    outDescriptor.deviceId = deviceId.toStdString();
+    outDescriptor.segment = rawSegment.toStdString();
+    outDescriptor.address = normalizedAddress.toStdString();
+    outDescriptor.dataType = dataType.toStdString();
+    outDescriptor.dataLength = dataLength;
+    outDescriptor.bitStart = bitStart;
+    outDescriptor.sourceKey = deviceAddressSourceKey(outDescriptor);
+    return true;
+}
+
+qint64 simulationNowMs()
+{
+    return QDateTime::currentMSecsSinceEpoch();
+}
+
+QString normalizedSimulationTypeText(const QString& simType)
+{
+    return simType.trimmed().toLower();
+}
+
+QString normalizedSimulationModeText(const QString& mode)
+{
+    return mode.trimmed();
+}
+
+double simulationFloatStep(int digits)
+{
+    if (digits <= 0)
+    {
+        return 1.0;
+    }
+
+    return 1.0 / std::pow(10.0, static_cast<double>(digits));
+}
+
+void appendStringVariableEntries(
+    QVector<CVirtualPlcService::VariableEntry>& outEntries,
+    const std::map<std::string, std::string>& values,
+    const QString& deviceName,
+    const QString& segment)
+{
+    for (const auto& pair : values)
+    {
+        CVirtualPlcService::VariableEntry entry;
+        entry.deviceName = deviceName;
+        entry.segment = segment;
+        entry.address = QString::fromStdString(pair.first);
+        entry.value = QString::fromStdString(pair.second);
+        outEntries.push_back(entry);
+    }
+}
+
+void upsertSnapshotEntry(
+    QMap<QString, CVirtualPlcService::VariableEntry>& outEntryMap,
+    const QString& cacheKey,
+    const QString& deviceName,
+    const QString& segment,
+    const QString& address,
+    const QVariant& value,
+    const QString& dataType = QString(),
+    int dataLength = 0)
+{
+    if (cacheKey.trimmed().isEmpty())
+    {
+        return;
+    }
+
+    CVirtualPlcService::VariableEntry entry;
+    entry.cacheKey = cacheKey.trimmed();
+    entry.deviceName = deviceName.trimmed();
+    entry.segment = segment.trimmed().toUpper();
+    entry.address = address.trimmed();
+    entry.dataType = dataType.trimmed().toUpper();
+    entry.dataLength = dataLength;
+    entry.value = value;
+    outEntryMap.insert(entry.cacheKey, entry);
+}
+
+CVirtualPlcService::VariableEntry fallbackSnapshotEntry(
+    const std::string& cacheKey,
+    const QVariant& value)
+{
+    CVirtualPlcService::VariableEntry entry;
+    entry.cacheKey = QString::fromStdString(cacheKey).trimmed();
+    entry.deviceName = QStringLiteral("Runtime Cache");
+    entry.segment = QString();
+    entry.address = entry.cacheKey;
+    entry.value = value;
+    return entry;
+}
+
+template<typename TValue>
+void appendLocalSnapshotEntries(
+    QMap<QString, CVirtualPlcService::VariableEntry>& outEntryMap,
+    const std::map<std::string, TValue>& values,
+    const QString& segment)
+{
+    for (const auto& pair : values)
+    {
+        const QString address = QString::fromStdString(pair.first).trimmed().toUpper();
+        upsertSnapshotEntry(outEntryMap,
+                            QStringLiteral("LOCAL:%1:%2").arg(segment, address),
+                            QStringLiteral("Virtual PLC"),
+                            segment,
+                            address,
+                            QVariant::fromValue(pair.second));
+    }
+}
+
+std::string recordBindingKey(const RuntimeRecipeDataRecord& record)
+{
+    return QString::fromStdString(record.recordName).trimmed().toStdString();
+}
+
+std::string canonicalRecipeAddress(
+    const std::string& recipeId,
+    const std::string& recordKey,
+    const std::string& fieldName)
+{
+    return QStringLiteral("RECIPE.%1.%2.%3")
+        .arg(QString::fromStdString(recipeId).trimmed(),
+             QString::fromStdString(recordKey).trimmed(),
+             QString::fromStdString(fieldName).trimmed())
+        .toStdString();
+}
+
+int runtimeRecipeTypeBytes(const RuntimeRecipeParameterRecord& parameter)
+{
+    const QString type = QString::fromStdString(parameter.dataType).trimmed().toUpper();
+    if (type == QStringLiteral("ASCII") || type == QStringLiteral("UNICODE")
+        || type == QStringLiteral("HIGHLOW")) return qMax(1, parameter.dataLength) * 2;
+    if (type.endsWith(QStringLiteral("32")) || type == QStringLiteral("REAL32")) return 4;
+    return 2;
+}
+
+bool recipePlcAddress(const RuntimeRecipeSnapshot& snapshot,
+                      const RuntimeRecipePlcTargetRecord& target,
+                      const RuntimeRecipeParameterRecord& parameter,
+                      QVariantMap& outAddress,
+                      QString& outDirection,
+                      double& outScale)
+{
+    outAddress.clear();
+    outDirection = QStringLiteral("both");
+    outScale = 1.0;
+    const QString recipeId = QString::fromStdString(parameter.recipeId);
+    const QString deviceId = QString::fromStdString(target.deviceId);
+    if (QString::fromStdString(target.addressMode).compare(
+            QStringLiteral("individual"), Qt::CaseInsensitive) == 0)
+    {
+        for (const RuntimeRecipePlcMappingRecord& mapping : snapshot.plcMappings)
+        {
+            if (mapping.recipeId != parameter.recipeId || mapping.deviceId != target.deviceId
+                || QString::fromStdString(mapping.fieldName).compare(
+                    QString::fromStdString(parameter.fieldName), Qt::CaseInsensitive) != 0) continue;
+            outAddress = QVariantMap{{QStringLiteral("enabled"), true},
+                                     {QStringLiteral("deviceId"), deviceId},
+                                     {QStringLiteral("segment"), QString::fromStdString(mapping.segment)},
+                                     {QStringLiteral("address"), QString::fromStdString(mapping.address)},
+                                     {QStringLiteral("type"), QString::fromStdString(parameter.dataType)},
+                                     {QStringLiteral("length"), qMax(1, mapping.dataLength)}};
+            outDirection = QString::fromStdString(mapping.direction).trimmed().toLower();
+            outScale = mapping.scale;
+            return true;
+        }
+        return false;
+    }
+
+    bool startOk = false;
+    const qlonglong start = QString::fromStdString(target.startAddress).toLongLong(&startOk);
+    if (!startOk || target.startSegment.empty()) return false;
+    int byteOffset = 0;
+    for (const RuntimeRecipeParameterRecord& candidate : snapshot.parameters)
+    {
+        if (candidate.recipeId != parameter.recipeId) continue;
+        if (candidate.fieldName == parameter.fieldName) break;
+        byteOffset += runtimeRecipeTypeBytes(candidate);
+    }
+    const int addressUnitBytes = qMax(1, target.addressUnitBytes);
+    if ((byteOffset % addressUnitBytes) != 0) return false;
+    outAddress = QVariantMap{{QStringLiteral("enabled"), true},
+                             {QStringLiteral("deviceId"), deviceId},
+                             {QStringLiteral("segment"), QString::fromStdString(target.startSegment)},
+                             {QStringLiteral("address"), QString::number(start + byteOffset / addressUnitBytes)},
+                             {QStringLiteral("type"), QString::fromStdString(parameter.dataType)},
+                             {QStringLiteral("length"), qMax(1, parameter.dataLength)}};
+    Q_UNUSED(recipeId);
+    return true;
+}
+
+}
+
+class CVirtualPlcRouter
+{
+public:
+    explicit CVirtualPlcRouter(CVirtualPlcService* virtualPlcService = NULL)
+        : m_pVirtualPlcService(virtualPlcService)
+        , m_pServiceRegistry(NULL)
+    {
+    }
+
+    void setVirtualPlcService(CVirtualPlcService* virtualPlcService)
+    {
+        m_pVirtualPlcService = virtualPlcService;
+    }
+
+    void setServiceRegistry(CRuntimeServiceRegistry* serviceRegistry)
+    {
+        m_pServiceRegistry = serviceRegistry;
+    }
+
+    std::string lastError() const
+    {
+        return m_sLastError;
+    }
+
+    bool writeRuntimeAddress(
+        const QVariantMap& addressInfo,
+        const QVariant& value,
+        CRuntimeVariableWriteResult& outResult)
+    {
+        m_sLastError.clear();
+        RuntimeAddressDescriptor descriptor;
+        if (!normalizeRuntimeAddress(addressInfo, descriptor))
+        {
+            outResult.setErrorCode(m_sLastError);
+            outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+            return false;
+        }
+
+        outResult.setSourceKey(descriptor.sourceKey);
+        outResult.setRequestedValue(value);
+        outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+        if (descriptor.isLocalPlc)
+        {
+            return writeLocalPlcAddress(descriptor, value, outResult);
+        }
+        bool handledByRuntime = false;
+        if (tryWriteViaVirtualPlcRuntime(descriptor, value, outResult, handledByRuntime))
+        {
+            outResult.setSourceKey(descriptor.sourceKey);
+            outResult.setRequestedValue(value);
+            return true;
+        }
+        if (handledByRuntime)
+        {
+            return false;
+        }
+        return writeExternalDeviceAddress(descriptor, value, outResult);
+    }
+
+    bool queueRuntimeAddressWrite(
+        const QVariantMap& addressInfo,
+        const QVariant& value,
+        CRuntimeVariableWriteResult& outResult)
+    {
+        m_sLastError.clear();
+        RuntimeAddressDescriptor descriptor;
+        if (!normalizeRuntimeAddress(addressInfo, descriptor))
+        {
+            outResult.setErrorCode(m_sLastError);
+            return false;
+        }
+        outResult.setSourceKey(descriptor.sourceKey);
+        outResult.setRequestedValue(value);
+        outResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+        if (descriptor.isLocalPlc)
+            return writeLocalPlcAddress(descriptor, value, outResult);
+        if (m_pServiceRegistry == NULL)
+        {
+            m_sLastError = "service_registry_not_ready";
+            outResult.setErrorCode(m_sLastError);
+            return false;
+        }
+        CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+            m_pServiceRegistry->service("collected_variable_registry"));
+        CCollectedIoRuntimeService* collectedRuntimeService = static_cast<CCollectedIoRuntimeService*>(
+            m_pServiceRegistry->service("collected_io_runtime_service"));
+        RuntimeCollectedVariableRecord record;
+        if (collectedRuntimeService == NULL)
+        {
+            m_sLastError = "collected_runtime_route_not_ready";
+            outResult.setErrorCode(m_sLastError);
+            return false;
+        }
+
+        if (registry != NULL
+            && registry->findVariableByDeviceAddress(
+                descriptor.deviceId,
+                descriptor.segment,
+                descriptor.address,
+                descriptor.dataType,
+                descriptor.dataLength,
+                descriptor.bitStart,
+                record))
+        {
+            if (!collectedRuntimeService->queueCollectedVariableWrite(
+                    record.variableId.trimmed().toStdString(), value, outResult))
+            {
+                m_sLastError = outResult.errorCode();
+                return false;
+            }
+            return true;
+        }
+
+        record.deviceId = QString::fromStdString(descriptor.deviceId);
+        record.segment = QString::fromStdString(descriptor.segment);
+        record.address = QString::fromStdString(descriptor.address);
+        record.dataType = QString::fromStdString(descriptor.dataType);
+        record.dataLength = descriptor.dataLength;
+        record.bitStart = descriptor.bitStart;
+        if (!collectedRuntimeService->queueDeviceAddressWrite(record, value, outResult))
+        {
+            m_sLastError = outResult.errorCode();
+            return false;
+        }
+        return true;
+    }
+
+protected:
+    bool normalizeRuntimeAddress(
+        const QVariantMap& addressInfo,
+        RuntimeAddressDescriptor& outDescriptor)
+    {
+        return normalizeRuntimeAddressDescriptor(addressInfo, outDescriptor, m_sLastError);
+    }
+
+    bool tryWriteViaVirtualPlcRuntime(
+        const RuntimeAddressDescriptor& descriptor,
+        const QVariant& value,
+        CRuntimeVariableWriteResult& outResult,
+        bool& outHandled)
+    {
+        outHandled = false;
+        if (m_pServiceRegistry == NULL)
+        {
+            return false;
+        }
+
+        CVirtualPlcRuntime* virtualPlcRuntime = static_cast<CVirtualPlcRuntime*>(
+            m_pServiceRegistry->service("virtual_plc_runtime"));
+        if (virtualPlcRuntime == NULL)
+        {
+            return false;
+        }
+
+        const std::string uniqueKey = virtualPlcRuntime->buildUniqueKey(
+            descriptor.deviceId.empty() ? std::string("0") : descriptor.deviceId,
+            descriptor.segment,
+            descriptor.address,
+            descriptor.dataType,
+            descriptor.dataLength <= 0 ? 1 : descriptor.dataLength,
+            descriptor.bitStart);
+        std::string resolvedUniqueKey = uniqueKey;
+        if (resolvedUniqueKey.empty() || !virtualPlcRuntime->hasVariable(resolvedUniqueKey))
+        {
+            const std::string expectedDeviceId = descriptor.deviceId.empty()
+                ? std::string("0")
+                : QString::fromStdString(descriptor.deviceId).trimmed().toUpper().toStdString();
+            const std::string expectedSegment =
+                QString::fromStdString(descriptor.segment).trimmed().toUpper().toStdString();
+            const std::string expectedAddress =
+                QString::fromStdString(descriptor.address).trimmed().toUpper().toStdString();
+
+            const std::vector<std::string> runtimeKeys = virtualPlcRuntime->uniqueKeys();
+            for (std::size_t i = 0; i < runtimeKeys.size(); ++i)
+            {
+                const RuntimeReadResult runtimeRead = virtualPlcRuntime->readValueOther(runtimeKeys[i]);
+                if (!runtimeRead.found)
+                {
+                    continue;
+                }
+
+                if (runtimeRead.deviceId != expectedDeviceId
+                    || runtimeRead.segment != expectedSegment
+                    || runtimeRead.address != expectedAddress)
+                {
+                    continue;
+                }
+                if (!descriptor.dataType.empty()
+                    && runtimeRead.dataType != QString::fromStdString(descriptor.dataType).trimmed().toUpper().toStdString())
+                {
+                    continue;
+                }
+                if (descriptor.dataLength > 0 && runtimeRead.dataLength != descriptor.dataLength)
+                {
+                    continue;
+                }
+                if (runtimeRead.bitStart != descriptor.bitStart)
+                {
+                    continue;
+                }
+
+                resolvedUniqueKey = runtimeKeys[i];
+                break;
+            }
+            if (resolvedUniqueKey.empty() || !virtualPlcRuntime->hasVariable(resolvedUniqueKey))
+            {
+                return false;
+            }
+        }
+
+        outHandled = true;
+
+        if (!virtualPlcRuntime->writeValue(resolvedUniqueKey, value, &outResult))
+        {
+            m_sLastError = outResult.errorCode().empty()
+                ? virtualPlcRuntime->lastError()
+                : outResult.errorCode();
+            return false;
+        }
+
+        if (m_pVirtualPlcService != NULL)
+        {
+            m_pVirtualPlcService->updateRuntimeLatestValue(
+                runtimeLatestValueCacheKey(descriptor),
+                outResult.appliedValue().isValid() ? outResult.appliedValue() : value);
+        }
+        return true;
+    }
+
+    bool writeLocalPlcAddress(
+        const RuntimeAddressDescriptor& descriptor,
+        const QVariant& value,
+        CRuntimeVariableWriteResult& outResult)
+    {
+        if (m_pVirtualPlcService == NULL)
+        {
+            m_sLastError = "virtual_plc_service_not_ready";
+            outResult.setErrorCode(m_sLastError);
+            outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+            return false;
+        }
+
+        outResult.setSourceType("virtual_plc");
+        outResult.setSegment(descriptor.segment);
+        outResult.setAddress(descriptor.address);
+        outResult.setVirtualSegment(descriptor.segment);
+        outResult.setVirtualAddress(descriptor.address);
+        const bool typedWord = (QString::fromStdString(descriptor.segment).trimmed().compare(
+                                    QStringLiteral("LW"), Qt::CaseInsensitive) == 0
+                                || QString::fromStdString(descriptor.segment).trimmed().compare(
+                                    QStringLiteral("RW"), Qt::CaseInsensitive) == 0)
+            && (runtimeLocalPhysicalTypeBits(descriptor.dataType) > 0
+                || isRuntimeLocalByteType(descriptor.dataType));
+        QVariant writeValue = value;
+        if (descriptor.bitStart >= 0)
+        {
+            QVariant currentValue;
+            if (!(typedWord
+                      ? readLocalTypedPhysical(m_pVirtualPlcService, descriptor, currentValue)
+                      : m_pVirtualPlcService->readValue(
+                            descriptor.segment, descriptor.address, currentValue)))
+            {
+                m_sLastError = "bit_field_read_failed";
+                outResult.setErrorCode(m_sLastError);
+                outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+                return false;
+            }
+            if (!mergeRuntimeBitField(descriptor, currentValue, value, writeValue))
+            {
+                m_sLastError = "bit_field_value_invalid";
+                outResult.setErrorCode(m_sLastError);
+                outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+                return false;
+            }
+        }
+        // A configured LOCAL HMI simulation point stores the complete typed
+        // value in the simulation state.  Do not pass its FLOAT/INT32 value
+        // through the physical-word splitter: that would feed each 16-bit
+        // word back to the simulation as if it were a complete typed value
+        // and can turn a valid value into zero (or a truncated value).
+        bool simulationTypedPoint = false;
+        if (typedWord && m_pVirtualPlcService->simulationEnabled())
+        {
+            std::string simulationSegment;
+            std::string simulationAddress;
+            simulationTypedPoint = m_pVirtualPlcService->resolveSimulationAddress(
+                QString::fromStdString(descriptor.segment + descriptor.address).toUpper().toStdString(),
+                simulationSegment,
+                simulationAddress,
+                NULL);
+        }
+        bool writeOk = false;
+        if (simulationTypedPoint)
+        {
+            writeOk = m_pVirtualPlcService->writeValue(
+                descriptor.segment, descriptor.address, writeValue);
+        }
+        else if (typedWord)
+        {
+            const bool batchWordChanges =
+                runtimeLocalPhysicalTypeBits(descriptor.dataType) > 16;
+            if (batchWordChanges)
+                m_pVirtualPlcService->beginLocalValueChangeBatch();
+            writeOk = writeLocalTypedPhysical(
+                m_pVirtualPlcService, descriptor, writeValue);
+            if (batchWordChanges)
+                m_pVirtualPlcService->endLocalValueChangeBatch();
+        }
+        else
+        {
+            writeOk = m_pVirtualPlcService->writeValue(
+                descriptor.segment, descriptor.address, writeValue);
+        }
+        if (!writeOk)
+        {
+            m_sLastError = m_pVirtualPlcService->lastError();
+            if (m_sLastError.empty())
+            {
+                m_sLastError = "virtual_plc_write_failed";
+            }
+            outResult.setErrorCode(m_sLastError);
+            outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+            return false;
+        }
+
+        outResult.setSuccess(true);
+        outResult.setAppliedValue(value);
+        m_pVirtualPlcService->updateRuntimeLatestValue(
+            runtimeLatestValueCacheKey(descriptor),
+            value);
+        if (typedWord && (runtimeLocalPhysicalTypeBits(descriptor.dataType) > 16
+                          || isRuntimeLocalByteType(descriptor.dataType)))
+        {
+            m_pVirtualPlcService->queueRuntimeBindingRefresh();
+        }
+        return true;
+    }
+
+    bool writeExternalDeviceAddress(
+        const RuntimeAddressDescriptor& descriptor,
+        const QVariant& value,
+        CRuntimeVariableWriteResult& outResult)
+    {
+        if (m_pServiceRegistry == NULL)
+        {
+            m_sLastError = "service_registry_not_ready";
+            outResult.setErrorCode(m_sLastError);
+            outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+            return false;
+        }
+
+        CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+            m_pServiceRegistry->service("collected_variable_registry"));
+        CCollectedIoRuntimeService* collectedRuntimeService = static_cast<CCollectedIoRuntimeService*>(
+            m_pServiceRegistry->service("collected_io_runtime_service"));
+        if (registry == NULL || collectedRuntimeService == NULL)
+        {
+            m_sLastError = "collected_runtime_route_not_ready";
+            outResult.setErrorCode(m_sLastError);
+            outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+            return false;
+        }
+
+        RuntimeCollectedVariableRecord record;
+        if (!registry->findVariableByDeviceAddress(
+                descriptor.deviceId,
+                descriptor.segment,
+                descriptor.address,
+                descriptor.dataType,
+                descriptor.dataLength,
+                descriptor.bitStart,
+                record))
+        {
+            m_sLastError = "collected_variable_not_found";
+            outResult.setErrorCode(m_sLastError);
+            outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+            return false;
+        }
+
+        if (!collectedRuntimeService->writeCollectedVariable(
+                record.variableId.trimmed().toStdString(),
+                value,
+                outResult))
+        {
+            m_sLastError = outResult.errorCode();
+            return false;
+        }
+        if (m_pVirtualPlcService != NULL)
+        {
+            m_pVirtualPlcService->updateRuntimeLatestValue(
+                runtimeLatestValueCacheKey(descriptor),
+                outResult.appliedValue().isValid() ? outResult.appliedValue() : value);
+        }
+        return true;
+    }
+
+protected:
+    CVirtualPlcService* m_pVirtualPlcService;
+    CRuntimeServiceRegistry* m_pServiceRegistry;
+    std::string m_sLastError;
+};
+
+CVirtualPlcService::CVirtualPlcService(QObject* parent)
+    : QObject(parent)
+    , m_pServiceRegistry(NULL)
+    , m_pRouter(new CVirtualPlcRouter(this))
+    , m_lbMemory(kLbBitCount, false)
+    , m_lwMemory(kLwWordCount, 0)
+    , m_pRwMemoryStore(new CRuntimeRwMemoryStore(this))
+    , m_bInited(false)
+    , m_bSimulationEnabled(false)
+    , m_bSimulationPaused(false)
+    , m_bRuntimeBindingRefreshQueued(false)
+    , m_localValueChangeBatchDepth(0)
+    , m_dSimulationSpeed(1.0)
+    , m_pSimulationTimer(NULL)
+{
+}
+
+CVirtualPlcService::~CVirtualPlcService()
+{
+    shutdownVirtualPlc();
+    delete m_pRouter;
+    m_pRouter = NULL;
+}
+
+void CVirtualPlcService::setServiceRegistry(CRuntimeServiceRegistry* serviceRegistry)
+{
+    m_pServiceRegistry = serviceRegistry;
+    if (m_pRouter != NULL)
+    {
+        m_pRouter->setServiceRegistry(serviceRegistry);
+    }
+}
+
+bool CVirtualPlcService::initVirtualPlc()
+{
+    m_sLastError.clear();
+    resetValues();
+    if (m_pSimulationTimer == NULL)
+    {
+        m_pSimulationTimer = new QTimer(this);
+        m_pSimulationTimer->setTimerType(Qt::PreciseTimer);
+        QObject::connect(
+            m_pSimulationTimer,
+            &QTimer::timeout,
+            this,
+            [this]() {
+                tickSimulation();
+            });
+    }
+    m_bInited = true;
+    return true;
+}
+
+bool CVirtualPlcService::shutdownVirtualPlc()
+{
+    m_sLastError.clear();
+    stopSimulationTimer();
+    resetValues();
+    m_bInited = false;
+    return true;
+}
+
+bool CVirtualPlcService::resetValues()
+{
+    m_sLastError.clear();
+    stopSimulationTimer();
+    QString rwSaveError;
+    const bool rwSaved = m_pRwMemoryStore == NULL
+        || m_pRwMemoryStore->shutdownAndClear(&rwSaveError);
+    m_lbMemory.fill(false);
+    m_lwMemory.fill(0);
+    m_touchedLbAddresses.clear();
+    m_touchedLwAddresses.clear();
+    m_mapLatestValues.clear();
+    m_setRuntimeLiveValueKeys.clear();
+    m_mapRuntimeAddressStates.clear();
+    m_recipeSnapshot.clear();
+    m_mapRecipeFields.clear();
+    m_vSimulationStates.clear();
+    m_mapSimulationIndex.clear();
+    m_bSimulationPaused = false;
+    m_bRuntimeBindingRefreshQueued = false;
+    m_dSimulationSpeed = 1.0;
+    m_sRecipeProjectPath.clear();
+    if (!rwSaved)
+    {
+        m_sLastError = rwSaveError.toStdString();
+    }
+    return rwSaved;
+}
+
+bool CVirtualPlcService::loadRecipeSnapshot(
+    const std::string& projectFilePath,
+    const RuntimeRecipeSnapshot& snapshot)
+{
+    m_sLastError.clear();
+
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_not_inited";
+        return false;
+    }
+
+    return applyRecipeSnapshot(projectFilePath, snapshot);
+}
+
+bool CVirtualPlcService::loadCollectedSimulationConfig(const std::string& projectFilePath)
+{
+    m_sLastError.clear();
+
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_not_inited";
+        return false;
+    }
+
+    CProjectDb projectDb;
+    if (!projectDb.open(projectFilePath))
+    {
+        m_sLastError = projectDb.lastError();
+        return false;
+    }
+
+    RuntimeCollectedSimulationRecordList records;
+    RuntimeCollectedVariableRecordList variables;
+    const bool ok = projectDb.loadCollectedSimulationRecords(records)
+        && projectDb.loadCollectedVariableRecords(variables);
+    if (!ok)
+    {
+        m_sLastError = projectDb.lastError();
+    }
+    projectDb.close();
+
+    if (!ok)
+    {
+        return false;
+    }
+
+    QSet<QString> configuredAddresses;
+    for (int i = 0; i < records.size(); ++i)
+    {
+        const RuntimeCollectedSimulationRecord& record = records.at(i);
+        configuredAddresses.insert(collectedSimulationAddressKey(
+            record.deviceId, record.segment, record.address,
+            record.bitStart, record.dataLength));
+    }
+
+    for (int i = 0; i < variables.size(); ++i)
+    {
+        const RuntimeCollectedVariableRecord& variable = variables.at(i);
+        const QString addressKey = collectedSimulationAddressKey(
+            variable.deviceId, variable.segment, variable.address,
+            variable.bitStart, variable.dataLength);
+        if (variable.segment.trimmed().isEmpty()
+            || variable.address.trimmed().isEmpty()
+            || configuredAddresses.contains(addressKey))
+        {
+            continue;
+        }
+
+        RuntimeCollectedSimulationRecord record;
+        record.deviceId = variable.deviceId;
+        record.segment = variable.segment;
+        record.address = variable.address;
+        record.dataType = variable.dataType;
+        record.dataLength = variable.dataLength;
+        record.bitStart = variable.bitStart;
+        record.defaultValue = QStringLiteral("0");
+        record.minValue = QStringLiteral("0");
+        record.freq = qBound(250, variable.acquisitionCycleMs, 1000);
+
+        if (isCollectedBooleanType(record))
+        {
+            record.simType = QStringLiteral("integer");
+            record.maxValue = QStringLiteral("1");
+            record.mode = QStringLiteral("static");
+        }
+        else if (isCollectedStringType(record))
+        {
+            record.simType = QStringLiteral("string");
+            record.defaultValue.clear();
+            record.minValue.clear();
+            record.maxValue.clear();
+            record.charSize = qMax(1, variable.dataLength);
+            record.mode = QStringLiteral("stringStatic");
+        }
+        else if (isCollectedFloatType(record))
+        {
+            record.simType = QStringLiteral("float");
+            record.maxValue = QStringLiteral("100");
+            record.floatSize = 1;
+            record.mode = QStringLiteral("static");
+        }
+        else
+        {
+            record.simType = QStringLiteral("integer");
+            record.maxValue = QStringLiteral("100");
+            record.mode = QStringLiteral("static");
+        }
+
+        records.push_back(record);
+        configuredAddresses.insert(addressKey);
+    }
+
+    return applyCollectedSimulationConfig(records);
+}
+
+bool CVirtualPlcService::applyCollectedDefaults(const std::string& projectFilePath)
+{
+    m_sLastError.clear();
+
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_not_inited";
+        return false;
+    }
+
+    CProjectDb projectDb;
+    if (!projectDb.open(projectFilePath))
+    {
+        m_sLastError = projectDb.lastError();
+        return false;
+    }
+
+    RuntimeCollectedSimulationRecordList records;
+    const bool ok = projectDb.loadCollectedSimulationRecords(records);
+    if (!ok)
+    {
+        m_sLastError = projectDb.lastError();
+    }
+    projectDb.close();
+
+    if (!ok)
+    {
+        return false;
+    }
+
+    const QString persistenceFilePath = QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("ini/tn_mem.dat"));
+    qint64 persistenceIntervalMs = CRuntimeRwMemoryStore::kDefaultSaveIntervalMs;
+    bool intervalOk = false;
+    const qint64 configuredIntervalMs =
+        qEnvironmentVariableIntValue("TN_APP_V2_RW_SAVE_INTERVAL_MS", &intervalOk);
+    if (intervalOk && configuredIntervalMs > 0)
+    {
+        persistenceIntervalMs = configuredIntervalMs;
+    }
+    m_pRwMemoryStore->beginProject(
+        persistenceFilePath,
+        QString::fromStdString(projectFilePath),
+        persistenceIntervalMs);
+
+    QSet<QString> initializedWords;
+    for (const auto& record : records)
+    {
+        const QString upperSegment = normalizedSegmentText(record.segment.toStdString());
+        if (upperSegment != QStringLiteral("LB")
+            && upperSegment != QStringLiteral("LW")
+            && upperSegment != QStringLiteral("RW")
+            && upperSegment != QStringLiteral("LW_BIT")
+            && upperSegment != QStringLiteral("RW_BIT"))
+        {
+            continue;
+        }
+
+        int localAddress = -1;
+        int localBit = -1;
+        QString canonicalAddress;
+        if (!parseLocalMemoryAddress(
+                upperSegment,
+                record.address,
+                localAddress,
+                localBit,
+                canonicalAddress))
+        {
+            continue;
+        }
+
+        QVariant initialValue;
+        std::string resolveError;
+        if (!resolveCollectedInitialValue(record, initialValue, resolveError))
+        {
+            m_sLastError = resolveError;
+            return false;
+        }
+
+        const int integerBits = runtimeIntegerTypeBits(record.dataType.toStdString());
+        if ((upperSegment == QStringLiteral("LW") || upperSegment == QStringLiteral("RW"))
+            && integerBits > 0)
+        {
+            const int wordCount = qMax(1, (integerBits + 15) / 16);
+            qulonglong currentBits = 0;
+            for (int wordIndex = 0; wordIndex < wordCount; ++wordIndex)
+            {
+                quint16 word = 0;
+                if (upperSegment == QStringLiteral("LW"))
+                {
+                    word = m_lwMemory.at(localAddress + wordIndex);
+                }
+                else
+                {
+                    m_pRwMemoryStore->readWord(localAddress + wordIndex, word);
+                }
+                initializedWords.insert(upperSegment + QLatin1Char(':')
+                                        + QString::number(localAddress + wordIndex));
+                currentBits |= static_cast<qulonglong>(word) << (wordIndex * 16);
+            }
+
+            RuntimeAddressDescriptor descriptor;
+            descriptor.deviceId = "0";
+            descriptor.segment = upperSegment.toStdString();
+            descriptor.address = QString::number(localAddress).toStdString();
+            descriptor.dataType = record.dataType.trimmed().toUpper().toStdString();
+            descriptor.dataLength = qMax(1, record.dataLength);
+            descriptor.bitStart = record.bitStart;
+            QVariant mergedValue;
+            if (!mergeRuntimeBitField(descriptor,
+                                      QVariant::fromValue(currentBits),
+                                      initialValue, mergedValue))
+            {
+                m_sLastError = QStringLiteral("invalid_local_bit_field_default:%1:%2")
+                    .arg(upperSegment, record.address).toStdString();
+                return false;
+            }
+            bool mergedOk = false;
+            qulonglong mergedBits = mergedValue.toULongLong(&mergedOk);
+            if (!mergedOk)
+                mergedBits = static_cast<qulonglong>(mergedValue.toLongLong(&mergedOk));
+            if (!mergedOk) return false;
+
+            for (int wordIndex = 0; wordIndex < wordCount; ++wordIndex)
+            {
+                const quint16 word = static_cast<quint16>(
+                    (mergedBits >> (wordIndex * 16)) & 0xffffu);
+                if (upperSegment == QStringLiteral("LW"))
+                {
+                    m_lwMemory[localAddress + wordIndex] = word;
+                    m_touchedLwAddresses.insert(localAddress + wordIndex);
+                }
+                else
+                {
+                    m_pRwMemoryStore->setInitialWord(localAddress + wordIndex, word);
+                }
+            }
+            continue;
+        }
+
+        if (upperSegment == QStringLiteral("LB"))
+        {
+            m_lbMemory.setBit(localAddress, initialValue.toBool());
+            m_touchedLbAddresses.insert(localAddress);
+        }
+        else if (upperSegment == QStringLiteral("LW"))
+        {
+            m_lwMemory[localAddress] = static_cast<quint16>(initialValue.toUInt());
+            m_touchedLwAddresses.insert(localAddress);
+            initializedWords.insert(QStringLiteral("LW:%1").arg(localAddress));
+        }
+        else if (upperSegment == QStringLiteral("RW"))
+        {
+            m_pRwMemoryStore->setInitialWord(
+                localAddress,
+                static_cast<quint16>(initialValue.toUInt()));
+            initializedWords.insert(QStringLiteral("RW:%1").arg(localAddress));
+        }
+        else if (upperSegment == QStringLiteral("LW_BIT"))
+        {
+            const quint16 mask = static_cast<quint16>(1u << localBit);
+            quint16 word = m_lwMemory.at(localAddress);
+            word = initialValue.toBool()
+                ? static_cast<quint16>(word | mask)
+                : static_cast<quint16>(word & static_cast<quint16>(~mask));
+            m_lwMemory[localAddress] = word;
+            m_touchedLwAddresses.insert(localAddress);
+            initializedWords.insert(QStringLiteral("LW:%1").arg(localAddress));
+        }
+        else if (upperSegment == QStringLiteral("RW_BIT"))
+        {
+            quint16 word = 0;
+            m_pRwMemoryStore->readWord(localAddress, word);
+            const quint16 mask = static_cast<quint16>(1u << localBit);
+            word = initialValue.toBool()
+                ? static_cast<quint16>(word | mask)
+                : static_cast<quint16>(word & static_cast<quint16>(~mask));
+            m_pRwMemoryStore->setInitialWord(localAddress, word);
+            initializedWords.insert(QStringLiteral("RW:%1").arg(localAddress));
+        }
+    }
+
+    QString persistenceWarning;
+    if (!m_pRwMemoryStore->finishProjectLoad(&persistenceWarning))
+    {
+        m_sLastError = m_pRwMemoryStore->lastError().toStdString();
+        RuntimeFaultReporter::report(
+            QStringLiteral("TN.DAT.CACHE.PERSISTENCE_FAILED"),
+            QStringLiteral("RW Memory Store"), m_pRwMemoryStore->lastError());
+        return false;
+    }
+    if (!persistenceWarning.isEmpty())
+    {
+        RuntimeFaultReporter::report(
+            QStringLiteral("TN.DAT.CACHE.PERSISTENCE_FAILED"),
+            QStringLiteral("RW Memory Store"), persistenceWarning);
+        if (persistenceWarning.contains(QStringLiteral("reinitialized"),
+                                        Qt::CaseInsensitive))
+        {
+            RuntimeFaultReporter::resolve(
+                QStringLiteral("TN.DAT.CACHE.PERSISTENCE_FAILED"),
+                QStringLiteral("RW Memory Store"),
+                QStringLiteral("RW persistence file was reinitialized successfully."));
+        }
+        qWarning().noquote() << persistenceWarning;
+    }
+    else
+    {
+        RuntimeFaultReporter::resolve(
+            QStringLiteral("TN.DAT.CACHE.PERSISTENCE_FAILED"),
+            QStringLiteral("RW Memory Store"));
+    }
+    CVirtualPlcRuntime* virtualPlcRuntime = m_pServiceRegistry == NULL
+        ? NULL : static_cast<CVirtualPlcRuntime*>(
+              m_pServiceRegistry->service("virtual_plc_runtime"));
+    if (virtualPlcRuntime != NULL)
+    {
+        const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+        for (const QString& key : std::as_const(initializedWords))
+        {
+            const int separator = key.indexOf(QLatin1Char(':'));
+            if (separator <= 0) continue;
+            const QString segment = key.left(separator);
+            const QString address = key.mid(separator + 1);
+            QVariant wordValue;
+            if (readValue(segment.toStdString(), address.toStdString(), wordValue))
+                virtualPlcRuntime->updateLocalValue(segment.toStdString(),
+                                                    address.toStdString(),
+                                                    wordValue, timestampMs);
+        }
+    }
+    return true;
+}
+
+void CVirtualPlcService::setSimulationEnabled(bool enabled)
+{
+    m_bSimulationEnabled = enabled;
+    traceCollectedSimulation(QStringLiteral("enabled=%1 states=%2")
+                                 .arg(enabled ? QStringLiteral("true") : QStringLiteral("false"))
+                                 .arg(static_cast<qulonglong>(m_vSimulationStates.size())));
+    if (!m_bSimulationEnabled)
+    {
+        stopSimulationTimer();
+        return;
+    }
+
+    const qint64 timestampMs = simulationNowMs();
+    for (std::size_t i = 0; i < m_vSimulationStates.size(); ++i)
+    {
+        publishSimulationState(m_vSimulationStates[i], timestampMs);
+    }
+    restartSimulationTimer();
+}
+
+bool CVirtualPlcService::simulationEnabled() const
+{
+    return m_bSimulationEnabled;
+}
+
+void CVirtualPlcService::setSimulationPaused(bool paused)
+{
+    if (m_bSimulationPaused == paused)
+    {
+        return;
+    }
+    m_bSimulationPaused = paused;
+    if (m_bSimulationPaused)
+    {
+        stopSimulationTimer();
+    }
+    else
+    {
+        const qint64 nowMs = simulationNowMs();
+        for (CollectedSimulationState& state : m_vSimulationStates)
+        {
+            state.lastTickMs = nowMs;
+        }
+        restartSimulationTimer();
+    }
+}
+
+bool CVirtualPlcService::simulationPaused() const
+{
+    return m_bSimulationPaused;
+}
+
+void CVirtualPlcService::setSimulationSpeed(double speed)
+{
+    const double boundedSpeed = std::max(0.1, std::min(100.0, speed));
+    if (qFuzzyCompare(m_dSimulationSpeed, boundedSpeed))
+    {
+        return;
+    }
+    m_dSimulationSpeed = boundedSpeed;
+    restartSimulationTimer();
+}
+
+double CVirtualPlcService::simulationSpeed() const
+{
+    return m_dSimulationSpeed;
+}
+
+bool CVirtualPlcService::resetSimulationValues()
+{
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_not_inited";
+        return false;
+    }
+
+    const qint64 nowMs = simulationNowMs();
+    for (CollectedSimulationState& state : m_vSimulationStates)
+    {
+        state.currentValue = state.initialValue;
+        state.directionForward = true;
+        state.generatorPhase = 0.0;
+        state.lastTickMs = nowMs;
+        state.quality = QStringLiteral("Good");
+        state.diagnosticSummary.clear();
+        publishSimulationState(state, nowMs);
+    }
+    return true;
+}
+
+QVector<CVirtualPlcService::SimulationEntry> CVirtualPlcService::snapshotSimulationEntries() const
+{
+    QVector<SimulationEntry> entries;
+    entries.reserve(static_cast<int>(m_vSimulationStates.size()));
+    for (const CollectedSimulationState& state : m_vSimulationStates)
+    {
+        SimulationEntry entry;
+        entry.key = QString::fromStdString(state.variableKey);
+        entry.deviceId = state.record.deviceId;
+        entry.segment = state.record.segment;
+        entry.address = state.record.address;
+        entry.dataType = state.record.dataType;
+        entry.mode = state.record.mode;
+        entry.minValue = state.record.minValue;
+        entry.maxValue = state.record.maxValue;
+        entry.intervalMs = state.record.freq;
+        entry.initialValue = state.initialValue;
+        entry.value = state.currentValue;
+        entry.quality = state.quality;
+        entry.diagnosticSummary = state.diagnosticSummary;
+        entries.push_back(entry);
+    }
+    return entries;
+}
+
+void CVirtualPlcService::synchronizeCurrentPageSimulationAddresses()
+{
+    if (m_pServiceRegistry == NULL)
+    {
+        return;
+    }
+    CRuntimeKernel* runtimeKernel =
+        static_cast<CRuntimeKernel*>(m_pServiceRegistry->service("runtime_kernel"));
+    CVirtualPlcRuntime* virtualPlcRuntime =
+        static_cast<CVirtualPlcRuntime*>(m_pServiceRegistry->service("virtual_plc_runtime"));
+    CRuntimePageHost* pageHost = runtimeKernel == NULL ? NULL : runtimeKernel->currentPageHost();
+    if (virtualPlcRuntime == NULL || pageHost == NULL)
+    {
+        return;
+    }
+
+    const std::vector<std::string> keys =
+        virtualPlcRuntime->subscribedUniqueKeysForPage(pageHost->pageInstanceId());
+    for (const std::string& rawKey : keys)
+    {
+        const QString normalizedKey = QString::fromStdString(rawKey).trimmed().toUpper();
+        const QStringList parts = normalizedKey.split(QLatin1Char(':'), Qt::KeepEmptyParts);
+        if (parts.size() < 4)
+        {
+            continue;
+        }
+        const QString deviceId = parts.at(0);
+        const QString segment = parts.at(1);
+        const QString address = parts.at(2);
+        const QString dataType = parts.at(3).isEmpty()
+            ? QStringLiteral("INT16") : parts.at(3);
+        const int dataLength = parts.size() >= 5 ? qMax(1, parts.at(4).toInt()) : 1;
+        const bool local = deviceId.isEmpty() || deviceId == QStringLiteral("0")
+            || deviceId == QStringLiteral("LOCAL");
+        const std::string simulationKey = local
+            ? normalizedVariableKey(segment.toStdString(), address.toStdString())
+            : QStringLiteral("%1:%2:%3:%4")
+                  .arg(deviceId, segment, address, dataType).toStdString();
+        if (simulationKey.empty()
+            || m_mapSimulationIndex.find(simulationKey) != m_mapSimulationIndex.end())
+        {
+            continue;
+        }
+        const RuntimeReadResult current = virtualPlcRuntime->readValueOther(rawKey);
+        addSimulationAddress(deviceId, segment, address, dataType, dataLength,
+                             current.found ? current.value : QVariant(0), NULL);
+    }
+
+    if (pageHost->page() == NULL)
+    {
+        return;
+    }
+    const std::vector<CRuntimeBinding> bindings = pageHost->page()->bindings();
+    for (const CRuntimeBinding& binding : bindings)
+    {
+        QString deviceId;
+        QString segment;
+        QString address;
+        QString dataType;
+        int dataLength = 1;
+        if (!simulationAddressFromBinding(QString::fromStdString(binding.variableId()),
+                                          deviceId, segment, address, dataType, dataLength))
+        {
+            continue;
+        }
+        QVariant initialValue;
+        if (deviceId == QStringLiteral("0"))
+        {
+            readValue(segment.toStdString(), address.toStdString(), initialValue);
+        }
+        if (!initialValue.isValid())
+        {
+            initialValue = QVariant(0);
+        }
+        if (dataType.isEmpty())
+        {
+            dataType = simulationTypeForValue(initialValue);
+        }
+        addSimulationAddress(deviceId, segment, address, dataType, dataLength,
+                             initialValue, NULL);
+    }
+}
+
+QSet<QString> CVirtualPlcService::currentPageSimulationKeys() const
+{
+    QSet<QString> keys;
+    if (m_pServiceRegistry == NULL)
+    {
+        return keys;
+    }
+    CRuntimeKernel* runtimeKernel =
+        static_cast<CRuntimeKernel*>(m_pServiceRegistry->service("runtime_kernel"));
+    CVirtualPlcRuntime* virtualPlcRuntime =
+        static_cast<CVirtualPlcRuntime*>(m_pServiceRegistry->service("virtual_plc_runtime"));
+    CRuntimePageHost* pageHost = runtimeKernel == NULL ? NULL : runtimeKernel->currentPageHost();
+    if (virtualPlcRuntime == NULL || pageHost == NULL)
+    {
+        return keys;
+    }
+    const std::vector<std::string> subscribed =
+        virtualPlcRuntime->subscribedUniqueKeysForPage(pageHost->pageInstanceId());
+    for (const std::string& key : subscribed)
+    {
+        const QString normalizedKey = QString::fromStdString(key).trimmed().toUpper();
+        keys.insert(normalizedKey);
+        const QStringList parts = normalizedKey.split(QLatin1Char(':'));
+        if (parts.size() >= 4)
+        {
+            keys.insert(parts.mid(0, 4).join(QLatin1Char(':')));
+            if (parts.at(0).isEmpty() || parts.at(0) == QStringLiteral("0"))
+            {
+                keys.insert(QString::fromStdString(normalizedVariableKey(
+                    parts.at(1).toStdString(), parts.at(2).toStdString())).toUpper());
+            }
+        }
+    }
+    if (pageHost->page() != NULL)
+    {
+        const std::vector<CRuntimeBinding> bindings = pageHost->page()->bindings();
+        for (const CRuntimeBinding& binding : bindings)
+        {
+            QString deviceId;
+            QString segment;
+            QString address;
+            QString dataType;
+            int dataLength = 1;
+            if (!simulationAddressFromBinding(QString::fromStdString(binding.variableId()),
+                                              deviceId, segment, address, dataType, dataLength))
+            {
+                continue;
+            }
+            if (deviceId == QStringLiteral("0"))
+            {
+                keys.insert(QString::fromStdString(normalizedVariableKey(
+                    segment.toStdString(), address.toStdString())).toUpper());
+            }
+            else
+            {
+                keys.insert(QStringLiteral("%1:%2:%3:%4")
+                                .arg(deviceId.trimmed().toUpper(),
+                                     segment.trimmed().toUpper(),
+                                     address.trimmed().toUpper(),
+                                     dataType.trimmed().toUpper()));
+            }
+        }
+    }
+    return keys;
+}
+
+QVariantList CVirtualPlcService::simulationPages() const
+{
+    QVariantList pages;
+    CRuntimeKernel* runtimeKernel = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRuntimeKernel*>(m_pServiceRegistry->service("runtime_kernel"));
+    CRuntimeProject* project = runtimeKernel == NULL ? NULL : runtimeKernel->project();
+    if (project == NULL)
+    {
+        return pages;
+    }
+    const std::vector<std::string> uiCodes = project->uiCodes();
+    for (const std::string& uiCode : uiCodes)
+    {
+        const CRuntimePage* page = project->page(uiCode);
+        if (page == NULL)
+        {
+            continue;
+        }
+        QVariantMap item;
+        item.insert(QStringLiteral("uiCode"), QString::fromStdString(page->uiCode()));
+        const QString pageName = QString::fromStdString(page->pageName()).trimmed();
+        item.insert(QStringLiteral("name"), pageName.isEmpty()
+            ? QString::fromStdString(page->uiCode()) : pageName);
+        pages.push_back(item);
+    }
+    return pages;
+}
+
+QString CVirtualPlcService::currentSimulationPage() const
+{
+    CRuntimeKernel* runtimeKernel = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRuntimeKernel*>(m_pServiceRegistry->service("runtime_kernel"));
+    CRuntimePageHost* pageHost = runtimeKernel == NULL ? NULL : runtimeKernel->currentPageHost();
+    return pageHost == NULL || pageHost->page() == NULL
+        ? QString()
+        : QString::fromStdString(pageHost->page()->uiCode());
+}
+
+bool CVirtualPlcService::openSimulationPage(const QString& uiCode)
+{
+    CRuntimeKernel* runtimeKernel = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRuntimeKernel*>(m_pServiceRegistry->service("runtime_kernel"));
+    const QString normalizedCode = uiCode.trimmed();
+    if (runtimeKernel == NULL || normalizedCode.isEmpty())
+    {
+        m_sLastError = runtimeKernel == NULL
+            ? "runtime_kernel_not_available" : "page_code_empty";
+        return false;
+    }
+    const bool ok = runtimeKernel->openPage(normalizedCode.toStdString(), NULL);
+    if (!ok)
+    {
+        m_sLastError = runtimeKernel->lastError();
+    }
+    return ok;
+}
+
+bool CVirtualPlcService::invokeCurrentPageFunction(const QString& functionName,
+                                                   QString* errorMessage)
+{
+    CRuntimeKernel* runtimeKernel = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRuntimeKernel*>(m_pServiceRegistry->service("runtime_kernel"));
+    CRuntimePageHost* pageHost = runtimeKernel == NULL ? NULL : runtimeKernel->currentPageHost();
+    const QString normalizedName = functionName.trimmed();
+    if (pageHost == NULL || normalizedName.isEmpty())
+    {
+        if (errorMessage != NULL)
+        {
+            *errorMessage = pageHost == NULL
+                ? QStringLiteral("current_page_not_available")
+                : QStringLiteral("function_name_empty");
+        }
+        return false;
+    }
+    const bool ok = pageHost->invokeScriptFunction(normalizedName.toStdString());
+    if (!ok && errorMessage != NULL)
+    {
+        *errorMessage = QString::fromStdString(pageHost->lastError());
+    }
+    return ok;
+}
+
+bool CVirtualPlcService::writeSimulationValue(const QString& key, const QVariant& value)
+{
+    const std::string normalizedKey = key.trimmed().toUpper().toStdString();
+    const std::map<std::string, std::size_t>::const_iterator it =
+        m_mapSimulationIndex.find(normalizedKey);
+    if (it == m_mapSimulationIndex.end() || it->second >= m_vSimulationStates.size())
+    {
+        m_sLastError = "simulation_address_not_found";
+        return false;
+    }
+
+    CollectedSimulationState& state = m_vSimulationStates[it->second];
+    state.currentValue = coerceSimulationValue(state.record, value);
+    state.lastTickMs = simulationNowMs();
+    state.quality = QStringLiteral("Good");
+    state.diagnosticSummary.clear();
+    return publishSimulationState(state, state.lastTickMs);
+}
+
+bool CVirtualPlcService::addSimulationAddress(const QString& deviceId,
+                                              const QString& segment,
+                                              const QString& address,
+                                              const QString& dataType,
+                                              int dataLength,
+                                              const QVariant& initialValue,
+                                              QString* outKey)
+{
+    RuntimeCollectedSimulationRecord record;
+    record.deviceId = deviceId.trimmed().toUpper();
+    record.segment = segment.trimmed().toUpper();
+    record.address = address.trimmed().toUpper();
+    record.dataType = dataType.trimmed().toUpper();
+    if (record.segment.isEmpty() || record.address.isEmpty() || record.dataType.isEmpty())
+    {
+        m_sLastError = "simulation_address_invalid";
+        return false;
+    }
+    const bool localSimulation = record.deviceId.isEmpty()
+        || record.deviceId == QStringLiteral("0")
+        || record.deviceId == QStringLiteral("LOCAL");
+    if (localSimulation)
+    {
+        record.deviceId = QStringLiteral("0");
+    }
+    const std::string variableKey = localSimulation
+        ? localCollectedSimulationKey(record)
+        : collectedSimulationKey(record);
+    if (variableKey.empty())
+    {
+        m_sLastError = "simulation_address_invalid";
+        return false;
+    }
+    if (outKey != NULL)
+    {
+        *outKey = QString::fromStdString(variableKey);
+    }
+    if (m_mapSimulationIndex.find(variableKey) != m_mapSimulationIndex.end())
+    {
+        return true;
+    }
+
+    record.defaultValue = initialValue.toString();
+    record.minValue = QStringLiteral("0");
+    record.maxValue = QStringLiteral("100");
+    record.freq = 1000;
+    record.mode = QStringLiteral("static");
+    record.charSize = std::max(1, dataLength);
+    if (isCollectedStringType(record))
+    {
+        record.simType = QStringLiteral("string");
+        record.mode = QStringLiteral("stringStatic");
+        record.minValue.clear();
+        record.maxValue.clear();
+    }
+    else if (isCollectedFloatType(record))
+    {
+        record.simType = QStringLiteral("float");
+        record.floatSize = 2;
+    }
+    else
+    {
+        record.simType = QStringLiteral("integer");
+        if (isCollectedBooleanType(record))
+        {
+            record.maxValue = QStringLiteral("1");
+        }
+    }
+
+    CollectedSimulationState state;
+    state.record = record;
+    state.initialValue = coerceSimulationValue(record, initialValue);
+    state.currentValue = state.initialValue;
+    state.lastTickMs = simulationNowMs();
+    state.variableKey = variableKey;
+    m_mapSimulationIndex[variableKey] = m_vSimulationStates.size();
+    m_vSimulationStates.push_back(state);
+    restartSimulationTimer();
+    publishSimulationState(m_vSimulationStates.back(), state.lastTickMs);
+    return true;
+}
+
+bool CVirtualPlcService::updateSimulationRule(const QString& key, const QVariantMap& rule)
+{
+    const std::string normalizedKey = key.trimmed().toUpper().toStdString();
+    const std::map<std::string, std::size_t>::const_iterator it =
+        m_mapSimulationIndex.find(normalizedKey);
+    if (it == m_mapSimulationIndex.end() || it->second >= m_vSimulationStates.size())
+    {
+        m_sLastError = "simulation_address_not_found";
+        return false;
+    }
+
+    CollectedSimulationState& state = m_vSimulationStates[it->second];
+    if (rule.contains(QStringLiteral("mode")))
+        state.record.mode = normalizedSimulationModeText(rule.value(QStringLiteral("mode")).toString());
+    if (rule.contains(QStringLiteral("min")))
+        state.record.minValue = rule.value(QStringLiteral("min")).toString().trimmed();
+    if (rule.contains(QStringLiteral("max")))
+        state.record.maxValue = rule.value(QStringLiteral("max")).toString().trimmed();
+    if (rule.contains(QStringLiteral("intervalMs")))
+        state.record.freq = std::max(1, rule.value(QStringLiteral("intervalMs")).toInt());
+    if (rule.contains(QStringLiteral("initialValue")))
+    {
+        state.record.defaultValue = rule.value(QStringLiteral("initialValue")).toString();
+        state.initialValue = defaultSimulationValue(state.record);
+    }
+    state.currentValue = coerceSimulationValue(state.record, state.currentValue);
+    state.directionForward = true;
+    state.generatorPhase = 0.0;
+    state.lastTickMs = simulationNowMs();
+    restartSimulationTimer();
+    emit simulationStateChanged(QString::fromStdString(state.variableKey));
+    return true;
+}
+
+bool CVirtualPlcService::setSimulationQuality(const QString& key,
+                                              const QString& quality,
+                                              const QString& diagnosticSummary)
+{
+    const std::string normalizedKey = key.trimmed().toUpper().toStdString();
+    const std::map<std::string, std::size_t>::const_iterator it =
+        m_mapSimulationIndex.find(normalizedKey);
+    if (it == m_mapSimulationIndex.end() || it->second >= m_vSimulationStates.size())
+    {
+        m_sLastError = "simulation_address_not_found";
+        return false;
+    }
+
+    CollectedSimulationState& state = m_vSimulationStates[it->second];
+    const QString normalizedQuality = quality.trimmed();
+    state.quality = normalizedQuality.isEmpty() ? QStringLiteral("Good") : normalizedQuality;
+    state.diagnosticSummary = diagnosticSummary.trimmed();
+    restartSimulationTimer();
+    emit simulationStateChanged(QString::fromStdString(state.variableKey));
+    return true;
+}
+
+bool CVirtualPlcService::resolveSimulationAddress(
+    const std::string& addressOrName,
+    std::string& outSegment,
+    std::string& outAddress,
+    std::string* outValueType) const
+{
+    outSegment.clear();
+    outAddress.clear();
+    if (outValueType != NULL)
+    {
+        outValueType->clear();
+    }
+
+    const std::string normalizedKey = normalizedVariableKeyText(std::string(), addressOrName);
+    const std::map<std::string, std::size_t>::const_iterator it =
+        m_mapSimulationIndex.find(normalizedKey);
+    if (it == m_mapSimulationIndex.end() || it->second >= m_vSimulationStates.size())
+    {
+        return false;
+    }
+
+    const CollectedSimulationState& state = m_vSimulationStates[it->second];
+    outSegment = state.record.segment.trimmed().toUpper().toStdString();
+    outAddress = state.record.address.trimmed().toUpper().toStdString();
+    if (outValueType != NULL)
+    {
+        *outValueType = simulationValueType(state.record);
+    }
+    return true;
+}
+
+bool CVirtualPlcService::readValue(
+    const std::string& segment,
+    const std::string& address,
+    QVariant& outValue) const
+{
+    outValue.clear();
+
+    if (!m_bInited)
+    {
+        return false;
+    }
+
+    const std::string simulationKey = normalizedVariableKey(segment, address);
+    const std::map<std::string, std::size_t>::const_iterator simulationIt =
+        m_mapSimulationIndex.find(simulationKey);
+    if (simulationIt != m_mapSimulationIndex.end() && simulationIt->second < m_vSimulationStates.size())
+    {
+        outValue = m_vSimulationStates[simulationIt->second].currentValue;
+        traceCollectedSimulation(QStringLiteral(
+            "VPLC_READ segment=%1 address=%2 key=%3 index=%4 value=%5")
+                                     .arg(QString::fromStdString(segment),
+                                          QString::fromStdString(address),
+                                          QString::fromStdString(simulationKey),
+                                          QString::number(static_cast<qulonglong>(simulationIt->second)),
+                                          outValue.toString()));
+        return true;
+    }
+    traceCollectedSimulation(QStringLiteral(
+        "VPLC_READ_FALLBACK segment=%1 address=%2 key=%3")
+                                 .arg(QString::fromStdString(segment),
+                                      QString::fromStdString(address),
+                                      QString::fromStdString(simulationKey)));
+
+    const QString upperSegment = normalizedSegmentText(segment);
+    if (upperSegment == QStringLiteral("LB")
+        || upperSegment == QStringLiteral("LW")
+        || upperSegment == QStringLiteral("LW_BIT")
+        || upperSegment == QStringLiteral("RW")
+        || upperSegment == QStringLiteral("RW_BIT"))
+    {
+        int localAddress = -1;
+        int localBit = -1;
+        QString canonicalAddress;
+        if (!parseLocalMemoryAddress(
+                upperSegment,
+                QString::fromStdString(address),
+                localAddress,
+                localBit,
+                canonicalAddress))
+        {
+            return false;
+        }
+        if (upperSegment == QStringLiteral("LB"))
+        {
+            outValue = m_lbMemory.testBit(localAddress);
+            return true;
+        }
+        if (upperSegment == QStringLiteral("LW"))
+        {
+            outValue = m_lwMemory.at(localAddress);
+            return true;
+        }
+        if (upperSegment == QStringLiteral("LW_BIT"))
+        {
+            outValue = (m_lwMemory.at(localAddress)
+                & static_cast<quint16>(1u << localBit)) != 0;
+            return true;
+        }
+        quint16 word = 0;
+        if (upperSegment == QStringLiteral("RW"))
+        {
+            if (!m_pRwMemoryStore->readWord(localAddress, word))
+            {
+                return false;
+            }
+            outValue = word;
+            return true;
+        }
+        bool bitValue = false;
+        if (!m_pRwMemoryStore->readBit(localAddress, localBit, bitValue))
+        {
+            return false;
+        }
+        outValue = bitValue;
+        return true;
+    }
+
+    std::string normalizedAddress;
+    if (!parseAddress(segment, address, normalizedAddress))
+    {
+        return false;
+    }
+
+    if (upperSegment == QStringLiteral("RECIPE"))
+    {
+        const std::map<std::string, RuntimeRecipeFieldEntry>::const_iterator it =
+            m_mapRecipeFields.find(normalizedRecipeAddressKey(normalizedAddress));
+        if (it != m_mapRecipeFields.end())
+        {
+            outValue = it->second.value;
+            return true;
+        }
+        CRecipeRuntimeService* recipeRuntimeService = m_pServiceRegistry == NULL
+            ? NULL
+            : static_cast<CRecipeRuntimeService*>(m_pServiceRegistry->service("recipe_runtime_service"));
+        RuntimeRecipeFieldEntry entry;
+        if (recipeRuntimeService == NULL
+            || !recipeRuntimeService->resolveField(normalizedAddress, entry)) return false;
+        outValue = entry.value;
+        return true;
+    }
+
+    return false;
+}
+
+bool CVirtualPlcService::writeValue(
+    const std::string& segment,
+    const std::string& address,
+    const QVariant& value)
+{
+    return writeValueInternal(segment, address, value, true);
+}
+
+bool CVirtualPlcService::setRecipeOperationResult(
+    const std::string& recipeId,
+    int resultCode)
+{
+    CRecipeRuntimeService* recipeRuntimeService = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRecipeRuntimeService*>(
+              m_pServiceRegistry->service("recipe_runtime_service"));
+    if (recipeRuntimeService == NULL)
+    {
+        m_sLastError = "recipe_runtime_service_not_ready";
+        return false;
+    }
+    recipeRuntimeService->setOperationResult(recipeId, resultCode);
+    notifyRecipeBindings(recipeId);
+    return true;
+}
+
+bool CVirtualPlcService::writeRuntimeAddress(
+    const QVariantMap& addressInfo,
+    const QVariant& value,
+    CRuntimeVariableWriteResult& outResult)
+{
+    outResult.reset();
+    if (m_pRouter == NULL)
+    {
+        m_sLastError = "virtual_plc_router_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        outResult.setErrorText(friendlyWriteErrorText(m_sLastError).toStdString());
+        return false;
+    }
+
+    RuntimeAddressDescriptor descriptor;
+    std::string normalizeError;
+    if (!normalizeRuntimeAddressDescriptor(addressInfo, descriptor, normalizeError)) {
+        m_sLastError = normalizeError;
+        outResult.setErrorCode(normalizeError);
+        return false;
+    }
+    const QString localSegment = QString::fromStdString(descriptor.segment).trimmed().toUpper();
+    const bool multiwordLocalValue = descriptor.isLocalPlc && descriptor.bitStart < 0
+        && (localSegment == QStringLiteral("LW") || localSegment == QStringLiteral("RW"))
+        && runtimeLocalPhysicalTypeBits(descriptor.dataType) > 16;
+    bool simulationPublishesTypedValue = false;
+    if (multiwordLocalValue && m_bSimulationEnabled)
+    {
+        std::string simulationSegment;
+        std::string simulationAddress;
+        simulationPublishesTypedValue = resolveSimulationAddress(
+            QString::fromStdString(descriptor.segment + descriptor.address).toUpper().toStdString(),
+            simulationSegment, simulationAddress, NULL);
+    }
+    const bool ok = m_pRouter->writeRuntimeAddress(addressInfo, value, outResult);
+    if (!ok)
+    {
+        m_sLastError = outResult.errorCode().empty() ? m_pRouter->lastError() : outResult.errorCode();
+        outResult.setErrorText(
+            friendlyWriteErrorText(
+                m_sLastError,
+                QString::fromStdString(outResult.errorText())).toStdString());
+        virtualPlcTraceLog(QStringLiteral(
+            "writeRuntimeAddress failed | error=%1 errorText=%2 value=%3 addressInfo=%4")
+            .arg(QString::fromStdString(m_sLastError),
+                 QString::fromStdString(outResult.errorText()),
+                 value.toString(),
+                 runtimeAddressInfoText(addressInfo)));
+        return false;
+    }
+
+    if (multiwordLocalValue && !simulationPublishesTypedValue)
+    {
+        // The router has finished every physical word write. Publish the
+        // logical typed value once so native rules (including delayed and
+        // dynamic-threshold rules) never interpret a constituent word as the
+        // REAL/32-bit value.
+        QVariantMap completedAddress = addressInfo;
+        completedAddress.insert(QStringLiteral("deviceId"), QStringLiteral("0"));
+        completedAddress.insert(QStringLiteral("segment"), localSegment);
+        completedAddress.insert(QStringLiteral("address"), QString::fromStdString(descriptor.address));
+        completedAddress.insert(QStringLiteral("type"), QString::fromStdString(descriptor.dataType));
+        completedAddress.insert(QStringLiteral("length"), descriptor.dataLength);
+        completedAddress.insert(QStringLiteral("bitStart"), -1);
+        completedAddress.insert(QStringLiteral("quality"), kRuntimeValueQualityGood);
+        const QVariant completedValue = outResult.appliedValue().isValid()
+            ? outResult.appliedValue() : value;
+        emit runtimeAddressValueChanged(
+            completedAddress, completedValue, QDateTime::currentMSecsSinceEpoch());
+    }
+
+    m_sLastError.clear();
+    return true;
+}
+
+bool CVirtualPlcService::queueRuntimeAddressWrite(
+    const QVariantMap& addressInfo,
+    const QVariant& value,
+    CRuntimeVariableWriteResult& outResult)
+{
+    outResult.reset();
+    if (m_pRouter == NULL)
+    {
+        m_sLastError = "virtual_plc_router_not_ready";
+        outResult.setErrorCode(m_sLastError);
+        return false;
+    }
+    const bool ok = m_pRouter->queueRuntimeAddressWrite(addressInfo, value, outResult);
+    if (!ok)
+    {
+        m_sLastError = outResult.errorCode().empty() ? m_pRouter->lastError() : outResult.errorCode();
+        return false;
+    }
+
+    m_sLastError.clear();
+    return true;
+}
+
+bool CVirtualPlcService::readRuntimeAddress(
+    const QVariantMap& addressInfo,
+    QVariant& outValue) const
+{
+    outValue.clear();
+    RuntimeAddressState state;
+
+    RuntimeAddressDescriptor descriptor;
+    std::string error;
+    if (!normalizeRuntimeAddressDescriptor(addressInfo, descriptor, error))
+    {
+        return false;
+    }
+
+    if (descriptor.isLocalPlc)
+    {
+        QVariant rawValue;
+        const QString localSegment = QString::fromStdString(descriptor.segment).trimmed().toUpper();
+        const bool typedWord = (localSegment == QStringLiteral("LW")
+                                || localSegment == QStringLiteral("RW"))
+            && (runtimeLocalPhysicalTypeBits(descriptor.dataType) > 0
+                || isRuntimeLocalByteType(descriptor.dataType));
+        const bool ok = (typedWord
+                             ? readLocalTypedPhysical(this, descriptor, rawValue)
+                             : readValue(descriptor.segment, descriptor.address, rawValue))
+            && extractRuntimeBitField(descriptor, rawValue, outValue);
+        if (ok)
+        {
+            state.hasSuccessfulRead = true;
+            state.lastSuccessTimestampMs = QDateTime::currentMSecsSinceEpoch();
+        }
+        return ok;
+    }
+
+    const std::string cacheKey = runtimeLatestValueCacheKey(descriptor);
+    readRuntimeAddressStateByCacheKey(cacheKey, state);
+    if (state.isTimedOut)
+    {
+        outValue.clear();
+        return true;
+    }
+    if (!state.hasSuccessfulRead)
+    {
+        return false;
+    }
+    return readRuntimeLatestValue(cacheKey, outValue);
+}
+
+bool CVirtualPlcService::runtimeTransferLimits(const std::string& deviceId, int& outMaxReadBytes,
+                                                int& outMaxWriteBytes) const
+{
+    CCollectedIoRuntimeService* io = m_pServiceRegistry == NULL ? NULL :
+        static_cast<CCollectedIoRuntimeService*>(m_pServiceRegistry->service("collected_io_runtime_service"));
+    return io != NULL && io->deviceTransferLimits(deviceId, outMaxReadBytes, outMaxWriteBytes);
+}
+
+bool CVirtualPlcService::readDeviceAddressDirect(const QVariantMap& addressInfo, QVariant& outValue,
+                                                  CRuntimeVariableWriteResult& outResult)
+{
+    outValue.clear(); outResult = CRuntimeVariableWriteResult();
+    RuntimeAddressDescriptor descriptor; std::string error;
+    if (!normalizeRuntimeAddressDescriptor(addressInfo, descriptor, error) || descriptor.isLocalPlc) {
+        outResult.setErrorCode("direct_device_address_invalid"); return false;
+    }
+    CCollectedIoRuntimeService* io = m_pServiceRegistry == NULL ? NULL :
+        static_cast<CCollectedIoRuntimeService*>(m_pServiceRegistry->service("collected_io_runtime_service"));
+    if (io == NULL) { outResult.setErrorCode("collected_runtime_not_ready"); return false; }
+    RuntimeCollectedVariableRecord record;
+    record.deviceId = QString::fromStdString(descriptor.deviceId); record.segment = QString::fromStdString(descriptor.segment);
+    record.address = QString::fromStdString(descriptor.address);
+    record.dataType = QString::fromStdString(descriptor.dataType);
+    record.dataLength = descriptor.dataLength;
+    record.bitStart = descriptor.bitStart;
+    if (!io->readDeviceAddressNow(record, outValue, outResult)) return false;
+    return updateExternalDeviceValue(
+        descriptor.deviceId, descriptor.segment, descriptor.address,
+        descriptor.dataType, descriptor.dataLength, outValue, 0, descriptor.bitStart);
+}
+
+bool CVirtualPlcService::writeDeviceAddressDirect(const QVariantMap& addressInfo, const QVariant& value,
+                                                   CRuntimeVariableWriteResult& outResult)
+{
+    RuntimeAddressDescriptor descriptor; std::string error;
+    if (!normalizeRuntimeAddressDescriptor(addressInfo, descriptor, error) || descriptor.isLocalPlc) { outResult.setErrorCode("direct_device_address_invalid"); return false; }
+    CCollectedIoRuntimeService* io = m_pServiceRegistry == NULL ? NULL : static_cast<CCollectedIoRuntimeService*>(m_pServiceRegistry->service("collected_io_runtime_service"));
+    if (io == NULL) { outResult.setErrorCode("collected_runtime_not_ready"); return false; }
+    RuntimeCollectedVariableRecord record;
+    record.deviceId = QString::fromStdString(descriptor.deviceId);
+    record.segment = QString::fromStdString(descriptor.segment);
+    record.address = QString::fromStdString(descriptor.address);
+    record.dataType = QString::fromStdString(descriptor.dataType);
+    record.dataLength = descriptor.dataLength;
+    record.bitStart = descriptor.bitStart;
+    if (!io->writeDeviceAddressNow(record, value, outResult)) return false;
+    return updateExternalDeviceValue(
+        descriptor.deviceId, descriptor.segment, descriptor.address,
+        descriptor.dataType, descriptor.dataLength,
+        value, 0, descriptor.bitStart);
+}
+
+bool CVirtualPlcService::transferAddressBlock(const QVariantMap& sourceAddress,
+                                               const QVariantMap& targetAddress,
+                                               int byteCount,
+                                               CRuntimeVariableWriteResult& outResult)
+{
+    outResult.reset();
+    virtualPlcTraceLog(QStringLiteral(
+        "sync transfer start | bytes=%1 source=%2 target=%3")
+        .arg(byteCount)
+        .arg(runtimeAddressInfoText(sourceAddress),
+             runtimeAddressInfoText(targetAddress)));
+    const auto fail = [this, &outResult](const std::string& code, const QString& text) {
+        m_sLastError = code;
+        outResult.setErrorCode(code);
+        outResult.setErrorText(text.toStdString());
+        outResult.setSuccess(false);
+        virtualPlcTraceLog(QStringLiteral("sync transfer failed | error=%1 text=%2")
+            .arg(QString::fromStdString(code), text));
+        return false;
+    };
+    if (byteCount <= 0)
+        return fail("sync_plc_byte_count_invalid", QStringLiteral("PLC transfer byte count must be greater than zero."));
+
+    const QString targetId = targetAddress.value(QStringLiteral("deviceId")).toString().trimmed();
+    const int targetUnitBits = qMax(1, targetAddress.value(QStringLiteral("addressUnitBits"), 16).toInt());
+    if (targetId != QStringLiteral("0") && targetId.compare(QStringLiteral("LOCAL HMI"), Qt::CaseInsensitive) != 0
+        && (qint64(byteCount) * 8) % targetUnitBits != 0)
+        return fail("sync_plc_transfer_length_unaligned", QStringLiteral("PLC transfer byte count is not aligned to the target address unit."));
+
+    const auto isLocal = [](const QVariantMap& address) {
+        const QString id = address.value(QStringLiteral("deviceId")).toString().trimmed();
+        return id == QStringLiteral("0") || id.compare(QStringLiteral("LOCAL HMI"), Qt::CaseInsensitive) == 0;
+    };
+    const auto numericStart = [&fail](const QVariantMap& address, qlonglong& start) {
+        bool ok = false;
+        start = address.value(QStringLiteral("address")).toString().trimmed().toLongLong(&ok);
+        if (!ok) fail("sync_plc_address_not_numeric", QStringLiteral("A block transfer address must be numeric."));
+        return ok;
+    };
+    const auto localBlock = [this, &fail, &numericStart](const QVariantMap& address,
+                                                        int count, QByteArray& bytes, bool write) {
+        const QString segment = address.value(QStringLiteral("segment")).toString().trimmed().toUpper();
+        qlonglong start = 0;
+        if (!numericStart(address, start)) return false;
+        bytes.resize(count);
+        const bool bitSegment = segment == QStringLiteral("LB");
+        const bool wordSegment = segment == QStringLiteral("LW") || segment == QStringLiteral("RW");
+        if (!bitSegment && !wordSegment)
+            return fail("sync_plc_local_segment_unsupported",
+                        QStringLiteral("Local HMI block transfer supports LB, LW and RW segments."));
+
+        if (bitSegment) {
+            for (int byteIndex = 0; byteIndex < count; ++byteIndex) {
+                quint8 packed = write ? static_cast<quint8>(bytes.at(byteIndex)) : 0;
+                for (int bit = 0; bit < 8; ++bit) {
+                    const std::string bitAddress = QString::number(start + byteIndex * 8 + bit).toStdString();
+                    if (write) {
+                        if (!writeValue(segment.toStdString(), bitAddress, (packed & (1u << bit)) != 0))
+                            return fail("sync_plc_local_write_failed", QStringLiteral("Failed to write Local HMI block data."));
+                    } else {
+                        QVariant value;
+                        if (!readValue(segment.toStdString(), bitAddress, value))
+                            return fail("sync_plc_local_read_failed", QStringLiteral("Failed to read Local HMI block data."));
+                        if (value.toBool()) packed |= static_cast<quint8>(1u << bit);
+                    }
+                }
+                if (!write) bytes[byteIndex] = static_cast<char>(packed);
+            }
+            return true;
+        }
+
+        for (int byteIndex = 0; byteIndex < count;) {
+            const qlonglong wordAddress = start + byteIndex / 2;
+            QVariant oldValue;
+            if (!readValue(segment.toStdString(), QString::number(wordAddress).toStdString(), oldValue))
+                return fail("sync_plc_local_read_failed", QStringLiteral("Failed to read Local HMI word data."));
+            quint16 word = static_cast<quint16>(oldValue.toUInt());
+            if (write) {
+                // Local HMI word memory is persisted and exposed in little-endian
+                // order, so RAW byte zero is the low byte of the word.
+                word = static_cast<quint16>((word & 0xff00u)
+                    | static_cast<quint8>(bytes.at(byteIndex)));
+                if (byteIndex + 1 < count)
+                    word = static_cast<quint16>((word & 0x00ffu)
+                        | (static_cast<quint16>(static_cast<quint8>(bytes.at(byteIndex + 1))) << 8));
+                if (!writeValue(segment.toStdString(), QString::number(wordAddress).toStdString(), word))
+                    return fail("sync_plc_local_write_failed", QStringLiteral("Failed to write Local HMI word data."));
+            } else {
+                bytes[byteIndex] = static_cast<char>(word & 0xffu);
+                if (byteIndex + 1 < count) bytes[byteIndex + 1] = static_cast<char>((word >> 8) & 0xffu);
+            }
+            byteIndex += 2;
+        }
+        return true;
+    };
+
+    const auto externalRead = [this, &fail, &numericStart, &outResult](const QVariantMap& base,
+                                                           int count, QByteArray& bytes) {
+        int maxRead = 0, maxWrite = 0;
+        const QString deviceId = base.value(QStringLiteral("deviceId")).toString().trimmed();
+        if (!runtimeTransferLimits(deviceId.toStdString(), maxRead, maxWrite) || maxRead <= 0)
+            return fail("sync_plc_transfer_limit_unavailable", QStringLiteral("The source device read limit is unavailable."));
+        qlonglong start = 0;
+        if (!numericStart(base, start)) return false;
+        const int unitBits = qMax(1, base.value(QStringLiteral("addressUnitBits"), 16).toInt());
+        bytes.clear(); bytes.reserve(count);
+        for (int offset = 0; offset < count;) {
+            int length = qMin(maxRead, count - offset);
+            if (offset + length < count && unitBits > 8) length -= (length * 8) % unitBits / 8;
+            if (length <= 0) return fail("sync_plc_transfer_limit_unaligned", QStringLiteral("The source device read limit is not aligned to its address unit."));
+            QVariantMap address = base;
+            address.insert(QStringLiteral("address"), QString::number(start + (offset * 8) / unitBits));
+            address.insert(QStringLiteral("type"), QStringLiteral("RAW"));
+            address.insert(QStringLiteral("length"), length);
+            QVariant value;
+            CRuntimeVariableWriteResult result;
+            if (!readDeviceAddressDirect(address, value, result)) { outResult = result; return false; }
+            const QByteArray part = value.toByteArray();
+            if (part.size() != length) return fail("sync_plc_short_read", QStringLiteral("The source device returned fewer bytes than requested."));
+            bytes.append(part); offset += length;
+        }
+        return true;
+    };
+
+    QByteArray bytes;
+    if (isLocal(sourceAddress)) {
+        if (!localBlock(sourceAddress, byteCount, bytes, false)) return false;
+    } else if (!externalRead(sourceAddress, byteCount, bytes)) {
+        return false;
+    }
+
+    if (isLocal(targetAddress)) {
+        if (!localBlock(targetAddress, byteCount, bytes, true)) return false;
+    } else {
+        int maxRead = 0, maxWrite = 0;
+        const QString deviceId = targetAddress.value(QStringLiteral("deviceId")).toString().trimmed();
+        if (!runtimeTransferLimits(deviceId.toStdString(), maxRead, maxWrite) || maxWrite <= 0)
+            return fail("sync_plc_transfer_limit_unavailable", QStringLiteral("The target device write limit is unavailable."));
+        qlonglong start = 0;
+        if (!numericStart(targetAddress, start)) return false;
+        const int unitBits = qMax(1, targetAddress.value(QStringLiteral("addressUnitBits"), 16).toInt());
+        for (int offset = 0; offset < byteCount;) {
+            int length = qMin(maxWrite, byteCount - offset);
+            if (offset + length < byteCount && unitBits > 8) length -= (length * 8) % unitBits / 8;
+            if (length <= 0) return fail("sync_plc_transfer_limit_unaligned", QStringLiteral("The target device write limit is not aligned to its address unit."));
+            QVariantMap address = targetAddress;
+            address.insert(QStringLiteral("address"), QString::number(start + (offset * 8) / unitBits));
+            address.insert(QStringLiteral("type"), QStringLiteral("RAW"));
+            address.insert(QStringLiteral("length"), length);
+            CRuntimeVariableWriteResult result;
+            if (!writeDeviceAddressDirect(address, bytes.mid(offset, length), result)) { outResult = result; return false; }
+            offset += length;
+        }
+    }
+
+    m_sLastError.clear();
+    outResult.setSuccess(true);
+    outResult.setAppliedValue(byteCount);
+    virtualPlcTraceLog(QStringLiteral("sync transfer success | bytes=%1")
+        .arg(byteCount));
+    return true;
+}
+
+bool CVirtualPlcService::updateExternalDeviceValue(
+    const std::string& deviceId, const std::string& segment,
+    const std::string& address, const std::string& dataType,
+    int dataLength, const QVariant& value, qint64 timestampMs)
+{
+    return updateExternalDeviceValue(
+        deviceId, segment, address, dataType, dataLength, value, timestampMs, -1);
+}
+
+bool CVirtualPlcService::updateExternalDeviceValue(
+    const std::string& deviceId,
+    const std::string& segment,
+    const std::string& address,
+    const std::string& dataType,
+    int dataLength,
+    const QVariant& value,
+    qint64 timestampMs,
+    int bitStart)
+{
+    RuntimeAddressDescriptor descriptor;
+    descriptor.isLocalPlc = false;
+    descriptor.deviceId = deviceId;
+    descriptor.segment = segment;
+    descriptor.address = address;
+    descriptor.dataType = dataType;
+    descriptor.dataLength = dataLength;
+    descriptor.bitStart = bitStart;
+    const std::string cacheKey = runtimeLatestValueCacheKey(descriptor);
+    const qint64 effectiveTimestampMs =
+        timestampMs > 0 ? timestampMs : QDateTime::currentMSecsSinceEpoch();
+    RuntimeAddressState& state = m_mapRuntimeAddressStates[cacheKey];
+    if (state.lastSuccessTimestampMs > 0
+        && effectiveTimestampMs < state.lastSuccessTimestampMs)
+    {
+        return true;
+    }
+    const bool firstLiveDispatch =
+        m_setRuntimeLiveValueKeys.find(cacheKey) == m_setRuntimeLiveValueKeys.end();
+    const std::map<std::string, QVariant>::const_iterator cachedValueIt =
+        m_mapLatestValues.find(cacheKey);
+    const bool valueChanged =
+        cachedValueIt == m_mapLatestValues.end() || cachedValueIt->second != value;
+    const bool qualityRecovered = state.isTimedOut;
+    if (!valueChanged && !firstLiveDispatch && !qualityRecovered)
+    {
+        state.hasSuccessfulRead = true;
+        state.lastSuccessTimestampMs = effectiveTimestampMs;
+        CVirtualPlcRuntime* virtualPlcRuntime = m_pServiceRegistry == NULL
+            ? NULL
+            : static_cast<CVirtualPlcRuntime*>(
+                  m_pServiceRegistry->service("virtual_plc_runtime"));
+        if (virtualPlcRuntime != NULL)
+        {
+            virtualPlcRuntime->updateExternalValue(
+                deviceId,
+                segment,
+                address,
+                dataType,
+                dataLength,
+                value,
+                effectiveTimestampMs,
+                bitStart);
+        }
+        return true;
+    }
+    if (!updateRuntimeLatestValue(cacheKey, value))
+    {
+        return false;
+    }
+    if (virtualPlcTraceEnabled())
+    {
+        virtualPlcTraceLog(QStringLiteral(
+            "external cache updated | key=%1 deviceId=%2 segment=%3 address=%4 type=%5 length=%6 value=%7")
+            .arg(QString::fromStdString(cacheKey),
+                 QString::fromStdString(deviceId),
+                 QString::fromStdString(segment),
+                 QString::fromStdString(address),
+                 QString::fromStdString(dataType),
+                 QString::number(dataLength),
+                 value.toString()));
+    }
+    m_setRuntimeLiveValueKeys.insert(cacheKey);
+    state.hasSuccessfulRead = true;
+    state.isTimedOut = false;
+    state.consecutiveFailureCount = 0;
+    state.lastSuccessTimestampMs = effectiveTimestampMs;
+    state.diagnosticSummary.clear();
+
+    CVirtualPlcRuntime* virtualPlcRuntime = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcRuntime*>(m_pServiceRegistry->service("virtual_plc_runtime"));
+    if (virtualPlcRuntime != NULL)
+    {
+        virtualPlcRuntime->updateExternalValue(
+            deviceId,
+            segment,
+            address,
+            dataType,
+            dataLength,
+            value,
+            state.lastSuccessTimestampMs,
+            bitStart);
+    }
+    queueRuntimeBindingRefresh();
+
+    QVariantMap addressInfo;
+    addressInfo.insert(QStringLiteral("deviceId"), QString::fromStdString(deviceId));
+    addressInfo.insert(QStringLiteral("segment"), QString::fromStdString(segment));
+    addressInfo.insert(QStringLiteral("address"), QString::fromStdString(address));
+    addressInfo.insert(QStringLiteral("type"), QString::fromStdString(dataType));
+    addressInfo.insert(QStringLiteral("length"), dataLength);
+    addressInfo.insert(QStringLiteral("bitStart"), bitStart);
+    addressInfo.insert(QStringLiteral("firstLiveDispatch"), firstLiveDispatch);
+    addressInfo.insert(QStringLiteral("quality"), kRuntimeValueQualityGood);
+    addressInfo.insert(QStringLiteral("diagnosticSummary"), QString());
+    emit runtimeAddressValueChanged(
+        addressInfo,
+        value,
+        state.lastSuccessTimestampMs);
+    return true;
+}
+
+bool CVirtualPlcService::markExternalDeviceValueTimedOut(
+    const std::string& deviceId, const std::string& segment,
+    const std::string& address, const std::string& dataType,
+    int dataLength, qint64 timeoutMs, int consecutiveFailureCount,
+    qint64 timestampMs)
+{
+    return markExternalDeviceValueTimedOut(
+        deviceId, segment, address, dataType, dataLength, timeoutMs,
+        consecutiveFailureCount, timestampMs, -1);
+}
+
+bool CVirtualPlcService::markExternalDeviceValueTimedOut(
+    const std::string& deviceId,
+    const std::string& segment,
+    const std::string& address,
+    const std::string& dataType,
+    int dataLength,
+    qint64 timeoutMs,
+    int consecutiveFailureCount,
+    qint64 timestampMs,
+    int bitStart)
+{
+    RuntimeAddressDescriptor descriptor;
+    descriptor.isLocalPlc = false;
+    descriptor.deviceId = deviceId;
+    descriptor.segment = segment;
+    descriptor.address = address;
+    descriptor.dataType = dataType;
+    descriptor.dataLength = dataLength;
+    descriptor.bitStart = bitStart;
+    const std::string cacheKey = runtimeLatestValueCacheKey(descriptor);
+    RuntimeAddressState& state = m_mapRuntimeAddressStates[cacheKey];
+    const qint64 effectiveTimestampMs =
+        timestampMs > 0 ? timestampMs : QDateTime::currentMSecsSinceEpoch();
+    if (state.lastSuccessTimestampMs > 0
+        && effectiveTimestampMs < state.lastSuccessTimestampMs)
+    {
+        return true;
+    }
+    if (!state.hasSuccessfulRead && m_setRuntimeLiveValueKeys.find(cacheKey) == m_setRuntimeLiveValueKeys.end())
+    {
+        return false;
+    }
+
+    state.hasSuccessfulRead = true;
+    state.isTimedOut = true;
+    state.consecutiveFailureCount = consecutiveFailureCount;
+    state.diagnosticSummary = "runtime_address_read_timeout";
+
+    CVirtualPlcRuntime* virtualPlcRuntime = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcRuntime*>(m_pServiceRegistry->service("virtual_plc_runtime"));
+    if (virtualPlcRuntime != NULL)
+    {
+        virtualPlcRuntime->markExternalValueState(
+            deviceId,
+            segment,
+            address,
+            dataType,
+            dataLength,
+            false,
+            effectiveTimestampMs,
+            bitStart);
+    }
+    queueRuntimeBindingRefresh();
+
+    QVariantMap addressInfo;
+    addressInfo.insert(QStringLiteral("deviceId"), QString::fromStdString(deviceId));
+    addressInfo.insert(QStringLiteral("segment"), QString::fromStdString(segment));
+    addressInfo.insert(QStringLiteral("address"), QString::fromStdString(address));
+    addressInfo.insert(QStringLiteral("type"), QString::fromStdString(dataType));
+    addressInfo.insert(QStringLiteral("length"), dataLength);
+    addressInfo.insert(QStringLiteral("bitStart"), bitStart);
+    addressInfo.insert(QStringLiteral("quality"), kRuntimeValueQualityBad);
+    addressInfo.insert(QStringLiteral("diagnosticSummary"), QStringLiteral("runtime_address_read_timeout"));
+    addressInfo.insert(QStringLiteral("timeoutMs"), timeoutMs);
+    addressInfo.insert(QStringLiteral("consecutiveFailureCount"), consecutiveFailureCount);
+    emit runtimeAddressValueChanged(
+        addressInfo,
+        QVariant(),
+        effectiveTimestampMs);
+    return true;
+}
+
+void CVirtualPlcService::queueRuntimeBindingRefresh()
+{
+    if (m_bRuntimeBindingRefreshQueued)
+    {
+        return;
+    }
+
+    m_bRuntimeBindingRefreshQueued = true;
+    QTimer::singleShot(0, this, [this]() {
+        m_bRuntimeBindingRefreshQueued = false;
+        emit runtimeBindingRefreshRequested();
+    });
+}
+
+QVector<CVirtualPlcService::VariableEntry> CVirtualPlcService::snapshotVariables() const
+{
+    QVector<VariableEntry> entries;
+    if (!m_bInited)
+    {
+        return entries;
+    }
+
+    QMap<QString, VariableEntry> entryMap;
+    for (int address : m_touchedLbAddresses)
+    {
+        const QString addressText = QString::number(address);
+        upsertSnapshotEntry(entryMap,
+                            QStringLiteral("LOCAL:LB:%1").arg(addressText),
+                            QStringLiteral("Virtual PLC"),
+                            QStringLiteral("LB"),
+                            addressText,
+                            m_lbMemory.testBit(address));
+    }
+    for (int address : m_touchedLwAddresses)
+    {
+        const QString addressText = QString::number(address);
+        upsertSnapshotEntry(entryMap,
+                            QStringLiteral("LOCAL:LW:%1").arg(addressText),
+                            QStringLiteral("Virtual PLC"),
+                            QStringLiteral("LW"),
+                            addressText,
+                            m_lwMemory.at(address));
+    }
+    for (int address : m_pRwMemoryStore->touchedAddresses())
+    {
+        quint16 word = 0;
+        m_pRwMemoryStore->readWord(address, word);
+        const QString addressText = QString::number(address);
+        upsertSnapshotEntry(entryMap,
+                            QStringLiteral("LOCAL:RW:%1").arg(addressText),
+                            QStringLiteral("Virtual PLC"),
+                            QStringLiteral("RW"),
+                            addressText,
+                            word);
+    }
+
+    // Simulation records are the authoritative register storage while
+    // offline simulation is active.  Include them even before a widget has
+    // touched the address so the Diagnoser-style monitor can show every
+    // project address immediately.
+    for (const CollectedSimulationState& state : m_vSimulationStates)
+    {
+        VariableEntry entry;
+        entry.cacheKey = QString::fromStdString(state.variableKey);
+        entry.deviceName = state.record.deviceId.trimmed().isEmpty()
+            || state.record.deviceId.trimmed() == QStringLiteral("0")
+            ? QStringLiteral("Virtual PLC")
+            : state.record.deviceId.trimmed();
+        entry.segment = state.record.segment;
+        entry.address = state.record.address;
+        entry.dataType = state.record.dataType;
+        entry.dataLength = 1;
+        entry.value = state.currentValue;
+        entryMap.insert(entry.cacheKey, entry);
+    }
+
+    for (const auto& pair : m_mapLatestValues)
+    {
+        VariableEntry entry;
+        if (!parseRuntimeLatestValueCacheKey(pair.first, entry))
+        {
+            entry = fallbackSnapshotEntry(pair.first, pair.second);
+            if (runtimeBindingDebugEnabled())
+            {
+                virtualPlcTraceLog(QStringLiteral(
+                    "snapshotVariables parse fallback | rawKey=%1 value=%2")
+                    .arg(entry.cacheKey, pair.second.toString()));
+            }
+        }
+        else
+        {
+            entry.cacheKey = QString::fromStdString(pair.first).trimmed();
+            entry.value = pair.second;
+        }
+        entryMap.insert(entry.cacheKey, entry);
+    }
+
+    for (QMap<QString, VariableEntry>::const_iterator it = entryMap.constBegin();
+         it != entryMap.constEnd();
+         ++it)
+    {
+        entries.push_back(it.value());
+    }
+    if (runtimeBindingDebugEnabled())
+    {
+        QStringList previewKeys;
+        for (int i = 0; i < entries.size() && i < 20; ++i)
+        {
+            previewKeys.push_back(entries.at(i).cacheKey);
+        }
+        virtualPlcTraceLog(QStringLiteral(
+            "snapshotVariables | total=%1 localMap=%2 externalMap=%3 previewKeys=%4")
+            .arg(QString::number(entries.size()),
+                 QString::number(m_touchedLbAddresses.size()
+                                 + m_touchedLwAddresses.size()
+                                 + m_pRwMemoryStore->touchedAddresses().size()),
+                 QString::number(static_cast<int>(m_mapLatestValues.size())),
+                 previewKeys.join(QStringLiteral(", "))));
+    }
+    return entries;
+}
+
+std::string CVirtualPlcService::lastError() const
+{
+    return m_sLastError;
+}
+
+bool CVirtualPlcService::parseAddress(
+    const std::string& segment,
+    const std::string& address,
+    std::string& outAddress) const
+{
+    if (normalizedSegmentText(segment) == QStringLiteral("RECIPE")
+        && parseRecipeAddress(address, outAddress))
+    {
+        return true;
+    }
+
+    const QString trimmedAddress = normalizedAddressText(address).toUpper();
+    if (trimmedAddress.isEmpty())
+    {
+        return false;
+    }
+
+    outAddress = trimmedAddress.toStdString();
+    return true;
+}
+
+bool CVirtualPlcService::parseRecipeAddress(const std::string& address, std::string& outAddress) const
+{
+    QString normalizedAddress = normalizedAddressText(address);
+    if (normalizedAddress.isEmpty())
+    {
+        return false;
+    }
+
+    if (normalizedAddress.startsWith(QLatin1Char('.')))
+    {
+        normalizedAddress.prepend(QStringLiteral("RECIPE"));
+    }
+    else
+    {
+        const QStringList parts = normalizedAddress.split(
+            QLatin1Char('.'),
+            Qt::SkipEmptyParts);
+        const bool isCanonical =
+            parts.size() >= 4
+            && parts.first().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0;
+        if (parts.size() == 1
+            && parts.first().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0)
+        {
+            return false;
+        }
+        if (!isCanonical)
+        {
+            normalizedAddress = QStringLiteral("RECIPE.%1").arg(normalizedAddress);
+        }
+    }
+
+    outAddress = normalizedAddress.trimmed().toUpper().toStdString();
+    return true;
+}
+
+bool CVirtualPlcService::writeValueInternal(
+    const std::string& segment,
+    const std::string& address,
+    const QVariant& value,
+    bool emitChange)
+{
+    m_sLastError.clear();
+
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_not_inited";
+        return false;
+    }
+
+    // In offline simulation the configured point is the register storage.
+    // A write from an HMI object must update that storage as well; otherwise
+    // the next read returns the generator's old value and the write appears to
+    // have had no effect.
+    const std::string simulationKey = normalizedVariableKey(segment, address);
+    const std::map<std::string, std::size_t>::const_iterator simulationIt =
+        m_mapSimulationIndex.find(simulationKey);
+    if (m_bSimulationEnabled
+        && simulationIt != m_mapSimulationIndex.end()
+        && simulationIt->second < m_vSimulationStates.size())
+    {
+        CollectedSimulationState& state = m_vSimulationStates[simulationIt->second];
+        const QVariant nextValue = coerceSimulationValue(state.record, value);
+        state.lastTickMs = simulationNowMs();
+        if (state.currentValue == nextValue)
+        {
+            return true;
+        }
+
+        state.currentValue = nextValue;
+        if (emitChange)
+        {
+            publishSimulationState(state, state.lastTickMs);
+        }
+        return true;
+    }
+
+    const QString upperSegment = normalizedSegmentText(segment);
+    std::string normalizedAddress;
+    int localAddress = -1;
+    int localBit = -1;
+    QString canonicalAddress;
+    const bool localMemorySegment =
+        upperSegment == QStringLiteral("LB")
+        || upperSegment == QStringLiteral("LW")
+        || upperSegment == QStringLiteral("LW_BIT")
+        || upperSegment == QStringLiteral("RW")
+        || upperSegment == QStringLiteral("RW_BIT");
+    if (localMemorySegment)
+    {
+        if (!parseLocalMemoryAddress(
+                upperSegment,
+                QString::fromStdString(address),
+                localAddress,
+                localBit,
+                canonicalAddress))
+        {
+            m_sLastError = "invalid_virtual_plc_address";
+            return false;
+        }
+        normalizedAddress = canonicalAddress.toStdString();
+    }
+    else if (!parseAddress(segment, address, normalizedAddress))
+    {
+        m_sLastError = "invalid_virtual_plc_address";
+        return false;
+    }
+
+    QVariant currentValue;
+    if (!readValue(segment, address, currentValue))
+    {
+        m_sLastError = "virtual_plc_read_failed";
+        return false;
+    }
+
+    QVariant nextValue;
+    if (upperSegment == QStringLiteral("LB"))
+    {
+        nextValue = QVariant(value.toBool());
+        if (currentValue == nextValue)
+        {
+            return true;
+        }
+        m_lbMemory.setBit(localAddress, nextValue.toBool());
+        m_touchedLbAddresses.insert(localAddress);
+    }
+    else if (upperSegment == QStringLiteral("LW"))
+    {
+        nextValue = static_cast<quint16>(value.toUInt());
+        if (currentValue == nextValue)
+        {
+            return true;
+        }
+        m_lwMemory[localAddress] = static_cast<quint16>(nextValue.toUInt());
+        m_touchedLwAddresses.insert(localAddress);
+    }
+    else if (upperSegment == QStringLiteral("RW"))
+    {
+        nextValue = static_cast<quint16>(value.toUInt());
+        if (currentValue == nextValue)
+        {
+            return true;
+        }
+        if (!m_pRwMemoryStore->writeWord(localAddress, static_cast<quint16>(nextValue.toUInt())))
+        {
+            m_sLastError = "rw_memory_write_failed";
+            return false;
+        }
+    }
+    else if (upperSegment == QStringLiteral("LW_BIT"))
+    {
+        nextValue = value.toBool();
+        if (currentValue == nextValue)
+        {
+            return true;
+        }
+        const quint16 mask = static_cast<quint16>(1u << localBit);
+        quint16 word = m_lwMemory.at(localAddress);
+        word = nextValue.toBool()
+            ? static_cast<quint16>(word | mask)
+            : static_cast<quint16>(word & static_cast<quint16>(~mask));
+        m_lwMemory[localAddress] = word;
+        m_touchedLwAddresses.insert(localAddress);
+    }
+    else if (upperSegment == QStringLiteral("RW_BIT"))
+    {
+        nextValue = value.toBool();
+        if (currentValue == nextValue)
+        {
+            return true;
+        }
+        if (!m_pRwMemoryStore->writeBit(localAddress, localBit, nextValue.toBool()))
+        {
+            m_sLastError = "rw_memory_write_failed";
+            return false;
+        }
+    }
+    else if (upperSegment == QStringLiteral("RECIPE"))
+    {
+        CRecipeRuntimeService* recipeRuntimeService = m_pServiceRegistry == NULL
+            ? NULL
+            : static_cast<CRecipeRuntimeService*>(m_pServiceRegistry->service("recipe_runtime_service"));
+        RuntimeRecipeFieldEntry recipeEntry;
+        if (recipeRuntimeService == NULL
+            || !recipeRuntimeService->resolveField(normalizedAddress, recipeEntry))
+        {
+            m_sLastError = "recipe_runtime_address_not_found";
+            return false;
+        }
+        if (recipeEntry.recordKey == "__builtin__")
+        {
+            const QString systemField = QString::fromStdString(recipeEntry.fieldName);
+            if (systemField.compare(QStringLiteral("Command"), Qt::CaseInsensitive) == 0)
+            {
+                bool commandOk = false;
+                const int command = value.toInt(&commandOk);
+                if (!commandOk || !executeRecipeCommand(recipeEntry.recipeId, command))
+                {
+                    return false;
+                }
+                nextValue = 0;
+                emitChange = false;
+            }
+            else if (systemField.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) != 0)
+            {
+                m_sLastError = "recipe_runtime_system_field_read_only";
+                return false;
+            }
+            else
+            {
+                bool indexOk = false;
+                const int selectedIndex = value.toInt(&indexOk);
+                if (!indexOk || !recipeRuntimeService->selectRecordIndex(recipeEntry.recipeId, selectedIndex))
+                {
+                    m_sLastError = recipeRuntimeService->lastError();
+                    return false;
+                }
+                nextValue = selectedIndex;
+                notifyRecipeBindings(recipeEntry.recipeId);
+                emitChange = false;
+            }
+        }
+        else
+        {
+            nextValue = coerceRecipeValue(recipeEntry.dataType, value);
+            if (currentValue == nextValue)
+            {
+                return true;
+            }
+            if (!recipeRuntimeService->updateFieldValue(normalizedAddress, nextValue))
+            {
+                m_sLastError = recipeRuntimeService->lastError();
+                return false;
+            }
+            notifyRecipeBindings(recipeEntry.recipeId);
+            const std::string specificAddress = canonicalRecipeAddress(
+                recipeEntry.recipeId, recipeEntry.recordKey, recipeEntry.fieldName);
+            const std::map<std::string, RuntimeRecipeFieldEntry>::iterator specificIt =
+                m_mapRecipeFields.find(normalizedRecipeAddressKey(specificAddress));
+            if (specificIt != m_mapRecipeFields.end()) specificIt->second.value = nextValue;
+        }
+    }
+    else
+    {
+        m_sLastError = "unsupported_virtual_plc_segment";
+        return false;
+    }
+
+    if (emitChange)
+    {
+        emitValueChanged(upperSegment, QString::fromStdString(normalizedAddress), nextValue);
+    }
+    RuntimeAddressDescriptor latestDescriptor;
+    latestDescriptor.isLocalPlc = true;
+    latestDescriptor.segment = upperSegment.toStdString();
+    latestDescriptor.address = normalizedAddress;
+    updateRuntimeLatestValue(runtimeLatestValueCacheKey(latestDescriptor), nextValue);
+    CVirtualPlcRuntime* virtualPlcRuntime = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CVirtualPlcRuntime*>(m_pServiceRegistry->service("virtual_plc_runtime"));
+    if (virtualPlcRuntime != NULL)
+    {
+        virtualPlcRuntime->updateLocalValue(
+            upperSegment.toStdString(),
+            normalizedAddress,
+            nextValue,
+            QDateTime::currentMSecsSinceEpoch());
+    }
+
+    const bool wordSegment = upperSegment == QStringLiteral("LW")
+        || upperSegment == QStringLiteral("RW");
+    const bool bitViewSegment = upperSegment == QStringLiteral("LW_BIT")
+        || upperSegment == QStringLiteral("RW_BIT");
+    if (wordSegment)
+    {
+        const QString bitSegment = upperSegment + QStringLiteral("_BIT");
+        const quint16 word = static_cast<quint16>(nextValue.toUInt());
+        const quint16 previousWord = static_cast<quint16>(currentValue.toUInt());
+        for (int bit = 0; bit < 16; ++bit)
+        {
+            const quint16 mask = static_cast<quint16>(1u << bit);
+            if ((word & mask) == (previousWord & mask))
+            {
+                continue;
+            }
+            const QString bitAddress = QStringLiteral("%1.%2").arg(localAddress).arg(bit);
+            const QVariant bitValue = (word & mask) != 0;
+            if (emitChange)
+            {
+                emitValueChanged(bitSegment, bitAddress, bitValue);
+            }
+            RuntimeAddressDescriptor bitDescriptor;
+            bitDescriptor.isLocalPlc = true;
+            bitDescriptor.segment = bitSegment.toStdString();
+            bitDescriptor.address = bitAddress.toStdString();
+            updateRuntimeLatestValue(runtimeLatestValueCacheKey(bitDescriptor), bitValue);
+            if (virtualPlcRuntime != NULL)
+            {
+                virtualPlcRuntime->updateLocalValue(
+                    bitDescriptor.segment,
+                    bitDescriptor.address,
+                    bitValue,
+                    QDateTime::currentMSecsSinceEpoch());
+            }
+        }
+    }
+    else if (bitViewSegment)
+    {
+        const QString wordSegmentName = upperSegment.left(2);
+        QVariant wordValue;
+        if (readValue(
+                wordSegmentName.toStdString(),
+                QString::number(localAddress).toStdString(),
+                wordValue))
+        {
+            const QString wordAddress = QString::number(localAddress);
+            if (emitChange)
+            {
+                emitValueChanged(wordSegmentName, wordAddress, wordValue);
+            }
+            RuntimeAddressDescriptor wordDescriptor;
+            wordDescriptor.isLocalPlc = true;
+            wordDescriptor.segment = wordSegmentName.toStdString();
+            wordDescriptor.address = wordAddress.toStdString();
+            updateRuntimeLatestValue(runtimeLatestValueCacheKey(wordDescriptor), wordValue);
+            if (virtualPlcRuntime != NULL)
+            {
+                virtualPlcRuntime->updateLocalValue(
+                    wordDescriptor.segment,
+                    wordDescriptor.address,
+                    wordValue,
+                    QDateTime::currentMSecsSinceEpoch());
+            }
+        }
+    }
+    return true;
+}
+
+void CVirtualPlcService::emitValueChanged(
+    const QString& segment,
+    const QString& address,
+    const QVariant& value)
+{
+    const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_localValueChangeBatchDepth > 0)
+    {
+        DeferredLocalValueChange change;
+        change.segment = segment;
+        change.address = address;
+        change.value = value;
+        change.timestampMs = timestampMs;
+        m_deferredLocalValueChanges.push_back(change);
+        return;
+    }
+    emit valueChanged(
+        segment,
+        address,
+        value,
+        timestampMs);
+}
+
+void CVirtualPlcService::beginLocalValueChangeBatch()
+{
+    ++m_localValueChangeBatchDepth;
+}
+
+void CVirtualPlcService::endLocalValueChangeBatch()
+{
+    if (m_localValueChangeBatchDepth <= 0)
+        return;
+    --m_localValueChangeBatchDepth;
+    if (m_localValueChangeBatchDepth > 0)
+        return;
+
+    QVector<DeferredLocalValueChange> changes;
+    changes.swap(m_deferredLocalValueChanges);
+    for (const DeferredLocalValueChange& change : changes)
+    {
+        emit valueChanged(
+            change.segment, change.address, change.value, change.timestampMs);
+    }
+}
+
+bool CVirtualPlcService::updateRuntimeLatestValue(
+    const std::string& cacheKey,
+    const QVariant& value)
+{
+    if (cacheKey.empty())
+    {
+        return false;
+    }
+
+    m_mapLatestValues[cacheKey] = value;
+    return true;
+}
+
+bool CVirtualPlcService::readRuntimeLatestValue(
+    const std::string& cacheKey,
+    QVariant& outValue) const
+{
+    outValue.clear();
+    if (cacheKey.empty())
+    {
+        return false;
+    }
+
+    const std::map<std::string, QVariant>::const_iterator it = m_mapLatestValues.find(cacheKey);
+    if (it == m_mapLatestValues.end())
+    {
+        return false;
+    }
+
+    outValue = it->second;
+    return true;
+}
+
+bool CVirtualPlcService::readRuntimeAddressStateByCacheKey(
+    const std::string& cacheKey,
+    RuntimeAddressState& outState) const
+{
+    outState = RuntimeAddressState();
+    if (cacheKey.empty())
+    {
+        return false;
+    }
+
+    const std::map<std::string, RuntimeAddressState>::const_iterator it =
+        m_mapRuntimeAddressStates.find(cacheKey);
+    if (it == m_mapRuntimeAddressStates.end())
+    {
+        outState.hasSuccessfulRead =
+            m_setRuntimeLiveValueKeys.find(cacheKey) != m_setRuntimeLiveValueKeys.end();
+        return outState.hasSuccessfulRead;
+    }
+
+    outState = it->second;
+    return true;
+}
+
+bool CVirtualPlcService::applyRecipeSnapshot(
+    const std::string& projectFilePath,
+    const RuntimeRecipeSnapshot& snapshot)
+{
+    m_recipeSnapshot = snapshot;
+    m_mapRecipeFields.clear();
+    m_sRecipeProjectPath = projectFilePath;
+
+    std::map<std::string, RuntimeRecipeDefinitionRecord> definitionMap;
+    for (int i = 0; i < snapshot.definitions.size(); ++i)
+    {
+        definitionMap[snapshot.definitions.at(i).recipeId] = snapshot.definitions.at(i);
+    }
+
+    std::map<std::string, std::vector<RuntimeRecipeParameterRecord> > parameterMap;
+    for (int i = 0; i < snapshot.parameters.size(); ++i)
+    {
+        const RuntimeRecipeParameterRecord& parameter = snapshot.parameters.at(i);
+        parameterMap[parameter.recipeId].push_back(parameter);
+    }
+
+    for (int i = 0; i < snapshot.records.size(); ++i)
+    {
+        const RuntimeRecipeDataRecord& record = snapshot.records.at(i);
+        const std::map<std::string, RuntimeRecipeDefinitionRecord>::const_iterator definitionIt =
+            definitionMap.find(record.recipeId);
+        if (definitionIt == definitionMap.end())
+        {
+            continue;
+        }
+
+        const std::map<std::string, std::vector<RuntimeRecipeParameterRecord> >::const_iterator parameterIt =
+            parameterMap.find(record.recipeId);
+        if (parameterIt == parameterMap.end())
+        {
+            continue;
+        }
+
+        const std::string recordKey = recordBindingKey(record);
+        if (recordKey.empty())
+        {
+            continue;
+        }
+
+        for (std::size_t parameterIndex = 0; parameterIndex < parameterIt->second.size(); ++parameterIndex)
+        {
+            const RuntimeRecipeParameterRecord& parameter = parameterIt->second[parameterIndex];
+            const QString fieldName = QString::fromStdString(parameter.fieldName).trimmed();
+            if (fieldName.isEmpty())
+            {
+                continue;
+            }
+
+            RuntimeRecipeFieldEntry entry;
+            entry.recipeId = record.recipeId;
+            entry.recipeName = record.recipeId;
+            entry.recordName = record.recordName;
+            entry.recordKey = recordKey;
+            entry.fieldName = parameter.fieldName;
+            entry.dataType = parameter.dataType;
+            entry.canonicalAddress = canonicalRecipeAddress(
+                entry.recipeId,
+                entry.recordKey,
+                entry.fieldName);
+
+            if (record.fieldValues.contains(fieldName))
+            {
+                entry.value = record.fieldValues.value(fieldName);
+            }
+            else
+            {
+                entry.value = defaultRecipeValueForType(parameter.dataType);
+            }
+
+            m_mapRecipeFields[normalizedRecipeAddressKey(entry.canonicalAddress)] = entry;
+        }
+    }
+
+    return true;
+}
+
+QVariant CVirtualPlcService::defaultRecipeValueForType(const std::string& dataType) const
+{
+    const QString normalized = QString::fromStdString(dataType).trimmed().toUpper();
+    if (normalized == QStringLiteral("BOOL"))
+    {
+        return QVariant(false);
+    }
+    if (normalized == QStringLiteral("REAL32") || normalized == QStringLiteral("REAL64"))
+    {
+        return QVariant(0.0);
+    }
+    if (normalized == QStringLiteral("STRING") || normalized == QStringLiteral("RAW")
+        || normalized == QStringLiteral("ASCII") || normalized == QStringLiteral("UNICODE")
+        || normalized == QStringLiteral("HIGHLOW"))
+    {
+        return QVariant(QString());
+    }
+    if (normalized.startsWith(QStringLiteral("UINT")))
+    {
+        return QVariant::fromValue<qulonglong>(0);
+    }
+    return QVariant(static_cast<qlonglong>(0));
+}
+
+QVariant CVirtualPlcService::coerceRecipeValue(
+    const std::string& dataType,
+    const QVariant& value) const
+{
+    const QString normalized = QString::fromStdString(dataType).trimmed().toUpper();
+    if (normalized.startsWith(QStringLiteral("HEX")) || normalized.startsWith(QStringLiteral("BIN")))
+        return value; // Preserve the exported numeric-vs-text base until codec support exists.
+    if (normalized == QStringLiteral("BOOL"))
+    {
+        return QVariant(value.toBool());
+    }
+    if (normalized == QStringLiteral("REAL32") || normalized == QStringLiteral("REAL64"))
+    {
+        return QVariant(value.toDouble());
+    }
+    if (normalized == QStringLiteral("STRING") || normalized == QStringLiteral("RAW")
+        || normalized == QStringLiteral("ASCII") || normalized == QStringLiteral("UNICODE")
+        || normalized == QStringLiteral("HIGHLOW"))
+    {
+        return QVariant(value.toString());
+    }
+    if (normalized.startsWith(QStringLiteral("UINT")))
+    {
+        return QVariant::fromValue<qulonglong>(value.toULongLong());
+    }
+    return QVariant(value.toLongLong());
+}
+
+bool CVirtualPlcService::persistRecipeFieldValue(
+    const RuntimeRecipeFieldEntry& entry,
+    const QVariant& value,
+    RuntimeRecipeFieldEntry& updatedEntry)
+{
+    updatedEntry = entry;
+    updatedEntry.value = value;
+
+    int recordIndex = -1;
+    for (int i = 0; i < m_recipeSnapshot.records.size(); ++i)
+    {
+        const RuntimeRecipeDataRecord& candidate = m_recipeSnapshot.records.at(i);
+        if (candidate.recipeId == entry.recipeId
+            && QString::fromStdString(candidate.recordName).trimmed().compare(
+                   QString::fromStdString(entry.recordName).trimmed(),
+                   Qt::CaseInsensitive) == 0)
+        {
+            recordIndex = i;
+            break;
+        }
+    }
+
+    if (recordIndex < 0)
+    {
+        m_sLastError = "recipe_runtime_record_not_found";
+        return false;
+    }
+
+    RuntimeRecipeDataRecord& record = m_recipeSnapshot.records[recordIndex];
+    const QVariantMap previousFieldValues = record.fieldValues;
+    const std::string previousFieldValuesJson = record.fieldValuesJson;
+    record.fieldValues.insert(QString::fromStdString(entry.fieldName), value);
+    record.fieldValuesJson = QJsonDocument(recipeValuesObject(record.fieldValues))
+                                 .toJson(QJsonDocument::Compact).toStdString();
+
+    CProjectDb projectDb;
+    if (!projectDb.openReadWrite(m_sRecipeProjectPath))
+    {
+        m_sLastError = projectDb.lastError();
+        return false;
+    }
+
+    const bool updateOk = projectDb.updateRecipeFieldValuesJson(record.recipeId,
+                                                               record.recordName,
+                                                               record.fieldValuesJson);
+    const std::string updateError = projectDb.lastError();
+    projectDb.close();
+
+    if (!updateOk)
+    {
+        record.fieldValues = previousFieldValues;
+        record.fieldValuesJson = previousFieldValuesJson;
+        m_sLastError = updateError.empty() ? "recipe_runtime_persist_failed" : updateError;
+        return false;
+    }
+
+    return true;
+}
+
+bool CVirtualPlcService::refreshRecipeMirrors()
+{
+    CProjectDb projectDb;
+    if (!projectDb.open(m_sRecipeProjectPath))
+    {
+        m_sLastError = projectDb.lastError();
+        return false;
+    }
+    RuntimeRecipeSnapshot snapshot;
+    const bool loaded = projectDb.loadRecipeSnapshot(snapshot);
+    const std::string error = projectDb.lastError();
+    projectDb.close();
+    if (!loaded)
+    {
+        m_sLastError = error.empty() ? "recipe_runtime_refresh_failed" : error;
+        return false;
+    }
+    if (!applyRecipeSnapshot(m_sRecipeProjectPath, snapshot)) return false;
+    CRecipeRuntimeService* recipeRuntimeService = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRecipeRuntimeService*>(m_pServiceRegistry->service("recipe_runtime_service"));
+    if (recipeRuntimeService != NULL && !recipeRuntimeService->loadSnapshot(snapshot))
+    {
+        m_sLastError = recipeRuntimeService->lastError();
+        return false;
+    }
+    return true;
+}
+
+void CVirtualPlcService::notifyRecipeBindings(const std::string& recipeId)
+{
+    CRecipeRuntimeService* service = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRecipeRuntimeService*>(m_pServiceRegistry->service("recipe_runtime_service"));
+    if (service == NULL) return;
+    const QString id = QString::fromStdString(recipeId).trimmed();
+    const QStringList systemFields = {
+        QStringLiteral("Selection"), QStringLiteral("Count"),
+        QStringLiteral("Command"), QStringLiteral("Result")
+    };
+    for (const QString& field : systemFields)
+    {
+        const QString address = QStringLiteral("RECIPE.%1.sys.%2").arg(id, field);
+        RuntimeRecipeFieldEntry entry;
+        if (service->resolveField(address.toStdString(), entry))
+            emitValueChanged(QStringLiteral("RECIPE"), address, entry.value);
+    }
+    for (const RuntimeRecipeParameterRecord& parameter : service->snapshot().parameters)
+    {
+        if (parameter.recipeId != recipeId) continue;
+        const QString address = QStringLiteral("RECIPE.%1.current.%2")
+                                    .arg(id, QString::fromStdString(parameter.fieldName));
+        RuntimeRecipeFieldEntry entry;
+        if (service->resolveField(address.toStdString(), entry))
+            emitValueChanged(QStringLiteral("RECIPE"), address, entry.value);
+    }
+}
+
+bool CVirtualPlcService::executeRecipeCommand(const std::string& recipeId, int command)
+{
+    CRecipeRuntimeService* recipeRuntimeService = m_pServiceRegistry == NULL
+        ? NULL
+        : static_cast<CRecipeRuntimeService*>(m_pServiceRegistry->service("recipe_runtime_service"));
+    if (recipeRuntimeService == NULL)
+    {
+        m_sLastError = "recipe_runtime_service_not_ready";
+        return false;
+    }
+    if (m_recipeCommandsInProgress.find(recipeId) != m_recipeCommandsInProgress.end())
+    {
+        recipeRuntimeService->setOperationResult(recipeId, 16);
+        notifyRecipeBindings(recipeId);
+        m_sLastError = "recipe_runtime_command_busy";
+        return false;
+    }
+    m_recipeCommandsInProgress.insert(recipeId);
+
+    const RuntimeRecipeSnapshot& snapshot = recipeRuntimeService->snapshot();
+    const QString normalizedRecipeId = QString::fromStdString(recipeId).trimmed();
+    RuntimeRecipeFieldEntry selection;
+    recipeRuntimeService->resolveField(
+        QStringLiteral("RECIPE.%1.sys.Selection").arg(normalizedRecipeId).toStdString(), selection);
+    const int selectedIndex = selection.value.toInt();
+    QVector<int> recipeRecordIndexes;
+    for (int index = 0; index < snapshot.records.size(); ++index)
+        if (snapshot.records.at(index).recipeId == recipeId) recipeRecordIndexes.push_back(index);
+    const bool selectionExists = selectedIndex >= 0 && selectedIndex < recipeRecordIndexes.size();
+    const RuntimeRecipeDataRecord* selectedRecord = selectionExists
+        ? &snapshot.records.at(recipeRecordIndexes.at(selectedIndex)) : NULL;
+
+    int resultCode = 4;
+    bool ok = false;
+    bool refreshRequired = false;
+    CProjectDb projectDb;
+    bool databaseOpen = false;
+    const bool requiresDatabase = (command >= 1 && command <= 4) || command == 6;
+    if (requiresDatabase)
+    {
+        databaseOpen = projectDb.openReadWrite(m_sRecipeProjectPath);
+        if (!databaseOpen) m_sLastError = projectDb.lastError();
+    }
+
+    if (requiresDatabase && !databaseOpen)
+    {
+        resultCode = command == 6 ? 32 : 4;
+    }
+    else if (command == 1)
+    {
+        if (recipeRecordIndexes.size() >= 10000)
+        {
+            resultCode = 8;
+            m_sLastError = "recipe_runtime_record_limit";
+        }
+        else
+        {
+            int suffix = recipeRecordIndexes.size() + 1;
+            QString nextName;
+            for (;; ++suffix)
+            {
+                nextName = QStringLiteral("data%1").arg(suffix);
+                bool found = false;
+                for (int recordIndex : recipeRecordIndexes)
+                    if (QString::fromStdString(snapshot.records.at(recordIndex).recordName)
+                            .compare(nextName, Qt::CaseInsensitive) == 0) { found = true; break; }
+                if (!found) break;
+            }
+            QVariantMap fields;
+            for (const RuntimeRecipeParameterRecord& parameter : snapshot.parameters)
+            {
+                if (parameter.recipeId != recipeId) continue;
+                const QString fieldName = QString::fromStdString(parameter.fieldName);
+                fields.insert(fieldName, selectedRecord != NULL
+                                            ? selectedRecord->fieldValues.value(
+                                                  fieldName, defaultRecipeValueForType(parameter.dataType))
+                                            : defaultRecipeValueForType(parameter.dataType));
+            }
+            const std::string json = QJsonDocument(recipeValuesObject(fields))
+                                         .toJson(QJsonDocument::Compact).toStdString();
+            ok = projectDb.insertRecipeRecord(recipeId, nextName.toStdString(), json,
+                                              recipeRecordIndexes.size() + 1);
+            refreshRequired = ok;
+            resultCode = ok ? 1 : 4;
+        }
+    }
+    else if (command == 2)
+    {
+        if (!selectionExists)
+        {
+            resultCode = 2;
+            m_sLastError = "recipe_runtime_record_not_found";
+        }
+        else
+        {
+            const std::string json = QJsonDocument(recipeValuesObject(selectedRecord->fieldValues))
+                                         .toJson(QJsonDocument::Compact).toStdString();
+            ok = projectDb.updateRecipeFieldValuesJson(
+                recipeId, selectedRecord->recordName, json);
+            refreshRequired = ok;
+            resultCode = ok ? 1 : 4;
+        }
+    }
+    else if (command == 3)
+    {
+        if (!selectionExists)
+        {
+            resultCode = 2;
+            m_sLastError = "recipe_runtime_record_not_found";
+        }
+        else
+        {
+            ok = projectDb.deleteRecipeRecord(recipeId, selectedRecord->recordName);
+            refreshRequired = ok;
+            resultCode = ok ? 1 : 4;
+        }
+    }
+    else if (command == 4)
+    {
+        ok = projectDb.deleteRecipeRecords(recipeId);
+        refreshRequired = ok;
+        resultCode = ok ? 1 : 4;
+    }
+    else if (command == 5 || command == 6)
+    {
+        if (!selectionExists)
+        {
+            resultCode = 2;
+            m_sLastError = "recipe_runtime_record_not_found";
+        }
+        else
+        {
+            int transferred = 0;
+            bool transferOk = true;
+            for (const RuntimeRecipePlcTargetRecord& target : snapshot.plcTargets)
+            {
+                if (target.recipeId != recipeId) continue;
+                for (const RuntimeRecipeParameterRecord& parameter : snapshot.parameters)
+                {
+                    if (parameter.recipeId != recipeId) continue;
+                    QVariantMap address;
+                    QString direction;
+                    double scale = 1.0;
+                    if (!recipePlcAddress(snapshot, target, parameter, address, direction, scale)) continue;
+                    if ((command == 5 && direction == QStringLiteral("read"))
+                        || (command == 6 && direction == QStringLiteral("write"))) continue;
+                    const QString fieldName = QString::fromStdString(parameter.fieldName);
+                    bool fieldTransferOk = true;
+                    if (command == 5)
+                    {
+                        QVariant fieldValue = selectedRecord->fieldValues.value(fieldName);
+                        if (scale != 0.0 && scale != 1.0 && fieldValue.canConvert<double>())
+                            fieldValue = fieldValue.toDouble() * scale;
+                        CRuntimeVariableWriteResult writeResult;
+                        fieldTransferOk = writeRuntimeAddress(address, fieldValue, writeResult);
+                    }
+                    else
+                    {
+                        QVariant fieldValue;
+                        fieldTransferOk = readRuntimeAddress(address, fieldValue);
+                        if (fieldTransferOk)
+                        {
+                            if (scale != 0.0 && scale != 1.0 && fieldValue.canConvert<double>())
+                                fieldValue = fieldValue.toDouble() / scale;
+                            const QString currentAddress = QStringLiteral("RECIPE.%1.current.%2")
+                                                               .arg(normalizedRecipeId, fieldName);
+                            fieldTransferOk = recipeRuntimeService->updateFieldValue(
+                                currentAddress.toStdString(),
+                                coerceRecipeValue(parameter.dataType, fieldValue));
+                        }
+                    }
+                    if (fieldTransferOk) ++transferred;
+                    else transferOk = false;
+                }
+            }
+            ok = transferOk && transferred > 0;
+            if (ok && command == 6 && databaseOpen)
+            {
+                const RuntimeRecipeSnapshot& updatedSnapshot = recipeRuntimeService->snapshot();
+                const RuntimeRecipeDataRecord& updatedRecord =
+                    updatedSnapshot.records.at(recipeRecordIndexes.at(selectedIndex));
+                const std::string json = QJsonDocument(
+                    recipeValuesObject(updatedRecord.fieldValues))
+                                             .toJson(QJsonDocument::Compact).toStdString();
+                ok = projectDb.updateRecipeFieldValuesJson(
+                    recipeId, updatedRecord.recordName, json);
+                refreshRequired = ok;
+            }
+            resultCode = ok ? 1 : 32;
+            if (!ok) m_sLastError = "recipe_runtime_plc_transfer_failed";
+        }
+    }
+    else
+    {
+        resultCode = 4;
+        m_sLastError = "recipe_runtime_unknown_command";
+    }
+
+    const std::string databaseError = databaseOpen ? projectDb.lastError() : std::string();
+    if (databaseOpen) projectDb.close();
+    if (!ok && resultCode == 4 && m_sLastError.empty())
+        m_sLastError = databaseError.empty() ? "recipe_runtime_command_failed" : databaseError;
+    if (ok && refreshRequired && !refreshRecipeMirrors())
+    {
+        ok = false;
+        resultCode = command == 5 || command == 6 ? 32 : 4;
+    }
+    recipeRuntimeService->setOperationResult(recipeId, resultCode);
+    notifyRecipeBindings(recipeId);
+    m_recipeCommandsInProgress.erase(recipeId);
+    appendRecipeAuditLog(ok ? QStringLiteral("info") : QStringLiteral("error"),
+                         ok ? QStringLiteral("Recipe command completed")
+                            : QStringLiteral("Recipe command failed"),
+                         QStringLiteral("recipe=%1 command=%2 result=%3 error=%4")
+                             .arg(normalizedRecipeId).arg(command).arg(resultCode)
+                             .arg(QString::fromStdString(m_sLastError)));
+    if (ok) m_sLastError.clear();
+    return ok;
+}
+
+std::string CVirtualPlcService::normalizedRecipeAddressKey(const std::string& canonicalAddress) const
+{
+    return QString::fromStdString(canonicalAddress).trimmed().toUpper().toStdString();
+}
+
+bool CVirtualPlcService::applyCollectedSimulationConfig(
+    const RuntimeCollectedSimulationRecordList& records)
+{
+    m_vSimulationStates.clear();
+    m_mapSimulationIndex.clear();
+
+    for (int i = 0; i < records.size(); ++i)
+    {
+        RuntimeCollectedSimulationRecord record = records.at(i);
+        record.segment = record.segment.trimmed().toUpper();
+        record.address = record.address.trimmed().toUpper();
+        record.simType = normalizedSimulationTypeText(record.simType);
+        record.mode = normalizedSimulationModeText(record.mode);
+        record.freq = std::max(1, record.freq);
+
+        const bool localSimulation = record.deviceId.trimmed().isEmpty()
+            || record.deviceId.trimmed() == QStringLiteral("0");
+        const std::string variableKey = localSimulation
+            ? localCollectedSimulationKey(record)
+            : collectedSimulationKey(record);
+        if (variableKey.empty()
+            || m_mapSimulationIndex.find(variableKey) != m_mapSimulationIndex.end())
+        {
+            continue;
+        }
+
+        CollectedSimulationState state;
+        state.record = record;
+        state.initialValue = defaultSimulationValue(state.record);
+        state.currentValue = state.initialValue;
+        state.directionForward = true;
+        state.lastTickMs = simulationNowMs();
+        state.variableKey = variableKey;
+
+        m_mapSimulationIndex[variableKey] = m_vSimulationStates.size();
+        m_vSimulationStates.push_back(state);
+    }
+
+    if (m_bSimulationEnabled)
+    {
+        restartSimulationTimer();
+    }
+    else
+    {
+        stopSimulationTimer();
+    }
+
+    traceCollectedSimulation(QStringLiteral("config_loaded states=%1")
+                                 .arg(static_cast<qulonglong>(m_vSimulationStates.size())));
+
+    return true;
+}
+
+QVariant CVirtualPlcService::defaultSimulationValue(const RuntimeCollectedSimulationRecord& record) const
+{
+    const QString simType = normalizedSimulationTypeText(record.simType);
+    if (simType == QStringLiteral("string"))
+    {
+        const QString text = record.defaultValue.isEmpty()
+            ? QString()
+            : record.defaultValue;
+        return coerceSimulationValue(record, text);
+    }
+
+    if (!record.defaultValue.trimmed().isEmpty())
+    {
+        return coerceSimulationValue(record, record.defaultValue);
+    }
+
+    if (!record.minValue.trimmed().isEmpty())
+    {
+        return coerceSimulationValue(record, record.minValue);
+    }
+
+    if (simType == QStringLiteral("float"))
+    {
+        return coerceSimulationValue(record, 0.0);
+    }
+
+    return coerceSimulationValue(record, static_cast<qlonglong>(0));
+}
+
+QVariant CVirtualPlcService::coerceSimulationValue(
+    const RuntimeCollectedSimulationRecord& record,
+    const QVariant& value) const
+{
+    const QString simType = normalizedSimulationTypeText(record.simType);
+    if (simType == QStringLiteral("string"))
+    {
+        QString text = value.toString();
+        if (record.charSize > 0 && text.size() > record.charSize)
+        {
+            text = text.left(record.charSize);
+        }
+        return text;
+    }
+
+    if (simType == QStringLiteral("float"))
+    {
+        double numericValue = 0.0;
+        if (!parseDoubleValue(value.toString(), numericValue))
+        {
+            numericValue = value.toDouble();
+        }
+
+        double minValue = 0.0;
+        double maxValue = 0.0;
+        const bool hasMin = parseDoubleValue(record.minValue, minValue);
+        const bool hasMax = parseDoubleValue(record.maxValue, maxValue);
+        if (hasMin && hasMax && maxValue < minValue)
+        {
+            std::swap(minValue, maxValue);
+        }
+        if (hasMin)
+        {
+            numericValue = std::max(minValue, numericValue);
+        }
+        if (hasMax)
+        {
+            numericValue = std::min(maxValue, numericValue);
+        }
+
+        return roundedDouble(numericValue, std::max(0, record.floatSize));
+    }
+
+    qlonglong numericValue = 0;
+    if (!parseIntegerValue(value.toString(), numericValue))
+    {
+        numericValue = value.toLongLong();
+    }
+
+    qlonglong minValue = 0;
+    qlonglong maxValue = 0;
+    const bool hasMin = parseIntegerValue(record.minValue, minValue);
+    const bool hasMax = parseIntegerValue(record.maxValue, maxValue);
+    if (hasMin && hasMax && maxValue < minValue)
+    {
+        std::swap(minValue, maxValue);
+    }
+    if (hasMin)
+    {
+        numericValue = std::max(minValue, numericValue);
+    }
+    if (hasMax)
+    {
+        numericValue = std::min(maxValue, numericValue);
+    }
+
+    return static_cast<qlonglong>(numericValue);
+}
+
+std::string CVirtualPlcService::normalizedVariableKey(
+    const std::string& segment,
+    const std::string& address) const
+{
+    return normalizedVariableKeyText(segment, address);
+}
+
+std::string CVirtualPlcService::simulationValueType(
+    const RuntimeCollectedSimulationRecord& record) const
+{
+    const QString simType = normalizedSimulationTypeText(record.simType);
+    if (simType == QStringLiteral("string"))
+    {
+        return "string";
+    }
+    if (simType == QStringLiteral("float"))
+    {
+        return "double";
+    }
+    return "int64";
+}
+
+QVariant CVirtualPlcService::nextSimulationValue(
+    RuntimeCollectedSimulationRecord& record,
+    const QVariant& currentValue,
+    bool& ioDirectionForward,
+    double& ioGeneratorPhase) const
+{
+    const QString simType = normalizedSimulationTypeText(record.simType);
+    const QString mode = normalizedSimulationModeText(record.mode);
+    if (mode == QStringLiteral("static") || mode == QStringLiteral("stringStatic"))
+    {
+        return currentValue;
+    }
+    if (simType == QStringLiteral("string"))
+    {
+        return defaultSimulationValue(record);
+    }
+
+    if (simType == QStringLiteral("float"))
+    {
+        double minValue = 0.0;
+        double maxValue = 0.0;
+        const bool hasMin = parseDoubleValue(record.minValue, minValue);
+        const bool hasMax = parseDoubleValue(record.maxValue, maxValue);
+        if (hasMin && hasMax && maxValue < minValue)
+        {
+            std::swap(minValue, maxValue);
+        }
+        if (!hasMin)
+        {
+            minValue = 0.0;
+        }
+        if (!hasMax)
+        {
+            // Older projects may not contain an upper limit.  Using the
+            // current value as the limit freezes an increasing generator at
+            // its initial value (usually zero), so give it a small, visible
+            // default sweep range instead.
+            maxValue = std::max(minValue + 100.0, currentValue.toDouble());
+        }
+        if (maxValue <= minValue)
+        {
+            return coerceSimulationValue(record, minValue);
+        }
+
+        const double current = coerceSimulationValue(record, currentValue).toDouble();
+        double step = simulationFloatStep(std::max(0, record.floatSize));
+        if (mode == QStringLiteral("cycleBidirectional"))
+        {
+            step = std::max(step, std::abs(maxValue - minValue) / 100.0);
+        }
+        double next = current;
+
+        if (mode == QStringLiteral("randomFloat"))
+        {
+            next = minValue + QRandomGenerator::global()->generateDouble() * (maxValue - minValue);
+        }
+        else if (mode == QStringLiteral("sine"))
+        {
+            ioGeneratorPhase = std::fmod(ioGeneratorPhase + (3.14159265358979323846 / 50.0),
+                                         2.0 * 3.14159265358979323846);
+            next = minValue + ((std::sin(ioGeneratorPhase) + 1.0) * 0.5)
+                * (maxValue - minValue);
+        }
+        else if (mode == QStringLiteral("jogMinus") || mode == QStringLiteral("autoDecrease"))
+        {
+            next = std::max(minValue, current - step);
+        }
+        else if (mode == QStringLiteral("cycleZeroToMax")
+                 || mode == QStringLiteral("cycleCustom")
+                 || mode == QStringLiteral("loopJogPlus"))
+        {
+            next = current + step;
+            if (next > maxValue)
+            {
+                next = minValue;
+            }
+        }
+        else if (mode == QStringLiteral("loopJogMinus"))
+        {
+            next = current - step;
+            if (next < minValue)
+            {
+                next = maxValue;
+            }
+        }
+        else if (mode == QStringLiteral("cycleBidirectional"))
+        {
+            if (ioDirectionForward)
+            {
+                next = current + step;
+                if (next >= maxValue)
+                {
+                    next = maxValue;
+                    ioDirectionForward = false;
+                }
+            }
+            else
+            {
+                next = current - step;
+                if (next <= minValue)
+                {
+                    next = minValue;
+                    ioDirectionForward = true;
+                }
+            }
+        }
+        else if (mode == QStringLiteral("periodicIncrease"))
+        {
+            next = ioDirectionForward ? maxValue : minValue;
+            ioDirectionForward = !ioDirectionForward;
+        }
+        else if (mode == QStringLiteral("periodicDecrease"))
+        {
+            next = ioDirectionForward ? minValue : maxValue;
+            ioDirectionForward = !ioDirectionForward;
+        }
+        else
+        {
+            next = std::min(maxValue, current + step);
+        }
+
+        return coerceSimulationValue(record, roundedDouble(next, std::max(0, record.floatSize)));
+    }
+
+    qlonglong minValue = 0;
+    qlonglong maxValue = 0;
+    const bool hasMin = parseIntegerValue(record.minValue, minValue);
+    const bool hasMax = parseIntegerValue(record.maxValue, maxValue);
+    if (hasMin && hasMax && maxValue < minValue)
+    {
+        std::swap(minValue, maxValue);
+    }
+    if (!hasMin)
+    {
+        minValue = 0;
+    }
+    if (!hasMax)
+    {
+        const qlonglong fallbackMax = minValue > (std::numeric_limits<qlonglong>::max() - 100)
+            ? std::numeric_limits<qlonglong>::max()
+            : minValue + static_cast<qlonglong>(100);
+        maxValue = std::max(fallbackMax, currentValue.toLongLong());
+    }
+    if (maxValue <= minValue)
+    {
+        return coerceSimulationValue(record, minValue);
+    }
+
+    const qlonglong current = coerceSimulationValue(record, currentValue).toLongLong();
+    qlonglong step = 1;
+    if (mode == QStringLiteral("cycleBidirectional"))
+    {
+        const quint64 range = maxValue >= minValue
+            ? static_cast<quint64>(maxValue) - static_cast<quint64>(minValue)
+            : 0;
+        const quint64 unsignedStep = std::max<quint64>(1, range / 100);
+        step = unsignedStep > static_cast<quint64>(std::numeric_limits<qlonglong>::max())
+            ? std::numeric_limits<qlonglong>::max()
+            : static_cast<qlonglong>(unsignedStep);
+    }
+    qlonglong next = current;
+
+    if (mode == QStringLiteral("randomInteger"))
+    {
+        std::uniform_int_distribution<qlonglong> distribution(minValue, maxValue);
+        next = distribution(*QRandomGenerator::global());
+    }
+    else if (mode == QStringLiteral("sine"))
+    {
+        ioGeneratorPhase = std::fmod(ioGeneratorPhase + (3.14159265358979323846 / 50.0),
+                                     2.0 * 3.14159265358979323846);
+        const long double ratio = (std::sin(ioGeneratorPhase) + 1.0) * 0.5;
+        next = static_cast<qlonglong>(static_cast<long double>(minValue)
+                                     + ratio * (static_cast<long double>(maxValue)
+                                                - static_cast<long double>(minValue)));
+    }
+    else if (mode == QStringLiteral("jogMinus") || mode == QStringLiteral("autoDecrease"))
+    {
+        next = std::max(minValue, current - static_cast<qlonglong>(1));
+    }
+    else if (mode == QStringLiteral("cycleZeroToMax")
+             || mode == QStringLiteral("cycleCustom")
+             || mode == QStringLiteral("loopJogPlus"))
+    {
+        next = current + static_cast<qlonglong>(1);
+        if (next > maxValue)
+        {
+            next = minValue;
+        }
+    }
+    else if (mode == QStringLiteral("loopJogMinus"))
+    {
+        next = current - static_cast<qlonglong>(1);
+        if (next < minValue)
+        {
+            next = maxValue;
+        }
+    }
+    else if (mode == QStringLiteral("cycleBidirectional"))
+    {
+        if (ioDirectionForward)
+        {
+            next = current > (maxValue - step) ? maxValue : current + step;
+            if (next >= maxValue)
+            {
+                ioDirectionForward = false;
+            }
+        }
+        else
+        {
+            next = current < (minValue + step) ? minValue : current - step;
+            if (next <= minValue)
+            {
+                ioDirectionForward = true;
+            }
+        }
+    }
+    else if (mode == QStringLiteral("periodicIncrease"))
+    {
+        next = ioDirectionForward ? maxValue : minValue;
+        ioDirectionForward = !ioDirectionForward;
+    }
+    else if (mode == QStringLiteral("periodicDecrease"))
+    {
+        next = ioDirectionForward ? minValue : maxValue;
+        ioDirectionForward = !ioDirectionForward;
+    }
+    else
+    {
+        next = std::min(maxValue, current + static_cast<qlonglong>(1));
+    }
+
+    return coerceSimulationValue(record, static_cast<qlonglong>(next));
+}
+
+void CVirtualPlcService::restartSimulationTimer()
+{
+    if (m_pSimulationTimer == NULL)
+    {
+        return;
+    }
+
+    if (!m_bSimulationEnabled || m_bSimulationPaused || m_vSimulationStates.empty())
+    {
+        m_pSimulationTimer->stop();
+        return;
+    }
+
+    int intervalMs = std::numeric_limits<int>::max();
+    for (std::size_t i = 0; i < m_vSimulationStates.size(); ++i)
+    {
+        const QString mode = normalizedSimulationModeText(m_vSimulationStates[i].record.mode);
+        if (mode == QStringLiteral("static")
+            || mode == QStringLiteral("stringStatic")
+            || m_vSimulationStates[i].quality.compare(QStringLiteral("Good"), Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        const int scaledInterval = std::max(
+            1,
+            static_cast<int>(std::round(
+                static_cast<double>(std::max(1, m_vSimulationStates[i].record.freq))
+                / m_dSimulationSpeed)));
+        intervalMs = std::min(intervalMs, scaledInterval);
+    }
+    if (intervalMs == std::numeric_limits<int>::max())
+    {
+        intervalMs = 1000;
+    }
+
+    m_pSimulationTimer->start(intervalMs);
+    traceCollectedSimulation(QStringLiteral("timer_started interval=%1 active=%2")
+                                 .arg(intervalMs)
+                                 .arg(m_pSimulationTimer->isActive()
+                                          ? QStringLiteral("true")
+                                          : QStringLiteral("false")));
+}
+
+void CVirtualPlcService::stopSimulationTimer()
+{
+    if (m_pSimulationTimer != NULL)
+    {
+        m_pSimulationTimer->stop();
+    }
+}
+
+void CVirtualPlcService::tickSimulation()
+{
+    if (!m_bSimulationEnabled || m_bSimulationPaused || m_vSimulationStates.empty())
+    {
+        return;
+    }
+
+    const qint64 nowMs = simulationNowMs();
+    for (std::size_t i = 0; i < m_vSimulationStates.size(); ++i)
+    {
+        CollectedSimulationState& state = m_vSimulationStates[i];
+        if (state.quality.compare(QStringLiteral("Good"), Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+        const int freq = std::max(
+            1,
+            static_cast<int>(std::round(
+                static_cast<double>(std::max(1, state.record.freq))
+                / m_dSimulationSpeed)));
+        if (state.lastTickMs > 0 && (nowMs - state.lastTickMs) < freq)
+        {
+            continue;
+        }
+
+        const QVariant nextValue = nextSimulationValue(
+            state.record,
+            state.currentValue,
+            state.directionForward,
+            state.generatorPhase);
+        state.lastTickMs = nowMs;
+        if (nextValue == state.currentValue)
+        {
+            continue;
+        }
+
+        state.currentValue = nextValue;
+        if (qEnvironmentVariableIsSet("TN_APP_V2_SIMULATION_TRACE"))
+        {
+            traceCollectedSimulation(QStringLiteral(
+                "GENERATE device=%1 segment=%2 address=%3 value=%4")
+                                         .arg(state.record.deviceId.trimmed().isEmpty()
+                                                  ? QStringLiteral("0")
+                                                  : state.record.deviceId.trimmed(),
+                                              state.record.segment.trimmed().toUpper(),
+                                              state.record.address.trimmed(),
+                                              state.currentValue.toString()));
+        }
+        publishSimulationState(state, nowMs);
+    }
+}
+
+bool CVirtualPlcService::publishSimulationState(
+    const CollectedSimulationState& state,
+    qint64 timestampMs)
+{
+    bool published = false;
+    if (state.record.deviceId.trimmed().isEmpty()
+        || state.record.deviceId.trimmed() == QStringLiteral("0"))
+    {
+        QString canonicalAddress = state.record.address.trimmed();
+        const QString segment = state.record.segment.trimmed().toUpper();
+        if (canonicalAddress.startsWith(segment, Qt::CaseInsensitive))
+        {
+            canonicalAddress.remove(0, segment.size());
+        }
+        const QVariantMap addressInfo{
+            {QStringLiteral("deviceId"), QStringLiteral("0")},
+            {QStringLiteral("segment"), segment},
+            {QStringLiteral("address"), canonicalAddress},
+            {QStringLiteral("type"), state.record.dataType},
+            {QStringLiteral("length"), qMax(1, state.record.dataLength)},
+            {QStringLiteral("bitStart"), state.record.bitStart}};
+        CRuntimeVariableWriteResult writeResult;
+        const bool simulationWasEnabled = m_bSimulationEnabled;
+        const std::map<std::string, std::size_t>::iterator simulationIt =
+            m_mapSimulationIndex.find(state.variableKey);
+        const bool hadSimulationEntry = simulationIt != m_mapSimulationIndex.end();
+        const std::size_t simulationIndex = hadSimulationEntry ? simulationIt->second : 0;
+        if (hadSimulationEntry) m_mapSimulationIndex.erase(simulationIt);
+        m_bSimulationEnabled = false;
+        const bool memoryWriteOk = writeRuntimeAddress(addressInfo, state.currentValue, writeResult);
+        m_bSimulationEnabled = simulationWasEnabled;
+        if (hadSimulationEntry) m_mapSimulationIndex[state.variableKey] = simulationIndex;
+        CCollectedIoRuntimeService* collectedService = m_pServiceRegistry == NULL
+            ? NULL
+            : static_cast<CCollectedIoRuntimeService*>(
+                  m_pServiceRegistry->service("collected_io_runtime_service"));
+        const bool reportOk = memoryWriteOk
+            && collectedService != NULL
+            && collectedService->publishSimulatedValue(
+                   state.record, state.currentValue, timestampMs);
+        published = memoryWriteOk && reportOk;
+        traceCollectedSimulation(QStringLiteral(
+            "VPLC_WRITE device=0 segment=%1 address=%2 value=%3 memory=%4 report=%5 accepted=%6")
+                                     .arg(segment,
+                                          canonicalAddress,
+                                          state.currentValue.toString(),
+                                          memoryWriteOk ? QStringLiteral("true")
+                                                        : QStringLiteral("false"),
+                                          reportOk ? QStringLiteral("true")
+                                                   : QStringLiteral("false"),
+                                          published ? QStringLiteral("true")
+                                                    : QStringLiteral("false")));
+    }
+    else
+    {
+        CCollectedIoRuntimeService* collectedService = m_pServiceRegistry == NULL
+            ? NULL
+            : static_cast<CCollectedIoRuntimeService*>(
+                  m_pServiceRegistry->service("collected_io_runtime_service"));
+        published = collectedService != NULL
+            && collectedService->publishSimulatedValue(state.record, state.currentValue, timestampMs);
+        traceCollectedSimulation(QStringLiteral(
+            "COLLECTED_WRITE device=%1 segment=%2 address=%3 value=%4 accepted=%5")
+                                     .arg(state.record.deviceId.trimmed(),
+                                          state.record.segment.trimmed().toUpper(),
+                                          state.record.address.trimmed(),
+                                          state.currentValue.toString(),
+                                          published ? QStringLiteral("true")
+                                                    : QStringLiteral("false")));
+    }
+    emit simulationStateChanged(QString::fromStdString(state.variableKey));
+    return published;
+}

@@ -1,0 +1,4653 @@
+#include "database/project_db.h"
+
+#include "common/TranslationManager.h"
+#include "document/runtime_page.h"
+#include "document/runtime_project.h"
+#include "database/baselib_bridge.h"
+#include "runtime/runtime_page_translation.h"
+
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDebug>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QMetaType>
+#include <QRegularExpression>
+#include <QStringList>
+#include <QString>
+#include <QTextCodec>
+
+#include <cmath>
+#include <limits>
+
+namespace
+{
+enum EReadFirstValueStatus
+{
+    kReadFirstValueOk = 0,
+    kReadFirstValueEmpty = 1,
+    kReadFirstValueQueryFailed = 2
+};
+
+// cycle_report_time is persisted by the HMI designer in milliseconds.
+// Keep the stored unit unchanged; converting it again would turn a 1-second
+// interval (1000 ms) into 1,000,000 ms and suppress the expected reports.
+int reportCycleMilliseconds(int cycleMilliseconds)
+{
+    return qMax(0, cycleMilliseconds);
+}
+
+QJsonValue recipeValueJsonForVariant(const QVariant& value)
+{
+    constexpr qlonglong kMaxExactJsonInteger = 9007199254740991LL;
+    const int typeId = value.metaType().id();
+    if (typeId == QMetaType::LongLong)
+    {
+        const qlonglong number = value.toLongLong();
+        if (number > kMaxExactJsonInteger || number < -kMaxExactJsonInteger)
+        {
+            return QJsonValue(QString::number(number));
+        }
+    }
+    else if (typeId == QMetaType::ULongLong)
+    {
+        const qulonglong number = value.toULongLong();
+        if (number > static_cast<qulonglong>(kMaxExactJsonInteger))
+        {
+            return QJsonValue(QString::number(number));
+        }
+    }
+    return QJsonValue::fromVariant(value);
+}
+
+int integerTypeBits(const QString& dataType)
+{
+    static const QRegularExpression pattern(QStringLiteral("^U?INT(8|16|32|64)$"));
+    const QRegularExpressionMatch match = pattern.match(dataType.trimmed().toUpper());
+    return match.hasMatch() ? match.captured(1).toInt() : 0;
+}
+
+bool decodeCompiledBitFieldAddress(QString& address, const QString& dataType,
+                                   int& width, int& bitStart)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("^(\\d+)\\.(\\d+)(?:-(\\d+))?$"));
+    const QRegularExpressionMatch match = pattern.match(address.trimmed());
+    if (!match.hasMatch()) return false;
+    bool startOk = false;
+    bool endOk = false;
+    const int start = match.captured(2).toInt(&startOk);
+    const int end = match.captured(3).isEmpty()
+        ? start : match.captured(3).toInt(&endOk);
+    if (!startOk || (!match.captured(3).isEmpty() && !endOk)
+        || start < 0 || end < start || end >= integerTypeBits(dataType)) return false;
+    address = match.captured(1);
+    bitStart = start;
+    width = end - start + 1;
+    return true;
+}
+
+std::string baseNameOf(const std::string& path)
+{
+    const std::string::size_type pos = path.find_last_of("\\/");
+    if (pos == std::string::npos)
+    {
+        return path;
+    }
+
+    return path.substr(pos + 1);
+}
+
+std::string stemOf(const std::string& path)
+{
+    const std::string fileName = baseNameOf(path);
+    const std::string::size_type pos = fileName.find_last_of('.');
+    if (pos == std::string::npos)
+    {
+        return fileName;
+    }
+
+    return fileName.substr(0, pos);
+}
+
+EReadFirstValueStatus readFirstValue(
+    CSqliteSession& session,
+    const std::string& sql,
+    std::string& outValue,
+    std::string& outError)
+{
+    outValue.clear();
+    outError.clear();
+
+    CSelectHelp help;
+    const int selectResult = session.select(sql, help, outError);
+    if (selectResult < 0)
+    {
+        if (outError.empty())
+        {
+            outError = session.lastError();
+        }
+        return kReadFirstValueQueryFailed;
+    }
+
+    if (help._count <= 0)
+    {
+        return kReadFirstValueEmpty;
+    }
+
+    outValue = help.valueString(0, 0, true);
+    if (outValue.empty())
+    {
+        return kReadFirstValueEmpty;
+    }
+
+    return kReadFirstValueOk;
+}
+
+QString decodeStoredSiteSettingText(const std::string& rawValue)
+{
+    const QByteArray bytes = QByteArray::fromStdString(rawValue);
+    if (bytes.isEmpty())
+    {
+        return QString();
+    }
+
+    const QString utf8Text = QString::fromUtf8(bytes);
+    if (utf8Text.toUtf8() == bytes)
+    {
+        return utf8Text.trimmed();
+    }
+
+    QTextCodec* codec = QTextCodec::codecForName("GBK");
+    return (codec != NULL ? codec->toUnicode(bytes) : QString::fromLocal8Bit(bytes)).trimmed();
+}
+
+std::string trimmedStdString(const QJsonObject& json, const QString& key)
+{
+    return json.value(key).toString().trimmed().toStdString();
+}
+
+std::string trimmedStdString(const QJsonObject& json, const QString& key, const char* fallback)
+{
+    const QString trimmed = json.value(key).toString().trimmed();
+    return (trimmed.isEmpty() ? QString::fromUtf8(fallback) : trimmed).toStdString();
+}
+
+std::string sqliteQuoted(const std::string& value)
+{
+    QString text = QString::fromStdString(value);
+    text.replace(QStringLiteral("'"), QStringLiteral("''"));
+    return std::string("'") + text.toStdString() + std::string("'");
+}
+
+std::string md5Hex(const std::string& plainText)
+{
+    return QString::fromLatin1(
+               QCryptographicHash::hash(QByteArray::fromStdString(plainText), QCryptographicHash::Md5).toHex())
+        .toStdString();
+}
+
+QString currentIsoDateTime()
+{
+    return QDateTime::currentDateTime().toString(Qt::ISODate);
+}
+
+QString normalizedSystemLogLevel(const std::string& rawLevel)
+{
+    const QString normalized = QString::fromStdString(rawLevel).trimmed().toLower();
+    if (normalized == QStringLiteral("error")
+        || normalized == QStringLiteral("warning")
+        || normalized == QStringLiteral("info")
+        || normalized == QStringLiteral("debug")
+        || normalized == QStringLiteral("none"))
+    {
+        return normalized;
+    }
+    return QStringLiteral("info");
+}
+
+int systemLogSeverityRank(const QString& level)
+{
+    if (level == QStringLiteral("error"))
+    {
+        return 0;
+    }
+    if (level == QStringLiteral("warning"))
+    {
+        return 1;
+    }
+    if (level == QStringLiteral("info"))
+    {
+        return 2;
+    }
+    if (level == QStringLiteral("debug"))
+    {
+        return 3;
+    }
+    return -1;
+}
+
+bool sqliteTableExists(CSqliteSession& session, const char* tableName)
+{
+    std::string error;
+    std::string value;
+    const EReadFirstValueStatus status = readFirstValue(
+        session,
+        std::string("select name from sqlite_master where type='table' and name='")
+            + tableName
+            + "' limit 1",
+        value,
+        error);
+    return status == kReadFirstValueOk;
+}
+
+bool sqliteTableHasColumn(CSqliteSession& session, const char* tableName, const char* columnName)
+{
+    CSelectHelp help;
+    std::string error;
+    if (session.select(std::string("pragma table_info(") + tableName + ")", help, error) < 0)
+    {
+        return false;
+    }
+    for (int row = 0; row < help._count; ++row)
+    {
+        if (QString::fromStdString(help.valueString(row, 1, true)).compare(
+                QString::fromUtf8(columnName), Qt::CaseInsensitive) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ensureTableColumns(CSqliteSession& session,
+                        const char* tableName,
+                        const std::vector<std::pair<const char*, const char*> >& columns,
+                        std::string* outError)
+{
+    CTNLuaSQLiteUtil* sqlite = session.handle();
+    if (sqlite == NULL)
+    {
+        if (outError != NULL) *outError = "project_db_handle_null";
+        return false;
+    }
+    for (std::vector<std::pair<const char*, const char*> >::const_iterator it = columns.begin();
+         it != columns.end(); ++it)
+    {
+        if (sqliteTableHasColumn(session, tableName, it->first)) continue;
+        const std::string sql = std::string("alter table ") + tableName
+            + " add column " + it->first + " " + it->second;
+        if (!sqlite->execSQL(sql, std::string()))
+        {
+            if (outError != NULL)
+                *outError = sqlite->error().empty() ? "operation_record_add_column_failed" : sqlite->error();
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string siteSettingValueOrDefault(CSqliteSession& session,
+                                      const char* setName,
+                                      const char* fallbackValue)
+{
+    std::string value;
+    std::string error;
+    const EReadFirstValueStatus status = readFirstValue(
+        session,
+        std::string("select set_value from site_sys_setting_l where set_name='")
+            + setName
+            + "' order by rowid desc limit 1",
+        value,
+        error);
+    if (status != kReadFirstValueOk)
+    {
+        return std::string(fallbackValue);
+    }
+    return QString::fromStdString(value).trimmed().toStdString();
+}
+
+bool isSystemLogEnabled(CSqliteSession& session)
+{
+    const QString rawValue = QString::fromStdString(siteSettingValueOrDefault(session, "sys_log_enable", "0"))
+                                 .trimmed()
+                                 .toLower();
+    return !(rawValue.isEmpty()
+             || rawValue == QStringLiteral("0")
+             || rawValue == QStringLiteral("false")
+             || rawValue == QStringLiteral("off")
+             || rawValue == QStringLiteral("no"));
+}
+
+QString effectiveSystemLogLevel(CSqliteSession& session)
+{
+    return normalizedSystemLogLevel(siteSettingValueOrDefault(session, "sys_log_level", "info"));
+}
+
+bool shouldPersistSystemLog(const QString& configuredLevel, const QString& entryLevel)
+{
+    if (configuredLevel == QStringLiteral("none"))
+    {
+        return false;
+    }
+    const int configuredRank = systemLogSeverityRank(configuredLevel);
+    const int entryRank = systemLogSeverityRank(entryLevel);
+    if (configuredRank < 0 || entryRank < 0)
+    {
+        return false;
+    }
+    return entryRank <= configuredRank;
+}
+
+bool ensureSystemLogTableExists(CSqliteSession& session, std::string* outError)
+{
+    if (outError != NULL)
+    {
+        outError->clear();
+    }
+    if (sqliteTableExists(session, "runtime_system_log"))
+    {
+        return true;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = session.handle();
+    if (sqlite == NULL)
+    {
+        if (outError != NULL)
+        {
+            *outError = "project_db_handle_null";
+        }
+        return false;
+    }
+
+    const char* createTableSql =
+        "create table if not exists runtime_system_log ("
+        "log_id integer primary key autoincrement,"
+        "created_time text not null,"
+        "level text not null,"
+        "category text not null,"
+        "summary text not null,"
+        "detail text,"
+        "source text,"
+        "page_code text,"
+        "control_id text,"
+        "user_name text)";
+    if (!sqlite->execSQL(createTableSql, std::string()))
+    {
+        if (outError != NULL)
+        {
+            *outError = sqlite->error().empty() ? std::string("system_log_create_table_failed") : sqlite->error();
+        }
+        return false;
+    }
+
+    if (!sqlite->execSQL(
+            "create index if not exists idx_runtime_system_log_created_time on runtime_system_log(created_time)",
+            std::string()))
+    {
+        if (outError != NULL)
+        {
+            *outError = sqlite->error().empty() ? std::string("system_log_create_index_failed") : sqlite->error();
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool cleanupSystemLogs(CSqliteSession& session, std::string* outError)
+{
+    if (outError != NULL)
+    {
+        outError->clear();
+    }
+
+    CTNLuaSQLiteUtil* sqlite = session.handle();
+    if (sqlite == NULL)
+    {
+        if (outError != NULL)
+        {
+            *outError = "project_db_handle_null";
+        }
+        return false;
+    }
+
+    const QString cutoffTime = QDateTime::currentDateTime().addDays(-30).toString(Qt::ISODate);
+    const std::string deleteOldSql =
+        "delete from runtime_system_log where created_time < " + sqliteQuoted(cutoffTime.toStdString());
+    if (!sqlite->execSQL(deleteOldSql, std::string()))
+    {
+        if (outError != NULL)
+        {
+            *outError = sqlite->error().empty() ? std::string("system_log_delete_old_failed") : sqlite->error();
+        }
+        return false;
+    }
+
+    std::string countValue;
+    std::string error;
+    const EReadFirstValueStatus countStatus = readFirstValue(
+        session,
+        "select count(1) from runtime_system_log",
+        countValue,
+        error);
+    if (countStatus == kReadFirstValueQueryFailed)
+    {
+        if (outError != NULL)
+        {
+            *outError = error.empty() ? std::string("system_log_count_failed") : error;
+        }
+        return false;
+    }
+
+    bool ok = false;
+    const int count = QString::fromStdString(countValue).trimmed().toInt(&ok);
+    if (!ok || count <= 5000)
+    {
+        return true;
+    }
+
+    const char* shrinkSql =
+        "delete from runtime_system_log "
+        "where log_id not in ("
+        "select log_id from runtime_system_log "
+        "order by created_time desc, log_id desc limit 5000)";
+    if (!sqlite->execSQL(shrinkSql, std::string()))
+    {
+        if (outError != NULL)
+        {
+            *outError = sqlite->error().empty() ? std::string("system_log_shrink_failed") : sqlite->error();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool tryParseNumericUserId(const std::string& userId, int* value)
+{
+    bool ok = false;
+    const int parsed = QString::fromStdString(userId).trimmed().toInt(&ok);
+    if (!ok)
+    {
+        return false;
+    }
+    if (value != NULL)
+    {
+        *value = parsed;
+    }
+    return true;
+}
+
+bool ensureAdminUserExists(CSqliteSession& session, std::string* outError)
+{
+    if (outError != NULL)
+    {
+        outError->clear();
+    }
+
+    std::string error;
+    CTNLuaSQLiteUtil* sqlite = session.handle();
+    if (sqlite == NULL)
+    {
+        if (outError != NULL)
+        {
+            *outError = "project_db_handle_null";
+        }
+        return false;
+    }
+
+    CSelectHelp accounts;
+    if (session.select(
+            "select user_id, user_name, user_passwd, is_lock from uums_user "
+            "where coalesce(is_delete, 0)=0",
+            accounts,
+            error) < 0)
+    {
+        if (outError != NULL)
+        {
+            *outError = error.empty() ? session.lastError() : error;
+        }
+        return false;
+    }
+    bool adminExists = false;
+    for (int row = 0; row < accounts.size(); ++row)
+    {
+        const QString userId = QString::fromStdString(accounts.valueString(row, "user_id")).trimmed();
+        const QString userName = QString::fromStdString(accounts.valueString(row, "user_name")).trimmed();
+        adminExists = adminExists
+            || userId == QStringLiteral("0")
+            || userName.compare(QStringLiteral("admin"), Qt::CaseInsensitive) == 0;
+
+        const bool needsUnlock = accounts.valueString(row, "is_lock") == "1";
+        const bool needsDefaultPassword = accounts.valueString(row, "user_passwd").empty();
+        if (!needsUnlock && !needsDefaultPassword)
+        {
+            continue;
+        }
+
+        CIntent values;
+        values.set("is_lock", std::string("0"));
+        if (needsDefaultPassword)
+        {
+            values.set("user_passwd", md5Hex("1234"));
+        }
+        CIntent where;
+        where.set("user_id", accounts.valueString(row, "user_id"));
+        if (!sqlite->updateNormal("uums_user", values, where))
+        {
+            if (outError != NULL)
+            {
+                *outError = sqlite->error().empty()
+                    ? std::string("user_account_repair_failed")
+                    : sqlite->error();
+            }
+            return false;
+        }
+    }
+
+    if (adminExists)
+    {
+        return true;
+    }
+
+    const QString now = currentIsoDateTime();
+    CIntent it;
+    it.set("user_id", std::string("0"));
+    it.set("user_name", std::string("admin"));
+    it.set("user_passwd", md5Hex("1234"));
+    it.set("user_cn_name", std::string("admin"));
+    it.set("right_level", std::string("9"));
+    it.set("is_lock", std::string("0"));
+    it.set("is_delete", std::string("0"));
+    it.set("error_times", std::string("0"));
+    it.set("create_time", now.toStdString());
+    it.set("create_by", std::string("runtime"));
+    it.set("modified_time", now.toStdString());
+    it.set("modified_by", std::string("runtime"));
+    if (!sqlite->insert("uums_user", it))
+    {
+        if (outError != NULL)
+        {
+            *outError = sqlite->error().empty() ? std::string("admin_insert_failed") : sqlite->error();
+        }
+        return false;
+    }
+    return true;
+}
+
+int nextGeneratedUserId(CSqliteSession& session, std::string* outError)
+{
+    if (outError != NULL)
+    {
+        outError->clear();
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string sql = "select user_id from uums_user where coalesce(is_delete, 0)=0";
+    if (session.select(sql, help, error) < 0)
+    {
+        if (outError != NULL)
+        {
+            *outError = error.empty() ? session.lastError() : error;
+        }
+        return -1;
+    }
+
+    int maxId = 999;
+    for (int index = 0; index < help.size(); ++index)
+    {
+        int numericId = -1;
+        if (!tryParseNumericUserId(help.valueString(index, "user_id"), &numericId))
+        {
+            continue;
+        }
+        if (numericId > maxId)
+        {
+            maxId = numericId;
+        }
+    }
+    return maxId + 1;
+}
+
+std::string normalizedPageBackgroundFillType(const QJsonObject& json, const QString& key, const char* fallback)
+{
+    const QString fillType = QString::fromStdString(trimmedStdString(json, key, fallback)).trimmed().toLower();
+    if (fillType == QStringLiteral("solid"))
+    {
+        return std::string("color");
+    }
+    if (fillType == QStringLiteral("image") || fillType == QStringLiteral("none"))
+    {
+        return fillType.toStdString();
+    }
+    return std::string("color");
+}
+
+std::string normalizedPageBackgroundImageMode(const QJsonObject& json, const QString& key, const char* fallback)
+{
+    const QString imageMode = QString::fromStdString(trimmedStdString(json, key, fallback)).trimmed().toLower();
+    return imageMode.isEmpty() ? std::string("stretch") : imageMode.toStdString();
+}
+
+QString normalizedRecipeType(const QString& rawType)
+{
+    const QString trimmed = rawType.trimmed();
+    if (trimmed.compare(QStringLiteral("FLOAT"), Qt::CaseInsensitive) == 0)
+    {
+        return QStringLiteral("REAL32");
+    }
+    static const QStringList kKnownTypes = QStringList()
+        << QStringLiteral("BOOL")
+        << QStringLiteral("INT8")
+        << QStringLiteral("INT16")
+        << QStringLiteral("INT32")
+        << QStringLiteral("INT64")
+        << QStringLiteral("UINT8")
+        << QStringLiteral("UINT16")
+        << QStringLiteral("UINT32")
+        << QStringLiteral("UINT64")
+        << QStringLiteral("BCD16")
+        << QStringLiteral("BCD32")
+        << QStringLiteral("BCD64")
+        << QStringLiteral("REAL32")
+        << QStringLiteral("REAL64")
+        << QStringLiteral("String")
+        << QStringLiteral("Raw");
+    for (QStringList::const_iterator it = kKnownTypes.constBegin(); it != kKnownTypes.constEnd(); ++it)
+    {
+        if (it->compare(trimmed, Qt::CaseInsensitive) == 0)
+        {
+            return *it;
+        }
+    }
+    return QStringLiteral("INT16");
+}
+
+bool recipeTableExists(CSqliteSession& session, const char* tableName)
+{
+    std::string error;
+    std::string value;
+    const std::string sql = std::string("select name from sqlite_master where type='table' and name='")
+        + tableName
+        + "' limit 1";
+    const EReadFirstValueStatus status = readFirstValue(session, sql, value, error);
+    return status == kReadFirstValueOk;
+}
+
+bool recipeTableHasColumn(CSqliteSession& session, const char* tableName, const char* columnName)
+{
+    CSelectHelp columns;
+    std::string error;
+    if (session.select(std::string("pragma table_info(") + tableName + ")", columns, error) < 0)
+    {
+        return false;
+    }
+    for (int i = 0; i < columns.size(); ++i)
+    {
+        if (QString::fromStdString(columns.valueString(i, "name")).trimmed()
+                .compare(QString::fromLatin1(columnName), Qt::CaseInsensitive) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+QVariant defaultRecipeValueForType(const QString& dataType)
+{
+    const QString normalized = normalizedRecipeType(dataType).toUpper();
+    if (normalized == QStringLiteral("BOOL"))
+    {
+        return QVariant(false);
+    }
+    if (normalized == QStringLiteral("REAL32") || normalized == QStringLiteral("REAL64"))
+    {
+        return QVariant(0.0);
+    }
+    if (normalized == QStringLiteral("STRING") || normalized == QStringLiteral("RAW"))
+    {
+        return QVariant(QString());
+    }
+    if (normalized.startsWith(QStringLiteral("UINT")))
+    {
+        return QVariant::fromValue<qulonglong>(0);
+    }
+    return QVariant(static_cast<qlonglong>(0));
+}
+
+QVariant recipeValueFromJson(const QJsonValue& jsonValue, const QString& dataType)
+{
+    if (jsonValue.isUndefined() || jsonValue.isNull())
+    {
+        return defaultRecipeValueForType(dataType);
+    }
+
+    const QString normalized = normalizedRecipeType(dataType).toUpper();
+    if (normalized == QStringLiteral("BOOL"))
+    {
+        if (jsonValue.isBool())
+        {
+            return QVariant(jsonValue.toBool());
+        }
+        if (jsonValue.isDouble())
+        {
+            return QVariant(jsonValue.toInt() != 0);
+        }
+        const QString text = jsonValue.toString().trimmed().toLower();
+        return QVariant(text == QStringLiteral("1") || text == QStringLiteral("true"));
+    }
+
+    if (normalized == QStringLiteral("REAL32") || normalized == QStringLiteral("REAL64"))
+    {
+        return QVariant(jsonValue.toVariant().toDouble());
+    }
+
+    if (normalized.startsWith(QStringLiteral("UINT")))
+    {
+        quint64 number = 0;
+        bool ok = false;
+        if (jsonValue.isDouble())
+        {
+            const double candidate = jsonValue.toDouble();
+            constexpr double kMaxExactJsonInteger = 9007199254740991.0;
+            if (std::isfinite(candidate) && std::floor(candidate) == candidate
+                && candidate >= 0.0 && candidate <= kMaxExactJsonInteger)
+            {
+                number = static_cast<quint64>(candidate);
+                ok = true;
+            }
+        }
+        else if (jsonValue.isString())
+        {
+            number = jsonValue.toString().trimmed().toULongLong(&ok, 10);
+        }
+        return ok ? QVariant::fromValue<qulonglong>(number)
+                  : defaultRecipeValueForType(dataType);
+    }
+
+    if (normalized == QStringLiteral("STRING") || normalized == QStringLiteral("RAW"))
+    {
+        if (jsonValue.isString())
+        {
+            return QVariant(jsonValue.toString());
+        }
+        if (jsonValue.isObject() || jsonValue.isArray())
+        {
+            return QVariant(QString::fromUtf8(QJsonDocument::fromVariant(jsonValue.toVariant()).toJson(QJsonDocument::Compact)));
+        }
+        return QVariant(jsonValue.toVariant().toString());
+    }
+
+    bool ok = false;
+    const qlonglong longLongValue = jsonValue.toVariant().toLongLong(&ok);
+    if (ok)
+    {
+        return QVariant(longLongValue);
+    }
+    return defaultRecipeValueForType(dataType);
+}
+
+double jsonDoubleValue(const QJsonObject& json, const QString& key, double defaultValue = 0.0)
+{
+    const QJsonValue value = json.value(key);
+    if (value.isDouble())
+    {
+        return value.toDouble(defaultValue);
+    }
+
+    const QString stringValue = value.toString().trimmed();
+    if (!stringValue.isEmpty())
+    {
+        bool ok = false;
+        const double parsedValue = stringValue.toDouble(&ok);
+        if (ok)
+        {
+            return parsedValue;
+        }
+    }
+
+    return defaultValue;
+}
+
+bool jsonBoolValue(const QJsonObject& json, const QString& key, bool defaultValue)
+{
+    const QJsonValue value = json.value(key);
+    if (value.isBool())
+    {
+        return value.toBool(defaultValue);
+    }
+
+    if (value.isString())
+    {
+        const QString stringValue = value.toString().trimmed().toLower();
+        if (stringValue == QStringLiteral("true") || stringValue == QStringLiteral("1"))
+        {
+            return true;
+        }
+
+        if (stringValue == QStringLiteral("false") || stringValue == QStringLiteral("0"))
+        {
+            return false;
+        }
+    }
+
+    return defaultValue;
+}
+
+bool isAsciiBase64DataChar(const QChar& ch)
+{
+    const ushort unicode = ch.unicode();
+    return (unicode >= 'A' && unicode <= 'Z')
+        || (unicode >= 'a' && unicode <= 'z')
+        || (unicode >= '0' && unicode <= '9')
+        || unicode == '+'
+        || unicode == '/';
+}
+
+bool isStrictBase64Text(const QString& text)
+{
+    const QString normalized = text.trimmed();
+    if (normalized.isEmpty())
+    {
+        return true;
+    }
+    if ((normalized.size() % 4) != 0)
+    {
+        return false;
+    }
+
+    bool seenPadding = false;
+    int paddingCount = 0;
+    for (int index = 0; index < normalized.size(); ++index)
+    {
+        const QChar ch = normalized.at(index);
+        if (ch == QLatin1Char('='))
+        {
+            seenPadding = true;
+            ++paddingCount;
+            if (paddingCount > 2)
+            {
+                return false;
+            }
+            continue;
+        }
+        if (seenPadding)
+        {
+            return false;
+        }
+        if (!isAsciiBase64DataChar(ch))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool readLifecycleScriptFieldValue(const QJsonObject& lifecycleJson,
+                                   const QString& fieldName,
+                                   QString& fieldValue,
+                                   bool& fieldPresent,
+                                   std::string& error)
+{
+    error.clear();
+    fieldValue.clear();
+    fieldPresent = false;
+
+    const QJsonValue fieldJson = lifecycleJson.value(fieldName);
+    if (fieldJson.isUndefined() || fieldJson.isNull())
+    {
+        return true;
+    }
+    if (!fieldJson.isString())
+    {
+        error = std::string("page_lifecycle_invalid_field_type:") + fieldName.toStdString();
+        return false;
+    }
+
+    fieldValue = fieldJson.toString();
+    fieldPresent = true;
+    return true;
+}
+
+bool readLifecycleScriptEncodedText(const QJsonObject& lifecycleJson,
+                                    const QString& primaryFieldName,
+                                    const QString& legacyFieldName,
+                                    QString& encodedText,
+                                    QString* resolvedFieldName,
+                                    std::string& error)
+{
+    error.clear();
+    encodedText.clear();
+
+    QString primaryValue;
+    bool primaryPresent = false;
+    if (!readLifecycleScriptFieldValue(
+            lifecycleJson,
+            primaryFieldName,
+            primaryValue,
+            primaryPresent,
+            error))
+    {
+        return false;
+    }
+    Q_UNUSED(primaryPresent);
+    if (!primaryValue.isEmpty() || legacyFieldName.isEmpty())
+    {
+        encodedText = primaryValue;
+        if (resolvedFieldName != NULL)
+        {
+            *resolvedFieldName = primaryFieldName;
+        }
+        return true;
+    }
+
+    QString legacyValue;
+    bool legacyPresent = false;
+    if (!readLifecycleScriptFieldValue(
+            lifecycleJson,
+            legacyFieldName,
+            legacyValue,
+            legacyPresent,
+            error))
+    {
+        return false;
+    }
+
+    encodedText = legacyValue;
+    if (resolvedFieldName != NULL)
+    {
+        *resolvedFieldName = legacyPresent ? legacyFieldName : primaryFieldName;
+    }
+    return true;
+}
+
+bool decodeLifecycleScriptBase64(const QString& encodedText,
+                                 std::string& decodedText,
+                                 std::string& error,
+                                 const char* fieldName)
+{
+    error.clear();
+    decodedText.clear();
+
+    const QString normalized = encodedText.trimmed();
+    if (normalized.isEmpty())
+    {
+        return true;
+    }
+    if (!isStrictBase64Text(normalized))
+    {
+        error = std::string("page_lifecycle_invalid_base64:") + fieldName;
+        return false;
+    }
+
+    const QByteArray decodedBytes = QByteArray::fromBase64(normalized.toLatin1());
+    if (QString::fromLatin1(decodedBytes.toBase64()) != normalized)
+    {
+        error = std::string("page_lifecycle_invalid_base64:") + fieldName;
+        return false;
+    }
+
+    const QString scriptText = QString::fromUtf8(decodedBytes.constData(), decodedBytes.size());
+    if (scriptText.toUtf8() != decodedBytes)
+    {
+        error = std::string("page_lifecycle_invalid_utf8:") + fieldName;
+        return false;
+    }
+
+    decodedText.assign(decodedBytes.constData(), static_cast<std::size_t>(decodedBytes.size()));
+    return true;
+}
+
+bool loadLifecycleConfigFromUiJson(const QJsonObject& uiJson, CRuntimePage& page, std::string& error)
+{
+    error.clear();
+
+    RuntimePageLifecycleConfig lifecycleConfig;
+    const QJsonObject lifecycleJson = uiJson.value(QStringLiteral("lifecycle")).toObject();
+    lifecycleConfig.enableInitScript =
+        jsonBoolValue(lifecycleJson, QStringLiteral("enable_init_script"), false);
+    lifecycleConfig.enableEndScript =
+        jsonBoolValue(lifecycleJson, QStringLiteral("enable_end_script"), false);
+    lifecycleConfig.enableUserTimer =
+        jsonBoolValue(lifecycleJson, QStringLiteral("enable_user_timer"), false);
+    lifecycleConfig.userTimerIntervalMs = qBound(
+        100,
+        lifecycleJson.value(QStringLiteral("user_timer_interval_ms")).toInt(1000),
+        86400000);
+
+    QString initScriptFieldName = QStringLiteral("initScriptBase64");
+    QString initScriptEncodedText;
+    if (!readLifecycleScriptEncodedText(
+            lifecycleJson,
+            initScriptFieldName,
+            QString(),
+            initScriptEncodedText,
+            &initScriptFieldName,
+            error))
+    {
+        return false;
+    }
+    if (!decodeLifecycleScriptBase64(
+            initScriptEncodedText,
+            lifecycleConfig.initScript,
+            error,
+            initScriptFieldName.toStdString().c_str()))
+    {
+        return false;
+    }
+
+    QString endScriptFieldName = QStringLiteral("closeScriptBase64");
+    QString endScriptEncodedText;
+    if (!readLifecycleScriptEncodedText(
+            lifecycleJson,
+            endScriptFieldName,
+            QString(),
+            endScriptEncodedText,
+            &endScriptFieldName,
+            error))
+    {
+        return false;
+    }
+    if (!decodeLifecycleScriptBase64(
+            endScriptEncodedText,
+            lifecycleConfig.endScript,
+            error,
+            endScriptFieldName.toStdString().c_str()))
+    {
+        return false;
+    }
+
+    QString userTimerScriptFieldName = QStringLiteral("userTimerScriptBase64");
+    QString userTimerScriptEncodedText;
+    if (!readLifecycleScriptEncodedText(
+            lifecycleJson,
+            userTimerScriptFieldName,
+            QString(),
+            userTimerScriptEncodedText,
+            &userTimerScriptFieldName,
+            error))
+    {
+        return false;
+    }
+    if (!decodeLifecycleScriptBase64(
+            userTimerScriptEncodedText,
+            lifecycleConfig.userTimerScript,
+            error,
+            userTimerScriptFieldName.toStdString().c_str()))
+    {
+        return false;
+    }
+
+    page.setLifecycleConfig(lifecycleConfig);
+    page.setLifecycleLoadError(std::string());
+    return true;
+}
+
+bool isLifecycleConfigError(const std::string& error)
+{
+    return error.find("page_lifecycle_") == 0;
+}
+
+void disableLifecycleConfigForPage(CRuntimePage& page, const std::string& error)
+{
+    page.setLifecycleConfig(RuntimePageLifecycleConfig());
+    page.setLifecycleLoadError(error);
+    qWarning().noquote()
+        << QStringLiteral("[project_db] lifecycle disabled for page [%1]: %2")
+               .arg(QString::fromStdString(page.uiCode()),
+                    QString::fromStdString(error));
+}
+
+QString bindingPropertyForWidgetType(const QString& widgetType)
+{
+    const QString type = widgetType.trimmed().toLower();
+    if (type == QStringLiteral("pipe"))
+    {
+        return QStringLiteral("pipe.enable_flow");
+    }
+
+    if (type == QStringLiteral("edit")
+        || type == QStringLiteral("mult_edit")
+        || type == QStringLiteral("sci_edit")
+        || type == QStringLiteral("label")
+        || type == QStringLiteral("button")
+        || type == QStringLiteral("barcode")
+        || type == QStringLiteral("lcd")
+        || type == QStringLiteral("container")
+        || type == QStringLiteral("picture")
+        || type == QStringLiteral("svg")
+        || type == QStringLiteral("color_button")
+        || type == QStringLiteral("bit_lamp")
+        || type == QStringLiteral("word_lamp")
+        || type == QStringLiteral("multi_state_switch")
+        || type == QStringLiteral("slider")
+        || type == QStringLiteral("progress")
+        || type == QStringLiteral("pro_h")
+        || type == QStringLiteral("pro_v")
+        || type == QStringLiteral("pipeh")
+        || type == QStringLiteral("pipev")
+        || type == QStringLiteral("prograss")
+        || type == QStringLiteral("thermo")
+        || type == QStringLiteral("line_wait")
+        || type == QStringLiteral("time-gauge")
+        || type == QStringLiteral("chart")
+        || type == QStringLiteral("grid")
+        || type == QStringLiteral("tree")
+        || type == QStringLiteral("gant")
+        || type == QStringLiteral("date")
+        || type == QStringLiteral("calendar")
+        || type == QStringLiteral("circular-gauge")
+        || type == QStringLiteral("linear-gauge")
+        || type == QStringLiteral("knob")
+        || type == QStringLiteral("numeric-indicator")
+        || type == QStringLiteral("numeric-datetime-indicator")
+        || type == QStringLiteral("analog-clock")
+        || type == QStringLiteral("digital-clock")
+        || type == QStringLiteral("circular-progress-indicator")
+        || type == QStringLiteral("switch-gauge")
+        || type == QStringLiteral("color-indicator"))
+    {
+        return QStringLiteral("value");
+    }
+
+    if (type == QStringLiteral("checkbox")
+        || type == QStringLiteral("radiobutton")
+        || type == QStringLiteral("switch")
+        || type == QStringLiteral("toggle_switch")
+        || type == QStringLiteral("set_bit"))
+    {
+        return QStringLiteral("value");
+    }
+
+    if (type == QStringLiteral("combobox")
+        || type == QStringLiteral("listbox")
+        || type == QStringLiteral("breadcrumb")
+        || type == QStringLiteral("ui_list")
+        || type == QStringLiteral("list_view"))
+    {
+        return QStringLiteral("value");
+    }
+
+    return QString();
+}
+
+bool runtimeBindingDebugEnabled()
+{
+    const QString rawValue = qEnvironmentVariable("TN_APP_V2_RUNTIME_BINDING_DEBUG").trimmed();
+    return rawValue == QStringLiteral("1")
+        || rawValue.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0
+        || rawValue.compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
+}
+
+QString variableIdFromReadDevice(const QVariantMap& readDevice, const QVariantMap& props)
+{
+    const bool enabled = readDevice.value(QStringLiteral("enabled")).toBool();
+    if (!enabled)
+    {
+        return QString();
+    }
+
+    QString address = readDevice.value(QStringLiteral("address")).toString().trimmed();
+    const QString rawSegment = readDevice.value(QStringLiteral("segment")).toString().trimmed();
+    const QString segment = rawSegment.toUpper();
+    const QString deviceId = readDevice.value(QStringLiteral("deviceId")).toString().trimmed();
+    const QVariantMap source = props.value(QStringLiteral("dataBindingConfig")).toMap().value(QStringLiteral("source")).toMap();
+    QString dataType = readDevice.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    if (dataType.isEmpty())
+    {
+        dataType = source.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    }
+    int dataLength = readDevice.value(QStringLiteral("length")).toInt();
+    if (dataLength <= 0)
+    {
+        dataLength = source.value(QStringLiteral("length"), 1).toInt();
+    }
+    int bitStart = readDevice.value(QStringLiteral("bitStart"), -1).toInt();
+    if (bitStart < 0) bitStart = source.value(QStringLiteral("bitStart"), -1).toInt();
+    if (address.isEmpty())
+    {
+        return QString();
+    }
+
+    if (deviceId == QStringLiteral("0") && segment == QStringLiteral("LSYSVAR"))
+    {
+        return QStringLiteral("LSYSVAR.%1").arg(address);
+    }
+
+    if (deviceId == QStringLiteral("0") && segment == QStringLiteral("RECIPE"))
+    {
+        const QStringList parts = address.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+        if (address.startsWith(QLatin1Char('.')))
+        {
+            address.prepend(QStringLiteral("RECIPE"));
+        }
+        else if (parts.size() < 4
+                 || parts.first().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) != 0)
+        {
+            address = QStringLiteral("RECIPE.%1").arg(address);
+        }
+        return address;
+    }
+
+    // A bare LW13/RW13 key loses the configured signed/float type. Keep
+    // typed local word bindings on the descriptor path; retain legacy keys
+    // for untyped addresses and other local segments (LB, etc.).
+    const bool typedLocalWord = (segment == QStringLiteral("LW") || segment == QStringLiteral("RW"))
+        && !dataType.isEmpty() && dataLength > 0;
+    if (deviceId == QStringLiteral("0") && bitStart < 0 && !typedLocalWord)
+    {
+        if (segment.isEmpty())
+        {
+            return QString();
+        }
+        if (!address.startsWith(segment, Qt::CaseInsensitive))
+        {
+            address.prepend(segment);
+        }
+        return address.trimmed();
+    }
+
+    if (!deviceId.isEmpty())
+    {
+        if (segment.isEmpty() || dataType.isEmpty() || dataLength <= 0)
+        {
+            return QString();
+        }
+
+        const QString base = QStringLiteral("EXTERNAL:%1|%2|%3|%4|%5")
+            .arg(deviceId,
+                 rawSegment,
+                 address,
+                 dataType,
+                 QString::number(dataLength));
+        return bitStart >= 0 ? base + QStringLiteral("|%1").arg(bitStart) : base;
+    }
+
+    if (segment == QStringLiteral("RECIPE"))
+    {
+        if (address.startsWith(QLatin1Char('.')))
+        {
+            address.prepend(QStringLiteral("RECIPE"));
+        }
+        else if (!address.startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive))
+        {
+            address = QStringLiteral("RECIPE.%1").arg(address);
+        }
+    }
+    else if (!segment.isEmpty() && !address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = segment + address;
+    }
+
+    return address.trimmed();
+}
+
+QString variableIdFromAnimationBinding(const QVariantMap& binding)
+{
+    QString address = binding.value(QStringLiteral("address")).toString().trimmed();
+    const QString rawSegment = binding.value(QStringLiteral("segment")).toString().trimmed();
+    const QString segment = rawSegment.toUpper();
+    const QString deviceId = binding.value(QStringLiteral("deviceId")).toString().trimmed();
+    const QString dataType = binding.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    // Animation bindings created by the designer omit length for a single
+    // register. Keep their address identity aligned with normal read bindings.
+    const int dataLength = qMax(1, binding.value(QStringLiteral("length"), 1).toInt());
+    const int bitStart = binding.value(QStringLiteral("bitStart"), -1).toInt();
+    if (address.isEmpty())
+    {
+        return QString();
+    }
+
+    if (deviceId == QStringLiteral("0") && segment == QStringLiteral("LSYSVAR"))
+    {
+        return QStringLiteral("LSYSVAR.%1").arg(address);
+    }
+
+    if (deviceId == QStringLiteral("0") && segment == QStringLiteral("RECIPE"))
+    {
+        const QStringList parts = address.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+        if (address.startsWith(QLatin1Char('.')))
+        {
+            address.prepend(QStringLiteral("RECIPE"));
+        }
+        else if (parts.size() < 4
+                 || parts.first().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) != 0)
+        {
+            address = QStringLiteral("RECIPE.%1").arg(address);
+        }
+        return address;
+    }
+
+    const bool typedLocalWord = (segment == QStringLiteral("LW") || segment == QStringLiteral("RW"))
+        && !dataType.isEmpty() && dataLength > 0;
+    if (deviceId == QStringLiteral("0") && bitStart < 0 && !typedLocalWord)
+    {
+        if (segment.isEmpty())
+        {
+            return QString();
+        }
+        if (!address.startsWith(segment, Qt::CaseInsensitive))
+        {
+            address.prepend(segment);
+        }
+        return address.trimmed();
+    }
+
+    if (!deviceId.isEmpty())
+    {
+        if (segment.isEmpty() || dataType.isEmpty() || dataLength <= 0)
+        {
+            return QString();
+        }
+
+        const QString base = QStringLiteral("EXTERNAL:%1|%2|%3|%4|%5")
+            .arg(deviceId,
+                 rawSegment,
+                 address,
+                 dataType,
+                 QString::number(dataLength));
+        return bitStart >= 0 ? base + QStringLiteral("|%1").arg(bitStart) : base;
+    }
+
+    if (segment.isEmpty())
+    {
+        return QString();
+    }
+
+    if (segment == QStringLiteral("RECIPE"))
+    {
+        if (address.startsWith(QLatin1Char('.')))
+        {
+            address.prepend(QStringLiteral("RECIPE"));
+        }
+        else if (!address.startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive))
+        {
+            address = QStringLiteral("RECIPE.%1").arg(address);
+        }
+    }
+    else if (!address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = segment + address;
+    }
+
+    return address.trimmed();
+}
+
+int animationBindingRegisterSpan(const QVariantMap& binding)
+{
+    const QString type = binding.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    const int length = qMax(1, binding.value(QStringLiteral("length"), 1).toInt());
+    int wordsPerValue = 1;
+    if (type.contains(QStringLiteral("64"))) wordsPerValue = 4;
+    else if (type.contains(QStringLiteral("32")) || type.contains(QStringLiteral("FLOAT"))) wordsPerValue = 2;
+    return wordsPerValue * (binding.value(QStringLiteral("bitStart"), -1).toInt() >= 0 ? 1 : length);
+}
+
+QVariantMap offsetAnimationBinding(const QVariantMap& binding, int registerOffset)
+{
+    QVariantMap shifted = binding;
+    bool addressOk = false;
+    const qlonglong address = binding.value(QStringLiteral("address")).toString().trimmed().toLongLong(&addressOk);
+    if (!addressOk || registerOffset < 0) return QVariantMap();
+    shifted.insert(QStringLiteral("address"), QString::number(address + registerOffset));
+    return shifted;
+}
+
+QVector<QPair<QString, QVariantMap> > animationBindingChannels(const QString& animationKey,
+                                                                 const QVariantMap& config)
+{
+    const QVariantMap binding = config.value(QStringLiteral("binding")).toMap();
+    const QVariantMap params = config.value(QStringLiteral("params")).toMap();
+    QVector<QPair<QString, QVariantMap> > channels;
+    const bool continuous = params.value(QStringLiteral("driveMode")).toString() == QStringLiteral("continuous");
+    if (!continuous || (animationKey != QStringLiteral("translate") && animationKey != QStringLiteral("rotate"))) {
+        channels.append(qMakePair(animationKey, binding));
+        return channels;
+    }
+
+    const int span = animationBindingRegisterSpan(binding);
+    channels.append(qMakePair(animationKey + QStringLiteral(".state"), binding));
+    const QVariantMap firstValue = offsetAnimationBinding(binding, span);
+    if (firstValue.isEmpty()) return QVector<QPair<QString, QVariantMap> >();
+    if (animationKey == QStringLiteral("rotate")) {
+        channels.append(qMakePair(animationKey + QStringLiteral(".angle"), firstValue));
+        return channels;
+    }
+    const QVariantMap secondValue = offsetAnimationBinding(binding, span * 2);
+    if (secondValue.isEmpty()) return QVector<QPair<QString, QVariantMap> >();
+    channels.append(qMakePair(animationKey + QStringLiteral(".x"), firstValue));
+    channels.append(qMakePair(animationKey + QStringLiteral(".y"), secondValue));
+    return channels;
+}
+
+QString bindingPropertyFromReadDevice(const QVariantMap& readDevice,
+                                     const QString& widgetType)
+{
+    const QString explicitProperty = readDevice.value(QStringLiteral("propertyName"))
+        .toString()
+        .trimmed();
+    if (!explicitProperty.isEmpty())
+    {
+        return explicitProperty;
+    }
+
+    const QString targetProperty = readDevice.value(QStringLiteral("targetProperty"))
+        .toString()
+        .trimmed();
+    if (!targetProperty.isEmpty())
+    {
+        return targetProperty;
+    }
+
+    const QString bindingProperty = readDevice.value(QStringLiteral("bindingProperty"))
+        .toString()
+        .trimmed();
+    if (!bindingProperty.isEmpty())
+    {
+        return bindingProperty;
+    }
+
+    return bindingPropertyForWidgetType(widgetType);
+}
+
+void loadReadDeviceBindingsFromWidgets(const QJsonArray& widgetsJson, CRuntimePage& page)
+{
+    for (int i = 0; i < widgetsJson.size(); ++i)
+    {
+        if (!widgetsJson.at(i).isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject widgetJson = widgetsJson.at(i).toObject();
+        const QString widgetId = widgetJson.value(QStringLiteral("widgetId")).toString().trimmed();
+        const QString widgetType = widgetJson.value(QStringLiteral("widgetType")).toString().trimmed();
+        if (widgetId.isEmpty())
+        {
+            continue;
+        }
+
+        const QVariantMap props = widgetJson.value(QStringLiteral("props")).toObject().toVariantMap();
+        const QVariantMap readDevice = props.value(QStringLiteral("readDevice")).toMap();
+        const QString propertyName = bindingPropertyFromReadDevice(readDevice, widgetType);
+        if (propertyName.isEmpty())
+        {
+            if (runtimeBindingDebugEnabled() && readDevice.value(QStringLiteral("enabled")).toBool())
+            {
+                qWarning().noquote()
+                    << QStringLiteral("project_db read binding skipped | widgetId=%1 widgetType=%2 reason=property_empty readDevice=%3")
+                           .arg(widgetId,
+                                widgetType,
+                                QString::fromUtf8(QJsonDocument::fromVariant(readDevice).toJson(QJsonDocument::Compact)));
+            }
+            continue;
+        }
+        const QString variableId = variableIdFromReadDevice(readDevice, props);
+        if (variableId.isEmpty())
+        {
+            if (runtimeBindingDebugEnabled() && readDevice.value(QStringLiteral("enabled")).toBool())
+            {
+                const QVariantMap source = props.value(QStringLiteral("dataBindingConfig")).toMap().value(QStringLiteral("source")).toMap();
+                qWarning().noquote()
+                    << QStringLiteral("project_db read binding skipped | widgetId=%1 widgetType=%2 property=%3 reason=variable_empty readDevice=%4 source=%5")
+                           .arg(widgetId,
+                                widgetType,
+                                propertyName,
+                                QString::fromUtf8(QJsonDocument::fromVariant(readDevice).toJson(QJsonDocument::Compact)),
+                                QString::fromUtf8(QJsonDocument::fromVariant(source).toJson(QJsonDocument::Compact)));
+            }
+            continue;
+        }
+
+        if (runtimeBindingDebugEnabled())
+        {
+            qWarning().noquote()
+                << QStringLiteral("project_db read binding added | widgetId=%1 widgetType=%2 property=%3 variableId=%4")
+                       .arg(widgetId, widgetType, propertyName, variableId);
+        }
+
+        CRuntimeBinding binding;
+        binding.setControlId(widgetId.toStdString());
+        binding.setPropertyName(propertyName.toStdString());
+        binding.setVariableId(variableId.toStdString());
+        page.addBinding(binding);
+    }
+}
+
+void loadGridBindingsFromWidgets(const QJsonArray& widgetsJson, CRuntimePage& page)
+{
+    for (const QJsonValue& widgetValue : widgetsJson)
+    {
+        if (!widgetValue.isObject()) continue;
+        const QJsonObject widgetJson = widgetValue.toObject();
+        if (widgetJson.value(QStringLiteral("widgetType")).toString().trimmed().compare(QStringLiteral("grid"), Qt::CaseInsensitive) != 0) continue;
+        const QString widgetId = widgetJson.value(QStringLiteral("widgetId")).toString().trimmed();
+        if (widgetId.isEmpty()) continue;
+        const QVariantList entries = widgetJson.value(QStringLiteral("props")).toObject()
+            .toVariantMap().value(QStringLiteral("gridBindings")).toList();
+        for (const QVariant& entryValue : entries)
+        {
+            const QVariantMap entry = entryValue.toMap();
+            const QString id = entry.value(QStringLiteral("id")).toString().trimmed();
+            const QVariantMap readDevice = entry.value(QStringLiteral("binding")).toMap().value(QStringLiteral("readDevice")).toMap();
+            const QString variableId = variableIdFromReadDevice(readDevice, QVariantMap());
+            if (id.isEmpty() || variableId.isEmpty()) continue;
+            CRuntimeBinding binding;
+            binding.setControlId(widgetId.toStdString());
+            binding.setPropertyName(QStringLiteral("grid.binding.%1").arg(id).toStdString());
+            binding.setVariableId(variableId.toStdString());
+            page.addBinding(binding);
+        }
+    }
+}
+
+void loadChartBindingsFromWidgets(const QJsonArray& widgetsJson, CRuntimePage& page)
+{
+    for (const QJsonValue& widgetValue : widgetsJson)
+    {
+        if (!widgetValue.isObject()) continue;
+        const QJsonObject widgetJson = widgetValue.toObject();
+        if (widgetJson.value(QStringLiteral("widgetType")).toString().trimmed().compare(QStringLiteral("chart"), Qt::CaseInsensitive) != 0) continue;
+        const QString widgetId = widgetJson.value(QStringLiteral("widgetId")).toString().trimmed();
+        if (widgetId.isEmpty()) continue;
+        const QVariantList entries = widgetJson.value(QStringLiteral("props")).toObject()
+            .toVariantMap().value(QStringLiteral("chartBindings")).toList();
+        for (const QVariant& entryValue : entries)
+        {
+            const QVariantMap entry = entryValue.toMap();
+            const QString id = entry.value(QStringLiteral("id")).toString().trimmed();
+            const QVariantMap readDevice = entry.value(QStringLiteral("binding")).toMap().value(QStringLiteral("readDevice")).toMap();
+            const QString variableId = variableIdFromReadDevice(readDevice, QVariantMap());
+            if (id.isEmpty() || variableId.isEmpty()) continue;
+            CRuntimeBinding binding;
+            binding.setControlId(widgetId.toStdString());
+            binding.setPropertyName(QStringLiteral("chart.binding.%1").arg(id).toStdString());
+            binding.setVariableId(variableId.toStdString());
+            page.addBinding(binding);
+        }
+    }
+}
+
+void loadAnimationBindingsFromWidgets(const QJsonArray& widgetsJson, CRuntimePage& page)
+{
+    for (int i = 0; i < widgetsJson.size(); ++i)
+    {
+        if (!widgetsJson.at(i).isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject widgetJson = widgetsJson.at(i).toObject();
+        const QString widgetId = widgetJson.value(QStringLiteral("widgetId")).toString().trimmed();
+        if (widgetId.isEmpty())
+        {
+            continue;
+        }
+
+        const QVariantMap props = widgetJson.value(QStringLiteral("props")).toObject().toVariantMap();
+        const QVariantMap animations = props.value(QStringLiteral("animations")).toMap();
+        for (QVariantMap::const_iterator it = animations.constBegin(); it != animations.constEnd(); ++it)
+        {
+            const QString animationKey = it.key().trimmed();
+            const QVariantMap config = it.value().toMap();
+            if (animationKey.isEmpty() || !config.value(QStringLiteral("enabled")).toBool())
+            {
+                continue;
+            }
+            const QString playMode = config.value(QStringLiteral("params"))
+                                         .toMap()
+                                         .value(QStringLiteral("playMode"))
+                                         .toString()
+                                         .trimmed()
+                                         .toLower();
+            if (!playMode.isEmpty() && playMode != QStringLiteral("datasource"))
+            {
+                continue;
+            }
+
+            const QVector<QPair<QString, QVariantMap> > channels = animationBindingChannels(animationKey, config);
+            for (const QPair<QString, QVariantMap>& channel : channels)
+            {
+                const QString variableId = variableIdFromAnimationBinding(channel.second);
+                if (variableId.isEmpty()) continue;
+                CRuntimeBinding binding;
+                binding.setControlId(widgetId.toStdString());
+                binding.setPropertyName(QStringLiteral("animation.%1").arg(channel.first).toStdString());
+                binding.setVariableId(variableId.toStdString());
+                page.addBinding(binding);
+            }
+        }
+    }
+}
+
+void loadAuxiliaryReadBindingsFromWidgets(const QJsonArray& widgetsJson, CRuntimePage& page)
+{
+    for (int i = 0; i < widgetsJson.size(); ++i)
+    {
+        if (!widgetsJson.at(i).isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject widgetJson = widgetsJson.at(i).toObject();
+        const QString widgetId = widgetJson.value(QStringLiteral("widgetId")).toString().trimmed();
+        if (widgetId.isEmpty())
+        {
+            continue;
+        }
+
+        const QVariantMap props = widgetJson.value(QStringLiteral("props")).toObject().toVariantMap();
+        if (props.value(QStringLiteral("eanble_movie")).toBool())
+        {
+            const QString variableId = variableIdFromAnimationBinding(
+                props.value(QStringLiteral("movie_binding")).toMap());
+            if (!variableId.isEmpty())
+            {
+                CRuntimeBinding binding;
+                binding.setControlId(widgetId.toStdString());
+                binding.setPropertyName("picture.movie");
+                binding.setVariableId(variableId.toStdString());
+                page.addBinding(binding);
+            }
+        }
+
+        QVariantMap notifyBinding = props.value(QStringLiteral("functionKey"))
+                                        .toMap()
+                                        .value(QStringLiteral("notify"))
+                                        .toMap();
+        if (notifyBinding.value(QStringLiteral("enabled")).toBool())
+        {
+            if (notifyBinding.value(QStringLiteral("type")).toString().trimmed().isEmpty())
+            {
+                notifyBinding.insert(QStringLiteral("type"), QStringLiteral("BOOL"));
+            }
+            notifyBinding.insert(QStringLiteral("length"), 1);
+        }
+        const QString notifyVariableId = variableIdFromReadDevice(notifyBinding, QVariantMap());
+        if (!notifyVariableId.isEmpty())
+        {
+            CRuntimeBinding binding;
+            binding.setControlId(widgetId.toStdString());
+            binding.setPropertyName("functionKey.notify");
+            binding.setVariableId(notifyVariableId.toStdString());
+            page.addBinding(binding);
+        }
+    }
+}
+
+bool loadWidgetsFromUiContent(const QJsonObject& uiJson,
+                              const QHash<QString, QString>& translations,
+                              CRuntimePage& page)
+{
+    const QJsonArray widgetsJson = uiJson.value(QStringLiteral("widgets")).toArray();
+    for (int i = 0; i < widgetsJson.size(); ++i)
+    {
+        if (!widgetsJson.at(i).isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject widgetJson = widgetsJson.at(i).toObject();
+        CRuntimeWidget widget;
+        widget.setWidgetId(trimmedStdString(widgetJson, QStringLiteral("widgetId")));
+        widget.setWidgetType(trimmedStdString(widgetJson, QStringLiteral("widgetType")));
+        widget.setDisplayName(trimmedStdString(widgetJson, QStringLiteral("displayName")));
+        widget.setX(jsonDoubleValue(widgetJson, QStringLiteral("x")));
+        widget.setY(jsonDoubleValue(widgetJson, QStringLiteral("y")));
+        widget.setZ(jsonDoubleValue(widgetJson, QStringLiteral("z")));
+        widget.setWidth(jsonDoubleValue(widgetJson, QStringLiteral("width"), 120.0));
+        widget.setHeight(jsonDoubleValue(widgetJson, QStringLiteral("height"), 48.0));
+        widget.setLocked(jsonBoolValue(widgetJson, QStringLiteral("locked"), false));
+        widget.setEnabled(jsonBoolValue(widgetJson, QStringLiteral("enabled"), true));
+        widget.setVisible(jsonBoolValue(widgetJson, QStringLiteral("visible"), true));
+        widget.setReadOnly(jsonBoolValue(widgetJson, QStringLiteral("readOnly"), false));
+        widget.setProps(runtime_page_translation::translateWidgetProps(
+            widgetJson.value(QStringLiteral("props")).toObject().toVariantMap(),
+            translations));
+        page.addWidget(widget);
+    }
+
+    return true;
+}
+
+bool loadBindingsFromUiContent(const QJsonObject& uiJson, CRuntimePage& page)
+{
+    const QJsonArray widgetsJson = uiJson.value(QStringLiteral("widgets")).toArray();
+    loadReadDeviceBindingsFromWidgets(widgetsJson, page);
+    loadGridBindingsFromWidgets(widgetsJson, page);
+    loadChartBindingsFromWidgets(widgetsJson, page);
+    loadAnimationBindingsFromWidgets(widgetsJson, page);
+    loadAuxiliaryReadBindingsFromWidgets(widgetsJson, page);
+
+    const QJsonArray bindingsJson = uiJson.value(QStringLiteral("bindings")).toArray();
+    for (int i = 0; i < bindingsJson.size(); ++i)
+    {
+        if (!bindingsJson.at(i).isObject())
+        {
+            continue;
+        }
+
+        const QJsonObject bindingJson = bindingsJson.at(i).toObject();
+        CRuntimeBinding binding;
+        binding.setControlId(trimmedStdString(bindingJson, QStringLiteral("controlId")));
+        binding.setPropertyName(trimmedStdString(bindingJson, QStringLiteral("propertyName")));
+        binding.setVariableId(trimmedStdString(bindingJson, QStringLiteral("variableId")));
+        page.addBinding(binding);
+    }
+
+    return true;
+}
+
+bool loadPageUiContent(CRuntimePage& page, std::string& error)
+{
+    error.clear();
+
+    const std::string uiContent = page.uiContent();
+    if (uiContent.empty())
+    {
+        return true;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument uiDocument =
+        QJsonDocument::fromJson(QByteArray::fromStdString(uiContent), &parseError);
+    if (parseError.error != QJsonParseError::NoError)
+    {
+        error = "page_ui_content_parse_failed:" + parseError.errorString().toStdString();
+        return false;
+    }
+
+    if (!uiDocument.isObject())
+    {
+        error = "page_ui_content_not_object";
+        return false;
+    }
+
+    const QJsonObject uiJson = uiDocument.object();
+    page.setLifecycleConfig(RuntimePageLifecycleConfig());
+    page.setLifecycleLoadError("");
+    page.setPageTranslationSource(trimmedStdString(uiJson, QStringLiteral("lang_tr")));
+    page.setPageTranslationLoadError("");
+    page.setPageTranslations(QHash<QString, QString>());
+    page.clearWidgets();
+    page.clearBindings();
+    if (!page.pageTranslationSource().empty())
+    {
+        QHash<QString, QString> translations;
+        QString translationError;
+        if (!runtime_page_translation::loadCurrentLanguageTranslations(
+                QString::fromStdString(page.pageTranslationSource()),
+                TranslationManager::instance().currentLanguage(),
+                &translations,
+                &translationError))
+        {
+            page.setPageTranslationLoadError(translationError.toStdString());
+        }
+        page.setPageTranslations(translations);
+    }
+
+    const std::string sourcePageName = page.sourcePageName().empty()
+        ? page.pageName()
+        : page.sourcePageName();
+    page.setPageName(page.translatePageText(sourcePageName));
+    page.setPageWidth(jsonDoubleValue(uiJson, QStringLiteral("pageWidth"), 1280.0));
+    page.setPageHeight(jsonDoubleValue(uiJson, QStringLiteral("pageHeight"), 720.0));
+    page.setBackgroundFillType(normalizedPageBackgroundFillType(uiJson, QStringLiteral("backgroundFillType"), "color"));
+    page.setBackgroundColor(trimmedStdString(uiJson, QStringLiteral("backgroundColor")));
+    page.setBackgroundImage(trimmedStdString(uiJson, QStringLiteral("backgroundImage")));
+    page.setBackgroundImageMode(normalizedPageBackgroundImageMode(uiJson, QStringLiteral("backgroundImageMode"), "stretch"));
+    page.setBackgroundOpacity(jsonDoubleValue(uiJson, QStringLiteral("backgroundOpacity"), 1.0));
+    page.setLauncherVisible(uiJson.value(QStringLiteral("launcherVisible")).toBool(true));
+    page.setLauncherIcon(trimmedStdString(uiJson, QStringLiteral("launcherIcon")));
+    page.setLauncherOrder(uiJson.value(QStringLiteral("launcherOrder")).toInt());
+    if (!loadLifecycleConfigFromUiJson(uiJson, page, error))
+    {
+        if (isLifecycleConfigError(error))
+        {
+            disableLifecycleConfigForPage(page, error);
+            error.clear();
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    if (!loadWidgetsFromUiContent(uiJson, page.pageTranslations(), page))
+    {
+        error = "page_widgets_load_failed";
+        return false;
+    }
+
+    if (!loadBindingsFromUiContent(uiJson, page))
+    {
+        error = "page_bindings_load_failed";
+        return false;
+    }
+
+    return true;
+}
+}
+
+bool rebuildRuntimePageUiContent(CRuntimePage& page, std::string& error)
+{
+    return loadPageUiContent(page, error);
+}
+
+CProjectDb::CProjectDb()
+{
+}
+
+CProjectDb::~CProjectDb()
+{
+    close();
+}
+
+bool CProjectDb::open(const std::string& projectFilePath)
+{
+    m_sLastError.clear();
+
+    if (!m_session.openReadonly(projectFilePath))
+    {
+        m_sLastError = m_session.lastError();
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    if (m_session.select("select ui_code from tn_ui limit 1", help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        m_session.close();
+        return false;
+    }
+
+    if (m_session.select("select set_name from t_setting limit 1", help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        m_session.close();
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::openReadWrite(const std::string& projectFilePath)
+{
+    m_sLastError.clear();
+
+    if (!m_session.openReadWrite(projectFilePath))
+    {
+        m_sLastError = m_session.lastError();
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::close()
+{
+    m_sLastError.clear();
+    return m_session.close();
+}
+
+bool CProjectDb::isOpen() const
+{
+    return m_session.isOpen();
+}
+
+bool CProjectDb::loadProjectMeta(CRuntimeProject& project)
+{
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        return false;
+    }
+
+    const std::string projectCode = stemOf(m_session.filePath());
+    std::string projectName;
+    std::string siteId;
+    std::string projectVersion;
+    std::string projectBuildTime;
+    std::string platformModel;
+    std::string platformOrientation;
+    std::string homePageId;
+    std::string globalTimersJson;
+    CSelectHelp help;
+    CSelectHelp folderHelp;
+    std::string error;
+
+    const EReadFirstValueStatus projectNameStatus = readFirstValue(
+        m_session,
+        "select set_value from t_setting where set_name='project_name' limit 1",
+        projectName,
+        error);
+    if (projectNameStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "project_name_query_failed" : error;
+        return false;
+    }
+
+    if (projectNameStatus == kReadFirstValueEmpty)
+    {
+        projectName = projectCode;
+    }
+
+    const EReadFirstValueStatus siteIdStatus = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l where set_name='dc_loc_id' order by rowid desc limit 1",
+        siteId,
+        error);
+    if (siteIdStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "dc_loc_id_query_failed" : error;
+        return false;
+    }
+    siteId = decodeStoredSiteSettingText(siteId).trimmed().toUtf8().toStdString();
+
+    const EReadFirstValueStatus projectVersionStatus = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l where set_name='project_version' limit 1",
+        projectVersion,
+        error);
+    if (projectVersionStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "project_version_query_failed" : error;
+        return false;
+    }
+
+    const EReadFirstValueStatus projectBuildTimeStatus = readFirstValue(
+        m_session,
+        "select set_value from t_setting where set_name='project_build_time' limit 1",
+        projectBuildTime,
+        error);
+    if (projectBuildTimeStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "project_build_time_query_failed" : error;
+        return false;
+    }
+    projectVersion = decodeStoredSiteSettingText(projectVersion).toUtf8().toStdString();
+    if (projectVersion.empty())
+    {
+        projectVersion = "1.0.0";
+    }
+
+    const EReadFirstValueStatus platformModelStatus = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l where set_name='hmi_model' limit 1",
+        platformModel,
+        error);
+    if (platformModelStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "platform_model_query_failed" : error;
+        return false;
+    }
+    platformModel = decodeStoredSiteSettingText(platformModel).toUtf8().toStdString();
+
+    const EReadFirstValueStatus platformOrientationStatus = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l where set_name='hmi_orientation' limit 1",
+        platformOrientation,
+        error);
+    if (platformOrientationStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "platform_orientation_query_failed" : error;
+        return false;
+    }
+    platformOrientation = decodeStoredSiteSettingText(platformOrientation).toUtf8().toStdString();
+
+    const EReadFirstValueStatus homePageStatus = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l where set_name='default_index' limit 1",
+        homePageId,
+        error);
+    if (homePageStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "default_index_query_failed" : error;
+        return false;
+    }
+
+    if (homePageStatus == kReadFirstValueEmpty)
+    {
+        m_sLastError = "project_home_page_missing";
+        return false;
+    }
+
+    const EReadFirstValueStatus globalTimersStatus = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l "
+        "where set_name='global_timers_json' order by rowid desc limit 1",
+        globalTimersJson,
+        error);
+    if (globalTimersStatus == kReadFirstValueQueryFailed)
+    {
+        m_sLastError = error.empty() ? "global_timers_query_failed" : error;
+        return false;
+    }
+    if (globalTimersStatus == kReadFirstValueOk)
+    {
+        QJsonParseError parseError;
+        const QJsonDocument timerDocument = QJsonDocument::fromJson(
+            decodeStoredSiteSettingText(globalTimersJson).toUtf8(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !timerDocument.isArray())
+        {
+            m_sLastError = "global_timers_json_invalid";
+            return false;
+        }
+        project.setGlobalTimers(timerDocument.array(), true);
+    }
+    else
+    {
+        project.setGlobalTimers(QJsonArray(), false);
+    }
+
+    if (m_session.select(
+            "select ui_code, ui_name, ui_cont, lua_cont, pic_path, folder_id "
+            "from tn_ui order by COALESCE(show_seq, 0), rowid",
+            help,
+            error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+
+    if (help.size() <= 0)
+    {
+        m_sLastError = "project_has_no_page";
+        return false;
+    }
+
+    project.reset();
+    project.setProjectPath(m_session.filePath());
+    project.setSiteId(siteId);
+    project.setProjectCode(projectCode);
+    project.setProjectName(projectName);
+    project.setProjectVersion(projectVersion);
+    project.setProjectBuildTime(projectBuildTime);
+    project.setPlatformModel(platformModel);
+    project.setPlatformOrientation(platformOrientation);
+
+    // Flow home is a three-level navigation view.  The designer persists its
+    // real hierarchy in t_folder, so load it here instead of deriving a tree
+    // from page names or presentation order.
+    std::vector<RuntimePageFolderRecord> pageFolders;
+    std::string folderError;
+    if (m_session.select(
+            "select folder_id, folder_name, parent_folder_id, COALESCE(sort, 0) as sort "
+            "from t_folder where folder_type='page' order by COALESCE(sort, 0), rowid",
+            folderHelp,
+            folderError) >= 0)
+    {
+        for (int i = 0; i < folderHelp.size(); ++i)
+        {
+            RuntimePageFolderRecord folder;
+            folder.folderId = folderHelp.valueString(i, "folder_id");
+            folder.folderName = folderHelp.valueString(i, "folder_name");
+            folder.parentFolderId = folderHelp.valueString(i, "parent_folder_id");
+            folder.sortIndex = folderHelp.valueInt(i, "sort");
+            if (!folder.folderId.empty() && folder.folderId != "folder.pages.root")
+            {
+                pageFolders.push_back(folder);
+            }
+        }
+    }
+    project.setPageFolders(pageFolders);
+
+    for (int i = 0; i < help.size(); ++i)
+    {
+        const std::string uiCode = help.valueString(i, "ui_code");
+        if (!uiCode.empty())
+        {
+            CRuntimePage page;
+            page.setUiCode(uiCode);
+            page.setPageName(help.valueString(i, "ui_name"));
+            page.setSourcePageName(help.valueString(i, "ui_name"));
+            page.setUiContent(help.valueString(i, "ui_cont"));
+            page.setLuaContent(help.valueString(i, "lua_cont"));
+            page.setPicturePath(help.valueString(i, "pic_path"));
+            page.setFolderId(help.valueString(i, "folder_id"));
+            if (!loadPageUiContent(page, error))
+            {
+                m_sLastError = "page_load_failed:" + uiCode + ":" + error;
+                return false;
+            }
+
+            project.addUiCode(uiCode);
+            project.addPage(page);
+        }
+    }
+
+    if (homePageId.empty())
+    {
+        m_sLastError = "project_home_page_missing";
+        return false;
+    }
+
+    project.setHomePageId(homePageId);
+    if (project.homePage() == NULL)
+    {
+        m_sLastError = "project_home_page_not_found:" + homePageId;
+        return false;
+    }
+
+    RuntimeRecipeSnapshot recipeSnapshot;
+    if (!loadRecipeSnapshot(recipeSnapshot))
+    {
+        return false;
+    }
+    project.setRecipeSnapshot(recipeSnapshot);
+
+    RuntimeCollectedDeviceRecordList collectedDevices;
+    if (!loadCollectedDeviceRecords(collectedDevices))
+    {
+        return false;
+    }
+    project.setCollectedDeviceRecords(collectedDevices);
+
+    RuntimeCollectedVariableRecordList collectedVariables;
+    if (!loadCollectedVariableRecords(collectedVariables))
+    {
+        return false;
+    }
+    project.setCollectedVariableRecords(collectedVariables);
+
+    project.commonFunctions.clear();
+    if (recipeTableExists(m_session, "tn_common_function"))
+    {
+        CSelectHelp scripts;
+        if (m_session.select("SELECT function_name,module_code,hex(lua_cont) AS lua_hex,check_sum_lua FROM tn_common_function ORDER BY show_seq LIMIT 20001", scripts, error) < 0)
+        {
+            m_sLastError = "common_function_read_failed:" + error;
+            return false;
+        }
+        if (scripts._count > 20000) { m_sLastError = "common_function_limit_exceeded"; return false; }
+        QHash<QString, QString> moduleSources;
+        qint64 totalBytes = 0;
+        const QRegularExpression identifier(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]{0,127}$"));
+        for (int i = 0; i < scripts._count; ++i)
+        {
+            const QString name = QString::fromStdString(scripts.valueString(i,"function_name"));
+            const QString code = QString::fromStdString(scripts.valueString(i,"module_code"));
+            const QByteArray bytes = QByteArray::fromHex(QByteArray::fromStdString(scripts.valueString(i,"lua_hex")));
+            const QString source = QString::fromUtf8(bytes);
+            const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+            const QString expected = QString::fromStdString(scripts.valueString(i,"check_sum_lua"));
+            if (!identifier.match(name).hasMatch() || !identifier.match(code).hasMatch()
+                || bytes.isEmpty() || bytes.size() > 2 * 1024 * 1024 || source.toUtf8() != bytes
+                || (!expected.isEmpty() && expected != hash) || project.commonFunctions.contains(name)
+                || (moduleSources.contains(code) && moduleSources.value(code) != source))
+            {
+                m_sLastError = "common_function_invalid:" + name.toStdString();
+                return false;
+            }
+            if (!moduleSources.contains(code)) { moduleSources.insert(code,source); totalBytes += bytes.size(); }
+            if (moduleSources.size() > 1000 || totalBytes > 16 * 1024 * 1024) { m_sLastError = "common_function_limit_exceeded"; return false; }
+            project.commonFunctions.insert(name,qMakePair(code,moduleSources.value(code)));
+        }
+    }
+
+    project.setLoaded(true);
+    return true;
+}
+
+bool CProjectDb::loadRecipeSnapshot(RuntimeRecipeSnapshot& snapshot)
+{
+    snapshot.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        return false;
+    }
+
+    if (!recipeTableExists(m_session, "recipe_definition")
+        || !recipeTableExists(m_session, "recipe_parameter")
+        || !recipeTableExists(m_session, "recipe_data"))
+    {
+        return true;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    if (m_session.select(
+            "select recipe_id, recipe_name, description, created_at, updated_at "
+            "from recipe_definition order by recipe_name, rowid",
+            help,
+            error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+
+    for (int i = 0; i < help.size(); ++i)
+    {
+        RuntimeRecipeDefinitionRecord record;
+        record.recipeId = help.valueString(i, "recipe_id");
+        record.recipeName = help.valueString(i, "recipe_name");
+        record.description = help.valueString(i, "description");
+        record.createdAt = help.valueString(i, "created_at");
+        record.updatedAt = help.valueString(i, "updated_at");
+        snapshot.definitions.push_back(record);
+    }
+
+    CSelectHelp parameterHelp;
+    if (m_session.select(
+            "select recipe_id, field_name, data_type, data_length, display_width, "
+            "decimal_places, alignment, description, sort_index "
+            "from recipe_parameter order by recipe_id, sort_index, rowid",
+            parameterHelp,
+            error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+
+    QHash<QString, QHash<QString, QString> > parameterTypeMap;
+    for (int i = 0; i < parameterHelp.size(); ++i)
+    {
+        RuntimeRecipeParameterRecord record;
+        record.recipeId = parameterHelp.valueString(i, "recipe_id");
+        record.fieldName = parameterHelp.valueString(i, "field_name");
+        record.dataType = normalizedRecipeType(QString::fromStdString(parameterHelp.valueString(i, "data_type"))).toStdString();
+        record.dataLength = parameterHelp.valueInt(i, "data_length");
+        record.displayWidth = parameterHelp.valueInt(i, "display_width", 70);
+        record.decimalPlaces = parameterHelp.valueInt(i, "decimal_places");
+        record.alignment = parameterHelp.valueString(i, "alignment");
+        if (record.alignment.empty()) record.alignment = "left";
+        record.description = parameterHelp.valueString(i, "description");
+        record.sortIndex = parameterHelp.valueInt(i, "sort_index");
+        snapshot.parameters.push_back(record);
+
+        parameterTypeMap[QString::fromStdString(record.recipeId)]
+            .insert(QString::fromStdString(record.fieldName), QString::fromStdString(record.dataType));
+    }
+
+    CSelectHelp dataHelp;
+    if (m_session.select(
+            "select recipe_id, record_name, field_values_json, sort_index, is_selected, created_at, updated_at "
+            "from recipe_data order by recipe_id, sort_index, rowid",
+            dataHelp,
+            error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+
+    for (int i = 0; i < dataHelp.size(); ++i)
+    {
+        RuntimeRecipeDataRecord record;
+        record.recipeId = dataHelp.valueString(i, "recipe_id");
+        record.recordName = dataHelp.valueString(i, "record_name");
+        record.fieldValuesJson = dataHelp.valueString(i, "field_values_json");
+        record.sortIndex = dataHelp.valueInt(i, "sort_index");
+        record.isSelected = dataHelp.valueInt(i, "is_selected") != 0;
+        record.createdAt = dataHelp.valueString(i, "created_at");
+        record.updatedAt = dataHelp.valueString(i, "updated_at");
+
+        const QString jsonText = QString::fromStdString(record.fieldValuesJson).trimmed();
+        if (!jsonText.isEmpty())
+        {
+            const QJsonDocument document = QJsonDocument::fromJson(jsonText.toUtf8());
+            if (!document.isObject())
+            {
+                m_sLastError = std::string("recipe_field_values_json_invalid:")
+                    + record.recipeId + ":" + record.recordName;
+                return false;
+            }
+
+            const QJsonObject fieldObject = document.object();
+            const QHash<QString, QString> fieldTypes =
+                parameterTypeMap.value(QString::fromStdString(record.recipeId));
+            for (QJsonObject::const_iterator it = fieldObject.constBegin(); it != fieldObject.constEnd(); ++it)
+            {
+                record.fieldValues.insert(
+                    it.key(),
+                    recipeValueFromJson(it.value(), fieldTypes.value(it.key(), QStringLiteral("INT16"))));
+            }
+        }
+
+        snapshot.records.push_back(record);
+    }
+
+    if (recipeTableExists(m_session, "recipe_plc_target"))
+    {
+        CSelectHelp targetHelp;
+        const auto columnOrDefault = [this](const char* columnName, const char* defaultExpression) {
+            return recipeTableHasColumn(m_session, "recipe_plc_target", columnName)
+                ? std::string(columnName)
+                : std::string(defaultExpression) + " as " + columnName;
+        };
+        const std::string targetColumns =
+            columnOrDefault("address_mode", "'continuous'") + ", "
+            + columnOrDefault("start_segment", "''") + ", "
+            + columnOrDefault("start_address", "''") + ", "
+            + columnOrDefault("address_unit_bytes", "2") + ", "
+            + columnOrDefault("transfer_mode", "'direct'") + ", "
+            + columnOrDefault("allow_condition", "''") + ", "
+            + columnOrDefault("request_segment", "''") + ", "
+            + columnOrDefault("request_address", "''") + ", "
+            + columnOrDefault("complete_segment", "''") + ", "
+            + columnOrDefault("complete_address", "''") + ", "
+            + columnOrDefault("error_segment", "''") + ", "
+            + columnOrDefault("error_address", "''") + ", "
+            + columnOrDefault("timeout_seconds", "10") + ", "
+            + columnOrDefault("verify_after_write", "1");
+        if (m_session.select(
+                "select recipe_id, device_id, " + targetColumns + " from recipe_plc_target order by recipe_id, device_id",
+                targetHelp,
+                error) < 0)
+        {
+            m_sLastError = error.empty() ? m_session.lastError() : error;
+            return false;
+        }
+        for (int i = 0; i < targetHelp.size(); ++i)
+        {
+            RuntimeRecipePlcTargetRecord target;
+            target.recipeId = targetHelp.valueString(i, "recipe_id");
+            target.deviceId = targetHelp.valueString(i, "device_id");
+            target.addressMode = targetHelp.valueString(i, "address_mode");
+            target.startSegment = targetHelp.valueString(i, "start_segment");
+            target.startAddress = targetHelp.valueString(i, "start_address");
+            target.addressUnitBytes = qMax(1, targetHelp.valueInt(i, "address_unit_bytes"));
+            target.transferMode = targetHelp.valueString(i, "transfer_mode");
+            target.allowCondition = targetHelp.valueString(i, "allow_condition");
+            target.requestSegment = targetHelp.valueString(i, "request_segment");
+            target.requestAddress = targetHelp.valueString(i, "request_address");
+            target.completeSegment = targetHelp.valueString(i, "complete_segment");
+            target.completeAddress = targetHelp.valueString(i, "complete_address");
+            target.errorSegment = targetHelp.valueString(i, "error_segment");
+            target.errorAddress = targetHelp.valueString(i, "error_address");
+            target.timeoutSeconds = qMax(1, targetHelp.valueInt(i, "timeout_seconds"));
+            target.verifyAfterWrite = targetHelp.valueInt(i, "verify_after_write") != 0;
+            snapshot.plcTargets.push_back(target);
+        }
+    }
+
+    if (recipeTableExists(m_session, "recipe_plc_mapping"))
+    {
+        CSelectHelp mappingHelp;
+        if (m_session.select(
+                "select recipe_id, device_id, field_name, segment, address, data_length, direction, scale "
+                "from recipe_plc_mapping order by recipe_id, device_id, rowid",
+                mappingHelp,
+                error) < 0)
+        {
+            m_sLastError = error.empty() ? m_session.lastError() : error;
+            return false;
+        }
+        for (int i = 0; i < mappingHelp.size(); ++i)
+        {
+            RuntimeRecipePlcMappingRecord mapping;
+            mapping.recipeId = mappingHelp.valueString(i, "recipe_id");
+            mapping.deviceId = mappingHelp.valueString(i, "device_id");
+            mapping.fieldName = mappingHelp.valueString(i, "field_name");
+            mapping.segment = mappingHelp.valueString(i, "segment");
+            mapping.address = mappingHelp.valueString(i, "address");
+            mapping.dataLength = qMax(1, mappingHelp.valueInt(i, "data_length"));
+            mapping.direction = mappingHelp.valueString(i, "direction");
+            bool scaleOk = false;
+            const double parsedScale = QString::fromStdString(mappingHelp.valueString(i, "scale")).toDouble(&scaleOk);
+            mapping.scale = scaleOk ? parsedScale : 1.0;
+            snapshot.plcMappings.push_back(mapping);
+        }
+    }
+
+    return true;
+}
+
+bool CProjectDb::loadCollectedSimulationRecords(RuntimeCollectedSimulationRecordList& records)
+{
+    m_sLastError.clear();
+    records.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        return false;
+    }
+
+    if (!recipeTableExists(m_session, "dc_dev_var_ui_sim"))
+    {
+        return true;
+    }
+
+    bool hasDataLength = false;
+    bool hasBitStart = false;
+    CSelectHelp columns;
+    std::string columnsError;
+    if (m_session.select("pragma table_info(dc_dev_var_ui_sim)", columns, columnsError) >= 0)
+    {
+        for (int i = 0; i < columns.size(); ++i)
+        {
+            const QString name = QString::fromStdString(columns.valueString(i, "name")).trimmed();
+            hasDataLength = hasDataLength || name.compare(QStringLiteral("data_len"), Qt::CaseInsensitive) == 0;
+            hasBitStart = hasBitStart || name.compare(QStringLiteral("bit_start"), Qt::CaseInsensitive) == 0;
+        }
+    }
+
+    CSelectHelp help;
+    std::string error;
+    if (m_session.select(
+            "select dev_id, segment, address, data_type, "
+            + std::string(hasDataLength ? "data_len" : "1 as data_len") + ", "
+            + std::string(hasBitStart ? "bit_start" : "-1 as bit_start") + ", "
+            + "sim_type, default_value, min, max, "
+            "float_size, char_size, freq, mode "
+            "from dc_dev_var_ui_sim order by dev_id, segment, address, rowid",
+            help,
+            error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+
+    for (int i = 0; i < help.size(); ++i)
+    {
+        RuntimeCollectedSimulationRecord record;
+        record.deviceId = QString::fromStdString(help.valueString(i, "dev_id")).trimmed();
+        record.segment = QString::fromStdString(help.valueString(i, "segment")).trimmed();
+        record.address = QString::fromStdString(help.valueString(i, "address")).trimmed();
+        record.dataType = QString::fromStdString(help.valueString(i, "data_type")).trimmed();
+        record.dataLength = qMax(1, help.valueInt(i, "data_len"));
+        record.bitStart = help.valueInt(i, "bit_start");
+        record.simType = QString::fromStdString(help.valueString(i, "sim_type")).trimmed().toLower();
+        record.defaultValue = QString::fromStdString(help.valueString(i, "default_value"));
+        record.minValue = QString::fromStdString(help.valueString(i, "min"));
+        record.maxValue = QString::fromStdString(help.valueString(i, "max"));
+        record.floatSize = help.valueInt(i, "float_size");
+        record.charSize = help.valueInt(i, "char_size");
+        record.freq = help.valueInt(i, "freq");
+        record.mode = QString::fromStdString(help.valueString(i, "mode")).trimmed();
+
+        if (record.segment.isEmpty() || record.address.isEmpty())
+        {
+            continue;
+        }
+
+        records.push_back(record);
+    }
+
+    return true;
+}
+
+bool CProjectDb::loadCollectedDeviceRecords(RuntimeCollectedDeviceRecordList& records)
+{
+    m_sLastError.clear();
+    records.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        return false;
+    }
+
+    if (!recipeTableExists(m_session, "dc_dev"))
+    {
+        return true;
+    }
+
+    bool hasExtProp = false;
+    bool hasDisable = false;
+    CSelectHelp columns;
+    std::string columnError;
+    if (m_session.select("pragma table_info(dc_dev)", columns, columnError) >= 0)
+    {
+        for (int i = 0; i < columns.size(); ++i)
+        {
+            const QString name = QString::fromStdString(columns.valueString(i, "name")).trimmed();
+            if (name.compare(QStringLiteral("ext_prop"), Qt::CaseInsensitive) == 0)
+            {
+                hasExtProp = true;
+            }
+            if (name.compare(QStringLiteral("is_disable"), Qt::CaseInsensitive) == 0)
+                hasDisable = true;
+        }
+    }
+
+    CSelectHelp help;
+    std::string error;
+    if (m_session.select(
+            "select dc_dev_id, dc_loc_id, description, tcp_ip, tcp_port, dev_addr, "
+            "interface_id, interface_code, baud_rate, data_bit, stop_bit, parity_bit, "
+            "dc_dev_code, dc_dev_model_name, dc_dev_model_code, plugin_lua_file, comm_mode, "
+            + std::string(hasExtProp ? "ext_prop" : "'' as ext_prop")
+            + std::string(hasDisable ? ", coalesce(is_disable, 0) as device_disabled" : ", 0 as device_disabled")
+            + " from dc_dev order by rowid",
+            help,
+            error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+
+    for (int i = 0; i < help.size(); ++i)
+    {
+        RuntimeCollectedDeviceRecord record;
+        record.deviceId = QString::fromStdString(help.valueString(i, "dc_dev_id")).trimmed();
+        record.locationId = QString::fromStdString(help.valueString(i, "dc_loc_id")).trimmed();
+        record.description = QString::fromStdString(help.valueString(i, "description")).trimmed();
+        record.tcpHost = QString::fromStdString(help.valueString(i, "tcp_ip")).trimmed();
+        record.tcpPort = help.valueInt(i, "tcp_port");
+        record.deviceAddress = QString::fromStdString(help.valueString(i, "dev_addr")).trimmed();
+        record.interfaceId = QString::fromStdString(help.valueString(i, "interface_id")).trimmed();
+        record.interfaceCode = help.valueInt(i, "interface_code");
+        record.baudRate = help.valueInt(i, "baud_rate");
+        record.dataBits = help.valueInt(i, "data_bit");
+        record.stopBits = help.valueInt(i, "stop_bit");
+        record.parityBit = QString::fromStdString(help.valueString(i, "parity_bit")).trimmed();
+        record.deviceCode = QString::fromStdString(help.valueString(i, "dc_dev_code")).trimmed();
+        record.deviceModelName = QString::fromStdString(help.valueString(i, "dc_dev_model_name")).trimmed();
+        record.deviceModelCode = QString::fromStdString(help.valueString(i, "dc_dev_model_code")).trimmed();
+        record.pluginFile = QString::fromStdString(help.valueString(i, "plugin_lua_file")).trimmed();
+        record.commMode = QString::fromStdString(help.valueString(i, "comm_mode")).trimmed();
+        record.extProp = QString::fromStdString(help.valueString(i, "ext_prop")).trimmed();
+        record.enabled = help.valueInt(i, "device_disabled") == 0;
+        if (record.deviceId.isEmpty())
+        {
+            continue;
+        }
+        records.push_back(record);
+    }
+
+    return true;
+}
+
+bool CProjectDb::loadCollectedVariableRecords(RuntimeCollectedVariableRecordList& records)
+{
+    m_sLastError.clear();
+    records.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        return false;
+    }
+
+    QHash<QString, int> recordIndexByAddress;
+    const auto tableHasColumn = [this](const char* tableName, const char* columnName) -> bool {
+        CSelectHelp columns;
+        std::string error;
+        const std::string sql = std::string("pragma table_info(") + tableName + ")";
+        if (m_session.select(sql, columns, error) < 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < columns.size(); ++i)
+        {
+            if (QString::fromStdString(columns.valueString(i, "name")).trimmed()
+                    .compare(QString::fromLatin1(columnName), Qt::CaseInsensitive) == 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto appendRecords = [this, &records, &recordIndexByAddress](
+                                   const char* tableName,
+                                   const char* sql,
+                                   bool manuallyConfigured,
+                                   bool uiConfigured,
+                                   bool backgroundRequired,
+                                   bool compiledBitFieldAddress) -> bool {
+        if (!recipeTableExists(m_session, tableName))
+        {
+            return true;
+        }
+
+        CSelectHelp help;
+        std::string error;
+        if (m_session.select(sql, help, error) < 0)
+        {
+            m_sLastError = error.empty() ? m_session.lastError() : error;
+            return false;
+        }
+
+        for (int i = 0; i < help.size(); ++i)
+        {
+            RuntimeCollectedVariableRecord record;
+            record.variableId = QString::fromStdString(help.valueString(i, "var_id")).trimmed();
+            record.variableAliases.push_back(record.variableId);
+            record.variableName = QString::fromStdString(help.valueString(i, "var_name")).trimmed();
+            record.variableBusinessFunctionCode = QString::fromStdString(help.valueString(i, "var_busi_func_code")).trimmed();
+            record.equipmentId = QString::fromStdString(help.valueString(i, "eqpt_id")).trimmed();
+            record.noSaveDb = QString::fromStdString(help.valueString(i, "no_save_db")).trimmed();
+            record.deviceId = QString::fromStdString(help.valueString(i, "dc_dev_id")).trimmed();
+            record.segment = QString::fromStdString(help.valueString(i, "dc_addr_map_name")).trimmed();
+            record.address = QString::fromStdString(help.valueString(i, "start_addr")).trimmed();
+            record.dataLength = qMax(1, help.valueInt(i, "data_len"));
+            record.bitStart = help.valueInt(i, "bit_start");
+            record.dataType = QString::fromStdString(help.valueString(i, "data_type")).trimmed();
+            record.byteOrder = QString::fromStdString(help.valueString(i, "byte_code"))
+                                   .remove(QLatin1Char(' ')).trimmed().toUpper();
+            record.luaEnabled = help.valueInt(i, "enable_lua") != 0;
+            record.luaScript = QString::fromStdString(help.valueString(i, "lua_str"));
+            if (compiledBitFieldAddress && record.bitStart < 0) {
+                decodeCompiledBitFieldAddress(
+                    record.address, record.dataType, record.dataLength, record.bitStart);
+            }
+            record.acquisitionCycleMs = help.valueInt(i, "get_cycle");
+            if (record.acquisitionCycleMs <= 0)
+            {
+                record.acquisitionCycleMs = 1000;
+            }
+            record.reportCycleMs = reportCycleMilliseconds(
+                help.valueInt(i, "cycle_report_time"));
+            record.cycleReportType = help.valueInt(i, "cycle_report_type");
+            record.changeReportEnabled = help.valueInt(i, "change_report_type") != 0;
+            record.manuallyConfigured = manuallyConfigured;
+            record.uiConfigured = uiConfigured;
+            if (manuallyConfigured)
+            {
+                record.reportVariableId = record.variableId;
+                record.reportVariableName = record.variableName;
+            }
+            record.backgroundRequired =
+                backgroundRequired
+                || (record.cycleReportType > 0 && record.reportCycleMs > 0)
+                || record.changeReportEnabled;
+            if (record.variableId.isEmpty() || record.deviceId.isEmpty()
+                || record.segment.isEmpty() || record.address.isEmpty() || record.dataType.isEmpty())
+            {
+                continue;
+            }
+
+            const QString addressKey = QStringLiteral("%1|%2|%3|%4|%5|%6")
+                .arg(record.deviceId.trimmed().toUpper(),
+                     record.segment.trimmed().toUpper(),
+                     record.address.trimmed(),
+                     record.dataType.trimmed().toUpper(),
+                     QString::number(record.dataLength),
+                     QString::number(record.bitStart));
+            const QHash<QString, int>::const_iterator existing = recordIndexByAddress.constFind(addressKey);
+            if (existing == recordIndexByAddress.constEnd())
+            {
+                recordIndexByAddress.insert(addressKey, records.size());
+                records.push_back(record);
+            }
+            else
+            {
+                RuntimeCollectedVariableRecord& merged = records[*existing];
+                if (record.uiConfigured && !merged.uiConfigured)
+                {
+                    RuntimeCollectedVariableRecord replacement = record;
+                    replacement.variableAliases = merged.variableAliases;
+                    if (!replacement.variableAliases.contains(record.variableId, Qt::CaseInsensitive))
+                    {
+                        replacement.variableAliases.push_back(record.variableId);
+                    }
+                    if (merged.manuallyConfigured)
+                    {
+                        replacement.variableBusinessFunctionCode =
+                            merged.variableBusinessFunctionCode;
+                        replacement.equipmentId = merged.equipmentId;
+                        replacement.noSaveDb = merged.noSaveDb;
+                        replacement.acquisitionCycleMs = merged.acquisitionCycleMs;
+                        replacement.reportCycleMs = merged.reportCycleMs;
+                        replacement.cycleReportType = merged.cycleReportType;
+                        replacement.changeReportEnabled = merged.changeReportEnabled;
+                        replacement.reportVariableId = merged.reportVariableId;
+                        replacement.reportVariableName = merged.reportVariableName;
+                        replacement.byteOrder = merged.byteOrder;
+                        replacement.luaEnabled = merged.luaEnabled;
+                        replacement.luaScript = merged.luaScript;
+                    }
+                    replacement.manuallyConfigured =
+                        replacement.manuallyConfigured || merged.manuallyConfigured;
+                    replacement.backgroundRequired =
+                        replacement.backgroundRequired || merged.backgroundRequired;
+                    merged = replacement;
+                    continue;
+                }
+                if (!merged.variableAliases.contains(record.variableId, Qt::CaseInsensitive))
+                {
+                    merged.variableAliases.push_back(record.variableId);
+                }
+                for (const QString& alias : record.variableAliases)
+                {
+                    if (!merged.variableAliases.contains(alias, Qt::CaseInsensitive))
+                    {
+                        merged.variableAliases.push_back(alias);
+                    }
+                }
+                if (!merged.manuallyConfigured && record.manuallyConfigured)
+                {
+                    merged.variableBusinessFunctionCode = record.variableBusinessFunctionCode;
+                    merged.equipmentId = record.equipmentId;
+                    merged.noSaveDb = record.noSaveDb;
+                    merged.acquisitionCycleMs = record.acquisitionCycleMs;
+                    merged.reportCycleMs = record.reportCycleMs;
+                    merged.cycleReportType = record.cycleReportType;
+                    merged.changeReportEnabled = record.changeReportEnabled;
+                    merged.reportVariableId = record.reportVariableId;
+                    merged.reportVariableName = record.reportVariableName;
+                    merged.byteOrder = record.byteOrder;
+                    merged.luaEnabled = record.luaEnabled;
+                    merged.luaScript = record.luaScript;
+                }
+                merged.manuallyConfigured = merged.manuallyConfigured || record.manuallyConfigured;
+                merged.uiConfigured = merged.uiConfigured || record.uiConfigured;
+                merged.backgroundRequired = merged.backgroundRequired || record.backgroundRequired;
+            }
+        }
+        return true;
+    };
+
+    // dc_dev_var contains explicitly created device points.  Its persisted address
+    // field is offset_addr.  Old projects without data_len remain readable as length 1.
+    const char* manualLengthExpression = tableHasColumn("dc_dev_var", "data_len")
+        ? "coalesce(nullif(data_len, 0), 1) as data_len"
+        : "1 as data_len";
+    const char* manualBitStartExpression = tableHasColumn("dc_dev_var", "bit_start")
+        ? "coalesce(bit_start, -1) as bit_start"
+        : "-1 as bit_start";
+    const char* manualNameExpression = tableHasColumn("dc_dev_var", "var_name")
+        ? "coalesce(var_name,'') as var_name"
+        : "'' as var_name";
+    const char* acquisitionCycleExpression = tableHasColumn("dc_dev_var", "get_cycle")
+        ? "coalesce(get_cycle, 0) as get_cycle"
+        : "0 as get_cycle";
+    const char* reportCycleExpression = tableHasColumn("dc_dev_var", "cycle_report_time")
+        ? "coalesce(cycle_report_time, 0) as cycle_report_time"
+        : "0 as cycle_report_time";
+    const char* cycleReportTypeExpression = tableHasColumn("dc_dev_var", "cycle_report_type")
+        ? "coalesce(cycle_report_type, 0) as cycle_report_type"
+        : "0 as cycle_report_type";
+    const char* changeReportExpression = tableHasColumn("dc_dev_var", "change_report_type")
+        ? "coalesce(change_report_type, 0) as change_report_type"
+        : "0 as change_report_type";
+    const char* businessFunctionExpression = tableHasColumn("dc_dev_var", "var_busi_func_code")
+        ? "coalesce(var_busi_func_code,'') as var_busi_func_code"
+        : "'' as var_busi_func_code";
+    const char* equipmentExpression = tableHasColumn("dc_dev_var", "eqpt_id")
+        ? "coalesce(eqpt_id,'') as eqpt_id"
+        : "'' as eqpt_id";
+    const char* noSaveDbExpression = tableHasColumn("dc_dev_var", "no_save_db")
+        ? "coalesce(no_save_db,'') as no_save_db"
+        : "'' as no_save_db";
+    const char* byteOrderExpression = tableHasColumn("dc_dev_var", "byte_code")
+        ? "coalesce(byte_code,'') as byte_code"
+        : "'' as byte_code";
+    const char* luaEnabledExpression = tableHasColumn("dc_dev_var", "enable_lua")
+        ? "coalesce(enable_lua,0) as enable_lua"
+        : "0 as enable_lua";
+    const char* luaScriptExpression = tableHasColumn("dc_dev_var", "lua_str")
+        ? "coalesce(lua_str,'') as lua_str"
+        : "'' as lua_str";
+    const std::string manualVariableSql = std::string("select var_id, ")
+        + manualNameExpression + ", dc_dev_id, dc_addr_map_name, offset_addr as start_addr, "
+        + manualLengthExpression + ", " + manualBitStartExpression + ", data_type, "
+        + acquisitionCycleExpression + ", "
+        + reportCycleExpression + ", "
+        + cycleReportTypeExpression + ", "
+        + changeReportExpression + ", "
+        + businessFunctionExpression + ", "
+        + equipmentExpression + ", "
+        + noSaveDbExpression + ", "
+        + byteOrderExpression + ", "
+        + luaEnabledExpression + ", "
+        + luaScriptExpression + " from dc_dev_var order by rowid";
+    if (!appendRecords(
+            "dc_dev_var",
+            manualVariableSql.c_str(),
+            true,
+            false,
+            false,
+            false))
+    {
+        return false;
+    }
+
+    // dc_dev_var_ui is emitted during project build.  Loading it second makes the
+    // bound-control record win over an equivalent manual point without polling twice.
+    const char* uiBitStartExpression = tableHasColumn("dc_dev_var_ui", "bit_start")
+        ? "coalesce(bit_start, -1) as bit_start"
+        : "-1 as bit_start";
+    const std::string uiVariableSql = std::string(
+        "select var_id, '' as var_name, dc_dev_id, dc_addr_map_name, start_addr, data_len, ")
+        + uiBitStartExpression
+        + ", data_type,0 as get_cycle,0 as cycle_report_time,0 as cycle_report_type,0 as change_report_type "
+          ",'' as var_busi_func_code,'' as eqpt_id,'' as no_save_db "
+          ",'' as byte_code,0 as enable_lua,'' as lua_str "
+          "from dc_dev_var_ui order by rowid";
+    if (!appendRecords(
+            "dc_dev_var_ui",
+            uiVariableSql.c_str(),
+            false,
+            true,
+            false,
+            false))
+    {
+        return false;
+    }
+
+    // PID loops are project-level background controllers. Their inputs must
+    // remain collected even when no page containing the same address is open.
+    // Add every configured PID address to the runtime collection registry and
+    // mark it as background-required; duplicate physical addresses are merged.
+    if (recipeTableExists(m_session, "pid_loop"))
+    {
+        CSelectHelp pidHelp;
+        std::string pidError;
+        if (m_session.select(
+                "select loop_id,cycle_ms,pv_json,sp_json,out_json,mode_json,"
+                "manual_output_json,status_output_json from pid_loop order by sort_index,rowid",
+                pidHelp, pidError) < 0)
+        {
+            m_sLastError = pidError.empty() ? m_session.lastError() : pidError;
+            return false;
+        }
+
+        const auto appendPidAddress = [&records, &recordIndexByAddress](
+                                          const QString& variableId,
+                                          const QJsonObject& address,
+                                          int acquisitionCycleMs) {
+            RuntimeCollectedVariableRecord record;
+            record.variableId = variableId;
+            record.variableAliases.push_back(variableId);
+            record.deviceId = address.value(QStringLiteral("deviceId")).toString().trimmed();
+            record.segment = address.value(QStringLiteral("segment")).toString().trimmed();
+            record.address = address.value(QStringLiteral("address")).toString().trimmed();
+            record.dataType = address.value(QStringLiteral("type")).toString().trimmed();
+            record.dataLength = qMax(1, address.value(QStringLiteral("length")).toInt(1));
+            record.bitStart = address.value(QStringLiteral("bitStart")).toInt(-1);
+            record.acquisitionCycleMs = qMax(100, acquisitionCycleMs);
+            record.uiConfigured = true;
+            record.backgroundRequired = true;
+            if (record.variableId.isEmpty() || record.deviceId.isEmpty()
+                || record.segment.isEmpty() || record.address.isEmpty()
+                || record.dataType.isEmpty())
+            {
+                return;
+            }
+            const QString key = QStringLiteral("%1|%2|%3|%4|%5|%6")
+                .arg(record.deviceId.toUpper(), record.segment.toUpper(), record.address,
+                     record.dataType.toUpper(), QString::number(record.dataLength),
+                     QString::number(record.bitStart));
+            const QHash<QString, int>::const_iterator existing = recordIndexByAddress.constFind(key);
+            if (existing == recordIndexByAddress.constEnd())
+            {
+                recordIndexByAddress.insert(key, records.size());
+                records.push_back(record);
+                return;
+            }
+            RuntimeCollectedVariableRecord& merged = records[*existing];
+            if (!merged.variableAliases.contains(variableId, Qt::CaseInsensitive))
+                merged.variableAliases.push_back(variableId);
+            merged.backgroundRequired = true;
+            if (merged.acquisitionCycleMs <= 0
+                || record.acquisitionCycleMs < merged.acquisitionCycleMs)
+                merged.acquisitionCycleMs = record.acquisitionCycleMs;
+        };
+
+        const auto parseObject = [](const std::string& text) {
+            const QJsonDocument document = QJsonDocument::fromJson(
+                QByteArray::fromStdString(text));
+            return document.isObject() ? document.object() : QJsonObject();
+        };
+        for (int row = 0; row < pidHelp.size(); ++row)
+        {
+            const QString loopId = QString::fromStdString(
+                pidHelp.valueString(row, "loop_id")).trimmed();
+            const int cycleMs = qMax(100, pidHelp.valueInt(row, "cycle_ms"));
+            const QString prefix = QStringLiteral("__pid__%1__").arg(loopId);
+            appendPidAddress(prefix + QStringLiteral("pv"),
+                             parseObject(pidHelp.valueString(row, "pv_json")), cycleMs);
+            const QJsonObject sp = parseObject(pidHelp.valueString(row, "sp_json"));
+            if (sp.value(QStringLiteral("source")).toString() == QStringLiteral("device"))
+                appendPidAddress(prefix + QStringLiteral("sp"),
+                                 sp.value(QStringLiteral("address")).toObject(), cycleMs);
+            appendPidAddress(prefix + QStringLiteral("out"),
+                             parseObject(pidHelp.valueString(row, "out_json")), cycleMs);
+            const QList<QPair<QString, const char*> > optionalAddresses{
+                {QStringLiteral("mode"), "mode_json"},
+                {QStringLiteral("manual"), "manual_output_json"},
+                {QStringLiteral("status"), "status_output_json"},
+            };
+            for (const auto& optional : optionalAddresses)
+            {
+                const QJsonObject value = parseObject(
+                    pidHelp.valueString(row, optional.second));
+                if (value.value(QStringLiteral("enabled")).toBool())
+                    appendPidAddress(prefix + optional.first,
+                                     value.value(QStringLiteral("address")).toObject(), cycleMs);
+            }
+        }
+    }
+
+    if (recipeTableExists(m_session, "bs_event")
+        && tableHasColumn("bs_event", "read_device_id")
+        && tableHasColumn("bs_event", "read_segment")
+        && tableHasColumn("bs_event", "read_address"))
+    {
+        const std::string eventIdExpression =
+            tableHasColumn("bs_event", "event_id")
+                ? "coalesce(event_id,rowid)"
+                : "rowid";
+        const std::string eventLengthExpression =
+            tableHasColumn("bs_event", "read_length")
+                ? "coalesce(nullif(read_length,0),1)"
+                : "1";
+        const std::string eventTypeExpression =
+            tableHasColumn("bs_event", "read_data_type")
+                ? "coalesce(nullif(read_data_type,''),'INT16')"
+                : "'INT16'";
+        const std::string eventBitStartExpression =
+            tableHasColumn("bs_event", "read_bit_start")
+                ? "coalesce(read_bit_start,-1)"
+                : "-1";
+        const std::string eventEnabledPredicate =
+            tableHasColumn("bs_event", "enabled")
+                ? "coalesce(enabled,1)<>0"
+                : "1=1";
+        const std::string eventVariableSql =
+            "select '__EVENT__' || " + eventIdExpression + " as var_id,"
+            "'' as var_name,"
+            "coalesce(read_device_id,'') as dc_dev_id,"
+            "coalesce(read_segment,'') as dc_addr_map_name,"
+            "coalesce(read_address,'') as start_addr,"
+            + eventLengthExpression + " as data_len,"
+            + eventBitStartExpression + " as bit_start,"
+            + eventTypeExpression + " as data_type,"
+            "1000 as get_cycle,0 as cycle_report_time,0 as cycle_report_type,0 as change_report_type,"
+            "'' as var_busi_func_code,'' as eqpt_id,'' as no_save_db,"
+            "'' as byte_code,0 as enable_lua,'' as lua_str "
+            "from bs_event where " + eventEnabledPredicate
+            + " and coalesce(read_device_id,'') not in ('','0') "
+              "and coalesce(read_address,'')<>'' order by rowid";
+        if (!appendRecords(
+                "bs_event",
+                eventVariableSql.c_str(),
+                false,
+                false,
+                true,
+                true))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool CProjectDb::authenticateUser(
+    const std::string& userName,
+    const std::string& plainPassword,
+    std::string& failureReason,
+    std::string* userId,
+    int* rightLevel)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+    if (userId != NULL)
+    {
+        userId->clear();
+    }
+    if (rightLevel != NULL)
+    {
+        *rightLevel = 0;
+    }
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserName = QString::fromStdString(userName).trimmed();
+    if (normalizedUserName.isEmpty())
+    {
+        failureReason = "user_name_empty";
+        return false;
+    }
+
+    if (!ensureAdminUserExists(m_session, &m_sLastError))
+    {
+        failureReason = m_sLastError.empty() ? std::string("ensure_admin_failed") : m_sLastError;
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string sql =
+        "select user_id, user_passwd, is_lock, is_delete, right_level "
+        "from uums_user where user_name=" + sqliteQuoted(normalizedUserName.toStdString()) + " limit 1";
+    if (m_session.select(sql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+
+    if (help.size() <= 0)
+    {
+        failureReason = "user_not_found";
+        return false;
+    }
+
+    if (help.valueString(0, "is_delete") == "1")
+    {
+        failureReason = "user_deleted";
+        return false;
+    }
+
+    const std::string storedPasswordHash = help.valueString(0, "user_passwd");
+    if (storedPasswordHash.empty())
+    {
+        failureReason = "password_missing";
+        return false;
+    }
+
+    const QString actualHash = QString::fromStdString(storedPasswordHash).trimmed();
+    const QString expectedHash = QString::fromStdString(md5Hex(plainPassword)).trimmed();
+    if (actualHash.compare(expectedHash, Qt::CaseInsensitive) != 0)
+    {
+        failureReason = "password_invalid";
+        return false;
+    }
+
+    if (userId != NULL)
+    {
+        *userId = help.valueString(0, "user_id");
+    }
+    if (rightLevel != NULL)
+    {
+        bool ok = false;
+        const QString text = QString::fromStdString(help.valueString(0, "right_level")).trimmed();
+        *rightLevel = text.toInt(&ok);
+        if (!ok)
+        {
+            *rightLevel = 0;
+        }
+    }
+
+    return true;
+}
+
+bool CProjectDb::recordFailedLoginAttempt(
+    const std::string& userName,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserName = QString::fromStdString(userName).trimmed();
+    if (normalizedUserName.isEmpty())
+    {
+        failureReason = "user_name_empty";
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string selectSql =
+        "select user_id, error_times "
+        "from uums_user where user_name=" + sqliteQuoted(normalizedUserName.toStdString()) + " limit 1";
+    if (m_session.select(selectSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+
+    if (help.size() <= 0)
+    {
+        failureReason = "user_not_found";
+        return false;
+    }
+
+    bool ok = false;
+    const QString currentErrorTimesText = QString::fromStdString(help.valueString(0, "error_times")).trimmed();
+    int nextErrorTimes = currentErrorTimesText.toInt(&ok);
+    if (!ok)
+    {
+        nextErrorTimes = 0;
+    }
+    nextErrorTimes += 1;
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    CIntent itSet;
+    itSet.set("error_times", QString::number(nextErrorTimes).toStdString());
+    itSet.set("modified_time", currentIsoDateTime().toStdString());
+
+    CIntent itWhere;
+    itWhere.set("user_id", help.valueString(0, "user_id"));
+
+    if (!sqlite->updateNormal("uums_user", itSet, itWhere))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_error_times_update_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::recordSuccessfulLogin(
+    const std::string& userId,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (QString::fromStdString(userId).trimmed().isEmpty())
+    {
+        failureReason = "user_id_empty";
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    CIntent itSet;
+    itSet.set("error_times", std::string("0"));
+    itSet.set("last_login_time", currentIsoDateTime().toStdString());
+    itSet.set("modified_time", currentIsoDateTime().toStdString());
+
+    CIntent itWhere;
+    itWhere.set("user_id", userId);
+
+    if (!sqlite->updateNormal("uums_user", itSet, itWhere))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_login_success_update_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::loadSiteSetting(
+    const std::string& setName,
+    std::string& value,
+    std::string& failureReason)
+{
+    value.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        failureReason = "project_db_not_open";
+        return false;
+    }
+
+    std::string error;
+    const EReadFirstValueStatus status = readFirstValue(
+        m_session,
+        "select set_value from site_sys_setting_l where set_name="
+            + sqliteQuoted(setName)
+            + " order by rowid desc limit 1",
+        value,
+        error);
+    if (status == kReadFirstValueQueryFailed)
+    {
+        failureReason = error.empty() ? "site_setting_query_failed" : error;
+        return false;
+    }
+
+    // Older designer projects may store site-setting text as GBK.  Return
+    // normalized UTF-8 bytes so every runtime consumer reads the same value.
+    value = decodeStoredSiteSettingText(value).toUtf8().toStdString();
+    return true;
+}
+
+bool CProjectDb::loadModbusMappings(
+    std::vector<RuntimeModbusMappingRecord>& mappings,
+    std::string& failureReason)
+{
+    mappings.clear();
+    failureReason.clear();
+    if (!m_session.isOpen())
+    {
+        failureReason = "project_db_not_open";
+        return false;
+    }
+
+    CSelectHelp tableInfo;
+    std::string error;
+    if (m_session.select("pragma table_info(site_modbus_mapping_l)", tableInfo, error) < 0)
+    {
+        failureReason = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+    if (tableInfo.size() == 0)
+    {
+        return true;
+    }
+
+    CSelectHelp rows;
+    const std::string sql =
+        "select enabled,address_mode,access_mode,modbus_area,modbus_start,server_station,"
+        "target_device_id,target_segment,target_address,target_unit_bytes,"
+        "mapping_size,byte_swap,word_swap "
+        "from site_modbus_mapping_l order by sort_order,mapping_id";
+    if (m_session.select(sql, rows, error) < 0)
+    {
+        failureReason = error.empty() ? m_session.lastError() : error;
+        return false;
+    }
+    mappings.reserve(static_cast<std::size_t>(rows.size()));
+    for (int row = 0; row < rows.size(); ++row)
+    {
+        RuntimeModbusMappingRecord mapping;
+        mapping.enabled = rows.valueString(row, "enabled", true) != "0";
+        mapping.addressMode = rows.valueString(row, "address_mode", true);
+        mapping.accessMode = rows.valueString(row, "access_mode", true);
+        mapping.modbusArea = rows.valueString(row, "modbus_area", true);
+        mapping.modbusStart = atoi(rows.valueString(row, "modbus_start", true).c_str());
+        mapping.serverStation = atoi(rows.valueString(row, "server_station", true).c_str());
+        mapping.targetDeviceId = rows.valueString(row, "target_device_id", true);
+        mapping.targetSegment = rows.valueString(row, "target_segment", true);
+        mapping.targetAddress = rows.valueString(row, "target_address", true);
+        mapping.targetUnitBytes = atoi(rows.valueString(row, "target_unit_bytes", true).c_str());
+        if (mapping.targetUnitBytes <= 0) mapping.targetUnitBytes = 2;
+        mapping.size = atoi(rows.valueString(row, "mapping_size", true).c_str());
+        mapping.byteSwap = rows.valueString(row, "byte_swap", true) != "0";
+        mapping.wordSwap = rows.valueString(row, "word_swap", true) != "0";
+        mappings.push_back(mapping);
+    }
+    return true;
+}
+
+bool CProjectDb::saveSiteSetting(
+    const std::string& setName,
+    const std::string& value,
+    std::string& failureReason)
+{
+    failureReason.clear();
+    if (!m_session.isOpen() || m_session.isReadonly())
+    {
+        failureReason = !m_session.isOpen() ? "project_db_not_open" : "project_db_readonly";
+        return false;
+    }
+    const QString normalizedName = QString::fromStdString(setName).trimmed();
+    if (normalizedName.isEmpty())
+    {
+        failureReason = "site_setting_name_empty";
+        return false;
+    }
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        failureReason = "project_db_handle_null";
+        return false;
+    }
+    CSelectHelp existing;
+    std::string error;
+    if (sqlite->select("select set_id from site_sys_setting_l where set_name="
+                           + sqliteQuoted(normalizedName.toStdString())
+                           + " order by rowid desc limit 1",
+                       existing,
+                       error) < 0)
+    {
+        failureReason = error.empty() ? "site_setting_query_failed" : error;
+        return false;
+    }
+    if (existing.size() > 0)
+    {
+        CIntent values;
+        values.set("set_value", value);
+        CIntent where;
+        where.set("set_id", existing.valueString(0, "set_id"));
+        if (!sqlite->updateNormal("site_sys_setting_l", values, where))
+        {
+            failureReason = sqlite->error().empty() ? "site_setting_update_failed" : sqlite->error();
+            return false;
+        }
+        return true;
+    }
+
+    CSelectHelp maxId;
+    if (sqlite->select("select coalesce(max(set_id),0)+1 as next_id from site_sys_setting_l",
+                       maxId,
+                       error) < 0 || maxId.size() <= 0)
+    {
+        failureReason = error.empty() ? "site_setting_id_failed" : error;
+        return false;
+    }
+    CIntent values;
+    values.set("set_id", maxId.valueString(0, "next_id"));
+    values.set("site_id", std::string("0"));
+    values.set("set_name", normalizedName.toStdString());
+    values.set("set_value", value);
+    values.set("default_value", std::string());
+    values.set("description", std::string("runtime imported setting"));
+    values.set("group_id", std::string("0"));
+    values.set("is_local", std::string("1"));
+    values.set("group_name", std::string("runtime"));
+    if (!sqlite->insert("site_sys_setting_l", values))
+    {
+        failureReason = sqlite->error().empty() ? "site_setting_insert_failed" : sqlite->error();
+        return false;
+    }
+    return true;
+}
+
+bool CProjectDb::ensureOperationRecordSchema(std::string& failureReason)
+{
+    failureReason.clear();
+    if (!m_session.isOpen())
+    {
+        failureReason = "project_db_not_open";
+        return false;
+    }
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        failureReason = "project_db_handle_null";
+        return false;
+    }
+    const char* createRecordSql =
+        "create table if not exists runtime_operation_record ("
+        "record_id integer primary key autoincrement,"
+        "operation_time text not null, session_id text, user_id text, user_name text,"
+        "user_level integer not null default 0, page_code text, page_name text,"
+        "control_id text, control_name text, trigger_type text, action_type text,"
+        "action_name text, target_type text, target_id text, old_value text, new_value text,"
+        "result text not null default 'success', error_code text, error_message text,"
+        "description text, batch_id text, source text, schema_version integer not null default 1)";
+    const char* createConfigSql =
+        "create table if not exists runtime_operation_config ("
+        "config_id integer primary key check(config_id=1), enabled integer not null default 0,"
+        "auto_new_controls integer not null default 0, max_records integer not null default 10000,"
+        "retention_days integer not null default 90, full_policy text not null default 'deleteOldest',"
+        "external_target text not null default 'none', targets_json text not null default '[]',"
+        "schema_version integer not null default 1)";
+    if (!sqlite->execSQL(createRecordSql, std::string())
+        || !sqlite->execSQL(createConfigSql, std::string()))
+    {
+        failureReason = sqlite->error().empty() ? "operation_record_create_table_failed" : sqlite->error();
+        return false;
+    }
+
+    const std::vector<std::pair<const char*, const char*> > recordColumns = {
+        {"operation_time", "text not null default ''"}, {"session_id", "text"},
+        {"user_id", "text"}, {"user_name", "text"}, {"user_level", "integer not null default 0"},
+        {"page_code", "text"}, {"page_name", "text"}, {"control_id", "text"},
+        {"control_name", "text"}, {"trigger_type", "text"}, {"action_type", "text"},
+        {"action_name", "text"}, {"target_type", "text"}, {"target_id", "text"},
+        {"old_value", "text"}, {"new_value", "text"}, {"result", "text not null default 'success'"},
+        {"error_code", "text"}, {"error_message", "text"}, {"description", "text"},
+        {"batch_id", "text"}, {"source", "text"}, {"schema_version", "integer not null default 1"}
+    };
+    const std::vector<std::pair<const char*, const char*> > configColumns = {
+        {"enabled", "integer not null default 0"},
+        {"auto_new_controls", "integer not null default 0"},
+        {"max_records", "integer not null default 10000"},
+        {"retention_days", "integer not null default 90"},
+        {"full_policy", "text not null default 'deleteOldest'"},
+        {"external_target", "text not null default 'none'"},
+        {"targets_json", "text not null default '[]'"},
+        {"schema_version", "integer not null default 1"}
+    };
+    if (!ensureTableColumns(m_session, "runtime_operation_record", recordColumns, &failureReason)
+        || !ensureTableColumns(m_session, "runtime_operation_config", configColumns, &failureReason))
+    {
+        return false;
+    }
+    const char* indexes[] = {
+        "create index if not exists idx_runtime_operation_time on runtime_operation_record(operation_time)",
+        "create index if not exists idx_runtime_operation_user on runtime_operation_record(user_name, operation_time)",
+        "create index if not exists idx_runtime_operation_control on runtime_operation_record(page_code, control_id, operation_time)"
+    };
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!sqlite->execSQL(indexes[i], std::string()))
+        {
+            failureReason = sqlite->error().empty() ? "operation_record_create_index_failed" : sqlite->error();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CProjectDb::loadOperationConfiguration(
+    RuntimeOperationConfiguration& configuration,
+    std::string& failureReason)
+{
+    configuration = RuntimeOperationConfiguration();
+    if (!ensureOperationRecordSchema(failureReason)) return false;
+    CSelectHelp help;
+    const int result = m_session.select(
+        "select enabled, auto_new_controls, max_records, retention_days, full_policy, "
+        "external_target, targets_json, schema_version from runtime_operation_config where config_id=1",
+        help, failureReason);
+    if (result < 0) return false;
+    if (help._count <= 0) return true;
+    configuration.enabled = QString::fromStdString(help.valueString(0, 0, true)).toInt() != 0;
+    configuration.autoNewControls = QString::fromStdString(help.valueString(0, 1, true)).toInt() != 0;
+    configuration.maxRecords = qMax(100, QString::fromStdString(help.valueString(0, 2, true)).toInt());
+    configuration.retentionDays = qMax(1, QString::fromStdString(help.valueString(0, 3, true)).toInt());
+    configuration.fullPolicy = help.valueString(0, 4, true);
+    configuration.externalTarget = help.valueString(0, 5, true);
+    configuration.targetsJson = help.valueString(0, 6, true);
+    configuration.schemaVersion = qMax(1, QString::fromStdString(help.valueString(0, 7, true)).toInt());
+    return true;
+}
+
+bool CProjectDb::appendOperationRecord(
+    const RuntimeOperationRecord& record,
+    int maxRecords,
+    int retentionDays,
+    const std::string& fullPolicy,
+    std::string& failureReason)
+{
+    if (!ensureOperationRecordSchema(failureReason)) return false;
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        failureReason = "project_db_handle_null";
+        return false;
+    }
+    const int safeDays = qBound(1, retentionDays, 3650);
+    const int safeMax = qBound(100, maxRecords, 1000000);
+    const std::string deleteExpired = "delete from runtime_operation_record where operation_time < "
+        + sqliteQuoted(QDateTime::currentDateTime().addDays(-safeDays).toString(Qt::ISODate).toStdString());
+    if (!sqlite->execSQL(deleteExpired, std::string()))
+    {
+        failureReason = sqlite->error().empty() ? "operation_record_cleanup_failed" : sqlite->error();
+        return false;
+    }
+    if (QString::fromStdString(fullPolicy).compare(QStringLiteral("stop"), Qt::CaseInsensitive) == 0)
+    {
+        std::string countText;
+        std::string countError;
+        if (readFirstValue(m_session, "select count(1) from runtime_operation_record", countText, countError)
+            == kReadFirstValueQueryFailed)
+        {
+            failureReason = countError;
+            return false;
+        }
+        if (QString::fromStdString(countText).toInt() >= safeMax)
+        {
+            failureReason = "operation_record_capacity_reached";
+            return false;
+        }
+    }
+    CIntent values;
+    values.set("operation_time", record.operationTime.empty() ? currentIsoDateTime().toStdString() : record.operationTime);
+    values.set("session_id", record.sessionId); values.set("user_id", record.userId);
+    values.set("user_name", record.userName); values.set("user_level", std::to_string(record.userLevel));
+    values.set("page_code", record.pageCode); values.set("page_name", record.pageName);
+    values.set("control_id", record.controlId); values.set("control_name", record.controlName);
+    values.set("trigger_type", record.triggerType); values.set("action_type", record.actionType);
+    values.set("action_name", record.actionName); values.set("target_type", record.targetType);
+    values.set("target_id", record.targetId); values.set("old_value", record.oldValue);
+    values.set("new_value", record.newValue); values.set("result", record.result.empty() ? "success" : record.result);
+    values.set("error_code", record.errorCode); values.set("error_message", record.errorMessage);
+    values.set("description", record.description); values.set("batch_id", record.batchId);
+    values.set("source", record.source); values.set("schema_version", std::to_string(record.schemaVersion));
+    if (!sqlite->insert("runtime_operation_record", values))
+    {
+        failureReason = sqlite->error().empty() ? "operation_record_insert_failed" : sqlite->error();
+        return false;
+    }
+
+    std::string countText;
+    std::string error;
+    if (readFirstValue(m_session, "select count(1) from runtime_operation_record", countText, error)
+        == kReadFirstValueQueryFailed)
+    {
+        failureReason = error;
+        return false;
+    }
+    if (QString::fromStdString(countText).toInt() <= safeMax) return true;
+    if (QString::fromStdString(fullPolicy).compare(QStringLiteral("stop"), Qt::CaseInsensitive) == 0)
+        return true;
+    const std::string shrink =
+        "delete from runtime_operation_record where record_id not in (select record_id from "
+        "runtime_operation_record order by operation_time desc, record_id desc limit "
+        + std::to_string(safeMax) + ")";
+    if (!sqlite->execSQL(shrink, std::string()))
+    {
+        failureReason = sqlite->error().empty() ? "operation_record_shrink_failed" : sqlite->error();
+        return false;
+    }
+    return true;
+}
+
+bool CProjectDb::loadOperationRecords(
+    std::vector<RuntimeOperationRecord>& records,
+    std::string& failureReason,
+    const std::string& startTime,
+    const std::string& endTime,
+    const std::string& userName,
+    int maxCount)
+{
+    records.clear();
+    if (!ensureOperationRecordSchema(failureReason)) return false;
+    QStringList conditions;
+    if (!QString::fromStdString(startTime).trimmed().isEmpty())
+        conditions.push_back(QStringLiteral("operation_time >= %1").arg(
+            QString::fromStdString(sqliteQuoted(startTime))));
+    if (!QString::fromStdString(endTime).trimmed().isEmpty())
+        conditions.push_back(QStringLiteral("operation_time <= %1").arg(
+            QString::fromStdString(sqliteQuoted(endTime))));
+    if (!QString::fromStdString(userName).trimmed().isEmpty())
+        conditions.push_back(QStringLiteral("lower(user_name) = lower(%1)").arg(
+            QString::fromStdString(sqliteQuoted(
+                QString::fromStdString(userName).trimmed().toStdString()))));
+    QString sql = QStringLiteral(
+        "select record_id, operation_time, session_id, user_id, user_name, user_level, "
+        "page_code, page_name, control_id, control_name, trigger_type, action_type, "
+        "action_name, target_type, target_id, old_value, new_value, result, error_code, "
+        "error_message, description, batch_id, source, schema_version "
+        "from runtime_operation_record");
+    if (!conditions.isEmpty()) sql += QStringLiteral(" where ") + conditions.join(QStringLiteral(" and "));
+    sql += QStringLiteral(" order by operation_time desc, record_id desc limit %1")
+               .arg(qBound(1, maxCount, 10000));
+    CSelectHelp help;
+    if (m_session.select(sql.toStdString(), help, failureReason) < 0) return false;
+    records.reserve(static_cast<std::size_t>(help._count));
+    for (int row = 0; row < help._count; ++row)
+    {
+        RuntimeOperationRecord record;
+        record.recordId = QString::fromStdString(help.valueString(row, "record_id", true)).toLongLong();
+        record.operationTime = help.valueString(row, "operation_time", true);
+        record.sessionId = help.valueString(row, "session_id", true);
+        record.userId = help.valueString(row, "user_id", true);
+        record.userName = help.valueString(row, "user_name", true);
+        record.userLevel = QString::fromStdString(help.valueString(row, "user_level", true)).toInt();
+        record.pageCode = help.valueString(row, "page_code", true);
+        record.pageName = help.valueString(row, "page_name", true);
+        record.controlId = help.valueString(row, "control_id", true);
+        record.controlName = help.valueString(row, "control_name", true);
+        record.triggerType = help.valueString(row, "trigger_type", true);
+        record.actionType = help.valueString(row, "action_type", true);
+        record.actionName = help.valueString(row, "action_name", true);
+        record.targetType = help.valueString(row, "target_type", true);
+        record.targetId = help.valueString(row, "target_id", true);
+        record.oldValue = help.valueString(row, "old_value", true);
+        record.newValue = help.valueString(row, "new_value", true);
+        record.result = help.valueString(row, "result", true);
+        record.errorCode = help.valueString(row, "error_code", true);
+        record.errorMessage = help.valueString(row, "error_message", true);
+        record.description = help.valueString(row, "description", true);
+        record.batchId = help.valueString(row, "batch_id", true);
+        record.source = help.valueString(row, "source", true);
+        record.schemaVersion = qMax(1, QString::fromStdString(
+            help.valueString(row, "schema_version", true)).toInt());
+        records.push_back(record);
+    }
+    return true;
+}
+
+bool CProjectDb::loadOperationRecordOperators(
+    std::vector<std::string>& userNames,
+    std::string& failureReason)
+{
+    userNames.clear();
+    if (!ensureOperationRecordSchema(failureReason)) return false;
+    CSelectHelp help;
+    if (m_session.select(
+            "select distinct user_name from runtime_operation_record "
+            "where trim(coalesce(user_name, '')) <> '' order by lower(user_name)",
+            help, failureReason) < 0)
+        return false;
+    userNames.reserve(static_cast<std::size_t>(help._count));
+    for (int row = 0; row < help._count; ++row)
+        userNames.push_back(help.valueString(row, 0, true));
+    return true;
+}
+
+bool CProjectDb::appendSystemLog(
+    const std::string& level,
+    const std::string& category,
+    const std::string& summary,
+    const std::string& detail,
+    const std::string& source,
+    const std::string& pageCode,
+    const std::string& controlId,
+    const std::string& userName,
+    std::string& failureReason)
+{
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        failureReason = "project_db_not_open";
+        return false;
+    }
+
+    const QString normalizedLevel = normalizedSystemLogLevel(level);
+    if (!isSystemLogEnabled(m_session) || !shouldPersistSystemLog(effectiveSystemLogLevel(m_session), normalizedLevel))
+    {
+        return true;
+    }
+
+    if (!ensureSystemLogTableExists(m_session, &failureReason))
+    {
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        failureReason = "project_db_handle_null";
+        return false;
+    }
+
+    CIntent it;
+    it.set("created_time", currentIsoDateTime().toStdString());
+    it.set("level", normalizedLevel.toStdString());
+    it.set("category", QString::fromStdString(category).trimmed().toStdString());
+    it.set("summary", QString::fromStdString(summary).trimmed().toStdString());
+    it.set("detail", QString::fromStdString(detail).trimmed().toStdString());
+    it.set("source", QString::fromStdString(source).trimmed().toStdString());
+    it.set("page_code", QString::fromStdString(pageCode).trimmed().toStdString());
+    it.set("control_id", QString::fromStdString(controlId).trimmed().toStdString());
+    it.set("user_name", QString::fromStdString(userName).trimmed().toStdString());
+    if (!sqlite->insert("runtime_system_log", it))
+    {
+        failureReason = sqlite->error().empty() ? std::string("system_log_insert_failed") : sqlite->error();
+        return false;
+    }
+
+    return cleanupSystemLogs(m_session, &failureReason);
+}
+
+bool CProjectDb::loadSystemLogs(
+    std::vector<RuntimeSystemLogRecord>& logs,
+    std::string& failureReason,
+    const std::string& levelFilter,
+    const std::string& keyword,
+    int maxCount,
+    const std::string& startTime,
+    const std::string& endTime)
+{
+    logs.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        failureReason = "project_db_not_open";
+        return false;
+    }
+
+    if (!sqliteTableExists(m_session, "runtime_system_log"))
+    {
+        return true;
+    }
+
+    const QString normalizedLevel = normalizedSystemLogLevel(levelFilter);
+    const QString trimmedKeyword = QString::fromStdString(keyword).trimmed();
+    const QString trimmedStartTime = QString::fromStdString(startTime).trimmed();
+    const QString trimmedEndTime = QString::fromStdString(endTime).trimmed();
+    QString sql = QStringLiteral(
+        "select log_id, created_time, level, category, summary, detail, source, page_code, control_id, user_name "
+        "from runtime_system_log where 1=1");
+    if (!QString::fromStdString(levelFilter).trimmed().isEmpty() && normalizedLevel != QStringLiteral("none"))
+    {
+        sql += QStringLiteral(" and level=") + QString::fromStdString(sqliteQuoted(normalizedLevel.toStdString()));
+    }
+    if (!trimmedKeyword.isEmpty())
+    {
+        const QString quotedLike = QString::fromStdString(
+            sqliteQuoted((QStringLiteral("%") + trimmedKeyword + QStringLiteral("%")).toStdString()));
+        sql += QStringLiteral(" and (summary like %1 or detail like %1 or source like %1 or user_name like %1 or category like %1)")
+                   .arg(quotedLike);
+    }
+    if (!trimmedStartTime.isEmpty())
+    {
+        sql += QStringLiteral(" and created_time>=")
+               + QString::fromStdString(sqliteQuoted(trimmedStartTime.toStdString()));
+    }
+    if (!trimmedEndTime.isEmpty())
+    {
+        sql += QStringLiteral(" and created_time<=")
+               + QString::fromStdString(sqliteQuoted(trimmedEndTime.toStdString()));
+    }
+    sql += QStringLiteral(" order by created_time desc, log_id desc limit %1")
+               .arg(qBound(1, maxCount, 1000));
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        failureReason = "project_db_handle_null";
+        return false;
+    }
+
+    CSelectHelp help;
+    if (sqlite->select(sql.toStdString(), help) < 0)
+    {
+        failureReason = sqlite->error().empty() ? std::string("system_log_select_failed") : sqlite->error();
+        return false;
+    }
+
+    logs.reserve(static_cast<std::size_t>(help.size()));
+    for (int index = 0; index < help.size(); ++index)
+    {
+        RuntimeSystemLogRecord record;
+        bool ok = false;
+        record.logId = QString::fromStdString(help.valueString(index, "log_id")).trimmed().toLongLong(&ok);
+        if (!ok)
+        {
+            record.logId = 0;
+        }
+        record.createdTime = help.valueString(index, "created_time", true);
+        record.level = help.valueString(index, "level", true);
+        record.category = help.valueString(index, "category", true);
+        record.summary = help.valueString(index, "summary", true);
+        record.detail = help.valueString(index, "detail", true);
+        record.source = help.valueString(index, "source", true);
+        record.pageCode = help.valueString(index, "page_code", true);
+        record.controlId = help.valueString(index, "control_id", true);
+        record.userName = help.valueString(index, "user_name", true);
+        logs.push_back(record);
+    }
+
+    return true;
+}
+
+bool CProjectDb::loadUsers(
+    std::vector<RuntimeUserRecord>& users,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+    users.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (!m_session.isReadonly() && !ensureAdminUserExists(m_session, &m_sLastError))
+    {
+        failureReason = m_sLastError.empty() ? std::string("ensure_admin_failed") : m_sLastError;
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string sql =
+        "select user_id, user_name, user_cn_name, right_level "
+        "from uums_user where coalesce(is_delete, 0)=0 "
+        "order by case when user_id='0' then 0 else 1 end, cast(user_id as integer), user_name collate nocase, rowid";
+    if (m_session.select(sql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+
+    for (int index = 0; index < help.size(); ++index)
+    {
+        RuntimeUserRecord record;
+        record.userId = help.valueString(index, "user_id");
+        record.userName = help.valueString(index, "user_name");
+        record.userCnName = help.valueString(index, "user_cn_name");
+        if (QString::fromStdString(record.userCnName).trimmed().isEmpty())
+        {
+            record.userCnName = record.userName;
+        }
+        bool ok = false;
+        const QString levelText = QString::fromStdString(help.valueString(index, "right_level")).trimmed();
+        record.rightLevel = qBound(0, levelText.toInt(&ok), 9);
+        if (!ok)
+        {
+            record.rightLevel = 0;
+        }
+        users.push_back(record);
+    }
+
+    return true;
+}
+
+bool CProjectDb::addManagedUser(
+    const std::string& userName,
+    std::string& failureReason,
+    std::string* generatedUserId,
+    int rightLevel)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+    if (generatedUserId != NULL)
+    {
+        generatedUserId->clear();
+    }
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserName = QString::fromStdString(userName).trimmed();
+    if (normalizedUserName.isEmpty())
+    {
+        failureReason = "user_name_empty";
+        return false;
+    }
+
+    if (!ensureAdminUserExists(m_session, &m_sLastError))
+    {
+        failureReason = m_sLastError.empty() ? std::string("ensure_admin_failed") : m_sLastError;
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string selectSql =
+        "select user_id from uums_user where user_name=" + sqliteQuoted(normalizedUserName.toStdString()) + " limit 1";
+    if (m_session.select(selectSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+    if (help.size() > 0)
+    {
+        failureReason = "user_already_exists";
+        return false;
+    }
+
+    const int nextUserId = nextGeneratedUserId(m_session, &m_sLastError);
+    if (nextUserId < 0)
+    {
+        failureReason = m_sLastError.empty() ? std::string("generate_user_id_failed") : m_sLastError;
+        return false;
+    }
+    const QString generatedIdText = QString::number(nextUserId);
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    CIntent it;
+    it.set("user_id", generatedIdText.toStdString());
+    it.set("user_name", normalizedUserName.toStdString());
+    it.set("user_passwd", md5Hex("1234"));
+    it.set("user_cn_name", normalizedUserName.toStdString());
+    it.set("right_level", QString::number(qBound(0, rightLevel, 9)).toStdString());
+    it.set("is_lock", std::string("0"));
+    it.set("is_delete", std::string("0"));
+    it.set("error_times", std::string("0"));
+    it.set("create_time", currentIsoDateTime().toStdString());
+    it.set("create_by", std::string("runtime"));
+    it.set("modified_time", currentIsoDateTime().toStdString());
+    it.set("modified_by", std::string("runtime"));
+
+    if (!sqlite->insert("uums_user", it))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_insert_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (generatedUserId != NULL)
+    {
+        *generatedUserId = generatedIdText.toStdString();
+    }
+    return true;
+}
+
+bool CProjectDb::updateUserName(
+    const std::string& userId,
+    const std::string& userName,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserId = QString::fromStdString(userId).trimmed();
+    const QString normalizedUserName = QString::fromStdString(userName).trimmed();
+    if (normalizedUserId.isEmpty())
+    {
+        failureReason = "user_id_empty";
+        return false;
+    }
+    if (normalizedUserName.isEmpty())
+    {
+        failureReason = "user_name_empty";
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string selectSql =
+        "select user_id from uums_user where user_name="
+        + sqliteQuoted(normalizedUserName.toStdString())
+        + " and user_id<>" + sqliteQuoted(normalizedUserId.toStdString())
+        + " limit 1";
+    if (m_session.select(selectSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+    if (help.size() > 0)
+    {
+        failureReason = "user_already_exists";
+        return false;
+    }
+
+    help.reset();
+    const std::string userSql =
+        "select user_id from uums_user where user_id="
+        + sqliteQuoted(normalizedUserId.toStdString()) + " limit 1";
+    if (m_session.select(userSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+    if (help.size() <= 0)
+    {
+        failureReason = "user_not_found";
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    CIntent itSet;
+    itSet.set("user_name", normalizedUserName.toStdString());
+    itSet.set("user_cn_name", normalizedUserName.toStdString());
+    itSet.set("modified_time", currentIsoDateTime().toStdString());
+    itSet.set("modified_by", std::string("runtime"));
+    CIntent itWhere;
+    itWhere.set("user_id", normalizedUserId.toStdString());
+    if (!sqlite->updateNormal("uums_user", itSet, itWhere))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_name_update_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+    return true;
+}
+
+bool CProjectDb::updateUserRightLevel(
+    const std::string& userId,
+    int rightLevel,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserId = QString::fromStdString(userId).trimmed();
+    if (normalizedUserId.isEmpty())
+    {
+        failureReason = "user_id_empty";
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string selectSql =
+        "select user_id from uums_user where user_id=" + sqliteQuoted(normalizedUserId.toStdString()) + " limit 1";
+    if (m_session.select(selectSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+    if (help.size() <= 0)
+    {
+        failureReason = "user_not_found";
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    CIntent itSet;
+    itSet.set("right_level", QString::number(qBound(0, rightLevel, 9)).toStdString());
+    itSet.set("modified_time", currentIsoDateTime().toStdString());
+    itSet.set("modified_by", std::string("runtime"));
+
+    CIntent itWhere;
+    itWhere.set("user_id", normalizedUserId.toStdString());
+
+    if (!sqlite->updateNormal("uums_user", itSet, itWhere))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_right_level_update_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::resetUserPassword(
+    const std::string& userId,
+    const std::string& plainPassword,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserId = QString::fromStdString(userId).trimmed();
+    if (normalizedUserId.isEmpty())
+    {
+        failureReason = "user_id_empty";
+        return false;
+    }
+    if (QString::fromStdString(plainPassword).isEmpty())
+    {
+        failureReason = "password_empty";
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string selectSql =
+        "select user_id from uums_user where user_id=" + sqliteQuoted(normalizedUserId.toStdString()) + " limit 1";
+    if (m_session.select(selectSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+    if (help.size() <= 0)
+    {
+        failureReason = "user_not_found";
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    CIntent itSet;
+    itSet.set("user_passwd", md5Hex(plainPassword));
+    itSet.set("error_times", std::string("0"));
+    itSet.set("modified_time", currentIsoDateTime().toStdString());
+    itSet.set("modified_by", std::string("runtime"));
+
+    CIntent itWhere;
+    itWhere.set("user_id", normalizedUserId.toStdString());
+
+    if (!sqlite->updateNormal("uums_user", itSet, itWhere))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_password_reset_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::deleteUser(
+    const std::string& userId,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    const QString normalizedUserId = QString::fromStdString(userId).trimmed();
+    if (normalizedUserId.isEmpty())
+    {
+        failureReason = "user_id_empty";
+        return false;
+    }
+
+    CSelectHelp help;
+    std::string error;
+    const std::string selectSql =
+        "select user_name from uums_user where user_id=" + sqliteQuoted(normalizedUserId.toStdString()) + " limit 1";
+    if (m_session.select(selectSql, help, error) < 0)
+    {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        failureReason = "user_query_failed";
+        return false;
+    }
+    if (help.size() <= 0)
+    {
+        failureReason = "user_not_found";
+        return false;
+    }
+    if (QString::fromStdString(help.valueString(0, "user_name")).trimmed().compare(QStringLiteral("admin"), Qt::CaseInsensitive) == 0)
+    {
+        failureReason = "admin_delete_forbidden";
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    if (!sqlite->del("uums_user", "user_id", normalizedUserId.toStdString()))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "user_delete_failed";
+        }
+        failureReason = m_sLastError;
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::importUserAccounts(
+    const std::vector<RuntimeUserImportRecord>& users,
+    bool overwrite,
+    std::string& failureReason)
+{
+    m_sLastError.clear();
+    failureReason.clear();
+    if (!m_session.isOpen() || m_session.isReadonly())
+    {
+        failureReason = !m_session.isOpen() ? "project_db_not_open" : "project_db_readonly";
+        return false;
+    }
+    if (users.empty() || users.size() > 127)
+    {
+        failureReason = users.empty() ? "user_import_empty" : "user_import_too_many";
+        return false;
+    }
+
+    QSet<QString> names;
+    static const QRegularExpression accountPattern(QStringLiteral("^[A-Za-z0-9_-]+$"));
+    for (const RuntimeUserImportRecord& record : users)
+    {
+        const QString name = QString::fromStdString(record.userName).trimmed();
+        if (!accountPattern.match(name).hasMatch())
+        {
+            failureReason = "user_import_name_invalid";
+            return false;
+        }
+        if (record.password.empty())
+        {
+            failureReason = "user_import_password_empty";
+            return false;
+        }
+        const QString folded = name.toCaseFolded();
+        if (names.contains(folded))
+        {
+            failureReason = "user_import_duplicate_name";
+            return false;
+        }
+        names.insert(folded);
+    }
+
+    if (!ensureAdminUserExists(m_session, &m_sLastError))
+    {
+        failureReason = m_sLastError.empty() ? "ensure_admin_failed" : m_sLastError;
+        return false;
+    }
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        failureReason = "project_db_handle_null";
+        return false;
+    }
+    if (!sqlite->beginImmediate())
+    {
+        failureReason = sqlite->error().empty() ? "user_import_begin_failed" : sqlite->error();
+        return false;
+    }
+    const auto fail = [&](const std::string& reason) {
+        sqlite->rollback();
+        failureReason = reason;
+        m_sLastError = reason;
+        return false;
+    };
+
+    if (overwrite
+        && !sqlite->execSQL("delete from uums_user where user_id<>'0' and lower(user_name)<>'admin'"))
+    {
+        return fail(sqlite->error().empty() ? "user_import_clear_failed" : sqlite->error());
+    }
+
+    for (const RuntimeUserImportRecord& record : users)
+    {
+        const QString name = QString::fromStdString(record.userName).trimmed();
+        CSelectHelp existing;
+        std::string selectError;
+        if (sqlite->select("select user_id from uums_user where lower(user_name)=lower("
+                               + sqliteQuoted(name.toStdString()) + ") limit 1",
+                           existing,
+                           selectError) < 0)
+        {
+            return fail(selectError.empty() ? "user_import_query_failed" : selectError);
+        }
+
+        if (existing.size() > 0)
+        {
+            if (!overwrite)
+            {
+                return fail("user_import_account_exists");
+            }
+            CIntent values;
+            values.set("user_passwd", md5Hex(record.password));
+            values.set("right_level", QString::number(qBound(0, record.rightLevel, 9)).toStdString());
+            values.set("is_lock", std::string("0"));
+            values.set("is_delete", std::string("0"));
+            values.set("error_times", std::string("0"));
+            values.set("modified_time", currentIsoDateTime().toStdString());
+            values.set("modified_by", std::string("runtime_import"));
+            CIntent where;
+            where.set("user_id", existing.valueString(0, "user_id"));
+            if (!sqlite->updateNormal("uums_user", values, where))
+            {
+                return fail(sqlite->error().empty() ? "user_import_update_failed" : sqlite->error());
+            }
+            continue;
+        }
+
+        const int userId = nextGeneratedUserId(m_session, &m_sLastError);
+        if (userId < 0)
+        {
+            return fail(m_sLastError.empty() ? "user_import_id_failed" : m_sLastError);
+        }
+        CIntent values;
+        values.set("user_id", QString::number(userId).toStdString());
+        values.set("user_name", name.toStdString());
+        values.set("user_passwd", md5Hex(record.password));
+        values.set("user_cn_name", name.toStdString());
+        values.set("right_level", QString::number(qBound(0, record.rightLevel, 9)).toStdString());
+        values.set("is_lock", std::string("0"));
+        values.set("is_delete", std::string("0"));
+        values.set("error_times", std::string("0"));
+        values.set("create_time", currentIsoDateTime().toStdString());
+        values.set("create_by", std::string("runtime_import"));
+        values.set("modified_time", currentIsoDateTime().toStdString());
+        values.set("modified_by", std::string("runtime_import"));
+        if (!sqlite->insert("uums_user", values))
+        {
+            return fail(sqlite->error().empty() ? "user_import_insert_failed" : sqlite->error());
+        }
+    }
+
+    if (!sqlite->commit())
+    {
+        return fail(sqlite->error().empty() ? "user_import_commit_failed" : sqlite->error());
+    }
+    return true;
+}
+
+bool CProjectDb::updateRecipeFieldValuesJson(
+    const std::string& recipeId,
+    const std::string& recordName,
+    const std::string& fieldValuesJson)
+{
+    m_sLastError.clear();
+
+    if (!m_session.isOpen())
+    {
+        m_sLastError = "project_db_not_open";
+        return false;
+    }
+
+    if (m_session.isReadonly())
+    {
+        m_sLastError = "project_db_readonly";
+        return false;
+    }
+
+    if (recipeId.empty())
+    {
+        m_sLastError = "recipe_id_empty";
+        return false;
+    }
+
+    if (recordName.empty())
+    {
+        m_sLastError = "recipe_record_name_empty";
+        return false;
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL)
+    {
+        m_sLastError = "project_db_handle_null";
+        return false;
+    }
+
+    CIntent itSet;
+    itSet.set("field_values_json", fieldValuesJson);
+
+    CIntent itWhere;
+    itWhere.set("recipe_id", recipeId);
+    itWhere.set("record_name", recordName);
+
+    if (!sqlite->updateNormal("recipe_data", itSet, itWhere))
+    {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty())
+        {
+            m_sLastError = "recipe_data_update_failed";
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool CProjectDb::updateRecipeFieldValue(
+    const std::string& recipeId,
+    const std::string& recordName,
+    const std::string& fieldName,
+    const QVariant& value)
+{
+    QHash<QString, QVariant> values;
+    values.insert(QString::fromStdString(fieldName), value);
+    return updateRecipeFieldValues(recipeId, recordName, values);
+}
+
+bool CProjectDb::updateRecipeFieldValues(
+    const std::string& recipeId,
+    const std::string& recordName,
+    const QHash<QString, QVariant>& values)
+{
+    m_sLastError.clear();
+    if (!m_session.isOpen()) { m_sLastError = "project_db_not_open"; return false; }
+    if (m_session.isReadonly()) { m_sLastError = "project_db_readonly"; return false; }
+    if (recipeId.empty() || recordName.empty() || values.isEmpty()) {
+        m_sLastError = "recipe_field_identity_empty";
+        return false;
+    }
+    for (QHash<QString, QVariant>::const_iterator it = values.constBegin(); it != values.constEnd(); ++it) {
+        if (it.key().trimmed().isEmpty()) { m_sLastError = "recipe_field_name_empty"; return false; }
+    }
+
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL) { m_sLastError = "project_db_handle_null"; return false; }
+    if (!sqlite->beginImmediate()) {
+        m_sLastError = sqlite->lastError();
+        if (m_sLastError.empty()) m_sLastError = "recipe_save_begin_failed";
+        return false;
+    }
+    const auto rollback = [sqlite]() { sqlite->rollback(); };
+
+    const auto quoted = [](const std::string& text) {
+        std::string escaped = text;
+        std::string::size_type pos = 0;
+        while ((pos = escaped.find('\'', pos)) != std::string::npos) {
+            escaped.insert(pos, 1, '\'');
+            pos += 2;
+        }
+        return std::string("'") + escaped + "'";
+    };
+    CSelectHelp help;
+    std::string error;
+    const std::string sql = "select field_values_json from recipe_data where recipe_id="
+        + quoted(recipeId) + " and record_name=" + quoted(recordName) + " limit 1";
+    if (m_session.select(sql, help, error) < 0) {
+        m_sLastError = error.empty() ? m_session.lastError() : error;
+        rollback();
+        return false;
+    }
+    if (help.size() != 1) { m_sLastError = "recipe_data_not_found"; rollback(); return false; }
+
+    const QByteArray json = QByteArray::fromStdString(help.valueString(0, "field_values_json"));
+    QJsonObject fields;
+    if (!json.trimmed().isEmpty()) {
+        const QJsonDocument document = QJsonDocument::fromJson(json);
+        if (!document.isObject()) { m_sLastError = "recipe_field_values_json_invalid"; rollback(); return false; }
+        fields = document.object();
+    }
+    for (QHash<QString, QVariant>::const_iterator it = values.constBegin(); it != values.constEnd(); ++it)
+        fields.insert(it.key(), recipeValueJsonForVariant(it.value()));
+
+    CIntent itSet;
+    itSet.set("field_values_json", QJsonDocument(fields).toJson(QJsonDocument::Compact).toStdString());
+    itSet.set("updated_at", QDateTime::currentDateTime().toString(Qt::ISODate).toStdString());
+    CIntent itWhere;
+    itWhere.set("recipe_id", recipeId);
+    itWhere.set("record_name", recordName);
+    if (!sqlite->updateNormal("recipe_data", itSet, itWhere)) {
+        m_sLastError = sqlite->error();
+        if (m_sLastError.empty()) m_sLastError = "recipe_data_update_failed";
+        rollback();
+        return false;
+    }
+    if (!sqlite->commit()) {
+        m_sLastError = sqlite->lastError();
+        if (m_sLastError.empty()) m_sLastError = "recipe_save_commit_failed";
+        rollback();
+        return false;
+    }
+    return true;
+}
+
+bool CProjectDb::insertRecipeRecord(
+    const std::string& recipeId,
+    const std::string& recordName,
+    const std::string& fieldValuesJson,
+    int sortIndex)
+{
+    m_sLastError.clear();
+    if (!m_session.isOpen() || m_session.isReadonly())
+    {
+        m_sLastError = !m_session.isOpen() ? "project_db_not_open" : "project_db_readonly";
+        return false;
+    }
+    if (recipeId.empty() || recordName.empty())
+    {
+        m_sLastError = recipeId.empty() ? "recipe_id_empty" : "recipe_record_name_empty";
+        return false;
+    }
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL) { m_sLastError = "project_db_handle_null"; return false; }
+    const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+    CIntent values;
+    values.set("recipe_id", recipeId);
+    values.set("record_name", recordName);
+    values.set("field_values_json", fieldValuesJson);
+    values.set("sort_index", std::to_string(qMax(0, sortIndex)));
+    values.set("is_selected", "0");
+    values.set("created_at", now.toStdString());
+    values.set("updated_at", now.toStdString());
+    if (!sqlite->insert("recipe_data", values))
+    {
+        m_sLastError = sqlite->error().empty() ? "recipe_data_insert_failed" : sqlite->error();
+        return false;
+    }
+    return true;
+}
+
+bool CProjectDb::deleteRecipeRecord(const std::string& recipeId, const std::string& recordName)
+{
+    m_sLastError.clear();
+    if (!m_session.isOpen() || m_session.isReadonly())
+    {
+        m_sLastError = !m_session.isOpen() ? "project_db_not_open" : "project_db_readonly";
+        return false;
+    }
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL) { m_sLastError = "project_db_handle_null"; return false; }
+    CIntent where;
+    where.set("recipe_id", recipeId);
+    where.set("record_name", recordName);
+    if (!sqlite->delByIntent("recipe_data", where))
+    {
+        m_sLastError = sqlite->error().empty() ? "recipe_data_delete_failed" : sqlite->error();
+        return false;
+    }
+    return true;
+}
+
+bool CProjectDb::deleteRecipeRecords(const std::string& recipeId)
+{
+    m_sLastError.clear();
+    if (!m_session.isOpen() || m_session.isReadonly())
+    {
+        m_sLastError = !m_session.isOpen() ? "project_db_not_open" : "project_db_readonly";
+        return false;
+    }
+    CTNLuaSQLiteUtil* sqlite = m_session.handle();
+    if (sqlite == NULL) { m_sLastError = "project_db_handle_null"; return false; }
+    CIntent where;
+    where.set("recipe_id", recipeId);
+    if (!sqlite->delByIntent("recipe_data", where))
+    {
+        m_sLastError = sqlite->error().empty() ? "recipe_data_delete_all_failed" : sqlite->error();
+        return false;
+    }
+    return true;
+}
+
+std::string CProjectDb::filePath() const
+{
+    return m_session.filePath();
+}
+
+std::string CProjectDb::lastError() const
+{
+    return m_sLastError;
+}
+
+CSqliteSession* CProjectDb::session()
+{
+    return &m_session;
+}

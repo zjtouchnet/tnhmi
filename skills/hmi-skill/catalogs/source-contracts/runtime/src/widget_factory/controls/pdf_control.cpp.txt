@@ -1,0 +1,482 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "common/TranslationManager.h"
+#include "document/runtime_widget.h"
+#include "widget_factory/controls/mupdf_document.h"
+
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDynamicPropertyChangeEvent>
+#include <QEvent>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QPageLayout>
+#include <QPainter>
+#include <QPrintDialog>
+#include <QPrinter>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace
+{
+
+class PdfControl : public QWidget
+{
+public:
+    PdfControl(const CRuntimeWidget& widget, QWidget* parent)
+        : QWidget(parent)
+        , m_currentPage(0)
+        , m_rotation(0)
+        , m_zoom(1.0)
+        , m_fitMode(FitPage)
+    {
+        setObjectName(QStringLiteral("runtimePdfControl"));
+        setProperty("pdfPageCount", 0);
+
+        QVBoxLayout* root = new QVBoxLayout(this);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(2);
+
+        m_toolbar = new QWidget(this);
+        m_toolbar->setObjectName(QStringLiteral("runtimePdfToolbar"));
+        QHBoxLayout* tools = new QHBoxLayout(m_toolbar);
+        tools->setContentsMargins(4, 3, 4, 3);
+        tools->setSpacing(3);
+
+        m_openButton = toolButton(trs("Open PDF"), QStringLiteral("runtimePdfOpenButton"));
+        m_previousButton = toolButton(QStringLiteral("<"), QStringLiteral("runtimePdfPreviousButton"));
+        m_nextButton = toolButton(QStringLiteral(">"), QStringLiteral("runtimePdfNextButton"));
+        m_pageLabel = new QLabel(QStringLiteral("0 / 0"), m_toolbar);
+        m_pageLabel->setMinimumWidth(62);
+        m_pageLabel->setAlignment(Qt::AlignCenter);
+        m_zoomOutButton = toolButton(QStringLiteral("-"), QStringLiteral("runtimePdfZoomOutButton"));
+        m_zoomInButton = toolButton(QStringLiteral("+"), QStringLiteral("runtimePdfZoomInButton"));
+        m_fitCombo = new QComboBox(m_toolbar);
+        m_fitCombo->setObjectName(QStringLiteral("runtimePdfFitCombo"));
+        m_fitCombo->addItem(trs("Fit Page"), FitPage);
+        m_fitCombo->addItem(trs("Fit Width"), FitWidth);
+        m_fitCombo->addItem(QStringLiteral("100%"), ActualSize);
+        m_fitCombo->setMinimumContentsLength(9);
+        m_rotateLeftButton = toolButton(QStringLiteral("-90"), QStringLiteral("runtimePdfRotateLeftButton"));
+        m_rotateRightButton = toolButton(QStringLiteral("+90"), QStringLiteral("runtimePdfRotateRightButton"));
+        m_searchEdit = new QLineEdit(m_toolbar);
+        m_searchEdit->setObjectName(QStringLiteral("runtimePdfSearchEdit"));
+        m_searchEdit->setPlaceholderText(trs("Search"));
+        m_searchEdit->setMaximumWidth(150);
+        m_searchPreviousButton = toolButton(QStringLiteral("<"), QStringLiteral("runtimePdfSearchPreviousButton"));
+        m_searchPreviousButton->setToolTip(trs("Previous"));
+        m_searchNextButton = toolButton(QStringLiteral(">"), QStringLiteral("runtimePdfSearchNextButton"));
+        m_searchNextButton->setToolTip(trs("Next"));
+        m_printButton = toolButton(trs("Print"), QStringLiteral("runtimePdfPrintButton"));
+
+        tools->addWidget(m_openButton);
+        tools->addWidget(m_previousButton);
+        tools->addWidget(m_nextButton);
+        tools->addWidget(m_pageLabel);
+        tools->addWidget(m_zoomOutButton);
+        tools->addWidget(m_zoomInButton);
+        tools->addWidget(m_fitCombo);
+        tools->addWidget(m_rotateLeftButton);
+        tools->addWidget(m_rotateRightButton);
+        tools->addStretch(1);
+        tools->addWidget(m_searchEdit);
+        tools->addWidget(m_searchPreviousButton);
+        tools->addWidget(m_searchNextButton);
+        tools->addWidget(m_printButton);
+        root->addWidget(m_toolbar);
+
+        m_scrollArea = new QScrollArea(this);
+        m_scrollArea->setObjectName(QStringLiteral("runtimePdfScrollArea"));
+        m_scrollArea->setAlignment(Qt::AlignCenter);
+        m_scrollArea->setWidgetResizable(false);
+        m_pageImage = new QLabel(trs("No PDF selected"), m_scrollArea);
+        m_pageImage->setObjectName(QStringLiteral("runtimePdfPageImage"));
+        m_pageImage->setAlignment(Qt::AlignCenter);
+        m_pageImage->setMinimumSize(240, 120);
+        m_pageImage->setStyleSheet(QStringLiteral("background:#F0F0F0;color:#606060;"));
+        m_scrollArea->setWidget(m_pageImage);
+        m_pageImage->installEventFilter(this);
+        m_scrollArea->viewport()->installEventFilter(this);
+        root->addWidget(m_scrollArea, 1);
+
+        connect(m_openButton, &QToolButton::clicked, this, [this]() { openWithSystemDialog(); });
+        connect(m_previousButton, &QToolButton::clicked, this, [this]() { showPage(m_currentPage - 1); });
+        connect(m_nextButton, &QToolButton::clicked, this, [this]() { showPage(m_currentPage + 1); });
+        connect(m_zoomOutButton, &QToolButton::clicked, this, [this]() { changeZoom(-0.1); });
+        connect(m_zoomInButton, &QToolButton::clicked, this, [this]() { changeZoom(0.1); });
+        connect(m_fitCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+            m_fitMode = FitMode(m_fitCombo->itemData(index).toInt());
+            m_zoom = 1.0;
+            updateDisplayedPixmap();
+        });
+        connect(m_rotateLeftButton, &QToolButton::clicked, this, [this]() {
+            m_rotation = (m_rotation + 270) % 360;
+            updateDisplayedPixmap();
+        });
+        connect(m_rotateRightButton, &QToolButton::clicked, this, [this]() {
+            m_rotation = (m_rotation + 90) % 360;
+            updateDisplayedPixmap();
+        });
+        connect(m_searchPreviousButton, &QToolButton::clicked, this, [this]() { search(true); });
+        connect(m_searchNextButton, &QToolButton::clicked, this, [this]() { search(false); });
+        connect(m_searchEdit, &QLineEdit::returnPressed, this, [this]() { search(false); });
+        connect(m_printButton, &QToolButton::clicked, this, [this]() { printDocument(); });
+
+        const QVariant showToolbar = widget.prop(QStringLiteral("showToolbar"));
+        m_toolbar->setVisible(!showToolbar.isValid() || showToolbar.toBool());
+        updateActions();
+
+        QString initialPath = widget.prop(QStringLiteral("filePath")).toString().trimmed();
+        if (initialPath.isEmpty())
+        {
+            initialPath = widget.prop(QStringLiteral("source")).toString().trimmed();
+        }
+        if (!initialPath.isEmpty())
+        {
+            loadPath(initialPath, false);
+        }
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            const QByteArray propertyName =
+                static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName();
+            if (propertyName == "value" || propertyName == "filePath" || propertyName == "source")
+            {
+                const QString path = property(propertyName.constData()).toString().trimmed();
+                if (!path.isEmpty() && path != m_path)
+                {
+                    loadPath(path, false);
+                }
+            }
+        }
+        return QWidget::event(event);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if ((watched == m_pageImage || watched == m_scrollArea->viewport())
+            && event->type() == QEvent::MouseButtonDblClick)
+        {
+            QMouseEvent* mouseEvent = static_cast<QMouseEvent*>(event);
+            if (mouseEvent->button() == Qt::LeftButton)
+            {
+                openWithSystemDialog();
+                return true;
+            }
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QWidget::resizeEvent(event);
+        if (m_fitMode != CustomZoom)
+        {
+            updateDisplayedPixmap();
+        }
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton)
+        {
+            openWithSystemDialog();
+            event->accept();
+            return;
+        }
+        QWidget::mouseDoubleClickEvent(event);
+    }
+
+private:
+    enum FitMode
+    {
+        CustomZoom,
+        FitPage,
+        FitWidth,
+        ActualSize
+    };
+
+    QToolButton* toolButton(const QString& text, const QString& objectName)
+    {
+        QToolButton* button = new QToolButton(m_toolbar);
+        button->setObjectName(objectName);
+        button->setText(text);
+        button->setAutoRaise(true);
+        return button;
+    }
+
+    QString resolvedPath(const QString& path) const
+    {
+        const QFileInfo info(path);
+        return info.isAbsolute()
+            ? info.absoluteFilePath()
+            : QFileInfo(QCoreApplication::applicationDirPath(), path).absoluteFilePath();
+    }
+
+    bool loadPath(const QString& path, bool showError)
+    {
+        const QString absolutePath = resolvedPath(path);
+        if (!QFileInfo::exists(absolutePath) || !m_document.open(absolutePath))
+        {
+            const QString error = QFileInfo::exists(absolutePath)
+                ? m_document.lastError()
+                : trs("The selected PDF file does not exist.");
+            m_document.close();
+            m_path.clear();
+            m_renderedPage = QPixmap();
+            m_currentPage = 0;
+            m_pageImage->setPixmap(QPixmap());
+            m_pageImage->setText(error);
+            m_pageImage->adjustSize();
+            setProperty("pdfCurrentPath", QString());
+            setProperty("pdfCurrentPage", 0);
+            setProperty("pdfPageCount", 0);
+            updateActions();
+            if (showError)
+            {
+                QMessageBox::warning(this, trs("Open PDF"), error);
+            }
+            return false;
+        }
+
+        m_path = absolutePath;
+        m_currentPage = 0;
+        m_rotation = 0;
+        m_zoom = 1.0;
+        m_fitMode = FitPage;
+        m_fitCombo->setCurrentIndex(m_fitCombo->findData(FitPage));
+        setProperty("pdfCurrentPath", m_path);
+        setProperty("pdfPageCount", m_document.pageCount());
+        return showPage(0);
+    }
+
+    void openWithSystemDialog()
+    {
+        const QString initialDirectory = m_path.isEmpty()
+            ? QCoreApplication::applicationDirPath()
+            : QFileInfo(m_path).absolutePath();
+        const QString path = QFileDialog::getOpenFileName(
+            this,
+            trs("Open PDF"),
+            initialDirectory,
+            trs("PDF Files (*.pdf);;All Files (*)"));
+        if (!path.isEmpty())
+        {
+            loadPath(path, true);
+        }
+    }
+
+    bool showPage(int pageIndex)
+    {
+        if (!m_document.isOpen()
+            || pageIndex < 0
+            || pageIndex >= m_document.pageCount())
+        {
+            return false;
+        }
+
+        const QImage image = m_document.renderPage(pageIndex);
+        if (image.isNull())
+        {
+            m_pageImage->setPixmap(QPixmap());
+            m_pageImage->setText(m_document.lastError());
+            m_pageImage->adjustSize();
+            updateActions();
+            return false;
+        }
+
+        m_currentPage = pageIndex;
+        m_renderedPage = QPixmap::fromImage(image);
+        setProperty("pdfCurrentPage", m_currentPage);
+        updateDisplayedPixmap();
+        updateActions();
+        return true;
+    }
+
+    void updateDisplayedPixmap()
+    {
+        if (m_renderedPage.isNull())
+        {
+            return;
+        }
+
+        QTransform rotation;
+        rotation.rotate(m_rotation);
+        QPixmap pixmap = m_rotation == 0
+            ? m_renderedPage
+            : m_renderedPage.transformed(rotation, Qt::SmoothTransformation);
+
+        double scale = m_zoom;
+        const QSize viewport = m_scrollArea->viewport()->size() - QSize(6, 6);
+        if (m_fitMode == FitPage && viewport.width() > 0 && viewport.height() > 0)
+        {
+            scale = std::min(double(viewport.width()) / double(pixmap.width()),
+                             double(viewport.height()) / double(pixmap.height()));
+        }
+        else if (m_fitMode == FitWidth && viewport.width() > 0)
+        {
+            scale = double(viewport.width()) / double(pixmap.width());
+        }
+        else if (m_fitMode == ActualSize)
+        {
+            scale = 1.0;
+        }
+        scale = std::max(0.05, std::min(scale, 5.0));
+
+        const QSize scaledSize = pixmap.size() * scale;
+        const QPixmap displayed = pixmap.scaled(
+            scaledSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        m_pageImage->setText(QString());
+        m_pageImage->setPixmap(displayed);
+        m_pageImage->resize(displayed.size());
+        setProperty("pdfZoom", scale);
+    }
+
+    void changeZoom(double delta)
+    {
+        if (m_renderedPage.isNull())
+        {
+            return;
+        }
+        m_zoom = std::max(0.2, std::min(m_zoom + delta, 5.0));
+        m_fitMode = CustomZoom;
+        updateDisplayedPixmap();
+    }
+
+    void search(bool backward)
+    {
+        if (!m_document.isOpen() || m_searchEdit->text().trimmed().isEmpty())
+        {
+            return;
+        }
+
+        int start = m_currentPage + (backward ? -1 : 1);
+        int found = -1;
+        if (start >= 0 && start < m_document.pageCount())
+        {
+            found = m_document.findText(m_searchEdit->text(), start, backward);
+        }
+        if (found < 0)
+        {
+            start = backward ? m_document.pageCount() - 1 : 0;
+            found = m_document.findText(m_searchEdit->text(), start, backward);
+        }
+        if (found >= 0)
+        {
+            showPage(found);
+        }
+    }
+
+    void printDocument()
+    {
+        if (!m_document.isOpen())
+        {
+            return;
+        }
+
+        QPrinter printer(QPrinter::HighResolution);
+        printer.setFromTo(1, m_document.pageCount());
+        QPrintDialog dialog(&printer, this);
+        if (dialog.exec() != QDialog::Accepted)
+        {
+            return;
+        }
+
+        const int firstPage = printer.fromPage() > 0 ? printer.fromPage() - 1 : 0;
+        const int lastPage = printer.toPage() > 0
+            ? std::min(printer.toPage() - 1, m_document.pageCount() - 1)
+            : m_document.pageCount() - 1;
+        QPainter painter(&printer);
+        if (!painter.isActive())
+        {
+            return;
+        }
+
+        for (int pageIndex = firstPage; pageIndex <= lastPage; ++pageIndex)
+        {
+            if (pageIndex > firstPage && !printer.newPage())
+            {
+                break;
+            }
+            const QImage page = m_document.renderPage(
+                pageIndex, printer.logicalDpiX(), printer.logicalDpiY());
+            if (page.isNull())
+            {
+                continue;
+            }
+            const QRect paintRect = printer.pageLayout().paintRectPixels(printer.resolution());
+            QSize size = page.size();
+            size.scale(paintRect.size(), Qt::KeepAspectRatio);
+            const QRect target(
+                paintRect.x() + (paintRect.width() - size.width()) / 2,
+                paintRect.y() + (paintRect.height() - size.height()) / 2,
+                size.width(),
+                size.height());
+            painter.drawImage(target, page);
+        }
+    }
+
+    void updateActions()
+    {
+        const bool open = m_document.isOpen();
+        const int count = open ? m_document.pageCount() : 0;
+        m_previousButton->setEnabled(open && m_currentPage > 0);
+        m_nextButton->setEnabled(open && m_currentPage + 1 < count);
+        m_zoomOutButton->setEnabled(open);
+        m_zoomInButton->setEnabled(open);
+        m_fitCombo->setEnabled(open);
+        m_rotateLeftButton->setEnabled(open);
+        m_rotateRightButton->setEnabled(open);
+        m_searchEdit->setEnabled(open);
+        m_searchPreviousButton->setEnabled(open);
+        m_searchNextButton->setEnabled(open);
+        m_printButton->setEnabled(open);
+        m_pageLabel->setText(open
+            ? QStringLiteral("%1 / %2").arg(m_currentPage + 1).arg(count)
+            : QStringLiteral("0 / 0"));
+    }
+
+    MuPdfDocument m_document;
+    QString m_path;
+    int m_currentPage;
+    int m_rotation;
+    double m_zoom;
+    FitMode m_fitMode;
+    QWidget* m_toolbar;
+    QToolButton* m_openButton;
+    QToolButton* m_previousButton;
+    QToolButton* m_nextButton;
+    QLabel* m_pageLabel;
+    QToolButton* m_zoomOutButton;
+    QToolButton* m_zoomInButton;
+    QComboBox* m_fitCombo;
+    QToolButton* m_rotateLeftButton;
+    QToolButton* m_rotateRightButton;
+    QLineEdit* m_searchEdit;
+    QToolButton* m_searchPreviousButton;
+    QToolButton* m_searchNextButton;
+    QToolButton* m_printButton;
+    QScrollArea* m_scrollArea;
+    QLabel* m_pageImage;
+    QPixmap m_renderedPage;
+};
+
+}
+
+QWidget* createPdfControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    return new PdfControl(widget, parent);
+}

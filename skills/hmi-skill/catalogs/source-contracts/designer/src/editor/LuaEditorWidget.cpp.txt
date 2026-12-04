@@ -1,0 +1,608 @@
+#include "editor/LuaEditorWidget.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/LuaSubDocument.h"
+#include "document/PageDocument.h"
+#include "document/PageLuaScriptService.h"
+#include "editor/SciScriptEditor.h"
+
+#include <QCryptographicHash>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QShortcut>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QStyle>
+#include <QStringList>
+#include <QTimer>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+#include <utility>
+
+namespace {
+
+QString trimRightSpaces(QString text)
+{
+    while (!text.isEmpty() && (text.endsWith(QLatin1Char(' ')) || text.endsWith(QLatin1Char('\t')))) {
+        text.chop(1);
+    }
+    return text;
+}
+
+bool isCommentOnlyLine(const QString &trimmedLine)
+{
+    return trimmedLine.startsWith(QStringLiteral("--"));
+}
+
+bool isClosingLuaLine(const QString &trimmedLine)
+{
+    if (trimmedLine == QStringLiteral("end")
+        || trimmedLine == QStringLiteral("else")
+        || trimmedLine == QStringLiteral("until")) {
+        return true;
+    }
+
+    return trimmedLine.startsWith(QStringLiteral("elseif "))
+        || trimmedLine.startsWith(QStringLiteral("end "))
+        || trimmedLine.startsWith(QStringLiteral("else "))
+        || trimmedLine.startsWith(QStringLiteral("until "));
+}
+
+bool isOpeningLuaLine(const QString &trimmedLine)
+{
+    if (trimmedLine.isEmpty() || isCommentOnlyLine(trimmedLine)) {
+        return false;
+    }
+
+    if (trimmedLine == QStringLiteral("repeat") || trimmedLine == QStringLiteral("else")) {
+        return true;
+    }
+
+    if (trimmedLine.startsWith(QStringLiteral("function "))) {
+        return true;
+    }
+
+    if (trimmedLine.contains(QRegularExpression(QStringLiteral("\\bfunction\\s*\\(")))) {
+        return true;
+    }
+
+    if (trimmedLine.endsWith(QStringLiteral(" then"))
+        || trimmedLine.endsWith(QStringLiteral(" do"))) {
+        return true;
+    }
+
+    return trimmedLine.startsWith(QStringLiteral("elseif ")) && trimmedLine.endsWith(QStringLiteral(" then"));
+}
+
+QString formatLuaScriptText(const QString &sourceText)
+{
+    const QString lineEnding = sourceText.contains(QStringLiteral("\r\n"))
+        ? QStringLiteral("\r\n")
+        : (sourceText.contains(QLatin1Char('\r')) ? QStringLiteral("\r")
+                                                   : QStringLiteral("\n"));
+    QString normalized = sourceText;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+
+    const QStringList lines = normalized.split(QLatin1Char('\n'));
+    QStringList formattedLines;
+    formattedLines.reserve(lines.size());
+
+    int indentLevel = 0;
+    for (const QString &line : lines) {
+        const QString noTrail = trimRightSpaces(line);
+        const QString trimmed = noTrail.trimmed();
+        if (trimmed.isEmpty()) {
+            formattedLines.push_back(QString());
+            continue;
+        }
+
+        int currentIndentLevel = indentLevel;
+        if (isClosingLuaLine(trimmed)) {
+            currentIndentLevel = qMax(0, indentLevel - 1);
+        }
+
+        formattedLines.push_back(QString(currentIndentLevel * 4, QLatin1Char(' ')) + trimmed);
+        indentLevel = currentIndentLevel;
+
+        if (isOpeningLuaLine(trimmed)) {
+            ++indentLevel;
+        }
+    }
+
+    return formattedLines.join(lineEnding);
+}
+
+} // namespace
+
+LuaEditorWidget::LuaEditorWidget(LuaSubDocument *document, QWidget *parent)
+    : QWidget(parent)
+    , m_document(document)
+{
+    buildUi();
+    syncFromDocument();
+
+    if (m_document == nullptr) {
+        return;
+    }
+
+    refreshLuaCompletionContext();
+    if (auto *page = qobject_cast<PageDocument *>(m_document->parent())) {
+        connect(page, &PageDocument::widgetRecordsChanged,
+                this, &LuaEditorWidget::refreshLuaCompletionContext);
+    }
+
+    connect(m_editor, &SciScriptEditor::textChanged, this, [this]() {
+        if (m_document == nullptr || m_editor == nullptr) {
+            return;
+        }
+        m_document->setScriptText(m_editor->text());
+        updateStatusBar();
+        if (m_functionRefreshTimer != nullptr) m_functionRefreshTimer->start();
+    });
+    connect(m_editor, &SciScriptEditor::cursorPositionChanged,
+            this, &LuaEditorWidget::updateStatusBar);
+    connect(m_editor, &SciScriptEditor::findAllResultsReady,
+            this, &LuaEditorWidget::showSearchResults);
+    connect(m_editor, &SciScriptEditor::projectFindAllRequested,
+            this, &LuaEditorWidget::projectFindAllRequested);
+    connect(m_editor, &SciScriptEditor::helpRequested,
+            this, &LuaEditorWidget::luaHelpRequested);
+
+    connect(m_document, &LuaSubDocument::scriptTextChanged, this, &LuaEditorWidget::syncFromDocument);
+    connect(m_document, &LuaSubDocument::dirtyChanged, this, [this](bool) { updateStatusBar(); });
+
+    auto *saveShortcut = new QShortcut(QKeySequence::Save, this);
+    saveShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(saveShortcut, &QShortcut::activated, this, &LuaEditorWidget::saveRequested);
+    refreshFunctionList();
+    updateStatusBar();
+}
+
+LuaSubDocument *LuaEditorWidget::document() const
+{
+    return m_document;
+}
+
+void LuaEditorWidget::goToLine(int lineNumber)
+{
+    goToPosition(lineNumber, 0);
+}
+
+void LuaEditorWidget::goToPosition(int lineNumber, int column)
+{
+    if (m_editor == nullptr) {
+        return;
+    }
+
+    const int targetLine = qMax(0, qMin(lineNumber - 1, qMax(0, m_editor->lines() - 1)));
+    const int targetColumn = qMax(0, qMin(column, m_editor->text(targetLine).length()));
+    m_editor->setCursorPosition(targetLine, targetColumn);
+    m_editor->ensureLineVisible(targetLine);
+    m_editor->setFocus();
+}
+
+int LuaEditorWidget::currentLine() const
+{
+    if (m_editor == nullptr) {
+        return 1;
+    }
+
+    return m_editor->currentLine();
+}
+
+void LuaEditorWidget::formatDocument()
+{
+    if (m_editor == nullptr) {
+        return;
+    }
+
+    const QString originalText = m_editor->text();
+    const QString formattedText = formatLuaScriptText(originalText);
+    if (formattedText == originalText) {
+        return;
+    }
+
+    int currentLineIndex = 0;
+    int currentColumnIndex = 0;
+    m_editor->getCursorPosition(&currentLineIndex, &currentColumnIndex);
+
+    const int lastLine = qMax(0, m_editor->lines() - 1);
+    const int lastColumn = m_editor->text(lastLine).length();
+    m_editor->beginUndoAction();
+    m_editor->setSelection(0, 0, lastLine, lastColumn);
+    m_editor->replaceSelectedText(formattedText);
+    m_editor->endUndoAction();
+
+    const int safeLine = qMin(currentLineIndex, qMax(0, m_editor->lines() - 1));
+    const int safeColumn = qMin(currentColumnIndex, m_editor->text(safeLine).length());
+    m_editor->setCursorPosition(safeLine, safeColumn);
+    m_editor->ensureLineVisible(safeLine);
+}
+
+void LuaEditorWidget::commentSelection()
+{
+    if (m_editor == nullptr) {
+        return;
+    }
+
+    m_editor->commentSelection();
+}
+
+void LuaEditorWidget::uncommentSelection()
+{
+    if (m_editor == nullptr) {
+        return;
+    }
+
+    m_editor->uncommentSelection();
+}
+
+bool LuaEditorWidget::executeEditCommand(const QString &commandKey)
+{
+    if (m_editor == nullptr) return false;
+    if (commandKey == QStringLiteral("Undo")) m_editor->undo();
+    else if (commandKey == QStringLiteral("Redo")) m_editor->redo();
+    else if (commandKey == QStringLiteral("Cut")) m_editor->cut();
+    else if (commandKey == QStringLiteral("Copy")) m_editor->copy();
+    else if (commandKey == QStringLiteral("Paste")) m_editor->paste();
+    else if (commandKey == QStringLiteral("Delete")) {
+        if (m_editor->hasSelectedText()) m_editor->replaceSelectedText(QString());
+    } else if (commandKey == QStringLiteral("Select All")) m_editor->selectAll(true);
+    else if (commandKey == QStringLiteral("Find")) m_editor->showFindReplaceBar(false);
+    else if (commandKey == QStringLiteral("Replace")) m_editor->showFindReplaceBar(true);
+    else if (commandKey == QStringLiteral("Format Script")) formatDocument();
+    else if (commandKey == QStringLiteral("Comment Selection")) commentSelection();
+    else if (commandKey == QStringLiteral("Uncomment Selection")) uncommentSelection();
+    else if (commandKey == QStringLiteral("Word Wrap")) {
+        m_editor->setWrapMode(editorOptionEnabled(commandKey)
+                                  ? QsciScintilla::WrapNone : QsciScintilla::WrapWord);
+    } else if (commandKey == QStringLiteral("Show Whitespace")) {
+        m_editor->setWhitespaceVisibility(editorOptionEnabled(commandKey)
+                                              ? QsciScintilla::WsInvisible
+                                              : QsciScintilla::WsVisible);
+    } else if (commandKey == QStringLiteral("Function List")) {
+        m_functionPanel->setVisible(!m_functionPanel->isVisible());
+    } else if (commandKey == QStringLiteral("AI Modify")) {
+        emit aiConversationRequested();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool LuaEditorWidget::editorOptionEnabled(const QString &commandKey) const
+{
+    if (m_editor == nullptr) return false;
+    if (commandKey == QStringLiteral("Word Wrap"))
+        return m_editor->wrapMode() != QsciScintilla::WrapNone;
+    if (commandKey == QStringLiteral("Show Whitespace"))
+        return m_editor->whitespaceVisibility() != QsciScintilla::WsInvisible;
+    if (commandKey == QStringLiteral("Function List"))
+        return m_functionPanel != nullptr && m_functionPanel->isVisible();
+    return false;
+}
+
+void LuaEditorWidget::setFunctionListVisible(bool visible)
+{
+    if (m_functionPanel != nullptr) m_functionPanel->setVisible(visible);
+}
+
+bool LuaEditorWidget::insertHelpExample(const QString &code, QString *errorMessage)
+{
+    if (m_editor == nullptr || code.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = trs("No insertable Lua example is available.");
+        return false;
+    }
+    int line = 0;
+    int column = 0;
+    m_editor->getCursorPosition(&line, &column);
+    const int insertLine = line + 1;
+    QString block = code;
+    block.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    block.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    if (!block.endsWith(QLatin1Char('\n'))) block.append(QLatin1Char('\n'));
+    m_editor->beginUndoAction();
+    if (insertLine < m_editor->lines()) {
+        m_editor->insertAt(block, insertLine, 0);
+    } else {
+        if (!m_editor->text().endsWith(QLatin1Char('\n'))) block.prepend(QLatin1Char('\n'));
+        m_editor->append(block);
+    }
+    m_editor->endUndoAction();
+
+    const int todoOffset = block.indexOf(QStringLiteral("TODO"));
+    int targetLine = qMin(insertLine, qMax(0, m_editor->lines() - 1));
+    int targetColumn = 0;
+    if (todoOffset >= 0) {
+        const QString beforeTodo = block.left(todoOffset);
+        targetLine += beforeTodo.count(QLatin1Char('\n'));
+        targetColumn = beforeTodo.section(QLatin1Char('\n'), -1).size();
+    }
+    m_editor->setCursorPosition(qMin(targetLine, qMax(0, m_editor->lines() - 1)), targetColumn);
+    m_editor->ensureLineVisible(targetLine);
+    m_editor->setFocus();
+    Q_UNUSED(column)
+    return true;
+}
+
+void LuaEditorWidget::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    m_editor = new SciScriptEditor(this);
+    m_editor->setObjectName(QStringLiteral("luaScriptEditor"));
+
+    m_functionPanel = new QWidget(this);
+    m_functionPanel->setObjectName(QStringLiteral("luaFunctionListPanel"));
+    auto *functionLayout = new QVBoxLayout(m_functionPanel);
+    functionLayout->setContentsMargins(UiScale::px(6), UiScale::px(4), UiScale::px(6), UiScale::px(4));
+    functionLayout->setSpacing(UiScale::px(4));
+    auto *functionTitle = new QLabel(trs("Function List"), m_functionPanel);
+    functionLayout->addWidget(functionTitle);
+    m_functionFilter = new QLineEdit(m_functionPanel);
+    m_functionFilter->setClearButtonEnabled(true);
+    m_functionFilter->setPlaceholderText(trs("Filter functions"));
+    functionLayout->addWidget(m_functionFilter);
+    m_functionTree = new QTreeWidget(m_functionPanel);
+    m_functionTree->setHeaderLabels({trs("Function"), trs("Line")});
+    m_functionTree->setRootIsDecorated(false);
+    m_functionTree->setUniformRowHeights(true);
+    m_functionTree->header()->setStretchLastSection(false);
+    m_functionTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_functionTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    functionLayout->addWidget(m_functionTree, 1);
+
+    m_editorSplitter = new QSplitter(Qt::Horizontal, this);
+    m_editorSplitter->setChildrenCollapsible(false);
+    m_editorSplitter->addWidget(m_editor);
+    m_editorSplitter->addWidget(m_functionPanel);
+    m_editorSplitter->setStretchFactor(0, 1);
+    m_editorSplitter->setStretchFactor(1, 0);
+    m_editorSplitter->setSizes({UiScale::px(850), UiScale::px(250)});
+
+    m_searchResultsPanel = new QWidget(this);
+    m_searchResultsPanel->setObjectName(QStringLiteral("luaSearchResultsPanel"));
+    auto *resultsLayout = new QVBoxLayout(m_searchResultsPanel);
+    resultsLayout->setContentsMargins(UiScale::px(4), UiScale::px(3), UiScale::px(4), UiScale::px(3));
+    resultsLayout->setSpacing(UiScale::px(2));
+    auto *resultsHeader = new QHBoxLayout;
+    m_searchResultsTitle = new QLabel(trs("Search Results"), m_searchResultsPanel);
+    resultsHeader->addWidget(m_searchResultsTitle);
+    resultsHeader->addStretch(1);
+    auto *closeResults = new QToolButton(m_searchResultsPanel);
+    closeResults->setAutoRaise(true);
+    closeResults->setIcon(style()->standardIcon(QStyle::SP_TitleBarCloseButton));
+    closeResults->setToolTip(trs("Close"));
+    resultsHeader->addWidget(closeResults);
+    resultsLayout->addLayout(resultsHeader);
+    m_searchResultsTree = new QTreeWidget(m_searchResultsPanel);
+    m_searchResultsTree->setHeaderLabels({trs("File"), trs("Line"), trs("Text")});
+    m_searchResultsTree->setRootIsDecorated(false);
+    m_searchResultsTree->setUniformRowHeights(true);
+    m_searchResultsTree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_searchResultsTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_searchResultsTree->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    resultsLayout->addWidget(m_searchResultsTree);
+    m_searchResultsPanel->hide();
+
+    auto *workspaceSplitter = new QSplitter(Qt::Vertical, this);
+    workspaceSplitter->setChildrenCollapsible(false);
+    workspaceSplitter->addWidget(m_editorSplitter);
+    workspaceSplitter->addWidget(m_searchResultsPanel);
+    workspaceSplitter->setStretchFactor(0, 1);
+    workspaceSplitter->setStretchFactor(1, 0);
+    layout->addWidget(workspaceSplitter, 1);
+
+    m_statusBar = new QStatusBar(this);
+    m_statusBar->setSizeGripEnabled(false);
+    m_statusBar->addWidget(new QLabel(QStringLiteral("Lua"), m_statusBar));
+    m_lengthStatus = new QLabel(m_statusBar);
+    m_cursorStatus = new QLabel(m_statusBar);
+    m_encodingStatus = new QLabel(m_statusBar);
+    m_eolStatus = new QLabel(m_statusBar);
+    m_insertStatus = new QLabel(m_statusBar);
+    m_dirtyStatus = new QLabel(m_statusBar);
+    m_statusBar->addPermanentWidget(m_lengthStatus);
+    m_statusBar->addPermanentWidget(m_cursorStatus);
+    m_statusBar->addPermanentWidget(m_encodingStatus);
+    m_statusBar->addPermanentWidget(m_eolStatus);
+    m_statusBar->addPermanentWidget(new QLabel(trs("Spaces: 4"), m_statusBar));
+    m_statusBar->addPermanentWidget(m_insertStatus);
+    m_statusBar->addPermanentWidget(m_dirtyStatus);
+    layout->addWidget(m_statusBar);
+
+    m_functionRefreshTimer = new QTimer(this);
+    m_functionRefreshTimer->setSingleShot(true);
+    m_functionRefreshTimer->setInterval(150);
+    connect(m_functionRefreshTimer, &QTimer::timeout, this, &LuaEditorWidget::refreshFunctionList);
+    connect(m_functionFilter, &QLineEdit::textChanged,
+            this, &LuaEditorWidget::filterFunctionList);
+    connect(m_functionTree, &QTreeWidget::itemActivated,
+            this, [this](QTreeWidgetItem *item, int) { activateFunctionItem(item); });
+    connect(m_searchResultsTree, &QTreeWidget::itemActivated,
+            this, [this](QTreeWidgetItem *item, int) { activateSearchItem(item); });
+    connect(closeResults, &QToolButton::clicked, m_searchResultsPanel, &QWidget::hide);
+    auto *nextResult = new QShortcut(QKeySequence(Qt::Key_F4), this);
+    nextResult->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(nextResult, &QShortcut::activated, this,
+            [this]() { moveToAdjacentSearchResult(true); });
+    auto *previousResult = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F4), this);
+    previousResult->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(previousResult, &QShortcut::activated, this,
+            [this]() { moveToAdjacentSearchResult(false); });
+}
+
+void LuaEditorWidget::syncFromDocument()
+{
+    if (m_document == nullptr || m_editor == nullptr) {
+        return;
+    }
+
+    const QSignalBlocker blocker(m_editor);
+    if (m_editor->text() != m_document->scriptText()) {
+        m_editor->setText(m_document->scriptText());
+        m_editor->refreshLineNumberMargin();
+    }
+    m_editor->setPreferredEolMode(m_document->property("_sourceEolMode").toString());
+    if (m_functionRefreshTimer != nullptr) m_functionRefreshTimer->start();
+    updateStatusBar();
+}
+
+void LuaEditorWidget::refreshLuaCompletionContext()
+{
+    if (m_editor == nullptr) return;
+    auto *page = qobject_cast<PageDocument *>(m_document != nullptr ? m_document->parent() : nullptr);
+    if (page == nullptr) {
+        m_editor->setLuaCompletionContext({}, {});
+        return;
+    }
+
+    struct ControlInfo { QString id; QString type; };
+    QVector<ControlInfo> controls;
+    for (const PageWidgetRecord &record : page->widgetRecords()) {
+        controls.append({record.state.widgetId.trimmed(), record.state.widgetType.trimmed()});
+        for (const QVariant &buttonValue : record.state.props.value(QStringLiteral("buttons")).toList()) {
+            const QString id = buttonValue.toMap().value(QStringLiteral("id")).toString().trimmed();
+            controls.append({id, QStringLiteral("button")});
+        }
+    }
+
+    QStringList controlIds;
+    QStringList eventHandlers;
+    static const QRegularExpression validLuaId(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$"));
+    const QJsonArray eventCatalog = PageLuaScriptService::eventCatalogJson();
+    for (const ControlInfo &control : std::as_const(controls)) {
+        if (control.id.isEmpty() || control.id == QStringLiteral("|")) continue;
+        if (!controlIds.contains(control.id)) controlIds.append(control.id);
+        if (!validLuaId.match(control.id).hasMatch()) continue;
+        for (const QJsonValue &value : eventCatalog) {
+            PageLuaScriptService::EventDescriptor descriptor;
+            if (!PageLuaScriptService::findEventDescriptor(
+                    value.toObject().value(QStringLiteral("eventType")).toString(), &descriptor)
+                || !PageLuaScriptService::widgetSupportsEvent(control.type, descriptor)) {
+                continue;
+            }
+            eventHandlers.append(descriptor.handlerNamePrefix + control.id);
+        }
+    }
+    m_editor->setLuaCompletionContext(controlIds, eventHandlers);
+}
+
+void LuaEditorWidget::refreshFunctionList()
+{
+    if (m_editor == nullptr || m_functionTree == nullptr) return;
+    const QString filter = m_functionFilter != nullptr ? m_functionFilter->text() : QString();
+    m_functionTree->clear();
+    const QRegularExpression declaration(
+        QStringLiteral("^\\s*(?:local\\s+)?function\\s+([A-Za-z_][A-Za-z0-9_:.]*)\\s*\\("));
+    const QRegularExpression assignment(
+        QStringLiteral("^\\s*([A-Za-z_][A-Za-z0-9_:.]*)\\s*=\\s*function\\s*\\("));
+    const QStringList lines = m_editor->text().split(QLatin1Char('\n'));
+    for (int index = 0; index < lines.size(); ++index) {
+        QRegularExpressionMatch match = declaration.match(lines.at(index));
+        if (!match.hasMatch()) match = assignment.match(lines.at(index));
+        if (!match.hasMatch()) continue;
+        auto *item = new QTreeWidgetItem(m_functionTree);
+        item->setText(0, match.captured(1));
+        item->setText(1, QString::number(index + 1));
+        item->setData(0, Qt::UserRole, index + 1);
+        item->setData(0, Qt::UserRole + 1, match.capturedStart(1));
+    }
+    filterFunctionList(filter);
+}
+
+void LuaEditorWidget::filterFunctionList(const QString &filter)
+{
+    if (m_functionTree == nullptr) return;
+    for (int index = 0; index < m_functionTree->topLevelItemCount(); ++index) {
+        QTreeWidgetItem *item = m_functionTree->topLevelItem(index);
+        item->setHidden(!filter.isEmpty()
+                        && !item->text(0).contains(filter, Qt::CaseInsensitive));
+    }
+}
+
+void LuaEditorWidget::activateFunctionItem(QTreeWidgetItem *item)
+{
+    if (item == nullptr) return;
+    goToPosition(item->data(0, Qt::UserRole).toInt(),
+                 item->data(0, Qt::UserRole + 1).toInt());
+}
+
+void LuaEditorWidget::showSearchResults(const QVariantList &results, const QString &summary)
+{
+    if (m_searchResultsTree == nullptr || m_searchResultsPanel == nullptr) return;
+    m_searchResultsTree->clear();
+    for (const QVariant &entry : results) {
+        QVariantMap result = entry.toMap();
+        if (result.value(QStringLiteral("documentId")).toString().isEmpty() && m_document != nullptr)
+            result.insert(QStringLiteral("documentId"), m_document->documentId());
+        if (result.value(QStringLiteral("displayName")).toString().isEmpty() && m_document != nullptr)
+            result.insert(QStringLiteral("displayName"), m_document->displayName());
+        auto *item = new QTreeWidgetItem(m_searchResultsTree);
+        item->setText(0, result.value(QStringLiteral("displayName")).toString());
+        item->setText(1, QString::number(result.value(QStringLiteral("line")).toInt()));
+        item->setText(2, result.value(QStringLiteral("text")).toString());
+        item->setToolTip(2, item->text(2));
+        item->setData(0, Qt::UserRole, result);
+    }
+    m_searchResultsTitle->setText(QStringLiteral("%1 — %2").arg(trs("Search Results"), summary));
+    m_searchResultsPanel->show();
+    if (m_searchResultsTree->topLevelItemCount() > 0)
+        m_searchResultsTree->setCurrentItem(m_searchResultsTree->topLevelItem(0));
+}
+
+void LuaEditorWidget::activateSearchItem(QTreeWidgetItem *item)
+{
+    if (item == nullptr) return;
+    const QVariantMap result = item->data(0, Qt::UserRole).toMap();
+    const QString documentId = result.value(QStringLiteral("documentId")).toString();
+    const int line = result.value(QStringLiteral("line")).toInt();
+    const int column = result.value(QStringLiteral("column")).toInt();
+    const int length = result.value(QStringLiteral("length")).toInt();
+    if (m_document != nullptr && documentId == m_document->documentId()) {
+        goToPosition(line, column);
+    } else {
+        emit searchResultActivated(documentId, line, column, length);
+    }
+}
+
+void LuaEditorWidget::moveToAdjacentSearchResult(bool forward)
+{
+    if (m_searchResultsTree == nullptr || m_searchResultsTree->topLevelItemCount() == 0) return;
+    int index = m_searchResultsTree->indexOfTopLevelItem(m_searchResultsTree->currentItem());
+    if (index < 0) index = forward ? -1 : 0;
+    const int count = m_searchResultsTree->topLevelItemCount();
+    index = forward ? (index + 1) % count : (index - 1 + count) % count;
+    QTreeWidgetItem *item = m_searchResultsTree->topLevelItem(index);
+    m_searchResultsTree->setCurrentItem(item);
+    m_searchResultsTree->scrollToItem(item);
+    activateSearchItem(item);
+}
+
+void LuaEditorWidget::updateStatusBar()
+{
+    if (m_editor == nullptr || m_document == nullptr || m_statusBar == nullptr) return;
+    int line = 0;
+    int column = 0;
+    m_editor->getCursorPosition(&line, &column);
+    m_lengthStatus->setText(trs("length: %1  lines: %2")
+                                .arg(m_editor->text().size()).arg(m_editor->lines()));
+    m_cursorStatus->setText(trs("Ln %1, Col %2").arg(line + 1).arg(column + 1));
+    QString encoding = m_document->property("_sourceEncoding").toString().toUpper();
+    if (encoding.isEmpty()) encoding = QStringLiteral("UTF-8");
+    m_encodingStatus->setText(encoding);
+    m_eolStatus->setText(m_editor->preferredEolMode());
+    m_insertStatus->setText(m_editor->overwriteModeEnabled() ? QStringLiteral("OVR")
+                                                             : QStringLiteral("INS"));
+    m_dirtyStatus->setText(m_document->isDirty() ? trs("Modified") : trs("Saved"));
+}

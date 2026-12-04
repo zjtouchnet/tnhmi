@@ -1,0 +1,289 @@
+#include "workspace/DevicePointEditorDialog.h"
+
+#include "document/AcquisitionDocument.h"
+#include "document/DeviceDefinition.h"
+#include "document/DevicePoint.h"
+#include "document/ProjectDocument.h"
+#include "document/ProjectStorage.h"
+#include "editor/SciScriptEditor.h"
+#include "common/TranslationManager.h"
+#include "device/S7DbAddressUtils.h"
+#include "workspace/ControlDcValueSelectDialog.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QSpinBox>
+#include <QVBoxLayout>
+
+namespace {
+
+int dataTypeBits(const QString &type)
+{
+    const QString upper = type.trimmed().toUpper();
+    if (upper.contains(QStringLiteral("64")) || upper == QStringLiteral("DOUBLE")) return 64;
+    if (upper.contains(QStringLiteral("32")) || upper == QStringLiteral("FLOAT")
+        || upper == QStringLiteral("REAL")) return 32;
+    return 0;
+}
+
+QString addressDisplay(const ControlDcValueSelection &selection)
+{
+    QString address = selection.address.trimmed();
+    if (!address.isEmpty() && selection.bitStart >= 0) {
+        address += QStringLiteral(".%1").arg(selection.bitStart);
+        if (selection.length > 1) {
+            address += QStringLiteral("-%1")
+                .arg(selection.bitStart + selection.length - 1);
+        }
+    }
+    return selection.segment.trimmed().isEmpty()
+        ? address
+        : QStringLiteral("%1:%2").arg(selection.segment.trimmed(), address);
+}
+
+} // namespace
+
+DevicePointEditorDialog::DevicePointEditorDialog(ProjectDocument *projectDocument,
+                                                 DevicePoint *point,
+                                                 QWidget *parent,
+                                                 const QString &preferredDeviceId)
+    : QDialog(parent)
+    , m_projectDocument(projectDocument)
+    , m_point(point)
+    , m_originalDevice(qobject_cast<DeviceDefinition *>(point != nullptr ? point->parent() : nullptr))
+    , m_preferredDeviceId(preferredDeviceId.trimmed())
+{
+    setWindowTitle(point == nullptr ? trs("Add Point") : trs("Edit Point"));
+    buildUi();
+    loadPoint();
+}
+
+void DevicePointEditorDialog::buildUi()
+{
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(10, 10, 10, 10);
+    root->setSpacing(6);
+
+    auto *form = new QFormLayout();
+    form->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setHorizontalSpacing(6);
+    form->setVerticalSpacing(5);
+
+    m_nameEdit = new QLineEdit(this);
+    m_descriptionEdit = new QLineEdit(this);
+    m_addressSelector = new ControlDcValueSelectWidget(m_projectDocument, {}, this);
+    m_addressSelector->setCompactMode(true);
+    m_addressSelector->setAccessMode(ControlDcValueSelectWidget::AccessMode::Read);
+    // The public address selector already owns its Device/Address labels.
+    // Let it span both form columns and reserve the same label width as the
+    // surrounding form so all value editors share one left edge.
+    m_addressSelector->setLabelWidth(155);
+
+    m_byteOrderCombo = new QComboBox(this);
+    m_reportIntervalSpin = new QSpinBox(this);
+    m_reportIntervalSpin->setRange(0, 86400000);
+    m_reportIntervalSpin->setSuffix(QStringLiteral(" ms"));
+    m_reportIntervalSpin->setSpecialValueText(trs("No Reporting"));
+    m_changeReportingCheck = new QCheckBox(trs("Report when value changes"), this);
+
+    auto *scriptPanel = new QWidget(this);
+    auto *scriptLayout = new QVBoxLayout(scriptPanel);
+    scriptLayout->setContentsMargins(0, 0, 0, 0);
+    scriptLayout->setSpacing(3);
+    m_scriptEnabledCheck = new QCheckBox(trs("Enable script processing"), scriptPanel);
+    m_scriptEditor = new SciScriptEditor(scriptPanel);
+    m_scriptEditor->setLanguage(QStringLiteral("lua"));
+    m_scriptEditor->setDisplayMode(SciScriptEditor::DisplayMode::CompactScript);
+    m_scriptEditor->setPlaceholderText(trs("Lua processing script"));
+    const int lineHeight = fontMetrics().lineSpacing();
+    m_scriptEditor->setFixedHeight(qMax(72, lineHeight * 4 + 18));
+    m_scriptEditor->setVisible(false);
+    scriptLayout->addWidget(m_scriptEnabledCheck);
+    scriptLayout->addWidget(m_scriptEditor);
+
+    form->addRow(trs("Name"), m_nameEdit);
+    form->addRow(trs("Description"), m_descriptionEdit);
+    form->addRow(m_addressSelector);
+    form->addRow(trs("Byte order"), m_byteOrderCombo);
+    form->addRow(trs("Periodic reporting"), m_reportIntervalSpin);
+    form->addRow(QString(), m_changeReportingCheck);
+    form->addRow(trs("Processing"), scriptPanel);
+    root->addLayout(form);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        QString error;
+        if (applyChanges(&error)) accept();
+        else QMessageBox::warning(this, windowTitle(), error);
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    root->addWidget(buttons);
+
+    connect(m_scriptEnabledCheck, &QCheckBox::toggled, m_scriptEditor, &QWidget::setVisible);
+    connect(m_addressSelector, &ControlDcValueSelectWidget::selectionChanged,
+            this, [this](const ControlDcValueSelection &) { refreshByteOrderChoices(); });
+    resize(650, 430);
+}
+
+void DevicePointEditorDialog::loadPoint()
+{
+    ControlDcValueSelection selection;
+    if (m_point != nullptr && m_originalDevice != nullptr) {
+        m_nameEdit->setText(m_point->pointName());
+        m_descriptionEdit->setText(m_point->description());
+        selection.deviceId = m_originalDevice->deviceId();
+        selection.segment = m_point->fieldValue(QStringLiteral("dc_addr_map_name")).toString();
+        selection.address = m_point->fieldValue(QStringLiteral("offset_addr")).toString();
+        selection.dataType = m_point->dataType();
+        selection.length = qMax(1, m_point->fieldValue(QStringLiteral("data_length"), 1).toInt());
+        selection.bitStart = m_point->fieldValue(QStringLiteral("bit_start"), -1).toInt();
+        const QString lua = m_point->fieldValue(QStringLiteral("lua_str")).toString();
+        m_scriptEnabledCheck->setChecked(
+            m_point->fieldValue(QStringLiteral("enable_lua"), 0).toInt() != 0);
+        m_scriptEditor->setPlainText(lua);
+        const bool cycleReporting =
+            m_point->fieldValue(QStringLiteral("cycle_report_type"), 0).toInt() > 0;
+        m_reportIntervalSpin->setValue(cycleReporting
+            ? qMax(0, m_point->fieldValue(
+                QStringLiteral("cycle_report_time"), 0).toInt())
+            : 0);
+        m_changeReportingCheck->setChecked(
+            m_point->fieldValue(QStringLiteral("change_report_type"), 0).toInt() != 0);
+    } else if (m_projectDocument != nullptr
+               && m_projectDocument->acquisitionDocument() != nullptr) {
+        selection.deviceId = m_preferredDeviceId.isEmpty()
+            ? QStringLiteral("0") : m_preferredDeviceId;
+        selection.segment = QStringLiteral("LB");
+        selection.address = QStringLiteral("0");
+        selection.dataType = QStringLiteral("BOOL");
+        selection.length = 1;
+    }
+    m_addressSelector->setSelection(selection);
+    refreshByteOrderChoices();
+    const int storedOrder = m_point != nullptr
+        ? m_point->fieldValue(QStringLiteral("byte_code"), 0).toInt() : 0;
+    const int orderIndex = m_byteOrderCombo->findData(storedOrder);
+    m_byteOrderCombo->setCurrentIndex(orderIndex >= 0 ? orderIndex : 0);
+}
+
+void DevicePointEditorDialog::refreshByteOrderChoices()
+{
+    const int oldValue = m_byteOrderCombo->currentData().toInt();
+    const int bits = dataTypeBits(m_addressSelector->selection().dataType);
+    m_byteOrderCombo->clear();
+    m_byteOrderCombo->addItem(trs("No processing"), 0);
+    if (bits == 32) {
+        m_byteOrderCombo->addItem(QStringLiteral("ABCD - ") + trs("Original order"), 0);
+        m_byteOrderCombo->addItem(QStringLiteral("BADC - ") + trs("Byte swap"), 1);
+        m_byteOrderCombo->addItem(QStringLiteral("CDAB - ") + trs("Word swap"), 2);
+        m_byteOrderCombo->addItem(QStringLiteral("DCBA - ") + trs("Full reverse"), 3);
+    } else if (bits == 64) {
+        m_byteOrderCombo->addItem(QStringLiteral("ABCDEFGH - ") + trs("Original order"), 0);
+        m_byteOrderCombo->addItem(QStringLiteral("BADCFEHG - ") + trs("Byte swap"), 1);
+        m_byteOrderCombo->addItem(QStringLiteral("GHEFCDAB - ") + trs("Word swap"), 2);
+        m_byteOrderCombo->addItem(QStringLiteral("HGFEDCBA - ") + trs("Full reverse"), 3);
+    }
+    m_byteOrderCombo->setEnabled(bits >= 32);
+    const int index = m_byteOrderCombo->findData(oldValue);
+    m_byteOrderCombo->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+DeviceDefinition *DevicePointEditorDialog::currentDevice() const
+{
+    if (m_projectDocument == nullptr || m_projectDocument->acquisitionDocument() == nullptr)
+        return nullptr;
+    return m_projectDocument->acquisitionDocument()->findDevice(
+        m_addressSelector->selection().deviceId);
+}
+
+bool DevicePointEditorDialog::applyChanges(QString *errorMessage)
+{
+    const QString name = m_nameEdit->text().trimmed();
+    const ControlDcValueSelection selection = m_addressSelector->selection();
+    DeviceDefinition *targetDevice = currentDevice();
+    if (name.isEmpty()) {
+        if (errorMessage) *errorMessage = trs("Point name is required.");
+        return false;
+    }
+    if (targetDevice == nullptr || !selection.isValid() || !m_addressSelector->hasValidAddress()) {
+        if (errorMessage) *errorMessage = trs("Select a valid device address.");
+        return false;
+    }
+    for (DevicePoint *candidate : targetDevice->points()) {
+        if (candidate == nullptr || candidate == m_point) continue;
+        if (candidate->pointName().compare(name, Qt::CaseInsensitive) == 0) {
+            if (errorMessage) *errorMessage = trs("The point name already exists on this device.");
+            return false;
+        }
+        const QString candidateSegment = candidate->fieldValue(
+            QStringLiteral("dc_addr_map_name")).toString();
+        const QString candidateAddress = candidate->fieldValue(
+            QStringLiteral("offset_addr")).toString();
+        if (candidateSegment.compare(selection.segment, Qt::CaseInsensitive) == 0
+            && canonicalS7DbAuxAddress(candidateSegment, candidateAddress)
+                    .compare(canonicalS7DbAuxAddress(selection.segment, selection.address),
+                             Qt::CaseInsensitive) == 0
+            && candidate->fieldValue(QStringLiteral("bit_start"), -1).toInt()
+                    == selection.bitStart
+            && qMax(1, candidate->fieldValue(QStringLiteral("data_length"), 1).toInt())
+                    == qMax(1, selection.length)) {
+            if (errorMessage) *errorMessage = trs("The device address is already configured.");
+            return false;
+        }
+    }
+
+    DevicePoint *targetPoint = m_point;
+    if (targetPoint == nullptr || targetDevice != m_originalDevice) {
+        QString pointId = targetPoint != nullptr ? targetPoint->pointId() : QString();
+        if (pointId.isEmpty()) pointId = ProjectStorage::nextPointId(m_projectDocument, errorMessage);
+        if (pointId.isEmpty()) return false;
+        targetPoint = targetDevice->addPoint(pointId, name);
+        if (targetPoint == nullptr) {
+            if (errorMessage) *errorMessage = trs("Failed to create the point.");
+            return false;
+        }
+        if (m_point != nullptr) targetPoint->setFieldValues(m_point->fieldValues());
+    }
+
+    QVariantMap fields = targetPoint->fieldValues();
+    fields.insert(QStringLiteral("var_name"), name);
+    fields.insert(QStringLiteral("description"), m_descriptionEdit->text().trimmed());
+    fields.insert(QStringLiteral("eqpt_id"), targetDevice->deviceId());
+    fields.insert(QStringLiteral("dc_dev_id"), targetDevice->deviceId());
+    fields.insert(QStringLiteral("dc_dev_code"), targetDevice->deviceCode());
+    fields.insert(QStringLiteral("dc_dev_var_code"), targetPoint->pointId());
+    fields.insert(QStringLiteral("dc_addr_map_name"), selection.segment.trimmed());
+    fields.insert(QStringLiteral("offset_addr"), selection.address.trimmed());
+    fields.insert(QStringLiteral("arg_4"), addressDisplay(selection));
+    fields.insert(QStringLiteral("data_type"), selection.dataType.trimmed());
+    fields.insert(QStringLiteral("data_type_name"), selection.dataType.trimmed());
+    fields.insert(QStringLiteral("data_length"), qMax(1, selection.length));
+    fields.insert(QStringLiteral("data_len"), qMax(1, selection.length));
+    fields.insert(QStringLiteral("bit_start"), selection.bitStart);
+    fields.insert(QStringLiteral("read_write_type"), 6);
+    fields.insert(QStringLiteral("byte_code"), m_byteOrderCombo->currentData().toInt());
+    const int reportCycleMs = m_reportIntervalSpin->value();
+    fields.insert(QStringLiteral("cycle_report_time"), reportCycleMs);
+    fields.insert(QStringLiteral("cycle_report_type"), reportCycleMs > 0 ? 1 : 0);
+    fields.insert(QStringLiteral("change_report_type"), m_changeReportingCheck->isChecked() ? 1 : 0);
+    fields.insert(QStringLiteral("enable_lua"), m_scriptEnabledCheck->isChecked() ? 1 : 0);
+    fields.insert(QStringLiteral("lua_str"), m_scriptEditor->toPlainText());
+    fields.insert(QStringLiteral("pick_order"), fields.value(
+        QStringLiteral("pick_order"), targetDevice->points().size()));
+    targetPoint->setFieldValues(fields);
+
+    if (m_point != nullptr && targetDevice != m_originalDevice && m_originalDevice != nullptr)
+        m_originalDevice->removePoint(m_point);
+    m_point = targetPoint;
+    m_originalDevice = targetDevice;
+    if (m_projectDocument->acquisitionDocument() != nullptr)
+        m_projectDocument->acquisitionDocument()->setDirty(true);
+    return true;
+}

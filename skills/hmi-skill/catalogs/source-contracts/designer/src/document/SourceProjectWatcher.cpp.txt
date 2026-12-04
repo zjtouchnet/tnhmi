@@ -1,0 +1,175 @@
+#include "document/SourceProjectWatcher.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QDirIterator>
+#include <QSet>
+#include <QTimer>
+
+SourceProjectWatcher::SourceProjectWatcher(QObject *parent)
+    : QObject(parent)
+    , m_watcher(new QFileSystemWatcher(this))
+    , m_debounceTimer(new QTimer(this))
+{
+    m_debounceTimer->setSingleShot(true);
+    m_debounceTimer->setInterval(250);
+    const auto schedule = [this]() {
+        if (!m_suspended) {
+            m_debounceTimer->start();
+        }
+    };
+    connect(m_watcher, &QFileSystemWatcher::fileChanged, this, schedule);
+    connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, schedule);
+    connect(m_debounceTimer, &QTimer::timeout, this, &SourceProjectWatcher::detectChanges);
+}
+
+void SourceProjectWatcher::watch(const QString &manifestFilePath,
+                                 const QStringList &sourcePaths)
+{
+    clear();
+    m_manifestFilePath = QFileInfo(manifestFilePath).absoluteFilePath();
+    m_projectDirectory = QFileInfo(m_manifestFilePath).absolutePath();
+    for (const QString &sourcePath : sourcePaths) {
+        m_sourcePaths.push_back(QFileInfo(sourcePath).absoluteFilePath());
+    }
+    acknowledgeCurrentState();
+}
+
+void SourceProjectWatcher::clear()
+{
+    const QStringList paths = m_watcher->files() + m_watcher->directories();
+    if (!paths.isEmpty()) {
+        m_watcher->removePaths(paths);
+    }
+    m_debounceTimer->stop();
+    m_projectDirectory.clear();
+    m_manifestFilePath.clear();
+    m_sourcePaths.clear();
+    m_baseline.clear();
+    m_lastReportedChanges.clear();
+    m_suspended = false;
+}
+
+void SourceProjectWatcher::suspend()
+{
+    m_suspended = true;
+    m_debounceTimer->stop();
+}
+
+void SourceProjectWatcher::acknowledgeCurrentState()
+{
+    m_baseline = snapshot();
+    m_lastReportedChanges.clear();
+    m_suspended = false;
+    rebuildWatchPaths();
+}
+
+QHash<QString, QByteArray> SourceProjectWatcher::snapshot() const
+{
+    QHash<QString, QByteArray> result;
+    if (m_projectDirectory.isEmpty()) {
+        return result;
+    }
+    QStringList files;
+    if (QFileInfo::exists(m_manifestFilePath)) {
+        files.push_back(m_manifestFilePath);
+    }
+    for (const QString &sourcePath : m_sourcePaths) {
+        const QFileInfo sourceInfo(sourcePath);
+        if (sourceInfo.isFile()) {
+            files.push_back(sourceInfo.absoluteFilePath());
+            continue;
+        }
+        if (!sourceInfo.isDir()) {
+            continue;
+        }
+        QDirIterator iterator(sourceInfo.absoluteFilePath(),
+                              QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+                              QDirIterator::Subdirectories);
+        while (iterator.hasNext()) {
+            const QString path = iterator.next();
+            const QFileInfo entry(path);
+            if (entry.isDir()) {
+                const QString relativePath = QDir::fromNativeSeparators(
+                    QDir(m_projectDirectory).relativeFilePath(path));
+                result.insert((relativePath + QLatin1Char('/')).toCaseFolded(),
+                              QByteArray("directory"));
+            } else {
+                files.push_back(path);
+            }
+        }
+    }
+    for (const QString &filePath : files) {
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const QString relativePath =
+            QDir(m_projectDirectory).relativeFilePath(filePath);
+        result.insert(relativePath.toCaseFolded(),
+                      QCryptographicHash::hash(file.readAll(),
+                                               QCryptographicHash::Sha256));
+    }
+    return result;
+}
+
+void SourceProjectWatcher::rebuildWatchPaths()
+{
+    const QStringList oldPaths = m_watcher->files() + m_watcher->directories();
+    if (!oldPaths.isEmpty()) {
+        m_watcher->removePaths(oldPaths);
+    }
+    QStringList paths;
+    if (QFileInfo::exists(m_manifestFilePath)) {
+        paths.push_back(m_manifestFilePath);
+    }
+    for (const QString &sourcePath : m_sourcePaths) {
+        const QFileInfo sourceInfo(sourcePath);
+        if (sourceInfo.isFile()) {
+            paths.push_back(sourceInfo.absoluteFilePath());
+        } else if (sourceInfo.isDir()) {
+            paths.push_back(sourceInfo.absoluteFilePath());
+            QDirIterator iterator(sourceInfo.absoluteFilePath(),
+                                  QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+                                  QDirIterator::Subdirectories);
+            while (iterator.hasNext()) {
+                paths.push_back(iterator.next());
+            }
+        }
+    }
+    if (!paths.isEmpty()) {
+        m_watcher->addPaths(paths);
+    }
+}
+
+void SourceProjectWatcher::detectChanges()
+{
+    if (m_suspended) {
+        return;
+    }
+    const QHash<QString, QByteArray> current = snapshot();
+    QSet<QString> allPaths;
+    for (auto it = current.constBegin(); it != current.constEnd(); ++it) {
+        allPaths.insert(it.key());
+    }
+    for (auto it = m_baseline.constBegin(); it != m_baseline.constEnd(); ++it) {
+        allPaths.insert(it.key());
+    }
+    QStringList changes;
+    for (const QString &path : allPaths) {
+        if (!current.contains(path)
+            || !m_baseline.contains(path)
+            || current.value(path) != m_baseline.value(path)) {
+            changes.push_back(path);
+        }
+    }
+    changes.sort(Qt::CaseInsensitive);
+    rebuildWatchPaths();
+    if (!changes.isEmpty() && changes != m_lastReportedChanges) {
+        m_lastReportedChanges = changes;
+        emit externalFilesChanged(changes);
+    }
+}

@@ -1,0 +1,597 @@
+#include "workspace/ControlReferenceSelectDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/PageDocument.h"
+#include "editor/PageEditorWidget.h"
+#include "editor/PageWidgetItem.h"
+#include "editor/WidgetDefaults.h"
+#include "workspace/GridColumnDefinition.h"
+
+#include <QDialogButtonBox>
+#include <QGraphicsScene>
+#include <QGraphicsView>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+namespace {
+
+QString normalizedType(const QString &value)
+{
+    return value.trimmed().toLower();
+}
+
+QLabel *createValueLabel(QWidget *parent)
+{
+    auto *label = new QLabel(parent);
+    label->setWordWrap(true);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    return label;
+}
+
+PageDocument *pageDocumentForItem(PageWidgetItem *currentItem)
+{
+    if (currentItem == nullptr || currentItem->scene() == nullptr) {
+        return nullptr;
+    }
+    const QList<QGraphicsView *> views = currentItem->scene()->views();
+    for (QGraphicsView *view : views) {
+        for (QWidget *parent = view; parent != nullptr; parent = parent->parentWidget()) {
+            if (auto *editor = qobject_cast<PageEditorWidget *>(parent)) {
+                return editor->document();
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool findDocumentWidgetState(PageWidgetItem *currentItem,
+                             const QString &widgetType,
+                             const QString &widgetId,
+                             WidgetRenderState *stateOut)
+{
+    PageDocument *pageDocument = pageDocumentForItem(currentItem);
+    if (pageDocument == nullptr) {
+        return false;
+    }
+    const QString normalizedWidgetType = normalizedType(widgetType);
+    const QString trimmedWidgetId = widgetId.trimmed();
+    for (const PageWidgetRecord &record : pageDocument->widgetRecords()) {
+        const WidgetRenderState &widgetState = record.state;
+        if (normalizedType(widgetState.widgetType) != normalizedWidgetType
+            || widgetState.widgetId.trimmed() != trimmedWidgetId) {
+            continue;
+        }
+        if (stateOut != nullptr) {
+            *stateOut = widgetState;
+        }
+        return true;
+    }
+    return false;
+}
+
+QString widgetReferenceContent(PageWidgetItem *currentItem,
+                               const QString &widgetType,
+                               const QString &widgetId)
+{
+    WidgetRenderState state;
+    if (!findDocumentWidgetState(currentItem, widgetType, widgetId, &state)) {
+        return {};
+    }
+    const QString text = state.props.value(QStringLiteral("text")).toString().trimmed();
+    return !text.isEmpty()
+        ? text
+        : state.props.value(QStringLiteral("value")).toString().trimmed();
+}
+
+QStringList gridFieldNames(const WidgetRenderState &state)
+{
+    QStringList fields;
+    const QList<GridColumnDefinition> columns = gridColumnDefinitionsFromVariantList(state.props.value(QStringLiteral("columns")).toList());
+    for (const GridColumnDefinition &column : columns) {
+        const QString field = !column.field.trimmed().isEmpty() ? column.field.trimmed() : column.name.trimmed();
+        if (!field.isEmpty() && !fields.contains(field)) {
+            fields.push_back(field);
+        }
+    }
+    return fields;
+}
+
+QString fieldValueForStorage(const QString &extType, int rowNumber, const QString &fieldName)
+{
+    const QString trimmedFieldName = fieldName.trimmed();
+    if (trimmedFieldName.isEmpty()) {
+        return QString();
+    }
+    if (extType.trimmed() == QLatin1String("rowNumber")) {
+        const int normalizedRowNumber = rowNumber > 0 ? rowNumber : 1;
+        return QStringLiteral("%1.%2").arg(normalizedRowNumber).arg(trimmedFieldName);
+    }
+    return trimmedFieldName;
+}
+
+QString fieldValueForEditing(const QString &extType, const QString &storedValue)
+{
+    const QString trimmedValue = storedValue.trimmed();
+    if (extType.trimmed() == QLatin1String("rowNumber")) {
+        const int separatorIndex = trimmedValue.indexOf(QLatin1Char('.'));
+        if (separatorIndex > 0) {
+            bool isNumber = false;
+            trimmedValue.left(separatorIndex).toInt(&isNumber);
+            if (isNumber) {
+                return trimmedValue.mid(separatorIndex + 1).trimmed();
+            }
+        }
+    }
+    return trimmedValue;
+}
+
+int rowNumberFromStoredValue(const QString &extType, const QString &storedValue)
+{
+    if (extType.trimmed() != QLatin1String("rowNumber")) {
+        return -1;
+    }
+    const QString trimmedValue = storedValue.trimmed();
+    const int separatorIndex = trimmedValue.indexOf(QLatin1Char('.'));
+    if (separatorIndex <= 0) {
+        return -1;
+    }
+    bool isNumber = false;
+    const int rowNumber = trimmedValue.left(separatorIndex).toInt(&isNumber);
+    return isNumber && rowNumber > 0 ? rowNumber : -1;
+}
+
+} // namespace
+
+ControlReferenceSelectDialog::ControlReferenceSelectDialog(PageWidgetItem *currentItem,
+                                                           const ControlReferenceSelectOptions &options,
+                                                           QWidget *parent)
+    : QDialog(parent)
+    , m_currentItem(currentItem)
+    , m_options(options)
+{
+    setWindowTitle(m_options.title.trimmed().isEmpty() ? trs("Select Source Control") : m_options.title);
+    resize(UiScale::size(640, 460, this));
+    setMinimumSize(UiScale::size(560, 400, this));
+    buildUi();
+    populateWidgets();
+}
+
+ControlReferenceSelection ControlReferenceSelectDialog::selection() const
+{
+    ControlReferenceSelection value;
+    value.widgetType = selectedWidgetType();
+    value.widgetId = selectedWidgetId();
+    if (!value.isValid() || !supportsExtendedSelection(value.widgetType)) {
+        return value;
+    }
+
+    value.extType = m_extTypeCombo != nullptr ? m_extTypeCombo->currentData().toString().trimmed() : QString();
+    value.extValue = m_fieldCombo != nullptr
+        ? fieldValueForStorage(value.extType,
+                               m_rowNumberSpin != nullptr ? m_rowNumberSpin->value() : -1,
+                               m_fieldCombo->currentText())
+        : QString();
+    value.extRowNumber = value.extType == QLatin1String("rowNumber") && m_rowNumberSpin != nullptr
+        ? m_rowNumberSpin->value()
+        : -1;
+    return value;
+}
+
+ControlReferenceSelection ControlReferenceSelectDialog::chooseReference(QWidget *parent,
+                                                                        PageWidgetItem *currentItem,
+                                                                        const ControlReferenceSelectOptions &options)
+{
+    ControlReferenceSelectDialog dialog(currentItem, options, parent);
+    if (dialog.exec() != QDialog::Accepted) {
+        return {};
+    }
+    return dialog.selection();
+}
+
+void ControlReferenceSelectDialog::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(12, this),
+                               UiScale::px(12, this),
+                               UiScale::px(12, this),
+                               UiScale::px(12, this));
+    layout->setSpacing(UiScale::px(8, this));
+
+    auto *tipLabel = new QLabel(trs("Select a source control from the current page."), this);
+    tipLabel->setWordWrap(true);
+    layout->addWidget(tipLabel);
+
+    auto *contentLayout = new QHBoxLayout();
+    contentLayout->setSpacing(UiScale::px(10, this));
+
+    auto *listPanel = new QWidget(this);
+    auto *listLayout = new QVBoxLayout(listPanel);
+    listLayout->setContentsMargins(0, 0, 0, 0);
+    listLayout->setSpacing(UiScale::px(8, this));
+
+    auto *listHeader = new QHBoxLayout();
+    listHeader->setContentsMargins(0, 0, 0, 0);
+    auto *availableLabel = new QLabel(trs("Available Controls"), listPanel);
+    m_countLabel = new QLabel(listPanel);
+    m_countLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    listHeader->addWidget(availableLabel);
+    listHeader->addStretch(1);
+    listHeader->addWidget(m_countLabel);
+    listLayout->addLayout(listHeader);
+
+    m_searchEdit = new QLineEdit(listPanel);
+    m_searchEdit->setClearButtonEnabled(true);
+    m_searchEdit->setPlaceholderText(trs("Search by control ID or type"));
+    listLayout->addWidget(m_searchEdit);
+
+    auto *listBody = new QHBoxLayout();
+    listBody->setContentsMargins(0, 0, 0, 0);
+    listBody->setSpacing(UiScale::px(8, this));
+
+    m_typeList = new QListWidget(listPanel);
+    m_typeList->setFixedWidth(UiScale::px(150, this));
+    m_typeList->setAlternatingRowColors(false);
+    m_typeList->setUniformItemSizes(true);
+    m_idList = new QTreeWidget(listPanel);
+    m_idList->setColumnCount(2);
+    m_idList->setHeaderLabels({trs("Control ID"), trs("Content")});
+    m_idList->header()->setStretchLastSection(true);
+    m_idList->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_idList->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_idList->setMinimumWidth(UiScale::px(280, this));
+    m_idList->setAlternatingRowColors(false);
+    m_idList->setUniformRowHeights(true);
+
+    listBody->addWidget(m_typeList);
+    listBody->addWidget(m_idList, 1);
+    listLayout->addLayout(listBody, 1);
+
+    m_selectionLabel = new QLabel(listPanel);
+    m_selectionLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_selectionLabel->setMinimumHeight(UiScale::px(28, this));
+    listLayout->addWidget(m_selectionLabel);
+
+    m_detailPanel = new QWidget(this);
+    auto *detailLayout = new QVBoxLayout(m_detailPanel);
+    detailLayout->setContentsMargins(0, 0, 0, 0);
+    detailLayout->setSpacing(UiScale::px(8, this));
+
+    m_extendedPanel = new QWidget(m_detailPanel);
+    auto *extendedLayout = new QVBoxLayout(m_extendedPanel);
+    extendedLayout->setContentsMargins(0, 0, 0, 0);
+    extendedLayout->setSpacing(UiScale::px(6, this));
+
+    m_extTypeLabel = new QLabel(trs("Row Mode"), m_extendedPanel);
+    m_extTypeCombo = new QComboBox(m_extendedPanel);
+    m_extTypeCombo->addItem(trs("Current Selected Row"), QStringLiteral("currentRow"));
+    m_extTypeCombo->addItem(trs("By Row Number"), QStringLiteral("rowNumber"));
+    extendedLayout->addWidget(m_extTypeLabel);
+    extendedLayout->addWidget(m_extTypeCombo);
+
+    m_rowNumberRow = new QWidget(m_extendedPanel);
+    auto *rowNumberLayout = new QHBoxLayout(m_rowNumberRow);
+    rowNumberLayout->setContentsMargins(0, 0, 0, 0);
+    rowNumberLayout->setSpacing(UiScale::px(6, this));
+    auto *rowNumberTitle = new QLabel(trs("Row Number"), m_rowNumberRow);
+    m_rowNumberSpin = new QSpinBox(m_rowNumberRow);
+    m_rowNumberSpin->setRange(1, 1000000);
+    rowNumberLayout->addWidget(rowNumberTitle);
+    rowNumberLayout->addWidget(m_rowNumberSpin);
+    rowNumberLayout->addStretch(1);
+    extendedLayout->addWidget(m_rowNumberRow);
+
+    m_fieldLabel = new QLabel(trs("Field"), m_extendedPanel);
+    m_fieldCombo = new QComboBox(m_extendedPanel);
+    m_fieldCombo->setEditable(true);
+    m_fieldCombo->setInsertPolicy(QComboBox::NoInsert);
+    extendedLayout->addWidget(m_fieldLabel);
+    extendedLayout->addWidget(m_fieldCombo);
+    extendedLayout->addStretch(1);
+
+    detailLayout->addWidget(m_extendedPanel);
+    detailLayout->addStretch(1);
+
+    contentLayout->addWidget(listPanel, 1);
+    contentLayout->addWidget(m_detailPanel);
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    m_buttonBox->button(QDialogButtonBox::Ok)->setText(trs("OK"));
+    m_buttonBox->button(QDialogButtonBox::Cancel)->setText(trs("Cancel"));
+
+    connect(m_typeList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *, QListWidgetItem *) {
+        refreshIdList();
+    });
+    connect(m_idList, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *, QTreeWidgetItem *) {
+        updateExtendedPanel();
+        updateSelectionSummary();
+        updateAcceptState();
+    });
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString &) {
+        refreshIdList();
+    });
+    connect(m_idList, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *, int) {
+        const ControlReferenceSelection currentSelection = selection();
+        if (currentSelection.isValid() && !supportsExtendedSelection(currentSelection.widgetType)) {
+            accept();
+        }
+    });
+    connect(m_extTypeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        const bool supportsExt = supportsExtendedSelection(selectedWidgetType()) && !selectedWidgetId().isEmpty();
+        updateRowNumberRowState(supportsExt);
+    });
+    connect(m_buttonBox, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    layout->addLayout(contentLayout, 1);
+    layout->addWidget(m_buttonBox);
+}
+
+void ControlReferenceSelectDialog::populateWidgets()
+{
+    m_widgetMap.clear();
+    m_widgetTypes.clear();
+
+    PageDocument *pageDocument = pageDocumentForItem(m_currentItem);
+    if (pageDocument != nullptr) {
+        const QSet<QString> allowedTypeSet = QSet<QString>(m_options.allowedWidgetTypes.begin(),
+                                                            m_options.allowedWidgetTypes.end());
+        QString currentWidgetId;
+        if (!m_options.includeCurrentItem && m_currentItem != nullptr) {
+            // Only the active item is read here.  The old implementation copied every
+            // QGraphicsItem state, including stale scene entries, which caused the crash.
+            currentWidgetId = m_currentItem->renderState().widgetId.trimmed();
+        }
+        for (const PageWidgetRecord &record : pageDocument->widgetRecords()) {
+            const WidgetRenderState &widgetState = record.state;
+            const QString widgetType = normalizedType(widgetState.widgetType);
+            const QString widgetId = widgetState.widgetId.trimmed();
+            if (widgetType.isEmpty() || widgetId.isEmpty()) {
+                continue;
+            }
+            if (!m_options.includeCurrentItem && widgetId == currentWidgetId) {
+                continue;
+            }
+            if (!allowedTypeSet.isEmpty() && !allowedTypeSet.contains(widgetType)) {
+                continue;
+            }
+            QStringList &ids = m_widgetMap[widgetType];
+            if (!ids.contains(widgetId)) {
+                ids.push_back(widgetId);
+            }
+        }
+    }
+
+    m_widgetTypes = m_widgetMap.keys();
+    std::sort(m_widgetTypes.begin(), m_widgetTypes.end());
+    for (const QString &widgetType : m_widgetTypes) {
+        m_widgetMap[widgetType].sort();
+    }
+
+    m_singleTypeOnly = m_widgetTypes.size() == 1;
+    m_typeList->setVisible(!m_singleTypeOnly);
+
+    const QSignalBlocker blocker(m_typeList);
+    m_typeList->clear();
+    for (const QString &widgetType : m_widgetTypes) {
+        auto *item = new QListWidgetItem(widgetTypeDisplayName(widgetType), m_typeList);
+        item->setData(Qt::UserRole, widgetType);
+    }
+
+    int typeRow = 0;
+    for (int index = 0; index < m_widgetTypes.size(); ++index) {
+        if (m_widgetTypes.at(index) == normalizedType(m_options.currentSelection.widgetType)) {
+            typeRow = index;
+            break;
+        }
+    }
+    if (m_typeList->count() > 0) {
+        m_typeList->setCurrentRow(typeRow);
+    }
+    refreshIdList();
+}
+
+void ControlReferenceSelectDialog::refreshIdList()
+{
+    if (m_idList == nullptr) {
+        return;
+    }
+
+    const QString widgetType = selectedWidgetType();
+    const QStringList ids = m_widgetMap.value(widgetType);
+    const QString filter = m_searchEdit != nullptr ? m_searchEdit->text().trimmed() : QString();
+    const QSignalBlocker blocker(m_idList);
+    m_idList->clear();
+
+    int currentRow = 0;
+    int visibleIndex = 0;
+    for (int index = 0; index < ids.size(); ++index) {
+        const QString content = widgetReferenceContent(
+            m_currentItem, widgetType, ids.at(index));
+        if (!filter.isEmpty()
+            && !ids.at(index).contains(filter, Qt::CaseInsensitive)
+            && !content.contains(filter, Qt::CaseInsensitive)
+            && !widgetType.contains(filter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        auto *item = new QTreeWidgetItem(m_idList, {ids.at(index), content});
+        item->setData(0, Qt::UserRole, ids.at(index));
+        item->setToolTip(0, QStringLiteral("%1\n%2")
+            .arg(trs("Control ID: %1").arg(ids.at(index)),
+                 trs("Control Type: %1").arg(widgetTypeDisplayName(widgetType))));
+        item->setToolTip(1, content);
+        if (widgetType == normalizedType(m_options.currentSelection.widgetType)
+            && ids.at(index) == m_options.currentSelection.widgetId.trimmed()) {
+            currentRow = visibleIndex;
+        }
+        ++visibleIndex;
+    }
+
+    if (m_idList->topLevelItemCount() > 0) {
+        m_idList->setCurrentItem(m_idList->topLevelItem(currentRow));
+    }
+    if (m_countLabel != nullptr) {
+        m_countLabel->setText(trs("%1 controls").arg(m_idList->topLevelItemCount()));
+    }
+    updateExtendedPanel();
+    updateSelectionSummary();
+    updateAcceptState();
+}
+
+void ControlReferenceSelectDialog::updateExtendedPanel()
+{
+    const QString widgetType = selectedWidgetType();
+    const QString widgetId = selectedWidgetId();
+    const QString selectionKey = widgetType + QStringLiteral("|") + widgetId;
+    const bool supportsExt = supportsExtendedSelection(widgetType) && !widgetId.isEmpty();
+    if (m_extendedPanel != nullptr) {
+        m_extendedPanel->setVisible(supportsExt);
+    }
+    if (m_detailPanel != nullptr) {
+        m_detailPanel->setVisible(supportsExt);
+    }
+    if (m_extTypeLabel != nullptr) {
+        m_extTypeLabel->setVisible(supportsExt);
+    }
+    if (m_extTypeCombo != nullptr) {
+        m_extTypeCombo->setVisible(supportsExt);
+        m_extTypeCombo->setEnabled(supportsExt);
+    }
+    if (m_fieldLabel != nullptr) {
+        m_fieldLabel->setVisible(supportsExt);
+    }
+    if (m_fieldCombo != nullptr) {
+        m_fieldCombo->setVisible(supportsExt);
+        m_fieldCombo->setEnabled(supportsExt);
+    }
+    updateRowNumberRowState(supportsExt);
+
+    if (!supportsExt) {
+        if (m_extendedPanel != nullptr) {
+            m_extendedPanel->setProperty("selectionKey", QString());
+        }
+        if (m_fieldCombo != nullptr) {
+            const QSignalBlocker blocker(m_fieldCombo);
+            m_fieldCombo->clear();
+            m_fieldCombo->setEditText(QString());
+        }
+        return;
+    }
+
+    const bool needsReset = m_extendedPanel == nullptr
+        || m_extendedPanel->property("selectionKey").toString() != selectionKey;
+    if (needsReset) {
+        const bool sameSelection = normalizedType(m_options.currentSelection.widgetType) == widgetType
+            && m_options.currentSelection.widgetId.trimmed() == widgetId;
+        const QString extType = sameSelection && !m_options.currentSelection.extType.trimmed().isEmpty()
+            ? m_options.currentSelection.extType.trimmed()
+            : QStringLiteral("currentRow");
+        const int extIndex = m_extTypeCombo != nullptr ? m_extTypeCombo->findData(extType) : -1;
+        if (m_extTypeCombo != nullptr) {
+            const QSignalBlocker blocker(m_extTypeCombo);
+            m_extTypeCombo->setCurrentIndex(extIndex >= 0 ? extIndex : 0);
+        }
+        WidgetRenderState selectedState;
+        const QStringList fieldNames = findDocumentWidgetState(m_currentItem, widgetType, widgetId, &selectedState)
+            ? gridFieldNames(selectedState)
+            : QStringList();
+        if (m_fieldCombo != nullptr) {
+            const QSignalBlocker blocker(m_fieldCombo);
+            m_fieldCombo->clear();
+            for (const QString &fieldName : fieldNames) {
+                m_fieldCombo->addItem(fieldName, fieldName);
+            }
+            m_fieldCombo->setEditText(sameSelection
+                                          ? fieldValueForEditing(extType, m_options.currentSelection.extValue)
+                                          : QString());
+        }
+        if (m_rowNumberSpin != nullptr) {
+            const int storedRowNumber = rowNumberFromStoredValue(extType, m_options.currentSelection.extValue);
+            const int rowNumber = sameSelection && m_options.currentSelection.extRowNumber > 0
+                ? m_options.currentSelection.extRowNumber
+                : sameSelection && storedRowNumber > 0
+                    ? storedRowNumber
+                : 1;
+            m_rowNumberSpin->setValue(rowNumber);
+        }
+        if (m_extendedPanel != nullptr) {
+            m_extendedPanel->setProperty("selectionKey", selectionKey);
+        }
+    }
+
+    updateRowNumberRowState(supportsExt);
+}
+
+void ControlReferenceSelectDialog::updateRowNumberRowState(bool supportsExt)
+{
+    const bool rowNumberMode = m_extTypeCombo != nullptr
+        && m_extTypeCombo->currentData().toString().trimmed() == QLatin1String("rowNumber");
+    if (m_rowNumberSpin != nullptr) {
+        m_rowNumberSpin->setEnabled(supportsExt && rowNumberMode);
+    }
+    if (m_rowNumberRow != nullptr) {
+        m_rowNumberRow->setVisible(supportsExt && rowNumberMode);
+        m_rowNumberRow->setEnabled(supportsExt && rowNumberMode);
+    }
+}
+
+void ControlReferenceSelectDialog::updateAcceptState()
+{
+    if (m_buttonBox != nullptr && m_buttonBox->button(QDialogButtonBox::Ok) != nullptr) {
+        m_buttonBox->button(QDialogButtonBox::Ok)->setEnabled(selection().isValid());
+    }
+}
+
+void ControlReferenceSelectDialog::updateSelectionSummary()
+{
+    if (m_selectionLabel == nullptr) {
+        return;
+    }
+    const QString widgetId = selectedWidgetId();
+    const QString widgetType = selectedWidgetType();
+    m_selectionLabel->setText(widgetId.isEmpty()
+        ? trs("Selected: None")
+        : widgetReferenceContent(m_currentItem, widgetType, widgetId).isEmpty()
+            ? trs("Selected: %1").arg(widgetId)
+            : QStringLiteral("%1  |  %2: %3")
+                  .arg(trs("Selected: %1").arg(widgetId), trs("Content"),
+                       widgetReferenceContent(m_currentItem, widgetType, widgetId)));
+}
+
+QString ControlReferenceSelectDialog::selectedWidgetType() const
+{
+    if (m_singleTypeOnly) {
+        return m_widgetTypes.isEmpty() ? QString() : m_widgetTypes.first();
+    }
+    return m_typeList != nullptr && m_typeList->currentItem() != nullptr
+        ? normalizedType(m_typeList->currentItem()->data(Qt::UserRole).toString())
+        : QString();
+}
+
+QString ControlReferenceSelectDialog::selectedWidgetId() const
+{
+    return m_idList != nullptr && m_idList->currentItem() != nullptr
+        ? m_idList->currentItem()->data(0, Qt::UserRole).toString().trimmed()
+        : QString();
+}
+
+bool ControlReferenceSelectDialog::supportsExtendedSelection(const QString &widgetType) const
+{
+    const QString normalizedWidgetType = normalizedType(widgetType);
+    for (const QString &extendedType : m_options.extendedWidgetTypes) {
+        if (normalizedType(extendedType) == normalizedWidgetType) {
+            return true;
+        }
+    }
+    return false;
+}

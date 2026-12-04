@@ -1,0 +1,271 @@
+#include "workspace/TerminalDeviceDiscoveryLog.h"
+#include "workspace/TerminalDeviceDiscoveryUtils.h"
+
+#include <QDebug>
+
+namespace {
+
+QStringList splitIps(const QString &rawIps)
+{
+    QStringList values;
+    const QStringList parts = rawIps.split(',', Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const QString ip = part.trimmed();
+        if (!ip.isEmpty() && !values.contains(ip, Qt::CaseInsensitive)) {
+            values.append(ip);
+        }
+    }
+    return values;
+}
+
+QStringList collectDeviceIps(const TerminalDeviceRecord &device)
+{
+    QStringList ips;
+    for (const QString &ip : {device.ip1, device.ip2, device.wifiIp}) {
+        const QString trimmed = ip.trimmed();
+        if (!trimmed.isEmpty() && !ips.contains(trimmed, Qt::CaseInsensitive)) {
+            ips.append(trimmed);
+        }
+    }
+    return ips;
+}
+
+bool isWirelessPrefix(const QString &prefix)
+{
+    const QString lowered = prefix.trimmed().toLower();
+    return lowered.contains(QStringLiteral("wlan")) || lowered.contains(QStringLiteral("wifi"));
+}
+
+void assignDeviceIps(TerminalDeviceRecord *device, const QStringList &ips, const QString &wifiIp)
+{
+    if (device == nullptr) {
+        return;
+    }
+    device->ip1 = ips.value(0);
+    device->ip2 = ips.value(1);
+    device->wifiIp = wifiIp;
+}
+
+QString makeDeviceId(const QString &deviceId, const QString &dcSn, const QString &path, const QString &sourceIp)
+{
+    if (!deviceId.trimmed().isEmpty()) {
+        return deviceId.trimmed();
+    }
+    if (!dcSn.trimmed().isEmpty()) {
+        return dcSn.trimmed();
+    }
+    if (!path.trimmed().isEmpty()) {
+        return path.trimmed();
+    }
+    return sourceIp.trimmed();
+}
+
+QString joinIps(const QStringList &ips)
+{
+    QStringList values;
+    for (const QString &ip : ips) {
+        const QString trimmed = ip.trimmed();
+        if (!trimmed.isEmpty() && !values.contains(trimmed, Qt::CaseInsensitive)) {
+            values.append(trimmed);
+        }
+    }
+    return values.join(QStringLiteral(","));
+}
+
+QStringList parseIntentSection(const QByteArray &section)
+{
+    QStringList values;
+    const QList<QByteArray> parts = section.split('\x01');
+    values.reserve(parts.size());
+    for (const QByteArray &part : parts) {
+        values.append(QString::fromUtf8(part));
+    }
+    return values;
+}
+
+QStringList collectInterfacePrefixes(const QMap<QString, QString> &fields)
+{
+    QStringList prefixes;
+    for (auto it = fields.cbegin(); it != fields.cend(); ++it) {
+        if (!it.key().endsWith(QStringLiteral("_ipv4")) || it.value().trimmed().isEmpty()) {
+            continue;
+        }
+
+        const QString prefix = it.key().left(it.key().size() - 5).trimmed();
+        if (!prefix.isEmpty() && !prefixes.contains(prefix, Qt::CaseInsensitive)) {
+            prefixes.append(prefix);
+        }
+    }
+    prefixes.sort(Qt::CaseInsensitive);
+    return prefixes;
+}
+
+} // namespace
+
+QMap<QString, QString> TerminalDeviceDiscoveryUtils::buildRequestFields(const QStringList &localIps,
+                                                                        const QString &requestId,
+                                                                        quint16 replyPort)
+{
+    return {
+        {QStringLiteral("id"), requestId.trimmed()},
+        {QStringLiteral("cmd"), QStringLiteral("query_fogthing_agent")},
+        {QStringLiteral("ip"), joinIps(localIps)},
+        {QStringLiteral("reply_port"), QString::number(replyPort)}
+    };
+}
+
+QMap<QString, QString> TerminalDeviceDiscoveryUtils::parsePayloadFields(const QByteArray &payload)
+{
+    const int separatorIndex = payload.indexOf('\x02');
+    if (separatorIndex < 0) {
+        return {};
+    }
+
+    const QStringList keys = parseIntentSection(payload.left(separatorIndex));
+    const QStringList values = parseIntentSection(payload.mid(separatorIndex + 1));
+    QMap<QString, QString> fields;
+    const int count = qMin(keys.size(), values.size());
+    for (int index = 0; index < count; ++index) {
+        const QString key = keys.at(index).trimmed();
+        if (!key.isEmpty()) {
+            fields.insert(key, values.at(index).trimmed());
+        }
+    }
+    return fields;
+}
+
+bool TerminalDeviceDiscoveryUtils::buildEntryFromFields(
+    const QMap<QString, QString> &fields,
+    const QString &sourceIp,
+    TerminalDeviceDiscoveryService::DiscoveryEntry *entry)
+{
+    if (entry == nullptr) {
+        return false;
+    }
+
+    const QString command = fields.value(QStringLiteral("cmd")).trimmed();
+    if (command.compare(QStringLiteral("respone"), Qt::CaseInsensitive) != 0) {
+        const QString ignoredMessage =
+            QStringLiteral("[device_discovery][parse] ignored cmd=%1 source_ip=%2")
+                .arg(command, sourceIp);
+        qDebug().noquote() << ignoredMessage;
+        TerminalDeviceDiscoveryLog::appendLogLine(ignoredMessage);
+        return false;
+    }
+
+    const QString explicitDeviceId = fields.value(QStringLiteral("device_id")).trimmed();
+    const QString dcSn = fields.value(QStringLiteral("dc_sn")).trimmed();
+    const QString path = fields.value(QStringLiteral("path")).trimmed();
+    const QString dcTime = fields.value(QStringLiteral("dc_time")).trimmed();
+    const QString cpuModel = fields.value(QStringLiteral("cpu_model")).trimmed();
+    const QString networkManageMode = fields.value(QStringLiteral("network_manage_mode")).trimmed();
+    const QStringList interfacePrefixes = collectInterfacePrefixes(fields);
+    QStringList ifaceIps;
+    QString wifiIp;
+    for (const QString &prefix : interfacePrefixes) {
+        const QString ip = fields.value(prefix + QStringLiteral("_ipv4")).trimmed();
+        if (ip.isEmpty()) {
+            continue;
+        }
+        if (isWirelessPrefix(prefix)) {
+            if (wifiIp.isEmpty()) {
+                wifiIp = ip;
+            }
+            continue;
+        }
+        if (!ifaceIps.contains(ip, Qt::CaseInsensitive)) {
+            ifaceIps.append(ip);
+        }
+    }
+
+    entry->sourceIp = sourceIp;
+    entry->device.sourceIp = sourceIp;
+    entry->device.deviceId = makeDeviceId(explicitDeviceId, dcSn, path, sourceIp);
+    entry->device.deviceName = !dcSn.isEmpty() ? dcSn : sourceIp;
+    entry->device.path = path;
+    entry->device.dcTime = dcTime;
+    entry->device.cpuModel = cpuModel;
+    entry->device.networkManageMode = networkManageMode;
+    entry->device.discoveryFields = fields;
+    entry->device.model = cpuModel;
+    entry->device.mac = interfacePrefixes.isEmpty()
+                            ? QString()
+                            : fields.value(interfacePrefixes.first() + QStringLiteral("_mac")).trimmed();
+    assignDeviceIps(&entry->device, ifaceIps, wifiIp);
+    entry->device.online = true;
+    const QString mappedMessage =
+        QStringLiteral("[device_discovery][mapped] source_ip=%1 device_id=%2 dc_sn=%3 dc_time=%4 network_manage_mode=%5 cpu_model=%6 path=%7 ip1=%8 ip2=%9 wifi_ip=%10 mac=%11")
+            .arg(entry->device.sourceIp,
+                 entry->device.deviceId,
+                 entry->device.deviceName,
+                 entry->device.dcTime,
+                 entry->device.networkManageMode,
+                 entry->device.cpuModel,
+                 entry->device.path,
+                 entry->device.ip1,
+                 entry->device.ip2,
+                 entry->device.wifiIp,
+                 entry->device.mac);
+    qDebug().noquote() << mappedMessage;
+    TerminalDeviceDiscoveryLog::appendLogLine(mappedMessage);
+    return true;
+}
+
+QList<TerminalDeviceRecord> TerminalDeviceDiscoveryUtils::mergeEntries(
+    const QList<TerminalDeviceDiscoveryService::DiscoveryEntry> &entries)
+{
+    QList<TerminalDeviceRecord> devices;
+    for (const TerminalDeviceDiscoveryService::DiscoveryEntry &entry : entries) {
+        bool merged = false;
+        for (TerminalDeviceRecord &device : devices) {
+            if (device.deviceId != entry.device.deviceId) {
+                continue;
+            }
+
+            QStringList ifaceIps = {device.ip1, device.ip2};
+            for (const QString &ip : collectDeviceIps(entry.device)) {
+                if (ip.compare(entry.device.wifiIp, Qt::CaseInsensitive) == 0) {
+                    if (device.wifiIp.trimmed().isEmpty()) {
+                        device.wifiIp = ip;
+                    }
+                    continue;
+                }
+                if (!ifaceIps.contains(ip, Qt::CaseInsensitive)) {
+                    ifaceIps.append(ip);
+                }
+            }
+            assignDeviceIps(&device, ifaceIps, device.wifiIp);
+            if (device.model.trimmed().isEmpty()) {
+                device.model = entry.device.model;
+            }
+            if (device.dcTime.trimmed().isEmpty()) {
+                device.dcTime = entry.device.dcTime;
+            }
+            if (device.path.trimmed().isEmpty()) {
+                device.path = entry.device.path;
+            }
+            if (device.cpuModel.trimmed().isEmpty()) {
+                device.cpuModel = entry.device.cpuModel;
+            }
+            if (device.networkManageMode.trimmed().isEmpty()) {
+                device.networkManageMode = entry.device.networkManageMode;
+            }
+            if (device.mac.trimmed().isEmpty()) {
+                device.mac = entry.device.mac;
+            }
+            for (auto it = entry.device.discoveryFields.cbegin(); it != entry.device.discoveryFields.cend(); ++it) {
+                if (!device.discoveryFields.contains(it.key())) {
+                    device.discoveryFields.insert(it.key(), it.value());
+                }
+            }
+            device.online = device.online || entry.device.online;
+            merged = true;
+            break;
+        }
+
+        if (!merged) {
+            devices.append(entry.device);
+        }
+    }
+    return devices;
+}

@@ -1,0 +1,427 @@
+// HMI Lua adapter for the existing CTNHttpUtil. API shape follows the
+// reviewed tn-bi-server adapter; host cancellation and thread ownership are HMI-local.
+#include "runtime/runtime_http_lua.h"
+#include "runtime/runtime_lua_util.h"
+#include "eutils_http.h"
+#include <curl/curl.h>
+#include "eutils_arm_v3.h"
+#include <cmath>
+#include <algorithm>
+#include <limits>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <atomic>
+#include <thread>
+#include <stdexcept>
+extern "C" {
+#include "lua.h"
+#include "lauxlib.h"
+#include "tolua++.h"
+}
+
+namespace tn_hmi_http_client {
+namespace {
+const char* typeName="tn.CTNHttpUtil";
+int jsonNull;
+struct LuaClient {
+    std::atomic<CTNHttpUtil*> client{nullptr};
+    CUILuaUtil* ui=nullptr;
+    const std::thread::id owner=std::this_thread::get_id();
+    lua_State* state=nullptr;
+    int progressRef=LUA_NOREF;
+    std::atomic<int> activeCalls{0};
+    std::atomic<bool> gcPending{false};
+};
+enum Method {
+    NEW,REQUEST,GET,POST,PUT,PATCH,DEL,HEAD,OPTIONS,POST_JSON,POST_FORM,MULTIPART,UPLOAD_RAW,DOWNLOAD,BATCH,
+    BASE,TIMEOUT,HEADER,DEL_HEADER,CLEAR_HEADERS,USER_AGENT,REDIRECT,CROSS_ORIGIN,DECOMPRESS,VERIFY,CA,CERT,
+    AUTH,BEARER,TOKEN,API_KEY,CLEAR_AUTH,COOKIE,JAR,FLUSH,DEL_COOKIES,PROXY,LOW_SPEED,MAX_RESPONSE,MAX_DOWNLOAD,
+    BATCH_MEMORY,CONNECTIONS,PROGRESS,CANCEL,CLOSE,ERROR_TEXT,INFO,GET_BODY
+};
+struct Context {
+    Method method=NEW;
+    CUILuaUtil* ui=nullptr;
+    std::vector<CTNHttpUtil::Request> requests;
+    std::vector<CTNHttpUtil::Result> results;
+    std::unique_ptr<CTNHttpUtil> pending;
+    std::unique_ptr<CIntent> pendingResponse;
+    std::string error,scratch;
+    std::vector<const void*> jsonStack;
+    std::size_t inputBytes=0;
+    LuaClient* activeSelf=nullptr;
+    lua_State* state=nullptr;
+    lua_State* previousState=nullptr;
+    int progressReference=LUA_NOREF,previousProgress=LUA_NOREF;
+    ~Context(){
+        if(progressReference!=LUA_NOREF)luaL_unref(state,LUA_REGISTRYINDEX,progressReference);
+        if(activeSelf){activeSelf->state=previousState;activeSelf->progressRef=previousProgress;
+            if(activeSelf->activeCalls.fetch_sub(1)==1&&activeSelf->gcPending.load())
+                delete activeSelf->client.exchange(nullptr);}
+    }
+};
+int absolute(lua_State* L,int index) {return index<0?lua_gettop(L)+index+1:index;}
+void field(lua_State* L,int table,const char* name) {
+    table=absolute(L,table);lua_pushstring(L,name);lua_rawget(L,table);
+}
+std::string text(lua_State* L,int index,bool optional=false) {
+    if(optional&&(lua_isnoneornil(L,index)))return "";
+    if(lua_type(L,index)==LUA_TBOOLEAN)return lua_toboolean(L,index)?"true":"false";
+    if(lua_type(L,index)==LUA_TNUMBER){const auto n=lua_tonumber(L,index);if(!std::isfinite(n))throw std::invalid_argument("expected a finite number");char buffer[64];std::snprintf(buffer,sizeof(buffer),"%.17g",n);return buffer;}
+    if(lua_type(L,index)!=LUA_TSTRING&&lua_type(L,index)!=LUA_TNUMBER)
+        throw std::invalid_argument("expected a string");
+    size_t length=0;const char* bytes=lua_tolstring(L,index,&length);
+    if(length>64*1024*1024)throw std::invalid_argument("HTTP string exceeds 64 MiB; use a file stream");
+    return std::string(bytes,length);
+}
+double number(lua_State* L,int index,double fallback) {
+    if(lua_isnoneornil(L,index))return fallback;
+    if(lua_type(L,index)!=LUA_TNUMBER||!std::isfinite(lua_tonumber(L,index)))throw std::invalid_argument("expected a finite number");
+    return lua_tonumber(L,index);
+}
+int integer(lua_State* L,int index,int fallback) {
+    const double value=number(L,index,fallback);
+    if(value<std::numeric_limits<int>::min()||value>std::numeric_limits<int>::max()||std::floor(value)!=value)
+        throw std::invalid_argument("integer is out of range");
+    return static_cast<int>(value);
+}
+std::uint64_t bytes(lua_State* L,int index,std::uint64_t fallback=0) {
+    const double value=number(L,index,static_cast<double>(fallback));
+    if(value<0||value>9007199254740991.0||std::floor(value)!=value)throw std::invalid_argument("byte limit is out of range");
+    return static_cast<std::uint64_t>(value);
+}
+bool boolean(lua_State* L,int index,bool fallback=false) {
+    if(lua_isnoneornil(L,index))return fallback;
+    if(lua_type(L,index)!=LUA_TBOOLEAN)throw std::invalid_argument("expected a boolean");
+    return lua_toboolean(L,index)!=0;
+}
+LuaClient* object(lua_State* L,int index) {
+    auto* value=static_cast<LuaClient*>(lua_touserdata(L,index));
+    if(!value||!lua_getmetatable(L,index))throw std::invalid_argument("expected CTNHttpUtil object");
+    luaL_getmetatable(L,typeName);const bool matches=lua_rawequal(L,-1,-2)!=0;lua_pop(L,2);
+    if(!matches)throw std::invalid_argument("expected CTNHttpUtil object");
+    if(value->owner!=std::this_thread::get_id())
+        throw std::invalid_argument("CTNHttpUtil belongs to another thread; create a client inside each worker");
+    return value;
+}
+std::string auth(lua_State* L,int index,const std::string& fallback="basic") {
+    if(lua_isnoneornil(L,index))return fallback;
+    if(lua_type(L,index)!=LUA_TSTRING)throw std::invalid_argument("authentication type must be a string");
+    auto name=text(L,index);
+    for(char& c:name)if(c>='A'&&c<='Z')c+='a'-'A';
+    if(name=="none"||name=="basic"||name=="digest"||name=="bearer"||name=="ntlm"||name=="negotiate"||name=="any")return name;
+    throw std::invalid_argument("unknown authentication type");
+}
+void account(Context& ctx,std::size_t count) {
+    if(count>64*1024*1024||ctx.inputBytes>64*1024*1024-count)throw std::invalid_argument("Lua in-memory request data exceeds 64 MiB; use a file stream");
+    ctx.inputBytes+=count;
+}
+void pairs(lua_State* L,int index,std::vector<std::pair<std::string,std::string>>& out,Context& ctx) {
+    if(lua_isnil(L,index))return;if(!lua_istable(L,index))throw std::invalid_argument("headers/query/form must be a table");
+    index=absolute(L,index);const auto count=lua_objlen(L,index);
+    if(count>4096)throw std::invalid_argument("too many request fields");
+    if(count) {
+        for(std::size_t i=1;i<=count;++i) {
+            lua_rawgeti(L,index,static_cast<int>(i));if(!lua_istable(L,-1))throw std::invalid_argument("expected {name,value} pair");
+            out.emplace_back();lua_rawgeti(L,-1,1);out.back().first=text(L,-1);lua_pop(L,1);
+            lua_rawgeti(L,-1,2);out.back().second=text(L,-1);lua_pop(L,2);
+            account(ctx,out.back().first.size()+out.back().second.size());
+        }
+    }else {
+        lua_pushnil(L);
+        while(lua_next(L,index)) {
+            if(lua_type(L,-2)!=LUA_TSTRING)throw std::invalid_argument("request field name must be string");
+            out.emplace_back();out.back().first=text(L,-2);out.back().second=text(L,-1);
+            account(ctx,out.back().first.size()+out.back().second.size());lua_pop(L,1);
+            if(out.size()>4096)throw std::invalid_argument("too many request fields");
+        }
+    }
+}
+void jsonString(Context& ctx,const char* text,std::size_t size,std::string& out) {
+    static const char hex[]="0123456789abcdef";out+='"';
+    for(std::size_t i=0;i<size;++i) {
+        if((i & 16383)==0 && ctx.ui && ctx.ui->allThreadStop())
+            throw std::runtime_error("HTTP request was cancelled");
+        const unsigned char c=text[i];
+        if(c=='"'||c=='\\'){out+='\\';out+=static_cast<char>(c);}
+        else if(c<32){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}
+        else out+=static_cast<char>(c);
+        if(out.size()>64*1024*1024)throw std::invalid_argument("JSON request too large");
+    }out+='"';
+}
+void json(lua_State* L,int index,std::string& out,Context& ctx,int depth=0) {
+    if(depth>64)throw std::invalid_argument("JSON nesting is too deep");index=absolute(L,index);
+    if(out.size()>64*1024*1024)throw std::invalid_argument("JSON request too large");
+    if(ctx.ui && ctx.ui->allThreadStop())throw std::runtime_error("HTTP request was cancelled");
+    switch(lua_type(L,index)) {
+    case LUA_TNIL:out+="null";return;
+    case LUA_TLIGHTUSERDATA:if(lua_touserdata(L,index)==&jsonNull){out+="null";return;}break;
+    case LUA_TBOOLEAN:out+=lua_toboolean(L,index)?"true":"false";return;
+    case LUA_TNUMBER:{const auto n=number(L,index,0);char buffer[64];std::snprintf(buffer,sizeof(buffer),"%.17g",n);out+=buffer;return;}
+    case LUA_TSTRING:{size_t size=0;const char* value=lua_tolstring(L,index,&size);jsonString(ctx,value,size,out);return;}
+    case LUA_TTABLE:{
+        const void* identity=lua_topointer(L,index);
+        if(std::find(ctx.jsonStack.begin(),ctx.jsonStack.end(),identity)!=ctx.jsonStack.end())throw std::invalid_argument("JSON table contains a cycle");
+        ctx.jsonStack.push_back(identity);const auto length=lua_objlen(L,index);bool first=true;
+        if(length) {
+            out+='[';for(std::size_t i=1;i<=length;++i){if(!first)out+=',';first=false;lua_rawgeti(L,index,static_cast<int>(i));json(L,-1,out,ctx,depth+1);lua_pop(L,1);}out+=']';
+        }else {
+            out+='{';lua_pushnil(L);while(lua_next(L,index)){
+                if(lua_type(L,-2)!=LUA_TSTRING)throw std::invalid_argument("JSON object keys must be strings");
+                if(!first)out+=',';first=false;size_t size=0;const char* name=lua_tolstring(L,-2,&size);jsonString(ctx,name,size,out);out+=':';
+                json(L,-1,out,ctx,depth+1);lua_pop(L,1);
+            }out+='}';
+        }ctx.jsonStack.pop_back();return;
+    }
+    default:break;
+    }throw std::invalid_argument("unsupported JSON value");
+}
+void parse(lua_State* L,int index,CTNHttpUtil::Request& req,Context& ctx) {
+    if(!lua_istable(L,index))throw std::invalid_argument("request must be a table");index=absolute(L,index);
+    field(L,index,"method");if(!lua_isnil(L,-1))req.method=text(L,-1);lua_pop(L,1);
+    field(L,index,"url");req.url=text(L,-1);lua_pop(L,1);
+    for(const auto& name:{"headers","query","form"}) {
+        field(L,index,name);pairs(L,-1,std::strcmp(name,"headers")==0?req.headers:std::strcmp(name,"query")==0?req.query:req.fields,ctx);
+        if(std::strcmp(name,"form")==0&&!lua_isnil(L,-1))req.bodyKind=CTNHttpUtil::Request::FORM;lua_pop(L,1);
+    }
+    field(L,index,"removeHeaders");if(!lua_isnil(L,-1)) {
+        if(!lua_istable(L,-1)||lua_objlen(L,-1)>256)throw std::invalid_argument("invalid removeHeaders");
+        const auto length=lua_objlen(L,-1);for(std::size_t i=1;i<=length;++i){lua_rawgeti(L,-1,static_cast<int>(i));req.removeHeaders.push_back(text(L,-1));lua_pop(L,1);}
+    }lua_pop(L,1);
+    int bodies=req.bodyKind==CTNHttpUtil::Request::FORM?1:0;
+    field(L,index,"body");if(!lua_isnil(L,-1)){++bodies;req.body=text(L,-1);account(ctx,req.body.size());}lua_pop(L,1);
+    field(L,index,"json");if(!lua_isnil(L,-1)){
+        ++bodies;if(lua_type(L,-1)==LUA_TSTRING)req.body=text(L,-1);else json(L,-1,req.body,ctx);
+        account(ctx,req.body.size());
+        const bool contentType=std::any_of(req.headers.begin(),req.headers.end(),[](const auto& h){std::string key=h.first;for(char& c:key)if(c>='A'&&c<='Z')c+='a'-'A';return key=="content-type";});
+        if(!contentType)req.headers.emplace_back("Content-Type","application/json;charset=UTF-8");
+    }lua_pop(L,1);
+    field(L,index,"uploadFile");if(!lua_isnil(L,-1)){
+        ++bodies;req.bodyKind=CTNHttpUtil::Request::SEGMENTS;req.parts.push_back({CTNHttpUtil::BodyPart::FILE_BYTES,text(L,-1)});
+    }lua_pop(L,1);
+    field(L,index,"parts");if(!lua_isnil(L,-1)){
+        ++bodies;req.bodyKind=CTNHttpUtil::Request::SEGMENTS;
+        if(!lua_istable(L,-1)||lua_objlen(L,-1)>1024)throw std::invalid_argument("invalid body parts");
+        const auto length=lua_objlen(L,-1);for(std::size_t i=1;i<=length;++i) {
+            lua_rawgeti(L,-1,static_cast<int>(i));if(!lua_istable(L,-1))throw std::invalid_argument("body part must be table");
+            req.parts.emplace_back();field(L,-1,"text");
+            if(!lua_isnil(L,-1)){req.parts.back().kind=CTNHttpUtil::BodyPart::TEXT;req.parts.back().value=text(L,-1);account(ctx,req.parts.back().value.size());lua_pop(L,1);}
+            else {lua_pop(L,1);field(L,-1,"file");req.parts.back().value=text(L,-1);lua_pop(L,1);field(L,-1,"base64");req.parts.back().kind=boolean(L,-1)?CTNHttpUtil::BodyPart::FILE_BASE64:CTNHttpUtil::BodyPart::FILE_BYTES;lua_pop(L,1);}
+            lua_pop(L,1);
+        }
+    }lua_pop(L,1);
+    field(L,index,"multipart");if(!lua_isnil(L,-1)){
+        // form fields may accompany multipart files; this is one body format.
+        if(req.bodyKind==CTNHttpUtil::Request::FORM)--bodies;++bodies;req.bodyKind=CTNHttpUtil::Request::MULTIPART;
+        if(!lua_istable(L,-1)||lua_objlen(L,-1)>256)throw std::invalid_argument("invalid multipart files");
+        const auto length=lua_objlen(L,-1);for(std::size_t i=1;i<=length;++i){
+            lua_rawgeti(L,-1,static_cast<int>(i));if(!lua_istable(L,-1))throw std::invalid_argument("multipart file must be table");
+            req.files.emplace_back();field(L,-1,"name");req.files.back().name=text(L,-1);lua_pop(L,1);
+            field(L,-1,"path");req.files.back().path=text(L,-1);lua_pop(L,1);
+            field(L,-1,"filename");req.files.back().filename=text(L,-1,true);lua_pop(L,1);
+            field(L,-1,"contentType");req.files.back().contentType=text(L,-1,true);lua_pop(L,2);
+        }
+    }lua_pop(L,1);
+    if(bodies>1)throw std::invalid_argument("choose one request body format");
+    field(L,index,"downloadFile");req.downloadFile=text(L,-1,true);lua_pop(L,1);
+    field(L,index,"resume");req.resume=boolean(L,-1);lua_pop(L,1);
+    field(L,index,"timeoutMs");req.timeoutMs=integer(L,-1,0);lua_pop(L,1);
+    field(L,index,"connectTimeoutMs");req.connectTimeoutMs=integer(L,-1,0);lua_pop(L,1);
+    field(L,index,"maxResponseBytes");req.maxResponseBytes=bytes(L,-1);lua_pop(L,1);
+    field(L,index,"maxDownloadBytes");req.maxDownloadBytes=bytes(L,-1);lua_pop(L,1);
+    field(L,index,"maxRetries");req.maxRetries=integer(L,-1,0);lua_pop(L,1);
+    field(L,index,"allowUnsafeRetry");req.allowUnsafeRetry=boolean(L,-1);lua_pop(L,1);
+    field(L,index,"auth");if(!lua_isnil(L,-1)){
+        req.authOverride=true;
+        if(lua_isboolean(L,-1)){if(lua_toboolean(L,-1))throw std::invalid_argument("auth must be false or a table");}
+        else {
+            if(!lua_istable(L,-1))throw std::invalid_argument("auth must be false or a table");
+            field(L,-1,"type");ctx.scratch=text(L,-1);lua_pop(L,1);
+            if(ctx.scratch=="token"||ctx.scratch=="apiKey")req.authType="none";
+            else {field(L,-1,"type");req.authType=auth(L,-1,"none");lua_pop(L,1);}
+            field(L,-1,"user");req.authUser=text(L,-1,true);lua_pop(L,1);
+            field(L,-1,"password");req.authPassword=text(L,-1,true);lua_pop(L,1);
+            field(L,-1,"token");req.authToken=text(L,-1,true);lua_pop(L,1);
+            field(L,-1,"header");req.authHeader=text(L,-1,true);lua_pop(L,1);
+            field(L,-1,"prefix");req.authPrefix=text(L,-1,true);lua_pop(L,1);
+        }
+    }lua_pop(L,1);
+}
+void stringField(lua_State* L,const char* name,const std::string& value){lua_pushlstring(L,value.data(),value.size());lua_setfield(L,-2,name);}
+void numberField(lua_State* L,const char* name,double value){lua_pushnumber(L,value);lua_setfield(L,-2,name);}
+void boolField(lua_State* L,const char* name,bool value){lua_pushboolean(L,value);lua_setfield(L,-2,name);}
+void response(lua_State* L,Context& ctx,const CTNHttpUtil::Result& r) {
+    luaL_getmetatable(L,"CIntent");const bool registered=lua_istable(L,-1)!=0;lua_pop(L,1);
+    if(!registered)throw std::runtime_error("CIntent Lua binding is not registered");
+    ctx.pendingResponse=std::make_unique<CIntent>();r.toIntent(*ctx.pendingResponse);
+    tolua_pushusertype_and_takeownership(L,ctx.pendingResponse.get(),"CIntent");
+    ctx.pendingResponse.release();
+
+}
+int progress(void* data,double dt,double dn,double ut,double un) noexcept {
+    auto* self=static_cast<LuaClient*>(data);auto* L=self->state;
+    if(self->progressRef==LUA_NOREF)return 0;
+    if(!lua_checkstack(L,8))return -1;
+    const int top=lua_gettop(L);lua_rawgeti(L,LUA_REGISTRYINDEX,self->progressRef);
+    lua_pushnumber(L,dt);lua_pushnumber(L,dn);lua_pushnumber(L,ut);lua_pushnumber(L,un);
+    if(lua_pcall(L,4,1,0)!=0){lua_settop(L,top);return -1;}
+    const int abort=lua_toboolean(L,-1);lua_settop(L,top);return abort;
+}
+bool cancellation(void* data) {
+    auto* ui=static_cast<CUILuaUtil*>(data);
+    return ui && ui->allThreadStop();
+}
+int protectedCall(lua_State* L) {
+    auto& ctx=*static_cast<Context*>(lua_touserdata(L,1));
+    bool failed=false;
+    try {
+        if(!lua_checkstack(L,256))throw std::runtime_error("cannot grow HTTP Lua stack");
+        if(ctx.method==NEW){
+            ctx.pending=std::make_unique<CTNHttpUtil>();
+            auto* self=static_cast<LuaClient*>(lua_newuserdata(L,sizeof(LuaClient)));new(self)LuaClient;
+            luaL_getmetatable(L,typeName);lua_setmetatable(L,-2);lua_newtable(L);lua_setfenv(L,-2);
+            self->client.store(ctx.pending.release());self->state=L;self->ui=ctx.ui;
+            return 1;
+        }
+        auto* self=object(L,2);ctx.activeSelf=self;ctx.state=L;ctx.previousState=self->state;
+        ctx.previousProgress=self->progressRef;self->state=L;self->activeCalls.fetch_add(1);
+        auto* pointer=self->client.load();
+        if(self->gcPending.load()||!pointer)throw std::invalid_argument("CTNHttpUtil object was collected");
+        auto& client=*pointer;
+        if(ctx.method<=BATCH) {
+            if(cancellation(self->ui))throw std::runtime_error("HTTP request was cancelled before sending");
+            // A temporary registry root lasts only for this call. Keeping the
+            // closure in the userdata environment allows callback->client cycles
+            // to be collected when neither is reachable by the script.
+            lua_getfenv(L,2);field(L,-1,"progress");
+            if(lua_isfunction(L,-1)){ctx.progressReference=luaL_ref(L,LUA_REGISTRYINDEX);self->progressRef=ctx.progressReference;lua_pop(L,1);}
+            else {lua_pop(L,2);self->progressRef=LUA_NOREF;}
+            if(ctx.method==BATCH) {
+                if(!lua_istable(L,3)||lua_objlen(L,3)>10000)throw std::invalid_argument("batch requires at most 10000 requests");
+                const auto length=lua_objlen(L,3);ctx.requests.resize(length);
+                for(std::size_t i=0;i<length;++i){lua_rawgeti(L,3,static_cast<int>(i+1));parse(L,-1,ctx.requests[i],ctx);lua_pop(L,1);}
+                int concurrency=4,timeout=120000;
+                if(!lua_isnoneornil(L,4)){if(!lua_istable(L,4))throw std::invalid_argument("batch options must be table");field(L,4,"concurrency");concurrency=integer(L,-1,4);lua_pop(L,1);field(L,4,"timeoutMs");timeout=integer(L,-1,120000);lua_pop(L,1);}
+                if(cancellation(self->ui))throw std::runtime_error("HTTP request was cancelled before sending");
+                client.setCancellationCallback(cancellation,self->ui);client.batch(ctx.requests,ctx.results,concurrency,timeout);
+                lua_createtable(L,static_cast<int>(ctx.results.size()),0);for(std::size_t i=0;i<ctx.results.size();++i){response(L,ctx,ctx.results[i]);lua_rawseti(L,-2,static_cast<int>(i+1));}return 1;
+            }
+            ctx.requests.resize(1);auto& req=ctx.requests[0];
+            if(ctx.method==REQUEST)parse(L,3,req,ctx);
+            else {
+                // Build an options table without mutating the caller's table.
+                lua_newtable(L);const int options=lua_gettop(L);
+                int extra=4;
+                if(ctx.method==POST||ctx.method==PUT||ctx.method==PATCH||ctx.method==POST_JSON||ctx.method==POST_FORM||ctx.method==MULTIPART||ctx.method==UPLOAD_RAW||ctx.method==DOWNLOAD)extra=5;
+                if(!lua_isnoneornil(L,extra)){if(!lua_istable(L,extra))throw std::invalid_argument("request options must be table");lua_pushnil(L);while(lua_next(L,extra)){lua_pushvalue(L,-2);lua_pushvalue(L,-2);lua_rawset(L,options);lua_pop(L,1);}}
+                lua_pushvalue(L,3);lua_setfield(L,options,"url");
+                const char* verb=ctx.method==GET||ctx.method==DOWNLOAD?"GET":ctx.method==HEAD?"HEAD":ctx.method==OPTIONS?"OPTIONS":ctx.method==DEL?"DELETE":ctx.method==PUT||ctx.method==UPLOAD_RAW?"PUT":ctx.method==PATCH?"PATCH":"POST";
+                lua_pushstring(L,verb);lua_setfield(L,options,"method");
+                const char* bodyKey=ctx.method==POST_JSON?"json":ctx.method==POST_FORM?"form":ctx.method==MULTIPART?"multipart":ctx.method==UPLOAD_RAW?"uploadFile":ctx.method==DOWNLOAD?"downloadFile":"body";
+                if(extra==5){lua_pushvalue(L,4);lua_setfield(L,options,bodyKey);}parse(L,options,req,ctx);lua_pop(L,1);
+            }
+            if(cancellation(self->ui))throw std::runtime_error("HTTP request was cancelled before sending");
+            ctx.results.resize(1);client.setCancellationCallback(cancellation,self->ui);client.execute(req,ctx.results[0]);
+            response(L,ctx,ctx.results[0]);return 1;
+        }
+        switch(ctx.method) {
+        case BASE:client.setBaseUrl(text(L,3));break;
+        case TIMEOUT:client.setTimeout(integer(L,3,120000),integer(L,4,10000));break;
+        case HEADER:client.setHeader(text(L,3),text(L,4));break;
+        case DEL_HEADER:client.delHeader(text(L,3));break;
+        case CLEAR_HEADERS:client.clearHeaders();break;
+        case USER_AGENT:client.setUserAgent(text(L,3));break;
+        case REDIRECT:client.enableFollowRedirect(boolean(L,3),integer(L,4,5));break;
+        case CROSS_ORIGIN:client.allowCrossOriginRedirect(boolean(L,3));break;
+        case DECOMPRESS:client.enableAutoDecompress(boolean(L,3));break;
+        case VERIFY:client.enableSSLVerify(boolean(L,3));break;
+        case CA:client.setCAFile(text(L,3));break;
+        case CERT:client.setClientCertificate(text(L,3),text(L,4),text(L,5,true));break;
+        case AUTH:client.setAuth(auth(L,3),text(L,4,true),text(L,5,true));break;
+        case BEARER:client.setBearerToken(text(L,3));break;
+        case TOKEN:client.setToken(text(L,3),text(L,4),text(L,5,true));break;
+        case API_KEY:client.setApiKey(text(L,3),text(L,4));break;
+        case CLEAR_AUTH:client.clearAuth();break;
+        case COOKIE:client.enableCookie(boolean(L,3,true));break;
+        case JAR:client.setCookieJar(text(L,3));break;
+        case FLUSH:if(!client.flushCookies())throw std::runtime_error(client.error());break;
+        case DEL_COOKIES:client.clearCookies();break;
+        case PROXY:client.setProxy(text(L,3),text(L,4,true),text(L,5,true),auth(L,6));break;
+        case LOW_SPEED:client.setLowSpeed(integer(L,3,1),integer(L,4,30));break;
+        case MAX_RESPONSE:client.setMaxResponseSize(bytes(L,3));break;
+        case MAX_DOWNLOAD:client.setMaxDownloadSize(bytes(L,3));break;
+        case BATCH_MEMORY:client.setBatchMemoryLimit(bytes(L,3));break;
+        case CONNECTIONS:client.setConnectionLimits(integer(L,3,16),integer(L,4,8),integer(L,5,60));break;
+        case PROGRESS:{
+            if(!lua_isnoneornil(L,3)&&!lua_isfunction(L,3))throw std::invalid_argument("progress callback must be function or nil");
+            client.setProgressCallback(lua_isfunction(L,3)?progress:nullptr,self);if(!client.error().empty())throw std::runtime_error(client.error());
+            lua_getfenv(L,2);lua_pushvalue(L,3);lua_setfield(L,-2,"progress");lua_pop(L,1);break;
+        }
+        case CANCEL:client.cancel();lua_pushboolean(L,1);return 1;
+        case CLOSE:client.close();if(client.error().empty()){lua_getfenv(L,2);lua_pushnil(L);lua_setfield(L,-2,"progress");lua_pop(L,1);}break;
+        case GET_BODY:{
+            tolua_Error argumentError;
+            if(!tolua_isusertype(L,3,"CIntent",0,&argumentError))throw std::invalid_argument("getBody expects CIntent response");
+            auto* intent=static_cast<CIntent*>(tolua_tousertype(L,3,nullptr));
+            if(!intent)throw std::invalid_argument("invalid CIntent response");
+            ctx.scratch=client.getBody(*intent);lua_pushlstring(L,ctx.scratch.data(),ctx.scratch.size());return 1;
+        }
+        case ERROR_TEXT:ctx.scratch=client.error();lua_pushlstring(L,ctx.scratch.data(),ctx.scratch.size());return 1;
+        case INFO:{const auto* info=curl_version_info(CURLVERSION_NOW);lua_newtable(L);lua_pushstring(L,info->version);lua_setfield(L,-2,"curlVersion");boolField(L,"https",(info->features&CURL_VERSION_SSL)!=0);boolField(L,"http2",(info->features&CURL_VERSION_HTTP2)!=0);boolField(L,"ntlm",(info->features&CURL_VERSION_NTLM)!=0);boolField(L,"negotiate",(info->features&CURL_VERSION_SPNEGO)!=0);boolField(L,"gzip",(info->features&CURL_VERSION_LIBZ)!=0);boolField(L,"asyncDns",(info->features&CURL_VERSION_ASYNCHDNS)!=0);boolField(L,"threadedRuntime",(info->features&CURL_VERSION_THREADSAFE)!=0);return 1;}
+        default:throw std::invalid_argument("unknown HTTP client method");
+        }
+        ctx.error=client.error();if(!ctx.error.empty())throw std::runtime_error(ctx.error);
+        lua_pushboolean(L,1);return 1;
+    }catch(const std::exception& ex){failed=true;ctx.error=ex.what();}
+    catch(...){failed=true;ctx.error="HTTP client operation failed";}
+    if(failed){lua_pushnil(L);lua_pushlstring(L,ctx.error.data(),ctx.error.size());return 2;}return 0;
+}
+int invoke(lua_State* L) {
+    const int args=lua_gettop(L);
+    if(args>32||!lua_checkstack(L,args+16)){lua_pushnil(L);lua_pushliteral(L,"too many HTTP arguments");return 2;}
+    Context ctx;ctx.method=static_cast<Method>(lua_tointeger(L,lua_upvalueindex(1)));
+    ctx.ui=static_cast<CUILuaUtil*>(lua_touserdata(L,lua_upvalueindex(3)));
+    // Context owns every C++ allocation. Lua longjmp stays inside pcall, so all
+    // input/output buffers are destroyed even if Lua allocation/callback fails.
+    lua_pushvalue(L,lua_upvalueindex(2));lua_pushlightuserdata(L,&ctx);
+    for(int i=1;i<=args;++i)lua_pushvalue(L,i);
+    const int status=lua_pcall(L,args+1,LUA_MULTRET,0);
+    if(status!=0){lua_pushnil(L);lua_insert(L,-2);return 2;}
+    return lua_gettop(L)-args;
+}
+int collect(lua_State* L) {
+    auto* self=static_cast<LuaClient*>(lua_touserdata(L,1));if(!self)return 0;
+    // GC can run on a different page worker. Never touch the Lua stack/state
+    // borrowed by an active call or dereference the host from destruction.
+    self->gcPending.store(true);
+    if(self->activeCalls.load()==0) {
+        try { delete self->client.exchange(nullptr); } catch(...) {}
+    }
+    return 0;
+}
+void method(lua_State* L,const char* name,Method id,CUILuaUtil* ui) {
+    lua_pushinteger(L,id);lua_pushcfunction(L,protectedCall);
+    lua_pushlightuserdata(L,ui);lua_pushcclosure(L,invoke,3);lua_setfield(L,-2,name);
+}
+}
+void registerLua(lua_State* L,CUILuaUtil* ui) {
+    const int top=lua_gettop(L);
+    luaL_newmetatable(L,typeName);lua_pushcfunction(L,collect);lua_setfield(L,-2,"__gc");lua_pushvalue(L,-1);lua_setfield(L,-2,"__index");
+    lua_pushliteral(L,"CTNHttpUtil");lua_setfield(L,-2,"__metatable");
+    const std::pair<const char*,Method> methods[]={
+        {"request",REQUEST},{"get",GET},{"post",POST},{"put",PUT},{"patch",PATCH},{"del",DEL},{"head",HEAD},{"options",OPTIONS},
+        {"postJson",POST_JSON},{"postForm",POST_FORM},{"postMultipart",MULTIPART},{"uploadRaw",UPLOAD_RAW},{"download",DOWNLOAD},{"batch",BATCH},
+        {"setBaseUrl",BASE},{"setTimeout",TIMEOUT},{"setHeader",HEADER},{"delHeader",DEL_HEADER},{"clearHeaders",CLEAR_HEADERS},{"setUserAgent",USER_AGENT},
+        {"enableFollowRedirect",REDIRECT},{"allowCrossOriginRedirect",CROSS_ORIGIN},{"enableAutoDecompress",DECOMPRESS},{"enableSSLVerify",VERIFY},
+        {"setCAFile",CA},{"setClientCertificate",CERT},{"setAuth",AUTH},{"setBearerToken",BEARER},{"setToken",TOKEN},{"setApiKey",API_KEY},{"clearAuth",CLEAR_AUTH},
+        {"enableCookie",COOKIE},{"setCookieJar",JAR},{"flushCookies",FLUSH},{"clearCookies",DEL_COOKIES},{"setProxy",PROXY},{"setLowSpeed",LOW_SPEED},
+        {"setMaxResponseSize",MAX_RESPONSE},{"setMaxDownloadSize",MAX_DOWNLOAD},{"setBatchMemoryLimit",BATCH_MEMORY},{"setConnectionLimits",CONNECTIONS},
+        {"setProgressCallback",PROGRESS},{"cancel",CANCEL},{"close",CLOSE},{"error",ERROR_TEXT},{"info",INFO},{"getBody",GET_BODY}
+    };
+    for(const auto& entry:methods)method(L,entry.first,entry.second,ui);
+    lua_newtable(L);method(L,"new",NEW,ui);lua_pushlightuserdata(L,&jsonNull);lua_setfield(L,-2,"NULL");
+    lua_newtable(L);method(L,"__call",NEW,ui);lua_setmetatable(L,-2);lua_setglobal(L,"CTNHttpUtil");lua_settop(L,top);
+}
+}
+
+

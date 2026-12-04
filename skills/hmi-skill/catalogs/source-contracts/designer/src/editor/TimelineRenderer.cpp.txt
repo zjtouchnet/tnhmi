@@ -1,0 +1,651 @@
+#include "editor/TimelineRenderer.h"
+
+#include <algorithm>
+
+#include <QColor>
+#include <QDateTime>
+#include <QFontMetricsF>
+#include <QHash>
+#include <QMetaType>
+#include <QPainter>
+#include <QPainterPath>
+#include <QSet>
+#include <QVariantList>
+
+namespace {
+
+struct TimelineEntry
+{
+    QString lane;
+    QString title;
+    QString content;
+    QString state;
+    QColor color;
+    qint64 start = 0;
+    qint64 end = 0;
+};
+
+struct TimelineEntriesCacheEntry
+{
+    QVariantList values;
+    bool mergeAdjacent = false;
+    QList<TimelineEntry> entries;
+};
+
+QColor colorProp(const QVariantMap &props, const char *key, const char *fallback)
+{
+    const QColor value(props.value(QString::fromLatin1(key), QString::fromLatin1(fallback)).toString());
+    return value.isValid() ? value : QColor(QString::fromLatin1(fallback));
+}
+
+bool isVariantList(const QVariant &value)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    return value.metaType().id() == QMetaType::QVariantList;
+#else
+    return value.type() == QVariant::List;
+#endif
+}
+
+qint64 timeValue(const QVariant &value, qint64 fallback)
+{
+    const QString text = value.toString().trimmed();
+    if (!text.isEmpty()) {
+        QDateTime dateTime = QDateTime::fromString(text, Qt::ISODateWithMs);
+        if (!dateTime.isValid()) dateTime = QDateTime::fromString(text, Qt::ISODate);
+        if (!dateTime.isValid()) dateTime = QDateTime::fromString(text, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        if (dateTime.isValid()) return dateTime.toMSecsSinceEpoch();
+        bool ok = false;
+        const qint64 number = text.toLongLong(&ok);
+        if (ok) return number;
+    }
+    return fallback;
+}
+
+QList<TimelineEntry> entriesFromProps(const QVariantMap &props)
+{
+    QList<TimelineEntry> result;
+    const QVariant raw = props.value(QStringLiteral("value"));
+    const QVariantList values = isVariantList(raw) ? raw.toList() : QVariantList();
+    const bool mergeAdjacent = props.value(QStringLiteral("mergeAdjacent"), false).toBool();
+    thread_local QList<TimelineEntriesCacheEntry> cache;
+    for (int index = 0; index < cache.size(); ++index) {
+        const TimelineEntriesCacheEntry &cached = cache.at(index);
+        if (cached.mergeAdjacent == mergeAdjacent
+            && cached.values.size() == values.size()
+            && cached.values.constData() == values.constData()) {
+            if (index > 0) cache.move(index, 0);
+            return cache.first().entries;
+        }
+    }
+    const qint64 base = QDateTime(QDate(2026, 8, 8), QTime(8, 0)).toMSecsSinceEpoch();
+    for (int index = 0; index < values.size(); ++index) {
+        const QVariantMap map = values.at(index).toMap();
+        if (map.isEmpty()) continue;
+        TimelineEntry entry;
+        entry.lane = map.value(QStringLiteral("lane"), map.value(QStringLiteral("name"))).toString().trimmed();
+        entry.title = map.value(QStringLiteral("title"), map.value(QStringLiteral("state"))).toString().trimmed();
+        entry.content = map.value(QStringLiteral("content"), map.value(QStringLiteral("description"))).toString().trimmed();
+        entry.state = map.value(QStringLiteral("state"), entry.title).toString().trimmed();
+        entry.color = QColor(map.value(QStringLiteral("color"), QStringLiteral("#1677FF")).toString());
+        if (!entry.color.isValid()) entry.color = QColor(QStringLiteral("#1677FF"));
+        entry.start = timeValue(map.value(QStringLiteral("start"), map.value(QStringLiteral("time"))),
+                                base + index * 3600000LL);
+        entry.end = timeValue(map.value(QStringLiteral("end")), entry.start);
+        if (entry.end < entry.start) std::swap(entry.start, entry.end);
+        if (entry.lane.isEmpty()) entry.lane = QStringLiteral("Lane %1").arg(index + 1);
+        if (entry.title.isEmpty()) entry.title = entry.state;
+        result.push_back(entry);
+    }
+    std::stable_sort(result.begin(), result.end(), [](const TimelineEntry &left, const TimelineEntry &right) {
+        return left.start < right.start;
+    });
+    if (mergeAdjacent) {
+        QList<TimelineEntry> merged;
+        for (const TimelineEntry &entry : result) {
+            if (!merged.isEmpty()) {
+                TimelineEntry &last = merged.last();
+                if (last.lane == entry.lane && last.state == entry.state && last.color == entry.color
+                    && entry.start <= last.end + 1) {
+                    last.end = qMax(last.end, entry.end);
+                    continue;
+                }
+            }
+            merged.push_back(entry);
+        }
+        result.swap(merged);
+    }
+    cache.prepend(TimelineEntriesCacheEntry{values, mergeAdjacent, result});
+    while (cache.size() > 8) cache.removeLast();
+    return result;
+}
+
+QPair<qint64, qint64> timeRange(const QList<TimelineEntry> &entries, const QVariantMap &props)
+{
+    qint64 minimum = 0;
+    qint64 maximum = 1;
+    if (!entries.isEmpty()) {
+        minimum = entries.first().start;
+        maximum = qMax(entries.first().start, entries.first().end);
+        for (const TimelineEntry &entry : entries) {
+            minimum = qMin(minimum, entry.start);
+            maximum = qMax(maximum, qMax(entry.start, entry.end));
+        }
+    }
+    if (props.value(QStringLiteral("rangeMode"), QStringLiteral("auto")).toString() == QStringLiteral("fixed")) {
+        minimum = timeValue(props.value(QStringLiteral("rangeStart")), minimum);
+        maximum = timeValue(props.value(QStringLiteral("rangeEnd")), maximum);
+    }
+    if (maximum <= minimum) maximum = minimum + 3600000LL;
+    const qint64 padding = qMax<qint64>(1, (maximum - minimum) / 40);
+    return qMakePair(minimum - padding, maximum + padding);
+}
+
+QString formattedTime(qint64 value, const QVariantMap &props)
+{
+    QString format = props.value(QStringLiteral("timeFormat"), QStringLiteral("HH:mm")).toString().trimmed();
+    if (format.isEmpty()) format = QStringLiteral("HH:mm");
+    return QDateTime::fromMSecsSinceEpoch(value).toString(format);
+}
+
+QString formattedDuration(qint64 milliseconds)
+{
+    const qint64 seconds = qMax<qint64>(0, milliseconds / 1000);
+    if (seconds >= 3600) return QStringLiteral("%1h %2m").arg(seconds / 3600).arg((seconds % 3600) / 60);
+    if (seconds >= 60) return QStringLiteral("%1m").arg(seconds / 60);
+    return QStringLiteral("%1s").arg(seconds);
+}
+
+qreal timePosition(qint64 value, qint64 minimum, qint64 maximum, qreal start, qreal length)
+{
+    const qreal ratio = qBound<qreal>(0.0,
+        static_cast<qreal>(value - minimum) / static_cast<qreal>(qMax<qint64>(1, maximum - minimum)), 1.0);
+    return start + ratio * length;
+}
+
+void drawFrame(QPainter *painter, const QRectF &rect, const QVariantMap &props)
+{
+    painter->fillRect(rect, colorProp(props, "backgroundColor", "#FFFFFF"));
+    const qreal width = qMax(0, props.value(QStringLiteral("borderWidth"), 1).toInt());
+    if (width > 0.0) {
+        painter->setPen(QPen(colorProp(props, "borderColor", "#D0D7DE"), width));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRect(rect.adjusted(width / 2.0, width / 2.0, -width / 2.0, -width / 2.0));
+    }
+}
+
+void drawAxis(QPainter *painter, const QRectF &axisRect, qint64 minimum, qint64 maximum,
+              const QVariantMap &props, bool vertical)
+{
+    if (!props.value(QStringLiteral("showAxis"), true).toBool()) return;
+    const QColor axisColor = colorProp(props, "axisColor", "#98A2B3");
+    const QColor gridColor = colorProp(props, "gridColor", "#EAECF0");
+    painter->setFont(QFont(painter->font().family(), qMax(7, props.value(QStringLiteral("fontSize"), 9).toInt())));
+    for (int tick = 0; tick <= 4; ++tick) {
+        const qreal ratio = tick / 4.0;
+        const qint64 value = minimum + qRound64((maximum - minimum) * ratio);
+        painter->setPen(QPen(axisColor, 1.0));
+        if (vertical) {
+            const qreal y = axisRect.top() + axisRect.height() * ratio;
+            painter->drawLine(QPointF(axisRect.left(), y), QPointF(axisRect.left() + 5.0, y));
+            painter->drawText(QRectF(axisRect.left() + 8.0, y - 9.0, axisRect.width() - 8.0, 18.0),
+                              Qt::AlignLeft | Qt::AlignVCenter, formattedTime(value, props));
+        } else {
+            const qreal x = axisRect.left() + axisRect.width() * ratio;
+            painter->drawLine(QPointF(x, axisRect.top()), QPointF(x, axisRect.top() + 5.0));
+            const qreal labelWidth = 72.0;
+            painter->drawText(QRectF(x - labelWidth / 2.0, axisRect.top() + 6.0, labelWidth, axisRect.height() - 6.0),
+                              Qt::AlignHCenter | Qt::AlignTop, formattedTime(value, props));
+        }
+    }
+    Q_UNUSED(gridColor);
+}
+
+void paintStateTimeline(QPainter *painter, const QRectF &rect, const QVariantMap &props)
+{
+    const QList<TimelineEntry> entries = entriesFromProps(props);
+    QPair<qint64, qint64> range = timeRange(entries, props);
+    const bool showAxis = props.value(QStringLiteral("showAxis"), true).toBool();
+    const bool showGrid = props.value(QStringLiteral("showGrid"), true).toBool();
+    const bool showNow = props.value(QStringLiteral("showNow"), false).toBool();
+    const bool showLabels = props.value(QStringLiteral("showLaneLabels"), true).toBool();
+    const bool showStateText = props.value(QStringLiteral("showStateText"), true).toBool();
+    const bool showDuration = props.value(QStringLiteral("showDuration"), false).toBool();
+    const qreal axisHeight = showAxis ? 28.0 : 0.0;
+    const bool showLegend = props.value(QStringLiteral("showLegend"), true).toBool();
+    const bool legendAtTop = props.value(QStringLiteral("legendPosition"), QStringLiteral("bottom")).toString()
+        == QStringLiteral("top");
+    const qreal legendHeight = showLegend ? 24.0 : 0.0;
+    const qreal headerWidth = showLabels
+        ? qBound(50, props.value(QStringLiteral("laneHeaderWidth"), 90).toInt(), 240) : 0.0;
+    const bool compactBars = !showAxis && !showGrid && !showNow && !showLabels
+        && !showLegend && !showStateText && !showDuration;
+    if (compactBars && !entries.isEmpty()) {
+        range.first = entries.first().start;
+        range.second = qMax(entries.first().start, entries.first().end);
+        for (const TimelineEntry &entry : entries) {
+            range.first = qMin(range.first, entry.start);
+            range.second = qMax(range.second, qMax(entry.start, entry.end));
+        }
+        if (range.second <= range.first) range.second = range.first + 1;
+    }
+    QRectF plot(rect.left() + headerWidth,
+                rect.top() + (legendAtTop ? legendHeight : 0.0),
+                qMax<qreal>(1.0, rect.width() - headerWidth),
+                qMax<qreal>(1.0, rect.height() - axisHeight - legendHeight));
+
+    QStringList lanes;
+    QSet<QString> seenLanes;
+    QHash<QString, QList<const TimelineEntry *>> entriesByLane;
+    for (const TimelineEntry &entry : entries) {
+        if (!seenLanes.contains(entry.lane)) {
+            seenLanes.insert(entry.lane);
+            lanes.push_back(entry.lane);
+        }
+        entriesByLane[entry.lane].push_back(&entry);
+    }
+    if (lanes.isEmpty()) lanes << QStringLiteral("\u8BBE\u5907 1") << QStringLiteral("\u8BBE\u5907 2");
+    const qreal availableLaneHeight = plot.height() / qMax(1, lanes.size());
+    const qreal laneHeight = compactBars ? availableLaneHeight
+        : qMin<qreal>(qMax(18, props.value(QStringLiteral("laneHeight"), 32).toInt()), availableLaneHeight);
+    const QColor textColor = colorProp(props, "textColor", "#344054");
+    const QColor rowColor = colorProp(props, "rowBackgroundColor", "#F8FAFC");
+    const int maximumItems = qMax(1, props.value(QStringLiteral("maxVisibleItems"), 100).toInt());
+    int drawnItems = 0;
+    if (showGrid) {
+        painter->setPen(QPen(colorProp(props, "gridColor", "#EAECF0"), 1.0));
+        for (int tick = 0; tick <= 4; ++tick) {
+            const qreal x = plot.left() + plot.width() * tick / 4.0;
+            painter->drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+        }
+    }
+    painter->setFont(QFont(painter->font().family(), qMax(7, props.value(QStringLiteral("fontSize"), 9).toInt())));
+    for (int laneIndex = 0; laneIndex < lanes.size(); ++laneIndex) {
+        const qreal y = plot.top() + laneIndex * laneHeight;
+        if (y >= plot.bottom()) break;
+        const qreal rowGap = compactBars ? 0.0 : 2.0;
+        const QRectF row(plot.left(), y, plot.width(), qMin(laneHeight - rowGap, plot.bottom() - y));
+        painter->fillRect(row, rowColor);
+        if (showLabels) {
+            painter->setPen(textColor);
+            painter->drawText(QRectF(rect.left(), y, headerWidth - 8.0, row.height()),
+                              Qt::AlignRight | Qt::AlignVCenter,
+                              painter->fontMetrics().elidedText(lanes.at(laneIndex), Qt::ElideRight,
+                                                                 qMax(10, qRound(headerWidth - 10.0))));
+        }
+        const QList<const TimelineEntry *> laneEntries = entriesByLane.value(lanes.at(laneIndex));
+        for (const TimelineEntry *entryPointer : laneEntries) {
+            if (drawnItems >= maximumItems) break;
+            const TimelineEntry &entry = *entryPointer;
+            if (entry.end < range.first || entry.start > range.second) continue;
+            qreal x1 = timePosition(entry.start, range.first, range.second, plot.left(), plot.width());
+            qreal x2 = entry.end > entry.start
+                ? timePosition(entry.end, range.first, range.second, plot.left(), plot.width()) : x1 + 4.0;
+            if (x2 - x1 < 3.0) x2 = x1 + 3.0;
+            const qreal segmentInset = compactBars ? 0.0 : 3.0;
+            QRectF segment(x1, row.top() + segmentInset, qMin(x2, row.right()) - x1,
+                           qMax<qreal>(3.0, row.height() - segmentInset * 2.0));
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(entry.color);
+            if (compactBars) painter->drawRect(segment);
+            else painter->drawRoundedRect(segment, 2.0, 2.0);
+            if (showStateText && segment.width() > 30.0) {
+                painter->setPen(entry.color.lightness() < 150 ? Qt::white : QColor(QStringLiteral("#101828")));
+                QString stateText = entry.state;
+                if (showDuration && entry.end > entry.start) {
+                    const qint64 seconds = (entry.end - entry.start) / 1000;
+                    stateText += QStringLiteral(" (%1m)").arg(seconds / 60);
+                }
+                const QString label = painter->fontMetrics().elidedText(stateText, Qt::ElideRight,
+                                                                         qMax(4, qRound(segment.width() - 8.0)));
+                painter->drawText(segment.adjusted(4.0, 0.0, -4.0, 0.0), Qt::AlignCenter, label);
+            }
+            ++drawnItems;
+        }
+    }
+    const QRectF axis(plot.left(), plot.bottom(), plot.width(), axisHeight);
+    drawAxis(painter, axis, range.first, range.second, props, false);
+    if (showNow) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now >= range.first && now <= range.second) {
+            const qreal x = timePosition(now, range.first, range.second, plot.left(), plot.width());
+            painter->setPen(QPen(colorProp(props, "nowColor", "#D92D20"), 1.0, Qt::DashLine));
+            painter->drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+        }
+    }
+    if (showLegend) {
+        qreal x = plot.left();
+        const qreal y = legendAtTop ? rect.top() : rect.bottom() - legendHeight;
+        QSet<QString> seen;
+        for (const TimelineEntry &entry : entries) {
+            const QString key = entry.state + entry.color.name();
+            if (seen.contains(key)) continue;
+            seen.insert(key);
+            painter->fillRect(QRectF(x, y + 5.0, 10.0, 10.0), entry.color);
+            painter->setPen(textColor);
+            painter->drawText(QRectF(x + 14.0, y, 100.0, 20.0), Qt::AlignLeft | Qt::AlignVCenter, entry.state);
+            x += qMin<qreal>(120.0, 24.0 + painter->fontMetrics().horizontalAdvance(entry.state));
+            if (x > plot.right() - 60.0) break;
+        }
+    }
+}
+
+void drawEventCard(QPainter *painter, const QRectF &card, const TimelineEntry &entry,
+                   const QVariantMap &props, bool compact)
+{
+    const bool cardStyle = props.value(QStringLiteral("visualStyle"), QStringLiteral("minimal")).toString()
+        == QStringLiteral("cards");
+    if (cardStyle) {
+        painter->setPen(QPen(colorProp(props, "cardBorderColor", "#D0D5DD"), 1.0));
+        painter->setBrush(colorProp(props, "cardBackgroundColor", "#FFFFFF"));
+        const qreal radius = qBound(0, props.value(QStringLiteral("cardRadius"), 4).toInt(), 20);
+        painter->drawRoundedRect(card, radius, radius);
+    }
+    const QRectF contentRect = card.adjusted(cardStyle ? 7.0 : 2.0, 3.0, cardStyle ? -7.0 : -2.0, -3.0);
+    painter->setPen(colorProp(props, "textColor", "#101828"));
+    QFont titleFont = painter->font();
+    titleFont.setPointSize(qMax(7, props.value(QStringLiteral("fontSize"), 9).toInt()));
+    titleFont.setBold(true);
+    painter->setFont(titleFont);
+    qreal contentTop = contentRect.top();
+    if (props.value(QStringLiteral("showTime"), true).toBool()) {
+        painter->setPen(colorProp(props, "secondaryTextColor", "#667085"));
+        painter->drawText(QRectF(contentRect.left(), contentTop, contentRect.width(), 16.0),
+                          Qt::AlignLeft | Qt::AlignVCenter, formattedTime(entry.start, props));
+        contentTop += 16.0;
+    }
+    if (props.value(QStringLiteral("showTitle"), true).toBool()) {
+        const QString title = painter->fontMetrics().elidedText(entry.title, Qt::ElideRight,
+                                                                 qMax(4, qRound(contentRect.width())));
+        painter->drawText(QRectF(contentRect.left(), contentTop, contentRect.width(), 18.0),
+                          Qt::AlignLeft | Qt::AlignVCenter, title);
+        contentTop += 18.0;
+    }
+    if (props.value(QStringLiteral("showDuration"), true).toBool() && entry.end > entry.start) {
+        painter->setPen(colorProp(props, "secondaryTextColor", "#667085"));
+        painter->drawText(QRectF(contentRect.left(), contentTop, contentRect.width(), 16.0),
+                          Qt::AlignLeft | Qt::AlignVCenter, formattedDuration(entry.end - entry.start));
+        contentTop += 16.0;
+    }
+    if (!compact && props.value(QStringLiteral("showContent"), true).toBool()) {
+        QFont contentFont = titleFont;
+        contentFont.setBold(false);
+        contentFont.setPointSize(qMax(7, contentFont.pointSize() - 1));
+        painter->setFont(contentFont);
+        painter->setPen(colorProp(props, "secondaryTextColor", "#667085"));
+        const int flags = Qt::AlignLeft | Qt::AlignTop
+            | (props.value(QStringLiteral("wrapContent"), true).toBool() ? Qt::TextWordWrap : Qt::TextSingleLine);
+        painter->drawText(QRectF(contentRect.left(), contentTop,
+                                 contentRect.width(), qMax<qreal>(1.0, contentRect.bottom() - contentTop)),
+                          flags,
+                          entry.content);
+    }
+}
+
+void paintEventTimeline(QPainter *painter, const QRectF &rect, const QVariantMap &props)
+{
+    const QList<TimelineEntry> entries = entriesFromProps(props);
+    const QPair<qint64, qint64> range = timeRange(entries, props);
+    const bool vertical = props.value(QStringLiteral("orientation"), QStringLiteral("horizontal")).toString()
+        == QStringLiteral("vertical");
+    const bool alternate = props.value(QStringLiteral("layout"),
+                                        vertical ? QStringLiteral("oneSide") : QStringLiteral("alternate")).toString()
+        == QStringLiteral("alternate");
+    const qreal nodeSize = qBound(6, props.value(QStringLiteral("nodeSize"), 10).toInt(), 32);
+    const qreal lineWidth = qBound(1, props.value(QStringLiteral("lineWidth"), 2).toInt(), 8);
+    const QColor lineColor = colorProp(props, "lineColor", "#D0D5DD");
+    const int visibleCount = qMin(entries.size(), qMax(1, props.value(QStringLiteral("maxVisibleItems"), 100).toInt()));
+    painter->setClipRect(rect.adjusted(1.0, 1.0, -1.0, -1.0));
+
+    if (vertical) {
+        const qreal axisX = alternate ? rect.center().x() : rect.left() + qMin<qreal>(90.0, rect.width() * 0.28);
+        const qreal top = rect.top() + 18.0;
+        const qreal bottom = rect.bottom() - 18.0;
+        painter->setPen(QPen(lineColor, lineWidth));
+        painter->drawLine(QPointF(axisX, top), QPointF(axisX, bottom));
+        if (props.value(QStringLiteral("showGrid"), true).toBool()) {
+            painter->setPen(QPen(colorProp(props, "gridColor", "#EAECF0"), 1.0));
+            for (int tick = 0; tick <= 4; ++tick) {
+                const qreal y = top + (bottom - top) * tick / 4.0;
+                painter->drawLine(QPointF(rect.left() + 4.0, y), QPointF(rect.right() - 4.0, y));
+            }
+        }
+        if (props.value(QStringLiteral("showAxis"), true).toBool() && !alternate) {
+            painter->setPen(colorProp(props, "axisColor", "#98A2B3"));
+            for (int tick = 0; tick <= 4; ++tick) {
+                const qreal y = top + (bottom - top) * tick / 4.0;
+                const qint64 value = range.first + (range.second - range.first) * tick / 4;
+                painter->drawText(QRectF(rect.left() + 3.0, y - 9.0,
+                                         qMax<qreal>(1.0, axisX - rect.left() - 10.0), 18.0),
+                                  Qt::AlignRight | Qt::AlignVCenter, formattedTime(value, props));
+            }
+        }
+        const qreal cardWidth = alternate
+            ? qMax<qreal>(40.0, (rect.width() - 54.0) / 2.0)
+            : qMax<qreal>(50.0, rect.right() - axisX - 26.0);
+        const qreal cardHeight = qBound<qreal>(34.0, props.value(QStringLiteral("itemHeight"), 58).toInt(), 120.0);
+        for (int index = 0; index < visibleCount; ++index) {
+            const TimelineEntry &entry = entries.at(index);
+            const qreal y = timePosition(entry.start, range.first, range.second, top, bottom - top);
+            const bool leftSide = alternate && (index % 2 != 0);
+            QRectF card(leftSide ? axisX - cardWidth - 20.0 : axisX + 20.0,
+                        y - cardHeight / 2.0, cardWidth, cardHeight);
+            painter->setPen(QPen(entry.color, 1.0));
+            painter->drawLine(QPointF(axisX, y), QPointF(leftSide ? card.right() : card.left(), y));
+            painter->setPen(QPen(entry.color, 2.0));
+            painter->setBrush(colorProp(props, "backgroundColor", "#FFFFFF"));
+            painter->drawEllipse(QPointF(axisX, y), nodeSize / 2.0, nodeSize / 2.0);
+            drawEventCard(painter, card, entry, props, false);
+        }
+        if (props.value(QStringLiteral("showNow"), false).toBool()) {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now >= range.first && now <= range.second) {
+                const qreal y = timePosition(now, range.first, range.second, top, bottom - top);
+                painter->setPen(QPen(colorProp(props, "nowColor", "#D92D20"), 1.0, Qt::DashLine));
+                painter->drawLine(QPointF(rect.left() + 4.0, y), QPointF(rect.right() - 4.0, y));
+            }
+        }
+        return;
+    }
+
+    const qreal axisY = alternate ? rect.center().y() : rect.top() + qMin<qreal>(68.0, rect.height() * 0.32);
+    const qreal left = rect.left() + 18.0;
+    const qreal right = rect.right() - 18.0;
+    painter->setPen(QPen(lineColor, lineWidth));
+    painter->drawLine(QPointF(left, axisY), QPointF(right, axisY));
+    if (props.value(QStringLiteral("showGrid"), true).toBool()) {
+        painter->setPen(QPen(colorProp(props, "gridColor", "#EAECF0"), 1.0));
+        for (int tick = 0; tick <= 4; ++tick) {
+            const qreal x = left + (right - left) * tick / 4.0;
+            painter->drawLine(QPointF(x, rect.top() + 4.0), QPointF(x, rect.bottom() - 4.0));
+        }
+    }
+    if (props.value(QStringLiteral("showAxis"), true).toBool() && !alternate) {
+        painter->setPen(colorProp(props, "axisColor", "#98A2B3"));
+        for (int tick = 0; tick <= 4; ++tick) {
+            const qreal x = left + (right - left) * tick / 4.0;
+            const qint64 value = range.first + (range.second - range.first) * tick / 4;
+            painter->drawText(QRectF(x - 38.0, axisY - 22.0, 76.0, 18.0),
+                              Qt::AlignHCenter | Qt::AlignBottom, formattedTime(value, props));
+        }
+    }
+    const qreal cardWidth = qBound<qreal>(70.0, props.value(QStringLiteral("itemWidth"), 130).toInt(), 260.0);
+    const qreal cardHeight = qBound<qreal>(34.0, props.value(QStringLiteral("itemHeight"), 58).toInt(),
+                                           qMax<qreal>(34.0, alternate ? rect.height() / 2.0 - 24.0
+                                                                       : rect.bottom() - axisY - 22.0));
+    for (int index = 0; index < visibleCount; ++index) {
+        const TimelineEntry &entry = entries.at(index);
+        const qreal x = timePosition(entry.start, range.first, range.second, left, right - left);
+        const bool upper = alternate && (index % 2 == 0);
+        QRectF card(x - cardWidth / 2.0,
+                    upper ? axisY - cardHeight - 20.0 : axisY + 20.0,
+                    cardWidth, cardHeight);
+        painter->setPen(QPen(entry.color, 1.0));
+        painter->drawLine(QPointF(x, axisY), QPointF(x, upper ? card.bottom() : card.top()));
+        painter->setPen(QPen(entry.color, 2.0));
+        painter->setBrush(colorProp(props, "backgroundColor", "#FFFFFF"));
+        painter->drawEllipse(QPointF(x, axisY), nodeSize / 2.0, nodeSize / 2.0);
+        if (entry.end > entry.start) {
+            const qreal endX = timePosition(entry.end, range.first, range.second, left, right - left);
+            painter->setPen(QPen(entry.color, qMax<qreal>(4.0, nodeSize * 0.55), Qt::SolidLine, Qt::RoundCap));
+            painter->drawLine(QPointF(x, axisY), QPointF(endX, axisY));
+        }
+        drawEventCard(painter, card, entry, props, card.height() < 48.0);
+    }
+    if (props.value(QStringLiteral("showNow"), false).toBool()) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now >= range.first && now <= range.second) {
+            const qreal x = timePosition(now, range.first, range.second, left, right - left);
+            painter->setPen(QPen(colorProp(props, "nowColor", "#D92D20"), 1.0, Qt::DashLine));
+            painter->drawLine(QPointF(x, rect.top() + 4.0), QPointF(x, rect.bottom() - 4.0));
+        }
+    }
+}
+
+void paintMileston(QPainter *painter, const QRectF &rect, const QVariantMap &props)
+{
+    const QList<TimelineEntry> entries = entriesFromProps(props);
+    const int count = qMin(entries.size(), qMax(1, props.value(QStringLiteral("maxVisibleItems"), 100).toInt()));
+    if (count <= 0) return;
+    const qreal nodeSize = qBound(6, props.value(QStringLiteral("nodeSize"), 10).toInt(), 32);
+    const qreal lineWidth = qBound(1, props.value(QStringLiteral("lineWidth"), 2).toInt(), 8);
+    const qreal rowHeight = rect.height() / count;
+    const qreal axisX = rect.left() + qMax<qreal>(12.0, nodeSize / 2.0 + 6.0);
+    const qreal firstY = rect.top() + rowHeight / 2.0;
+    const qreal lastY = rect.top() + (count - 0.5) * rowHeight;
+    painter->setClipRect(rect.adjusted(1.0, 1.0, -1.0, -1.0));
+    painter->setPen(QPen(colorProp(props, "lineColor", "#D0D5DD"), lineWidth));
+    if (count > 1) painter->drawLine(QPointF(axisX, firstY), QPointF(axisX, lastY));
+    for (int index = 0; index < count; ++index) {
+        const TimelineEntry &entry = entries.at(index);
+        const qreal y = rect.top() + (index + 0.5) * rowHeight;
+        const QRectF card(axisX + nodeSize / 2.0 + 8.0, rect.top() + index * rowHeight + 2.0,
+                          qMax<qreal>(1.0, rect.right() - axisX - nodeSize / 2.0 - 12.0),
+                          qMax<qreal>(1.0, rowHeight - 4.0));
+        painter->setPen(QPen(entry.color, 1.0));
+        painter->drawLine(QPointF(axisX, y), QPointF(card.left(), y));
+        painter->setPen(QPen(entry.color, 2.0));
+        painter->setBrush(colorProp(props, "backgroundColor", "#FFFFFF"));
+        painter->drawEllipse(QPointF(axisX, y), nodeSize / 2.0, nodeSize / 2.0);
+        drawEventCard(painter, card, entry, props, rowHeight < 48.0);
+    }
+}
+
+QVariantList defaultStateItems()
+{
+    return {
+        QVariantMap{{QStringLiteral("lane"), QStringLiteral("\u8BBE\u5907 1")}, {QStringLiteral("start"), QStringLiteral("2026-08-08 08:00:00")}, {QStringLiteral("end"), QStringLiteral("2026-08-08 09:20:00")}, {QStringLiteral("state"), QStringLiteral("\u8FD0\u884C")}, {QStringLiteral("color"), QStringLiteral("#12B76A")}},
+        QVariantMap{{QStringLiteral("lane"), QStringLiteral("\u8BBE\u5907 1")}, {QStringLiteral("start"), QStringLiteral("2026-08-08 09:20:00")}, {QStringLiteral("end"), QStringLiteral("2026-08-08 10:10:00")}, {QStringLiteral("state"), QStringLiteral("\u62A5\u8B66")}, {QStringLiteral("color"), QStringLiteral("#F04438")}},
+        QVariantMap{{QStringLiteral("lane"), QStringLiteral("\u8BBE\u5907 2")}, {QStringLiteral("start"), QStringLiteral("2026-08-08 08:20:00")}, {QStringLiteral("end"), QStringLiteral("2026-08-08 10:10:00")}, {QStringLiteral("state"), QStringLiteral("\u5F85\u673A")}, {QStringLiteral("color"), QStringLiteral("#F79009")}}
+    };
+}
+
+QVariantList defaultEventItems()
+{
+    return {
+        QVariantMap{{QStringLiteral("title"), QStringLiteral("\u542F\u52A8")}, {QStringLiteral("content"), QStringLiteral("\u751F\u4EA7\u7EBF\u5DF2\u542F\u52A8")}, {QStringLiteral("start"), QStringLiteral("2026-08-08 08:00:00")}, {QStringLiteral("color"), QStringLiteral("#1677FF")}},
+        QVariantMap{{QStringLiteral("title"), QStringLiteral("\u62A5\u8B66")}, {QStringLiteral("content"), QStringLiteral("\u6E29\u5EA6\u8D85\u9650")}, {QStringLiteral("start"), QStringLiteral("2026-08-08 09:15:00")}, {QStringLiteral("end"), QStringLiteral("2026-08-08 09:42:00")}, {QStringLiteral("color"), QStringLiteral("#F04438")}},
+        QVariantMap{{QStringLiteral("title"), QStringLiteral("\u6062\u590D")}, {QStringLiteral("content"), QStringLiteral("\u8BBE\u5907\u6062\u590D\u6B63\u5E38")}, {QStringLiteral("start"), QStringLiteral("2026-08-08 10:05:00")}, {QStringLiteral("color"), QStringLiteral("#12B76A")}}
+    };
+}
+
+QVariantList defaultMilestonItems()
+{
+    return {
+        QVariantMap{{QStringLiteral("title"), QStringLiteral("\u6B65\u9AA4 1")}, {QStringLiteral("content"), QStringLiteral("\u51C6\u5907\u5B8C\u6210")}, {QStringLiteral("color"), QStringLiteral("#1677FF")}},
+        QVariantMap{{QStringLiteral("title"), QStringLiteral("\u6B65\u9AA4 2")}, {QStringLiteral("content"), QStringLiteral("\u5F00\u59CB\u751F\u4EA7")}, {QStringLiteral("color"), QStringLiteral("#12B76A")}},
+        QVariantMap{{QStringLiteral("title"), QStringLiteral("\u6B65\u9AA4 3")}, {QStringLiteral("content"), QStringLiteral("\u68C0\u9A8C\u5B8C\u6210")}, {QStringLiteral("color"), QStringLiteral("#F79009")}}
+    };
+}
+
+} // namespace
+
+namespace TimelineRenderer {
+
+QVariantMap defaultProps(const QString &widgetType)
+{
+    const QString type = widgetType.trimmed().toLower();
+    const bool stateTimeline = type == QStringLiteral("state_timeline");
+    const bool mileston = type == QStringLiteral("mileston");
+    QVariantMap props;
+    props.insert(QStringLiteral("value"), stateTimeline ? defaultStateItems()
+                                                         : (mileston ? defaultMilestonItems() : defaultEventItems()));
+    props.insert(QStringLiteral("backgroundColor"), QStringLiteral("#FFFFFF"));
+    props.insert(QStringLiteral("borderColor"), QStringLiteral("#D0D7DE"));
+    props.insert(QStringLiteral("borderWidth"), 1);
+    props.insert(QStringLiteral("textColor"), QStringLiteral("#101828"));
+    props.insert(QStringLiteral("secondaryTextColor"), QStringLiteral("#667085"));
+    props.insert(QStringLiteral("fontSize"), 9);
+    if (!mileston) {
+        props.insert(QStringLiteral("showAxis"), true);
+        props.insert(QStringLiteral("showGrid"), true);
+    }
+    props.insert(QStringLiteral("axisColor"), QStringLiteral("#98A2B3"));
+    props.insert(QStringLiteral("gridColor"), QStringLiteral("#EAECF0"));
+    if (!mileston) {
+        props.insert(QStringLiteral("timeFormat"), QStringLiteral("HH:mm"));
+        props.insert(QStringLiteral("rangeMode"), QStringLiteral("auto"));
+        props.insert(QStringLiteral("rangeStart"), QString());
+        props.insert(QStringLiteral("rangeEnd"), QString());
+        props.insert(QStringLiteral("showNow"), false);
+        props.insert(QStringLiteral("nowColor"), QStringLiteral("#D92D20"));
+        props.insert(QStringLiteral("scrollEnabled"), true);
+        props.insert(QStringLiteral("zoomEnabled"), true);
+    }
+    props.insert(QStringLiteral("tooltipEnabled"), true);
+    props.insert(QStringLiteral("selectionEnabled"), true);
+    props.insert(QStringLiteral("maxVisibleItems"), 100);
+    if (stateTimeline) {
+        props.insert(QStringLiteral("showLaneLabels"), true);
+        props.insert(QStringLiteral("laneHeaderWidth"), 90);
+        props.insert(QStringLiteral("laneHeight"), 32);
+        props.insert(QStringLiteral("rowBackgroundColor"), QStringLiteral("#F8FAFC"));
+        props.insert(QStringLiteral("showStateText"), true);
+        props.insert(QStringLiteral("showDuration"), false);
+        props.insert(QStringLiteral("mergeAdjacent"), true);
+        props.insert(QStringLiteral("showLegend"), true);
+        props.insert(QStringLiteral("legendPosition"), QStringLiteral("bottom"));
+    } else {
+        if (!mileston) {
+            props.insert(QStringLiteral("orientation"), QStringLiteral("horizontal"));
+            props.insert(QStringLiteral("layout"), QStringLiteral("alternate"));
+        }
+        props.insert(QStringLiteral("visualStyle"), QStringLiteral("minimal"));
+        props.insert(QStringLiteral("lineColor"), QStringLiteral("#D0D5DD"));
+        props.insert(QStringLiteral("lineWidth"), 2);
+        props.insert(QStringLiteral("nodeSize"), 10);
+        if (!mileston) {
+            props.insert(QStringLiteral("itemWidth"), 130);
+            props.insert(QStringLiteral("itemHeight"), 58);
+        }
+        props.insert(QStringLiteral("showTime"), !mileston);
+        props.insert(QStringLiteral("showTitle"), true);
+        props.insert(QStringLiteral("showContent"), true);
+        props.insert(QStringLiteral("showDuration"), !mileston);
+        props.insert(QStringLiteral("wrapContent"), true);
+        props.insert(QStringLiteral("cardBackgroundColor"), QStringLiteral("#FFFFFF"));
+        props.insert(QStringLiteral("cardBorderColor"), QStringLiteral("#D0D5DD"));
+        props.insert(QStringLiteral("cardRadius"), 4);
+    }
+    return props;
+}
+
+void paint(QPainter *painter, const QRectF &rect, const QString &widgetType, const QVariantMap &props)
+{
+    if (painter == nullptr || !rect.isValid()) return;
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setRenderHint(QPainter::TextAntialiasing, true);
+    drawFrame(painter, rect, props);
+    const QString type = widgetType.trimmed().toLower();
+    if (type == QStringLiteral("state_timeline")) {
+        paintStateTimeline(painter, rect, props);
+    } else if (type == QStringLiteral("mileston")) {
+        paintMileston(painter, rect, props);
+    } else {
+        paintEventTimeline(painter, rect, props);
+    }
+    painter->restore();
+}
+
+} // namespace TimelineRenderer

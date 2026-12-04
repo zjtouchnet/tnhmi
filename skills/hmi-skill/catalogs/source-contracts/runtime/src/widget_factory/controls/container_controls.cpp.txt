@@ -1,0 +1,3447 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "common/TranslationManager.h"
+#include "document/runtime_page.h"
+#include "document/runtime_project.h"
+#include "runtime/runtime_page_host.h"
+#include "runtime/runtime_page_loader.h"
+#include "runtime/scaled_page_widget.h"
+#include "runtime/runtime_action_dispatcher.h"
+#include "service/binding_service.h"
+#include "widget_factory/widget_factory.h"
+#include "document/runtime_widget.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/widget_style_utils.h"
+
+#include <QApplication>
+#include <QAbstractButton>
+#include <QAbstractSlider>
+#include <QCalendarWidget>
+#include <QChildEvent>
+#include <QComboBox>
+#include <QDateTimeEdit>
+#include <QDoubleSpinBox>
+#include <QDynamicPropertyChangeEvent>
+#include <QFont>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QGroupBox>
+#include <QHash>
+#include <QIcon>
+#include <QLabel>
+#include <QListWidget>
+#include <QLineEdit>
+#include <QJsonDocument>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPixmap>
+#include <QPointer>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStyledItemDelegate>
+#include <QTabWidget>
+#include <QTextEdit>
+#include <QThread>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QStringList>
+#include <QStyle>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+#include <algorithm>
+#include <functional>
+#include <vector>
+
+namespace
+{
+
+enum
+{
+    kTreeNodeIdRole = Qt::UserRole,
+    kTreeNodeFolderRole = Qt::UserRole + 21,
+    kTreeNodeImageRole = Qt::UserRole + 22,
+    kTreeNodeDataRole = Qt::UserRole + 23,
+    kLegacyTreeNodeMapRole = Qt::UserRole + 301
+};
+
+QStringList stringListFromVariant(const QVariant& variant)
+{
+    if (variant.type() == QVariant::StringList)
+    {
+        return variant.toStringList();
+    }
+
+    if (variant.type() == QVariant::List)
+    {
+        QStringList result;
+        const QVariantList values = variant.toList();
+        for (int index = 0; index < values.size(); ++index)
+        {
+            const QVariant value = values.at(index);
+            if (value.type() == QVariant::Map)
+            {
+                const QVariantMap item = value.toMap();
+                const QString label = item.value(QStringLiteral("label"),
+                    item.value(QStringLiteral("text"),
+                        item.value(QStringLiteral("name"),
+                            item.value(QStringLiteral("title"))))).toString().trimmed();
+                if (!label.isEmpty())
+                {
+                    result.push_back(label);
+                }
+            }
+            else
+            {
+                const QString text = value.toString().trimmed();
+                if (!text.isEmpty())
+                {
+                    result.push_back(text);
+                }
+            }
+        }
+        return result;
+    }
+
+    const QString text = variant.toString().trimmed();
+    if (text.isEmpty())
+    {
+        return QStringList();
+    }
+
+    const QStringList lines = text.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+    return lines.isEmpty() ? QStringList() << text : lines;
+}
+
+CRuntimePageHost* runtimePageHostForWidget(QWidget* widget)
+{
+    for (QWidget* current = widget; current != NULL; current = current->parentWidget())
+    {
+        const QVariant hostValue = current->property("runtimePageHost");
+        if (!hostValue.isValid())
+        {
+            continue;
+        }
+
+        const quintptr rawPointer = quintptr(hostValue.toULongLong());
+        if (rawPointer != 0)
+        {
+            return reinterpret_cast<CRuntimePageHost*>(rawPointer);
+        }
+    }
+    return NULL;
+}
+
+QString nodeLabel(const QVariantMap& node)
+{
+    return node.value(QStringLiteral("name")).toString().trimmed();
+}
+
+bool treeNodeIsFolder(const QVariantMap& node, bool fallback)
+{
+    const QVariant value = node.value(QStringLiteral("isforder"));
+    if (!value.isValid())
+    {
+        return fallback;
+    }
+
+    if (value.type() == QVariant::String)
+    {
+        return value.toString().trimmed() == QStringLiteral("1");
+    }
+
+    if (value.type() == QVariant::Bool)
+    {
+        return value.toBool();
+    }
+
+    bool ok = false;
+    const int intValue = value.toInt(&ok);
+    return ok && intValue != 0;
+}
+
+void appendTreeNodes(QTreeWidgetItem* parentItem, const QVariant& nodes)
+{
+    const QVariantList nodeList = nodes.toList();
+    for (int index = 0; index < nodeList.size(); ++index)
+    {
+        const QVariant value = nodeList.at(index);
+        QTreeWidgetItem* item = NULL;
+        QVariant childNodes;
+        if (value.type() == QVariant::Map)
+        {
+            const QVariantMap node = value.toMap();
+            const QString label = nodeLabel(node);
+            if (label.isEmpty())
+            {
+                continue;
+            }
+            item = new QTreeWidgetItem(QStringList() << label);
+            item->setData(0, kTreeNodeDataRole, node);
+            item->setData(0,
+                          kTreeNodeIdRole,
+                          node.value(QStringLiteral("id"),
+                                     node.value(QStringLiteral("value"), label)));
+            childNodes = node.value(QStringLiteral("children"));
+            item->setData(0,
+                          kTreeNodeFolderRole,
+                          treeNodeIsFolder(node, !childNodes.toList().isEmpty()));
+            const bool legacyFolderType = node.contains(QStringLiteral("isforder"))
+                || node.contains(QStringLiteral("isfolder"))
+                || node.contains(QStringLiteral("is_forder"))
+                || node.contains(QStringLiteral("isf"));
+            item->setData(0,
+                          kLegacyTreeNodeMapRole,
+                          legacyFolderType ? node : QVariant());
+            item->setData(0, kTreeNodeImageRole,
+                          legacyFolderType ? QVariant() : node.value(QStringLiteral("img")));
+        }
+        else
+        {
+            const QString text = value.toString().trimmed();
+            if (text.isEmpty())
+            {
+                continue;
+            }
+            item = new QTreeWidgetItem(QStringList() << text);
+            item->setData(0, kTreeNodeIdRole, text);
+            item->setData(0, kTreeNodeFolderRole, false);
+            item->setData(0, kTreeNodeImageRole, QString());
+        }
+
+        if (item == NULL)
+        {
+            continue;
+        }
+
+        parentItem->addChild(item);
+        if (childNodes.isValid())
+        {
+            appendTreeNodes(item, childNodes);
+        }
+    }
+}
+
+void populateTabWidget(QTabWidget* tabWidget, const QStringList& tabs, const QIcon& defaultIcon = QIcon())
+{
+    if (tabWidget == NULL)
+    {
+        return;
+    }
+
+    while (tabWidget->count() > 0)
+    {
+        QWidget* page = tabWidget->widget(0);
+        tabWidget->removeTab(0);
+        delete page;
+    }
+
+    for (int index = 0; index < tabs.size(); ++index)
+    {
+        QWidget* page = new QWidget(tabWidget);
+        QLabel* title = new QLabel(tabs.at(index), page);
+        title->setAlignment(Qt::AlignCenter);
+        title->setGeometry(0, 0, 200, 80);
+        tabWidget->addTab(page, defaultIcon, tabs.at(index));
+    }
+}
+
+QVariantList tabEntriesFromVariant(const QVariant& variant)
+{
+    if (variant.type() != QVariant::List)
+    {
+        return QVariantList();
+    }
+
+    QVariantList result;
+    const QVariantList values = variant.toList();
+    for (int index = 0; index < values.size(); ++index)
+    {
+        const QVariantMap entry = values.at(index).toMap();
+        if (!entry.isEmpty())
+        {
+            result.push_back(entry);
+        }
+    }
+    return result;
+}
+
+QString tabEntryText(const QVariantMap& entry)
+{
+    return entry.value(QStringLiteral("name"),
+        entry.value(QStringLiteral("label"),
+            entry.value(QStringLiteral("text"),
+                entry.value(QStringLiteral("title"),
+                    entry.value(QStringLiteral("id")))))).toString().trimmed();
+}
+
+QIcon tabEntryIcon(const QVariantMap& entry, QWidget* control)
+{
+    return control_runtime_utils::entryIcon(entry, control);
+}
+
+QString tabPageText(const QVariantMap& entry)
+{
+    const QString param = entry.value(QStringLiteral("param")).toString().trimmed();
+    return param.isEmpty() ? tabEntryText(entry) : param;
+}
+
+QString tabEntryId(const QVariantMap& entry)
+{
+    return entry.value(QStringLiteral("id")).toString().trimmed();
+}
+
+bool tabEntryVisible(const QVariantMap& entry)
+{
+    return entry.value(QStringLiteral("visible"), true).toBool();
+}
+
+QIcon tabDefaultIcon(const CRuntimeWidget& widget, QWidget* control)
+{
+    const QIcon commonIcon = iconFromPictureConfig(widget.props(), QVariantMap(), control);
+    return commonIcon.isNull()
+        ? iconFromPictureValue(widget.prop(QStringLiteral("iconSource")), control)
+        : commonIcon;
+}
+
+void setObjectPropertyIfChanged(QObject* object, const char* name, const QVariant& value)
+{
+    if (object == NULL || name == NULL)
+    {
+        return;
+    }
+
+    if (object->property(name) != value)
+    {
+        object->setProperty(name, value);
+    }
+}
+
+int tabEntryIndexForProperty(const QVariantList& entries, const QByteArray& propertyName, const QVariant& value)
+{
+    const QString expected = value.toString().trimmed();
+    if (expected.isEmpty())
+    {
+        return -1;
+    }
+
+    for (int index = 0; index < entries.size(); ++index)
+    {
+        const QVariantMap entry = entries.at(index).toMap();
+        QString candidate;
+        if (propertyName == "currentTabId")
+        {
+            candidate = tabEntryId(entry);
+        }
+        else if (propertyName == "currentParam")
+        {
+            candidate = entry.value(QStringLiteral("param")).toString().trimmed();
+        }
+        else
+        {
+            candidate = tabEntryText(entry);
+        }
+
+        if (candidate.compare(expected, Qt::CaseInsensitive) == 0)
+        {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+QWidget* createTabEntryPage(const CRuntimeWidget& widget, const QVariantMap& entry, const QIcon& icon, QWidget* parent)
+{
+    QWidget* page = new QWidget(parent);
+    page->setProperty("tabId", tabEntryId(entry));
+    page->setProperty("tabName", tabEntryText(entry));
+    page->setProperty("tabParam", entry.value(QStringLiteral("param")).toString().trimmed());
+
+    QVBoxLayout* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(10);
+
+    QHBoxLayout* headerLayout = new QHBoxLayout();
+    headerLayout->setContentsMargins(0, 0, 0, 0);
+    headerLayout->setSpacing(8);
+
+    QLabel* iconLabel = new QLabel(page);
+    iconLabel->setVisible(!icon.isNull());
+    if (!icon.isNull())
+    {
+        iconLabel->setPixmap(icon.pixmap(18, 18));
+    }
+    headerLayout->addWidget(iconLabel, 0, Qt::AlignTop);
+
+    QLabel* titleLabel = new QLabel(tabEntryText(entry), page);
+    QFont titleFont = fontFromWidget(widget, titleLabel->font());
+    titleFont.setBold(true);
+    titleLabel->setFont(titleFont);
+    titleLabel->setWordWrap(true);
+    titleLabel->setStyleSheet(QStringLiteral("color:%1;background:transparent;")
+        .arg(textColorForWidget(widget, QColor(QStringLiteral("#1E293B"))).name(QColor::HexArgb)));
+    headerLayout->addWidget(titleLabel, 1);
+    layout->addLayout(headerLayout);
+
+    const QString paramText = entry.value(QStringLiteral("param")).toString().trimmed();
+    QLabel* bodyLabel = new QLabel(paramText.isEmpty() ? tabEntryText(entry) : paramText, page);
+    bodyLabel->setWordWrap(true);
+    bodyLabel->setFont(fontFromWidget(widget, bodyLabel->font()));
+    bodyLabel->setStyleSheet(QStringLiteral("color:%1;background:transparent;")
+        .arg(textColorForWidget(widget, QColor(QStringLiteral("#334155"))).name(QColor::HexArgb)));
+    layout->addWidget(bodyLabel);
+
+    QStringList metaLines;
+    const QString entryId = tabEntryId(entry);
+    if (!entryId.isEmpty())
+    {
+        metaLines.push_back(QStringLiteral("ID: %1").arg(entryId));
+    }
+    if (!paramText.isEmpty())
+    {
+        metaLines.push_back(QStringLiteral("Param: %1").arg(paramText));
+    }
+    if (!metaLines.isEmpty())
+    {
+        QLabel* metaLabel = new QLabel(metaLines.join(QStringLiteral("\n")), page);
+        metaLabel->setWordWrap(true);
+        metaLabel->setFont(fontFromWidget(widget, metaLabel->font()));
+        metaLabel->setStyleSheet(QStringLiteral("color:#64748B;background:transparent;"));
+        layout->addWidget(metaLabel);
+    }
+
+    layout->addStretch(1);
+    return page;
+}
+
+void applyTabPageMetadata(QWidget* page, const QVariantMap& entry)
+{
+    if (page == NULL)
+    {
+        return;
+    }
+
+    page->setProperty("tabId", tabEntryId(entry));
+    page->setProperty("tabName", tabEntryText(entry));
+    page->setProperty("tabParam", entry.value(QStringLiteral("param")).toString().trimmed());
+    page->setProperty("tabEntry", entry);
+}
+
+QString createTabHostedPageInstanceId(const QVariantMap& entry, const QObject* owner, int index)
+{
+    return QStringLiteral("tab:%1:%2:%3")
+        .arg(reinterpret_cast<quintptr>(owner), 0, 16)
+        .arg(tabEntryId(entry).isEmpty() ? QStringLiteral("page") : tabEntryId(entry))
+        .arg(index);
+}
+
+void publishTabOutputsForObject(QObject* object, const QStringList& outputNames)
+{
+    CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(object);
+    if (pageHost != NULL)
+    {
+        pageHost->publishTabOutputsToOwner(outputNames);
+    }
+}
+
+void queueTabOutputPublishForObject(QObject* object, const QStringList& outputNames)
+{
+    CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(object);
+    if (pageHost != NULL)
+    {
+        pageHost->queueTabOutputPublishToOwner(outputNames);
+    }
+}
+
+class CTabOutputChangeEventFilter : public QObject
+{
+public:
+    explicit CTabOutputChangeEventFilter(const QStringList& outputNames,
+                                         QObject* parent = NULL)
+        : QObject(parent)
+        , m_outputNames(outputNames)
+    {
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event)
+    {
+        if (watched == NULL || event == NULL)
+        {
+            return false;
+        }
+
+        bool valueMayHaveChanged = false;
+        if (event->type() == QEvent::DynamicPropertyChange)
+        {
+            const QByteArray propertyName =
+                static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName();
+            valueMayHaveChanged = propertyName == "value"
+                || propertyName == "text"
+                || propertyName == "currentText"
+                || propertyName == "currentTabId"
+                || propertyName == "currentNodeId"
+                || propertyName == "currentIndex"
+                || propertyName == "selectedIndex"
+                || propertyName == "checked";
+        }
+        else
+        {
+            valueMayHaveChanged = event->type() == QEvent::KeyRelease
+                || event->type() == QEvent::MouseButtonRelease
+                || event->type() == QEvent::InputMethod
+                || event->type() == QEvent::FocusOut
+                || event->type() == QEvent::Wheel;
+        }
+
+        if (valueMayHaveChanged)
+        {
+            queueTabOutputPublishForObject(watched, m_outputNames);
+        }
+        return false;
+    }
+
+private:
+    QStringList m_outputNames;
+};
+
+QStringList& hostedPageBuildStack()
+{
+    static thread_local QStringList stack;
+    return stack;
+}
+
+bool stackContainsUiCode(const QStringList& stack, const QString& uiCode)
+{
+    const QString normalizedUiCode = uiCode.trimmed();
+    if (normalizedUiCode.isEmpty())
+    {
+        return false;
+    }
+
+    for (int index = 0; index < stack.size(); ++index)
+    {
+        if (stack.at(index).compare(normalizedUiCode, Qt::CaseInsensitive) == 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+QString currentHostedOwnerUiCode(const QObject* owner)
+{
+    const CRuntimePageHost* currentPageHost = control_runtime_utils::runtimePageHostFromObject(owner);
+    if (currentPageHost == NULL || currentPageHost->page() == NULL)
+    {
+        return QString();
+    }
+
+    return QString::fromStdString(currentPageHost->page()->uiCode()).trimmed();
+}
+
+bool hostedPageWouldReenter(const QObject* owner, const QString& uiCode)
+{
+    const QString normalizedUiCode = uiCode.trimmed();
+    if (normalizedUiCode.isEmpty())
+    {
+        return false;
+    }
+
+    if (stackContainsUiCode(hostedPageBuildStack(), normalizedUiCode))
+    {
+        return true;
+    }
+
+    const QString currentUiCode = currentHostedOwnerUiCode(owner);
+    return !currentUiCode.isEmpty()
+        && currentUiCode.compare(normalizedUiCode, Qt::CaseInsensitive) == 0;
+}
+
+class ScopedHostedPageBuild
+{
+public:
+    ScopedHostedPageBuild(const QObject* owner, const QString& requestedUiCode)
+    {
+        pushIfNeeded(currentHostedOwnerUiCode(owner));
+        pushIfNeeded(requestedUiCode);
+    }
+
+    ~ScopedHostedPageBuild()
+    {
+        QStringList& stack = hostedPageBuildStack();
+        for (int index = m_pushedUiCodes.size() - 1; index >= 0; --index)
+        {
+            const QString& uiCode = m_pushedUiCodes.at(index);
+            if (!stack.isEmpty()
+                && stack.last().compare(uiCode, Qt::CaseInsensitive) == 0)
+            {
+                stack.removeLast();
+                continue;
+            }
+
+            for (int stackIndex = stack.size() - 1; stackIndex >= 0; --stackIndex)
+            {
+                if (stack.at(stackIndex).compare(uiCode, Qt::CaseInsensitive) == 0)
+                {
+                    stack.removeAt(stackIndex);
+                    break;
+                }
+            }
+        }
+    }
+
+private:
+    void pushIfNeeded(const QString& uiCode)
+    {
+        const QString normalizedUiCode = uiCode.trimmed();
+        if (normalizedUiCode.isEmpty())
+        {
+            return;
+        }
+
+        QStringList& stack = hostedPageBuildStack();
+        if (stackContainsUiCode(stack, normalizedUiCode))
+        {
+            return;
+        }
+
+        stack.push_back(normalizedUiCode);
+        m_pushedUiCodes.push_back(normalizedUiCode);
+    }
+
+private:
+    QStringList m_pushedUiCodes;
+};
+
+bool registerHostedPageBindings(
+    CBindingService* bindingService,
+    CRuntimePageHost* pageHost,
+    const CRuntimePage& page,
+    const QString& pageInstanceId)
+{
+    if (bindingService == NULL || pageHost == NULL || pageInstanceId.isEmpty())
+    {
+        return true;
+    }
+
+    if (!bindingService->registerPageBindings(pageInstanceId.toStdString(), page))
+    {
+        return false;
+    }
+
+    if (!bindingService->registerPageHost(pageInstanceId.toStdString(), pageHost))
+    {
+        bindingService->removePageInstanceBindings(pageInstanceId.toStdString());
+        return false;
+    }
+    pageHost->setBindingScope(bindingService, pageInstanceId.toStdString());
+
+    std::vector<CRuntimeBindingResult> bindingResults;
+    if (!bindingService->evaluatePageBindings(pageInstanceId.toStdString(), bindingResults))
+    {
+        bindingService->removePageInstanceBindings(pageInstanceId.toStdString());
+        return false;
+    }
+
+    if (!pageHost->applyBindingResults(bindingResults))
+    {
+        bindingService->removePageInstanceBindings(pageInstanceId.toStdString());
+        return false;
+    }
+
+    return true;
+}
+
+QString tabStyleSheet(const CRuntimeWidget& widget)
+{
+    if (widget.prop(QStringLiteral("legacyTabStyle")).toBool())
+    {
+        const QVariantMap textStyle = widget.prop(QStringLiteral("textStyle")).toMap();
+        int fontSize = textStyle.value(QStringLiteral("size"), 12).toInt();
+        if (fontSize < 8)
+        {
+            fontSize = 12;
+        }
+        // Exact CTNTab CreateFrom stylesheet. Its colors and measurements
+        // are runtime behavior, not merely old-designer metadata.
+        return QStringLiteral(
+            "QTabWidget::pane{border:1px solid #E6E6E6;}"
+            "QTabBar::tab{background-color:#F5F5F5;border:1px solid #E6E6E6;border-bottom:none;"
+            "margin-right:8px;font-size:%1px;font-weight:normal;color:#313233;min-width:60px;"
+            "min-height:25px;border-top-left-radius:3px;border-top-right-radius:3px;}"
+            "QTabBar::tab:selected{background-color:#FFFFFF;color:#313233;font-weight:bold;"
+            "border:1px solid #E6E6E6;border-bottom:none;}")
+            .arg(fontSize);
+    }
+    const QColor border(QStringLiteral("#94A3B8"));
+    const QColor pane = colorFromString(widget.prop(QStringLiteral("backgroundColor")).toString(), QColor(QStringLiteral("#F8FAFC")));
+    const QColor inactive = QColor(QStringLiteral("#E2E8F0"));
+    const QColor active = QColor(QStringLiteral("#FFFFFF"));
+    const QColor text = textColorForWidget(widget, QColor(QStringLiteral("#334155")));
+    return QStringLiteral(
+        "QTabWidget::pane{border:1px solid %1;background:%2;top:-1px;}"
+        "QTabBar::tab{background:%3;border:1px solid %1;border-bottom:none;border-top-left-radius:4px;"
+        "border-top-right-radius:4px;padding:6px 14px;color:%5;min-width:64px;}"
+        "QTabBar::tab:selected{background:%4;}"
+        "QTabBar::tab:!selected{margin-top:2px;}"
+        "QTabBar::tab:selected{margin-top:0px;}")
+        .arg(border.name(QColor::HexArgb))
+        .arg(pane.name(QColor::HexArgb))
+        .arg(inactive.name(QColor::HexArgb))
+        .arg(active.name(QColor::HexArgb))
+        .arg(text.name(QColor::HexArgb));
+}
+
+void populateTreeWidget(QTreeWidget* treeWidget,
+                        const QVariant& nodeValue,
+                        const QVariant& itemValue,
+                        bool expandAll = true)
+{
+    if (treeWidget == NULL)
+    {
+        return;
+    }
+
+    treeWidget->clear();
+    if (nodeValue.isValid())
+    {
+        appendTreeNodes(treeWidget->invisibleRootItem(), nodeValue);
+    }
+    else
+    {
+        const QStringList items = stringListFromVariant(itemValue);
+        for (int index = 0; index < items.size(); ++index)
+        {
+            treeWidget->addTopLevelItem(new QTreeWidgetItem(QStringList() << items.at(index)));
+        }
+    }
+    if (expandAll)
+    {
+        treeWidget->expandAll();
+    }
+}
+
+QIcon treeIconFromConfig(const QVariantMap& treeIcons, const QString& key, QWidget* control)
+{
+    return iconFromPictureValue(treeIcons.value(key), control);
+}
+
+QIcon treeSearchRowIcon(QWidget* control, const QString& kind)
+{
+    const int logicalSize = 16;
+    const qreal ratio = control != NULL ? qMax<qreal>(1.0, control->devicePixelRatioF()) : 1.0;
+    QPixmap pixmap(qRound(logicalSize * ratio), qRound(logicalSize * ratio));
+    pixmap.setDevicePixelRatio(ratio);
+    pixmap.fill(Qt::transparent);
+
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QColor color = control != NULL
+        ? control->palette().color(QPalette::ButtonText)
+        : QColor(QStringLiteral("#475569"));
+    painter.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    if (kind == QStringLiteral("search"))
+    {
+        painter.drawEllipse(QRectF(2.0, 2.0, 8.0, 8.0));
+        painter.drawLine(QPointF(9.0, 9.0), QPointF(14.0, 14.0));
+    }
+    else
+    {
+        const bool expand = kind == QStringLiteral("expand");
+        const qreal firstY = expand ? 4.0 : 7.0;
+        const qreal secondY = expand ? 9.0 : 12.0;
+        const qreal direction = expand ? 1.0 : -1.0;
+        for (qreal y : {firstY, secondY})
+        {
+            painter.drawLine(QPointF(3.0, y), QPointF(8.0, y + 3.0 * direction));
+            painter.drawLine(QPointF(8.0, y + 3.0 * direction), QPointF(13.0, y));
+        }
+    }
+    return QIcon(pixmap);
+}
+
+QIcon cachedLegacyTreeIcon(const QString& imageSource, QWidget* control)
+{
+    const QString source = imageSource.trimmed();
+    if (source.isEmpty())
+    {
+        return QIcon();
+    }
+
+    const int iconSize = control != NULL
+        ? qMax(16, control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control))
+        : 16;
+    const qreal devicePixelRatio = control != NULL
+        ? qMax<qreal>(1.0, control->devicePixelRatioF())
+        : 1.0;
+    const QString cacheKey = source
+        + QLatin1Char('|') + QString::number(iconSize)
+        + QLatin1Char('|') + QString::number(devicePixelRatio, 'f', 3);
+
+    static QHash<QString, QIcon> cache;
+    const QHash<QString, QIcon>::const_iterator cached = cache.constFind(cacheKey);
+    if (cached != cache.constEnd())
+    {
+        return cached.value();
+    }
+
+    const QIcon loaded = iconFromHmiPictureSource(source, control, iconSize);
+    cache.insert(cacheKey, loaded);
+    return loaded;
+}
+
+void assignTreeIconsRecursive(QTreeWidgetItem* item,
+                              const QIcon& folderIcon,
+                              const QIcon& fileIcon,
+                              const QIcon& systemFolderIcon,
+                              const QIcon& systemFileIcon,
+                              QWidget* control,
+                              bool enabled)
+{
+    if (item == NULL)
+    {
+        return;
+    }
+
+    const bool isFolder = item->data(0, kTreeNodeFolderRole).toBool();
+    QIcon nodeIcon;
+    if (enabled)
+    {
+        const QVariantMap legacyNode = item->data(0, kLegacyTreeNodeMapRole).toMap();
+        if (!legacyNode.isEmpty())
+        {
+            const QString imageSource = legacyNode.value(
+                QStringLiteral("img"),
+                legacyNode.value(QStringLiteral("pic_path"))).toString().trimmed();
+            if (!imageSource.isEmpty())
+            {
+                nodeIcon = cachedLegacyTreeIcon(imageSource, control);
+            }
+        }
+        else
+        {
+            const QVariant imageSource = item->data(0, kTreeNodeImageRole);
+            if (imageSource.isValid())
+            {
+                const QIcon customIcon = iconFromPictureValue(imageSource, control);
+                if (!customIcon.isNull())
+                {
+                    nodeIcon = customIcon;
+                }
+            }
+        }
+        if (nodeIcon.isNull())
+        {
+            nodeIcon = isFolder ? folderIcon : fileIcon;
+        }
+        if (nodeIcon.isNull())
+        {
+            nodeIcon = isFolder ? systemFolderIcon : systemFileIcon;
+        }
+    }
+
+    item->setIcon(0, enabled ? nodeIcon : QIcon());
+    for (int index = 0; index < item->childCount(); ++index)
+    {
+        assignTreeIconsRecursive(item->child(index),
+                                 folderIcon,
+                                 fileIcon,
+                                 systemFolderIcon,
+                                 systemFileIcon,
+                                 control,
+                                 enabled);
+    }
+}
+
+void assignTreeCheckBoxesRecursive(QTreeWidgetItem* item, bool enabled)
+{
+    if (item == NULL)
+    {
+        return;
+    }
+
+    Qt::ItemFlags flags = item->flags();
+    if (enabled)
+    {
+        flags |= Qt::ItemIsUserCheckable;
+        item->setFlags(flags);
+        item->setCheckState(0, Qt::Unchecked);
+    }
+    else
+    {
+        flags &= ~Qt::ItemIsUserCheckable;
+        item->setFlags(flags);
+        item->setData(0, Qt::CheckStateRole, QVariant());
+    }
+
+    for (int index = 0; index < item->childCount(); ++index)
+    {
+        assignTreeCheckBoxesRecursive(item->child(index), enabled);
+    }
+}
+
+void assignTreeTextAlignmentRecursive(QTreeWidgetItem* item, Qt::Alignment alignment)
+{
+    if (item == NULL)
+    {
+        return;
+    }
+    item->setTextAlignment(0, alignment);
+    for (int index = 0; index < item->childCount(); ++index)
+    {
+        assignTreeTextAlignmentRecursive(item->child(index), alignment);
+    }
+}
+
+bool filterTreeItemRecursive(QTreeWidgetItem* item, const QString& keyword)
+{
+    if (item == NULL)
+    {
+        return false;
+    }
+
+    bool childVisible = false;
+    for (int index = 0; index < item->childCount(); ++index)
+    {
+        childVisible = filterTreeItemRecursive(item->child(index), keyword) || childVisible;
+    }
+
+    const bool selfVisible = keyword.isEmpty()
+        || item->text(0).contains(keyword, Qt::CaseInsensitive);
+    const bool visible = selfVisible || childVisible;
+    item->setHidden(!visible);
+    return visible;
+}
+
+class CBoundGroupBox : public QGroupBox
+{
+public:
+    explicit CBoundGroupBox(QWidget* parent = NULL)
+        : QGroupBox(parent)
+        , m_background(Qt::transparent)
+        , m_border(QStringLiteral("#94A3B8"))
+        , m_borderWidth(1)
+        , m_borderStyle(Qt::SolidLine)
+        , m_isGroup(false)
+    {
+        setAutoFillBackground(false);
+    }
+
+    void setSourceWidget(const CRuntimeWidget& widget)
+    {
+        m_widget = widget;
+        m_isGroup = QString::fromStdString(widget.widgetType()).trimmed()
+            == QStringLiteral("group");
+        refreshVisuals();
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "text" || propertyName == "title" || propertyName == "value"
+                || propertyName == "backgroundColor" || propertyName == "borderColor"
+                || propertyName == "borderWidth" || propertyName == "borderLineStyle"
+                || propertyName == "textStyle")
+            {
+                syncRuntimeProperty(propertyName);
+                refreshVisuals();
+            }
+        }
+
+        return QGroupBox::event(event);
+    }
+
+    void paintEvent(QPaintEvent* event)
+    {
+        if (!m_isGroup)
+        {
+            QGroupBox::paintEvent(event);
+            return;
+        }
+
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QString title = groupTitle();
+        const QFont titleFont = font();
+        const QFontMetricsF titleMetrics(titleFont);
+        const qreal titleHeight = qMax<qreal>(1.0, titleMetrics.height());
+        const qreal frameInset = m_borderWidth / 2.0;
+        const QRectF frameRect = QRectF(rect()).adjusted(
+            frameInset, frameInset, -frameInset, -frameInset);
+        const qreal lineY = frameRect.top()
+            + (title.isEmpty() ? 0.0 : titleHeight / 2.0 + 1.0);
+
+        if (m_background.alpha() > 0)
+        {
+            // Match the designer: the title strip is outside the group frame,
+            // so only the framed content area receives the configured fill.
+            const QRectF interiorRect(
+                QPointF(frameRect.left() + frameInset, lineY + frameInset),
+                QPointF(frameRect.right() - frameInset, frameRect.bottom() - frameInset));
+            if (interiorRect.width() > 0.0 && interiorRect.height() > 0.0)
+            {
+                painter.fillRect(interiorRect, m_background);
+            }
+        }
+
+        if (m_borderWidth > 0 && m_border.alpha() > 0
+            && m_borderStyle != Qt::NoPen
+            && frameRect.width() > 0.0 && frameRect.height() > 0.0)
+        {
+            painter.setPen(QPen(m_border, m_borderWidth, m_borderStyle,
+                                Qt::SquareCap, Qt::MiterJoin));
+            painter.setBrush(Qt::NoBrush);
+
+            const qreal titleLeft = frameRect.left() + 10.0;
+            const qreal titleWidth = titleMetrics.horizontalAdvance(title);
+            const qreal gapPadding = 6.0;
+            const qreal gapLeft = title.isEmpty()
+                ? frameRect.left()
+                : qBound(frameRect.left(), titleLeft - gapPadding, frameRect.right());
+            const qreal gapRight = title.isEmpty()
+                ? frameRect.left()
+                : qBound(frameRect.left(), titleLeft + titleWidth + gapPadding, frameRect.right());
+
+            if (title.isEmpty() || gapRight <= gapLeft)
+            {
+                painter.drawRect(frameRect);
+            }
+            else
+            {
+                painter.drawLine(QPointF(frameRect.left(), lineY), QPointF(gapLeft, lineY));
+                painter.drawLine(QPointF(gapRight, lineY), QPointF(frameRect.right(), lineY));
+                painter.drawLine(QPointF(frameRect.right(), lineY), frameRect.bottomRight());
+                painter.drawLine(frameRect.bottomRight(), frameRect.bottomLeft());
+                painter.drawLine(frameRect.bottomLeft(), QPointF(frameRect.left(), lineY));
+            }
+        }
+
+        if (!title.isEmpty())
+        {
+            const QRectF titleRect(10.0, 0.0,
+                                   qMax<qreal>(0.0, width() - 20.0),
+                                   titleHeight + 3.0);
+            painter.setFont(titleFont);
+            painter.setPen(textColorForWidget(m_widget, QColor(QStringLiteral("#334155"))));
+            painter.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, title);
+        }
+    }
+
+private:
+    void syncRuntimeProperty(const QByteArray& propertyName)
+    {
+        QVariantMap props = m_widget.props();
+        props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+        m_widget.setProps(props);
+    }
+
+    void refreshVisuals()
+    {
+        m_background = colorFromString(
+            m_widget.prop(QStringLiteral("backgroundColor")).toString(),
+            QColor(Qt::transparent));
+        m_border = colorFromString(
+            m_widget.prop(QStringLiteral("borderColor")).toString(),
+            QColor(QStringLiteral("#94A3B8")));
+        m_borderWidth = qBound(0, m_widget.prop(QStringLiteral("borderWidth")).isValid()
+            ? m_widget.prop(QStringLiteral("borderWidth")).toInt() : 1, 32);
+        m_borderStyle = penStyleFromString(
+            m_widget.prop(QStringLiteral("borderLineStyle")).toString());
+        QFont groupFont = fontFromWidget(m_widget, font());
+        const QString family = textStyleStringProp(m_widget, QStringLiteral("family"));
+        if (!family.isEmpty())
+        {
+            groupFont.setFamily(family);
+        }
+        setFont(groupFont);
+        const QColor titleColor = textColorForWidget(m_widget, QColor(QStringLiteral("#334155")));
+        QPalette groupPalette = palette();
+        groupPalette.setColor(QPalette::WindowText, titleColor);
+        groupPalette.setColor(QPalette::Text, titleColor);
+        groupPalette.setColor(QPalette::Shadow, m_border);
+        groupPalette.setColor(QPalette::Dark, m_border);
+        groupPalette.setColor(QPalette::Mid, m_border);
+        setPalette(groupPalette);
+        const QString title = groupTitle();
+        setTitle(title);
+        update();
+    }
+
+    QString groupTitle() const
+    {
+        if (property("text").isValid()) return property("text").toString();
+        // QGroupBox already exposes a built-in `title` property.  Only use it
+        // when it carries a value; otherwise keep the serialized widget title
+        // as the source of truth for an initially configured group.
+        if (property("title").isValid() && !property("title").toString().isEmpty())
+            return property("title").toString();
+        if (property("value").isValid()) return property("value").toString();
+        const QString text = widgetText(m_widget);
+        if (!text.isEmpty()) return text;
+        return m_widget.prop(QStringLiteral("title")).toString();
+    }
+
+    CRuntimeWidget m_widget;
+    QColor m_background;
+    QColor m_border;
+    int m_borderWidth;
+    Qt::PenStyle m_borderStyle;
+    bool m_isGroup;
+};
+
+class CBoundTabWidget : public QTabWidget
+{
+public:
+    explicit CBoundTabWidget(QWidget* parent = NULL)
+        : QTabWidget(parent)
+    {
+    }
+
+    ~CBoundTabWidget()
+    {
+        clearHostedPages();
+    }
+
+    void setSourceWidget(const CRuntimeWidget& widget)
+    {
+        m_widget = widget;
+        connect(this, &QTabWidget::currentChanged, this, [this](int index) {
+            if (usesSingleHostedPage())
+            {
+                activateSingleHostedPage(index);
+            }
+            else if (usesLazyHostedPages())
+            {
+                activateLazyHostedPage(index);
+            }
+            applySelectionState(index, true);
+        });
+        reloadTabs();
+    }
+
+    int addLegacyPage(const QString& uiCode, const QString& label, CIntent* input)
+    {
+        if (uiCode.trimmed().isEmpty())
+        {
+            return -1;
+        }
+
+        QVariantMap entry;
+        entry.insert(QStringLiteral("id"), uiCode);
+        entry.insert(QStringLiteral("label"), label);
+        QWidget* page = createHostedSubPage(entry, count(), input);
+        if (page == NULL)
+        {
+            return -1;
+        }
+
+        const int index = addTab(page, label);
+        CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(page);
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        if (pageHost != NULL && pageHost != ownerPageHost)
+        {
+            pageHost->executePageScript();
+            pageHost->startLifecycle();
+            pageHost->processDynamicConditions();
+        }
+        return index;
+    }
+
+    bool closeLegacyPage(const QString& label)
+    {
+        const int index = indexOfLabel(label);
+        if (index < 0)
+        {
+            return false;
+        }
+        return closeHostedPage(index);
+    }
+
+    bool closeAllLegacyPages()
+    {
+        return clearHostedPages();
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "tabs"
+                || propertyName == "value"
+                || propertyName == "textStyle"
+                || propertyName == "backgroundColor")
+            {
+                syncRuntimeProperty(propertyName);
+                reloadTabs();
+            }
+            else if (propertyName == "showTabBar")
+            {
+                syncRuntimeProperty(propertyName);
+                tabBar()->setVisible(property(propertyName.constData()).toBool());
+            }
+            else if (propertyName == "singleActivePage"
+                || propertyName == "lazyLoadPages")
+            {
+                syncRuntimeProperty(propertyName);
+                reloadTabs();
+            }
+            else if (propertyName == "currentIndex")
+            {
+                syncRuntimeProperty(propertyName);
+                const int index = selectableIndex(
+                    qBound(0, property(propertyName.constData()).toInt(), qMax(0, count() - 1)));
+                if (index >= 0) setCurrentIndex(index);
+            }
+            else if (propertyName == "selectedIndex")
+            {
+                syncRuntimeProperty(propertyName);
+                const int index = selectableIndex(
+                    qBound(0, property(propertyName.constData()).toInt(), qMax(0, count() - 1)));
+                if (index >= 0) setCurrentIndex(index);
+            }
+            else if (propertyName == "currentText"
+                || propertyName == "currentTabId"
+                || propertyName == "currentParam")
+            {
+                syncRuntimeProperty(propertyName);
+                applyCurrentSelectionFromProperties(propertyName);
+            }
+        }
+
+        return QTabWidget::event(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event)
+    {
+        const bool tabKey = event != NULL
+            && (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab);
+        if (tabKey
+            && ((event->modifiers() & Qt::ControlModifier) || !tabBar()->isVisible()))
+        {
+            const bool backwards = event->key() == Qt::Key_Backtab
+                || (event->modifiers() & Qt::ShiftModifier);
+            const int next = nextVisibleIndex(currentIndex(), !backwards);
+            if (next >= 0 && next != currentIndex())
+            {
+                setCurrentIndex(next);
+                event->accept();
+                return;
+            }
+        }
+        QTabWidget::keyPressEvent(event);
+    }
+
+    bool focusNextPrevChild(bool next)
+    {
+        if (!tabBar()->isVisible())
+        {
+            const int index = nextVisibleIndex(currentIndex(), next);
+            if (index >= 0 && index != currentIndex())
+            {
+                setCurrentIndex(index);
+                return true;
+            }
+        }
+        return QTabWidget::focusNextPrevChild(next);
+    }
+
+private:
+    int indexOfLabel(const QString& label) const
+    {
+        for (int index = 0; index < count(); ++index)
+        {
+            if (tabText(index) == label)
+            {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    bool closeHostedPage(int index)
+    {
+        QWidget* page = widget(index);
+        if (page == NULL)
+        {
+            return false;
+        }
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        CRuntimePageHost* childPageHost = control_runtime_utils::runtimePageHostFromObject(page);
+        if (ownerPageHost != NULL && childPageHost != NULL && childPageHost != ownerPageHost)
+        {
+            // closeChildPage owns removal and destruction. If the child vetoes
+            // closing, keep both its widget and Lua host alive.
+            return ownerPageHost->closeChildPage(childPageHost);
+        }
+        removeTab(index);
+        delete page;
+        return true;
+    }
+
+    bool usesSingleHostedPage() const
+    {
+        const QVariant runtimeSingle = property("singleActivePage");
+        const QVariant configuredSingle = m_widget.prop(QStringLiteral("singleActivePage"));
+        if (runtimeSingle.isValid()) return runtimeSingle.toBool();
+        if (configuredSingle.isValid()) return configuredSingle.toBool();
+
+        // Old projects only had showTabBar. Preserve their previous lazy-page
+        // behavior until they are saved with the independent property.
+        const QVariant runtimeShow = property("showTabBar");
+        const QVariant configuredShow = m_widget.prop(QStringLiteral("showTabBar"));
+        const bool show = runtimeShow.isValid()
+            ? runtimeShow.toBool()
+            : configuredShow.isValid() ? configuredShow.toBool() : true;
+        const QVariant runtimeValue = property("value");
+        const QVariant valueSource = runtimeValue.isValid()
+            ? runtimeValue : m_widget.prop(QStringLiteral("value"));
+        return !show && !tabEntriesFromVariant(valueSource).isEmpty();
+    }
+
+    bool usesLazyHostedPages() const
+    {
+        const QVariant runtimeLazy = property("lazyLoadPages");
+        const QVariant configuredLazy = m_widget.prop(QStringLiteral("lazyLoadPages"));
+        if (runtimeLazy.isValid()) return runtimeLazy.toBool();
+        if (configuredLazy.isValid()) return configuredLazy.toBool();
+        return true;
+    }
+
+    bool tabIndexVisible(int index) const
+    {
+        return index >= 0 && index < count() && tabBar()->isTabVisible(index);
+    }
+
+    int nextVisibleIndex(int start, bool forward) const
+    {
+        if (count() <= 0) return -1;
+        for (int offset = 1; offset <= count(); ++offset)
+        {
+            const int index = forward
+                ? (start + offset + count()) % count()
+                : (start - offset + count() * 2) % count();
+            if (tabIndexVisible(index)) return index;
+        }
+        return -1;
+    }
+
+    int selectableIndex(int requested) const
+    {
+        if (tabIndexVisible(requested)) return requested;
+        const int next = nextVisibleIndex(requested, true);
+        return next >= 0 ? next : nextVisibleIndex(requested, false);
+    }
+
+    void startHostedPage(QWidget* page)
+    {
+        CRuntimePageHost* childPageHost = control_runtime_utils::runtimePageHostFromObject(page);
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        if (childPageHost != NULL && childPageHost != ownerPageHost)
+        {
+            childPageHost->executePageScript();
+            childPageHost->startLifecycle();
+            childPageHost->processDynamicConditions();
+            childPageHost->publishTabOutputsToOwner();
+        }
+    }
+
+    void watchTabOutputControls(QWidget* page)
+    {
+        if (page == NULL)
+        {
+            return;
+        }
+
+        CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(page);
+        const QVariantList parameters = page->property("tabEntry").toMap()
+                                           .value(QStringLiteral("params")).toList();
+        if (pageHost == NULL || parameters.isEmpty())
+        {
+            return;
+        }
+
+        QHash<QString, QStringList> outputNamesByControl;
+        for (int parameterIndex = 0; parameterIndex < parameters.size(); ++parameterIndex)
+        {
+            const QVariantMap parameter = parameters.at(parameterIndex).toMap();
+            if (parameter.value(QStringLiteral("type")).toString().trimmed()
+                    .compare(QStringLiteral("control"), Qt::CaseInsensitive) != 0)
+            {
+                continue;
+            }
+            const QString controlId = parameter.value(QStringLiteral("controlId")).toString().trimmed();
+            const QString outputName = parameter.value(QStringLiteral("name")).toString().trimmed();
+            if (controlId.isEmpty() || outputName.isEmpty())
+            {
+                continue;
+            }
+            if (!outputNamesByControl[controlId].contains(outputName))
+            {
+                outputNamesByControl[controlId].push_back(outputName);
+            }
+        }
+
+        for (auto it = outputNamesByControl.cbegin(); it != outputNamesByControl.cend(); ++it)
+        {
+            const QString controlId = it.key();
+            QWidget* control = pageHost->getWidget(controlId.toStdString());
+            if (control == NULL)
+            {
+                continue;
+            }
+
+            CTabOutputChangeEventFilter* const outputFilter =
+                new CTabOutputChangeEventFilter(it.value(), this);
+            const QPointer<QWidget> guardedControl(control);
+            const QStringList outputNames = it.value();
+            const auto refreshOutput = [guardedControl, outputNames]() {
+                publishTabOutputsForObject(guardedControl.data(), outputNames);
+            };
+            if (QLineEdit* edit = qobject_cast<QLineEdit*>(control))
+            {
+                connect(edit, &QLineEdit::textChanged, outputFilter,
+                        [refreshOutput](const QString&) { refreshOutput(); });
+            }
+            if (QPlainTextEdit* edit = qobject_cast<QPlainTextEdit*>(control))
+            {
+                connect(edit, &QPlainTextEdit::textChanged, outputFilter, refreshOutput);
+            }
+            if (QTextEdit* edit = qobject_cast<QTextEdit*>(control))
+            {
+                connect(edit, &QTextEdit::textChanged, outputFilter, refreshOutput);
+            }
+            if (QComboBox* combo = qobject_cast<QComboBox*>(control))
+            {
+                connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                        outputFilter, [refreshOutput](int) { refreshOutput(); });
+            }
+            if (QAbstractButton* button = qobject_cast<QAbstractButton*>(control))
+            {
+                connect(button, &QAbstractButton::toggled, outputFilter,
+                        [refreshOutput](bool) { refreshOutput(); });
+            }
+            if (QSpinBox* spin = qobject_cast<QSpinBox*>(control))
+            {
+                connect(spin, QOverload<int>::of(&QSpinBox::valueChanged),
+                        outputFilter, [refreshOutput](int) { refreshOutput(); });
+            }
+            if (QDoubleSpinBox* spin = qobject_cast<QDoubleSpinBox*>(control))
+            {
+                connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                        outputFilter, [refreshOutput](double) { refreshOutput(); });
+            }
+            if (QAbstractSlider* slider = qobject_cast<QAbstractSlider*>(control))
+            {
+                connect(slider, &QAbstractSlider::valueChanged, outputFilter,
+                        [refreshOutput](int) { refreshOutput(); });
+            }
+            if (QProgressBar* progress = qobject_cast<QProgressBar*>(control))
+            {
+                connect(progress, &QProgressBar::valueChanged, outputFilter,
+                        [refreshOutput](int) { refreshOutput(); });
+            }
+            if (QListWidget* list = qobject_cast<QListWidget*>(control))
+            {
+                connect(list, &QListWidget::currentItemChanged, outputFilter,
+                        [refreshOutput](QListWidgetItem*, QListWidgetItem*) { refreshOutput(); });
+            }
+            if (QTreeWidget* tree = qobject_cast<QTreeWidget*>(control))
+            {
+                connect(tree, &QTreeWidget::currentItemChanged, outputFilter,
+                        [refreshOutput](QTreeWidgetItem*, QTreeWidgetItem*) { refreshOutput(); });
+            }
+            if (QTabWidget* tabs = qobject_cast<QTabWidget*>(control))
+            {
+                connect(tabs, &QTabWidget::currentChanged, outputFilter,
+                        [refreshOutput](int) { refreshOutput(); });
+            }
+            if (QDateTimeEdit* dateTime = qobject_cast<QDateTimeEdit*>(control))
+            {
+                connect(dateTime, &QDateTimeEdit::dateTimeChanged, outputFilter,
+                        [refreshOutput](const QDateTime&) { refreshOutput(); });
+            }
+            if (QCalendarWidget* calendar = qobject_cast<QCalendarWidget*>(control))
+            {
+                connect(calendar, &QCalendarWidget::selectionChanged,
+                        outputFilter, refreshOutput);
+            }
+
+            control->installEventFilter(outputFilter);
+            const QList<QWidget*> descendants = control->findChildren<QWidget*>();
+            for (int childIndex = 0; childIndex < descendants.size(); ++childIndex)
+            {
+                if (descendants.at(childIndex) != NULL)
+                {
+                    descendants.at(childIndex)->installEventFilter(outputFilter);
+                }
+            }
+        }
+    }
+
+    QWidget* singlePagePlaceholder(const QVariantMap& entry, const QIcon& icon)
+    {
+        QWidget* page = createTabEntryPage(m_widget, entry, icon, this);
+        applyTabPageMetadata(page, entry);
+        page->setProperty("singleHostedPlaceholder", true);
+        return page;
+    }
+
+    QWidget* lazyPagePlaceholder(const QVariantMap& entry, const QIcon& icon)
+    {
+        QWidget* page = createTabEntryPage(m_widget, entry, icon, this);
+        applyTabPageMetadata(page, entry);
+        page->setProperty("lazyHostedPlaceholder", true);
+        return page;
+    }
+
+    bool replaceConfiguredPageAt(int index, QWidget* replacement,
+                                 const QIcon& icon, const QString& text)
+    {
+        QWidget* previous = widget(index);
+        if (previous != NULL)
+        {
+            CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+            CRuntimePageHost* childPageHost = control_runtime_utils::runtimePageHostFromObject(previous);
+            if (ownerPageHost != NULL && childPageHost != NULL && childPageHost != ownerPageHost)
+            {
+                if (!ownerPageHost->closeChildPage(childPageHost))
+                {
+                    delete replacement;
+                    return false;
+                }
+            }
+            else
+            {
+                removeTab(index);
+                delete previous;
+            }
+        }
+        insertTab(index, replacement, icon, text);
+        return true;
+    }
+
+    void activateSingleHostedPage(int index)
+    {
+        if (m_switchingSingleHostedPage || index < 0 || index >= count()) return;
+        const QVariant runtimeValue = property("value");
+        const QVariant valueSource = runtimeValue.isValid()
+            ? runtimeValue : m_widget.prop(QStringLiteral("value"));
+        const QVariantList entries = tabEntriesFromVariant(valueSource);
+        if (index >= entries.size()) return;
+
+        m_switchingSingleHostedPage = true;
+        const QSignalBlocker blocker(this);
+        const QIcon defaultIcon = tabDefaultIcon(m_widget, this);
+        for (int pageIndex = 0; pageIndex < count(); ++pageIndex)
+        {
+            QWidget* page = widget(pageIndex);
+            if (pageIndex == index || page == NULL
+                || page->property("singleHostedPlaceholder").toBool()) continue;
+            // Runtime navigation may append tabs that are not part of the
+            // designer's configured entry list. They are already persistent
+            // hosted pages and must not be processed as lazy configured tabs.
+            if (pageIndex >= entries.size()) continue;
+            const QVariantMap entry = entries.at(pageIndex).toMap();
+            const QIcon entryIcon = tabEntryIcon(entry, this);
+            if (!replaceConfiguredPageAt(pageIndex,
+                singlePagePlaceholder(entry, entryIcon.isNull() ? defaultIcon : entryIcon),
+                entryIcon.isNull() ? defaultIcon : entryIcon, tabEntryText(entry)))
+            {
+                setCurrentIndex(pageIndex);
+                m_switchingSingleHostedPage = false;
+                return;
+            }
+        }
+
+        QWidget* current = widget(index);
+        if (current != NULL && current->property("singleHostedPlaceholder").toBool())
+        {
+            const QVariantMap entry = entries.at(index).toMap();
+            const QIcon entryIcon = tabEntryIcon(entry, this);
+            QWidget* hosted = createHostedSubPage(entry, index);
+            if (hosted != NULL)
+            {
+                if (!replaceConfiguredPageAt(index, hosted,
+                    entryIcon.isNull() ? defaultIcon : entryIcon, tabEntryText(entry)))
+                {
+                    m_switchingSingleHostedPage = false;
+                    return;
+                }
+                startHostedPage(hosted);
+            }
+        }
+        setCurrentIndex(index);
+        m_switchingSingleHostedPage = false;
+    }
+
+    void activateLazyHostedPage(int index)
+    {
+        if (m_loadingLazyHostedPage || index < 0 || index >= count()) return;
+
+        QWidget* current = widget(index);
+        if (current == NULL
+            || !current->property("lazyHostedPlaceholder").toBool()
+            || current->property("lazyHostedLoadAttempted").toBool())
+        {
+            return;
+        }
+
+        const QVariant runtimeValue = property("value");
+        const QVariant valueSource = runtimeValue.isValid()
+            ? runtimeValue : m_widget.prop(QStringLiteral("value"));
+        const QVariantList entries = tabEntriesFromVariant(valueSource);
+        if (index >= entries.size()) return;
+
+        m_loadingLazyHostedPage = true;
+        const QSignalBlocker blocker(this);
+        current->setProperty("lazyHostedLoadAttempted", true);
+
+        const QVariantMap entry = entries.at(index).toMap();
+        const QIcon defaultIcon = tabDefaultIcon(m_widget, this);
+        const QIcon entryIcon = tabEntryIcon(entry, this);
+        QWidget* hosted = createHostedSubPage(entry, index);
+        if (hosted != NULL)
+        {
+            if (replaceConfiguredPageAt(index, hosted,
+                entryIcon.isNull() ? defaultIcon : entryIcon, tabEntryText(entry)))
+            {
+                startHostedPage(hosted);
+            }
+        }
+        setCurrentIndex(index);
+        m_loadingLazyHostedPage = false;
+    }
+
+    void syncRuntimeProperty(const QByteArray& propertyName)
+    {
+        QVariantMap props = m_widget.props();
+        props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+        m_widget.setProps(props);
+    }
+
+    bool clearHostedPages()
+    {
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        while (count() > 0)
+        {
+            QWidget* page = widget(0);
+            CRuntimePageHost* childPageHost = control_runtime_utils::runtimePageHostFromObject(page);
+            if (ownerPageHost != NULL && childPageHost != NULL && childPageHost != ownerPageHost)
+            {
+                if (!ownerPageHost->closeChildPage(childPageHost))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                removeTab(0);
+                delete page;
+            }
+        }
+        return true;
+    }
+
+    QWidget* createHostedSubPage(const QVariantMap& entry, int index, CIntent* input = NULL)
+    {
+        const QString uiCode = tabEntryId(entry);
+        CRuntimeProject* project = CWidgetFactory::sharedProject();
+        if (uiCode.isEmpty() || project == NULL || !project->isLoaded())
+        {
+            return NULL;
+        }
+
+        if (hostedPageWouldReenter(this, uiCode))
+        {
+            return NULL;
+        }
+
+        ScopedHostedPageBuild buildScope(this, uiCode);
+
+        CRuntimePage page;
+        CRuntimePageLoader pageLoader;
+        if (!pageLoader.loadPage(*project, uiCode.toStdString(), page))
+        {
+            return NULL;
+        }
+
+        CWidgetFactory nestedFactory;
+        CRuntimePageHost* pageHost = new CRuntimePageHost();
+        if (pageHost == NULL)
+        {
+            return NULL;
+        }
+
+        pageHost->setPage(page);
+        pageHost->setDialogInput(input);
+        const QVariantList parameters = entry.value(QStringLiteral("params")).toList();
+        for (int parameterIndex = 0; parameterIndex < parameters.size(); ++parameterIndex)
+        {
+            const QVariantMap parameter = parameters.at(parameterIndex).toMap();
+            if (parameter.value(QStringLiteral("type")).toString().trimmed()
+                    .compare(QStringLiteral("input"), Qt::CaseInsensitive) != 0)
+            {
+                continue;
+            }
+            const QString name = parameter.value(QStringLiteral("name")).toString().trimmed();
+            if (!name.isEmpty())
+            {
+                pageHost->setDialogVar(name.toStdString(),
+                    parameter.value(QStringLiteral("value")).toString().toStdString());
+            }
+        }
+        if (!pageHost->buildPage(nestedFactory))
+        {
+            delete pageHost;
+            return NULL;
+        }
+
+        const QString pageInstanceId = createTabHostedPageInstanceId(entry, this, index);
+        if (!registerHostedPageBindings(
+                CWidgetFactory::sharedBindingService(),
+                pageHost,
+                page,
+                pageInstanceId))
+        {
+            delete pageHost;
+            return NULL;
+        }
+
+        QWidget* pageWidget = pageHost->pageWidget();
+        if (pageWidget == NULL)
+        {
+            if (CWidgetFactory::sharedBindingService() != NULL)
+            {
+                CWidgetFactory::sharedBindingService()->removePageInstanceBindings(pageInstanceId.toStdString());
+            }
+            delete pageHost;
+            return NULL;
+        }
+
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        if (ownerPageHost == NULL || !ownerPageHost->adoptChildPage(pageInstanceId.toStdString(), pageHost))
+        {
+            if (CWidgetFactory::sharedBindingService() != NULL)
+            {
+                CWidgetFactory::sharedBindingService()->removePageInstanceBindings(pageInstanceId.toStdString());
+            }
+            delete pageHost;
+            return NULL;
+        }
+        pageHost->setPresentation(NULL, this);
+
+        applyTabPageMetadata(pageWidget, entry);
+        watchTabOutputControls(pageWidget);
+        pageWidget->setProperty("tabUiCode", uiCode);
+        pageWidget->setProperty("runtimePageInstanceId", pageInstanceId);
+        pageWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        if (CScaledPageWidget* scaledPage = dynamic_cast<CScaledPageWidget*>(pageWidget))
+        {
+            // A tab header reduces the available page viewport.  Fit the
+            // hosted page's absolute design geometry into that viewport so
+            // controls at the bottom are not clipped.  Top-level pages keep
+            // the established unscaled layout behavior.
+            scaledPage->setScaleControlsToFit(true);
+        }
+        return pageWidget;
+    }
+
+    bool applyFirstAvailableSelection(const QVariantList& entries)
+    {
+        const QStringList propertyOrder = QStringList()
+            << QStringLiteral("currentTabId")
+            << QStringLiteral("currentParam")
+            << QStringLiteral("currentText");
+        for (int propertyIndex = 0; propertyIndex < propertyOrder.size(); ++propertyIndex)
+        {
+            const QString propertyName = propertyOrder.at(propertyIndex);
+            const QVariant value = property(propertyName.toUtf8().constData());
+            if (!value.isValid() || value.toString().trimmed().isEmpty())
+            {
+                continue;
+            }
+
+            const int index = tabEntryIndexForProperty(entries, propertyName.toUtf8(), value);
+            if (index >= 0)
+            {
+                const int selected = selectableIndex(index);
+                if (selected >= 0)
+                {
+                    setCurrentIndex(selected);
+                    return true;
+                }
+            }
+        }
+
+        if (property("selectedIndex").isValid())
+        {
+            const int index = selectableIndex(qBound(0, property("selectedIndex").toInt(), qMax(0, count() - 1)));
+            if (index >= 0) { setCurrentIndex(index); return true; }
+        }
+        if (property("currentIndex").isValid())
+        {
+            const int index = selectableIndex(qBound(0, property("currentIndex").toInt(), qMax(0, count() - 1)));
+            if (index >= 0) { setCurrentIndex(index); return true; }
+        }
+        if (m_widget.prop(QStringLiteral("selectedIndex")).isValid())
+        {
+            const int index = selectableIndex(qBound(0, m_widget.prop(QStringLiteral("selectedIndex")).toInt(), qMax(0, count() - 1)));
+            if (index >= 0) { setCurrentIndex(index); return true; }
+        }
+        if (m_widget.prop(QStringLiteral("currentIndex")).isValid())
+        {
+            const int index = selectableIndex(qBound(0, m_widget.prop(QStringLiteral("currentIndex")).toInt(), qMax(0, count() - 1)));
+            if (index >= 0) { setCurrentIndex(index); return true; }
+        }
+
+        return false;
+    }
+
+    void reloadTabs()
+    {
+        const QSignalBlocker blocker(this);
+        if (!clearHostedPages())
+        {
+            return;
+        }
+
+        const QVariant runtimeValue = property("value");
+        const QVariant valueSource = runtimeValue.isValid() ? runtimeValue : m_widget.prop(QStringLiteral("value"));
+        const QVariantList entries = tabEntriesFromVariant(valueSource);
+        const QIcon defaultIcon = tabDefaultIcon(m_widget, this);
+        const bool singleHostedPage = usesSingleHostedPage();
+        const bool lazyHostedPages = !singleHostedPage && usesLazyHostedPages();
+        if (!entries.isEmpty())
+        {
+            for (int index = 0; index < entries.size(); ++index)
+            {
+                const QVariantMap entry = entries.at(index).toMap();
+                const QIcon entryIcon = tabEntryIcon(entry, this);
+                QWidget* page = singleHostedPage
+                    ? singlePagePlaceholder(entry, entryIcon.isNull() ? defaultIcon : entryIcon)
+                    : lazyHostedPages
+                        ? lazyPagePlaceholder(entry, entryIcon.isNull() ? defaultIcon : entryIcon)
+                        : createHostedSubPage(entry, index);
+                if (page == NULL)
+                {
+                    page = createTabEntryPage(m_widget, entry, entryIcon.isNull() ? defaultIcon : entryIcon, this);
+                    applyTabPageMetadata(page, entry);
+                }
+                addTab(page,
+                    entryIcon.isNull() ? defaultIcon : entryIcon,
+                    tabEntryText(entry));
+                tabBar()->setTabVisible(index, tabEntryVisible(entry));
+
+                if (!singleHostedPage && !lazyHostedPages) startHostedPage(page);
+            }
+        }
+        else
+        {
+            const QVariant runtimeTabs = property("tabs");
+            const QStringList tabs = stringListFromVariant(runtimeTabs.isValid() ? runtimeTabs : m_widget.prop(QStringLiteral("tabs")));
+            // A new tab container is empty until the user adds a page.  Do
+            // not fabricate a title-only page from the widget caption.
+            populateTabWidget(this, tabs, defaultIcon);
+        }
+
+        setFont(fontFromWidget(m_widget, font()));
+        setStyleSheet(tabStyleSheet(m_widget));
+        const QVariant showTabBar = property("showTabBar");
+        const QVariant configuredShowTabBar = m_widget.prop(QStringLiteral("showTabBar"));
+        tabBar()->setVisible(showTabBar.isValid()
+            ? showTabBar.toBool()
+            : configuredShowTabBar.isValid() ? configuredShowTabBar.toBool() : true);
+        if (!applyFirstAvailableSelection(entries))
+        {
+            const int firstVisible = selectableIndex(0);
+            if (firstVisible >= 0) setCurrentIndex(firstVisible);
+        }
+        if (singleHostedPage) activateSingleHostedPage(currentIndex());
+        else if (lazyHostedPages) activateLazyHostedPage(currentIndex());
+        applySelectionState(currentIndex(), false);
+    }
+
+    void applyCurrentSelectionFromProperties(const QByteArray& propertyName)
+    {
+        if (m_applyingPropertySelection) return;
+        const QVariant runtimeValue = property("value");
+        const QVariant valueSource = runtimeValue.isValid() ? runtimeValue : m_widget.prop(QStringLiteral("value"));
+        const QVariantList entries = tabEntriesFromVariant(valueSource);
+        if (entries.isEmpty())
+        {
+            return;
+        }
+
+        const int index = tabEntryIndexForProperty(entries, propertyName, property(propertyName.constData()));
+        if (index >= 0)
+        {
+            const int selected = selectableIndex(index);
+            if (selected >= 0)
+            {
+                if (!signalsBlocked())
+                {
+                    setCurrentIndex(selected);
+                    return;
+                }
+                // ui:set intentionally blocks outward value-change signals.
+                // Dynamic properties still arrive, so perform the internal
+                // hosted-page work that currentChanged cannot deliver here.
+                // Keep that signal blocked; do not manufacture a user event.
+                m_applyingPropertySelection = true;
+                setCurrentIndex(selected);
+                if (usesSingleHostedPage()) activateSingleHostedPage(currentIndex());
+                else if (usesLazyHostedPages()) activateLazyHostedPage(currentIndex());
+                applySelectionState(currentIndex(), true);
+                m_applyingPropertySelection = false;
+            }
+        }
+    }
+
+    void applySelectionState(int index, bool syncIndexProperty)
+    {
+        if (index < 0 || index >= count())
+        {
+            return;
+        }
+
+        const QVariant runtimeValue = property("value");
+        const QVariant valueSource = runtimeValue.isValid() ? runtimeValue : m_widget.prop(QStringLiteral("value"));
+        const QVariantList entries = tabEntriesFromVariant(valueSource);
+        QVariantMap entry;
+        if (!entries.isEmpty() && index < entries.size())
+        {
+            entry = entries.at(index).toMap();
+        }
+
+        if (syncIndexProperty)
+        {
+            setObjectPropertyIfChanged(this, "currentIndex", index);
+            setObjectPropertyIfChanged(this, "selectedIndex", index);
+        }
+
+        setObjectPropertyIfChanged(this, "currentText", tabEntryText(entry));
+        setObjectPropertyIfChanged(this, "currentTabId", tabEntryId(entry));
+        setObjectPropertyIfChanged(this, "currentParam", entry.value(QStringLiteral("param")).toString().trimmed());
+        setObjectPropertyIfChanged(this, "currentEntry", entry);
+
+        QWidget* currentPage = widget(index);
+        if (currentPage != NULL)
+        {
+            setObjectPropertyIfChanged(currentPage, "selected", true);
+            setObjectPropertyIfChanged(currentPage, "currentText", tabEntryText(entry));
+            setObjectPropertyIfChanged(currentPage, "currentTabId", tabEntryId(entry));
+            setObjectPropertyIfChanged(currentPage, "currentParam", entry.value(QStringLiteral("param")).toString().trimmed());
+            setObjectPropertyIfChanged(currentPage, "currentEntry", entry);
+        }
+
+        for (int pageIndex = 0; pageIndex < count(); ++pageIndex)
+        {
+            QWidget* page = widget(pageIndex);
+            if (page != NULL && pageIndex != index)
+            {
+                setObjectPropertyIfChanged(page, "selected", false);
+            }
+        }
+
+        refreshHostedPage(index);
+    }
+
+    void refreshHostedPage(int index)
+    {
+        QWidget* page = widget(index);
+        CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(page);
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        const QString pageInstanceId = page != NULL
+            ? page->property("runtimePageInstanceId").toString()
+            : QString();
+        if (pageHost == NULL || pageHost == ownerPageHost || pageInstanceId.isEmpty())
+        {
+            return;
+        }
+
+        CBindingService* bindingService = CWidgetFactory::sharedBindingService();
+        if (bindingService == NULL)
+        {
+            return;
+        }
+
+        if (!bindingService->hasPageInstanceBindings(pageInstanceId.toStdString()))
+        {
+            return;
+        }
+
+        std::vector<CRuntimeBindingResult> bindingResults;
+        if (!bindingService->evaluatePageBindings(pageInstanceId.toStdString(), bindingResults))
+        {
+            return;
+        }
+
+        pageHost->applyBindingResults(bindingResults);
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    bool m_switchingSingleHostedPage = false;
+    bool m_loadingLazyHostedPage = false;
+    bool m_applyingPropertySelection = false;
+};
+
+class CUiListRowOverlay : public QWidget
+{
+public:
+    explicit CUiListRowOverlay(QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_selected(false)
+        , m_separatorWidth(1)
+        , m_selectionColor(QStringLiteral("#2196F3"))
+        , m_separatorColor(QStringLiteral("#D9DEE7"))
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setObjectName(QStringLiteral("uiListRowOverlay"));
+    }
+
+    void setAppearance(bool selected,
+                       const QColor& selectionColor,
+                       const QColor& separatorColor,
+                       int separatorWidth)
+    {
+        m_selected = selected;
+        m_selectionColor = selectionColor.isValid() && selectionColor.alpha() > 0
+            ? selectionColor : QColor(QStringLiteral("#2196F3"));
+        m_separatorColor = separatorColor;
+        m_separatorWidth = qMax(0, separatorWidth);
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*)
+    {
+        QPainter painter(this);
+        const int separatorHeight = m_separatorColor.isValid()
+            ? qMin(m_separatorWidth, height()) : 0;
+        const QRect contentRect(0, 0, width(), qMax(0, height() - separatorHeight));
+        if (m_selected && !contentRect.isEmpty())
+        {
+            QColor stateLayer = m_selectionColor;
+            stateLayer.setAlpha(48);
+            painter.fillRect(contentRect, stateLayer);
+
+            QColor accent = m_selectionColor;
+            accent.setAlpha(230);
+            painter.fillRect(QRect(contentRect.left(), contentRect.top(),
+                                   qMin(4, contentRect.width()), contentRect.height()),
+                             accent);
+        }
+        if (separatorHeight > 0)
+        {
+            painter.fillRect(QRect(0, height() - separatorHeight,
+                                   width(), separatorHeight),
+                             m_separatorColor);
+        }
+    }
+
+private:
+    bool m_selected;
+    int m_separatorWidth;
+    QColor m_selectionColor;
+    QColor m_separatorColor;
+};
+
+class CUiListRowFrame : public QFrame
+{
+public:
+    explicit CUiListRowFrame(int rowIndex,
+                             const std::function<void(int)>& clickHandler,
+                             QWidget* parent = NULL)
+        : QFrame(parent)
+        , m_rowIndex(rowIndex)
+        , m_clickHandler(clickHandler)
+        , m_overlay(NULL)
+    {
+        setAttribute(Qt::WA_StyledBackground, true);
+        setObjectName(QStringLiteral("uiListRowFrame"));
+        setFrameShape(QFrame::NoFrame);
+        m_overlay = new CUiListRowOverlay(this);
+        m_overlay->raise();
+    }
+
+    void watchContent(QWidget* content)
+    {
+        if (content == NULL) return;
+        content->installEventFilter(this);
+        const QList<QWidget*> children = content->findChildren<QWidget*>();
+        for (QWidget* child : children)
+        {
+            if (child != NULL) child->installEventFilter(this);
+        }
+    }
+
+    void setSelectedAppearance(bool selected,
+                               const QColor& selectionColor,
+                               const QColor& separatorColor,
+        int separatorWidth)
+    {
+        if (m_overlay == NULL) return;
+        m_overlay->setAppearance(
+            selected, selectionColor, separatorColor, separatorWidth);
+        m_overlay->setGeometry(rect());
+        m_overlay->raise();
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event)
+    {
+        Q_UNUSED(watched);
+        if (event != NULL && event->type() == QEvent::MouseButtonPress)
+        {
+            QMouseEvent* mouseEvent = static_cast<QMouseEvent*>(event);
+            if (mouseEvent->button() == Qt::LeftButton && m_clickHandler)
+            {
+                m_clickHandler(m_rowIndex);
+            }
+        }
+        return false;
+    }
+
+    void childEvent(QChildEvent* event)
+    {
+        QFrame::childEvent(event);
+        if (m_overlay != NULL) m_overlay->raise();
+    }
+
+    void resizeEvent(QResizeEvent* event)
+    {
+        QFrame::resizeEvent(event);
+        updateLayerGeometry();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event)
+    {
+        QFrame::mouseReleaseEvent(event);
+        if (event != NULL && event->button() == Qt::LeftButton && m_clickHandler)
+        {
+            m_clickHandler(m_rowIndex);
+        }
+    }
+
+private:
+    void updateLayerGeometry()
+    {
+        if (m_overlay == NULL) return;
+        m_overlay->setGeometry(rect());
+        m_overlay->raise();
+    }
+
+    int m_rowIndex;
+    std::function<void(int)> m_clickHandler;
+    CUiListRowOverlay* m_overlay;
+};
+
+class CUiListWidget : public QWidget
+{
+public:
+    explicit CUiListWidget(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_widget(widget)
+        , m_titleHost(new QWidget(this))
+        , m_titleLayout(new QVBoxLayout(m_titleHost))
+        , m_title(new QLabel(m_titleHost))
+        , m_scrollArea(new QScrollArea(this))
+        , m_rows(new QWidget(m_scrollArea))
+        , m_rowLayout(new QGridLayout(m_rows))
+        , m_previousButton(new QPushButton(QStringLiteral("<"), this))
+        , m_nextButton(new QPushButton(QStringLiteral(">"), this))
+        , m_isListView(QString::fromStdString(widget.widgetType()).trimmed().toLower() == QStringLiteral("list_view"))
+    {
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setAutoFillBackground(false);
+        setFocusPolicy(Qt::StrongFocus);
+        m_rootLayout = new QVBoxLayout(this);
+        m_rootLayout->setContentsMargins(0, 0, 0, 0);
+        // The legacy CPaneList places its title and body contiguously.
+        m_rootLayout->setSpacing(0);
+        m_titleLayout->setContentsMargins(0, 0, 0, 0);
+        m_titleLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        m_titleLayout->addWidget(m_title);
+        m_title->setWordWrap(false);
+        m_rootLayout->addWidget(m_titleHost);
+        m_scrollArea->setWidgetResizable(true);
+        m_scrollArea->setFrameShape(QFrame::NoFrame);
+        m_scrollArea->setAttribute(Qt::WA_TranslucentBackground, true);
+        m_scrollArea->setAutoFillBackground(false);
+        m_scrollArea->setObjectName(QStringLiteral("uiListScrollArea"));
+        m_scrollArea->viewport()->setAttribute(Qt::WA_TranslucentBackground, true);
+        m_scrollArea->viewport()->setAutoFillBackground(false);
+        m_scrollArea->viewport()->installEventFilter(this);
+        m_rows->setObjectName(QStringLiteral("uiListRows"));
+        m_rows->setAttribute(Qt::WA_TranslucentBackground, true);
+        m_rows->setAutoFillBackground(false);
+        m_scrollArea->setStyleSheet(QStringLiteral(
+            "QScrollArea#uiListScrollArea { background: transparent; border: none; }"
+            "QScrollArea#uiListScrollArea > QWidget#uiListRows { background: transparent; }"
+            "QScrollArea#uiListScrollArea > QWidget#qt_scrollarea_viewport { background: transparent; }"));
+        m_rowLayout->setContentsMargins(0, 0, 0, 0);
+        m_rowLayout->setSpacing(0);
+        m_rowLayout->setAlignment(Qt::AlignTop);
+        m_scrollArea->setWidget(m_rows);
+        m_rootLayout->addWidget(m_scrollArea, 1);
+        QHBoxLayout* pager = new QHBoxLayout();
+        pager->setContentsMargins(0, 0, 0, 0);
+        pager->addWidget(m_previousButton);
+        pager->addStretch(1);
+        pager->addWidget(m_nextButton);
+        m_rootLayout->addLayout(pager);
+        connect(m_previousButton, &QPushButton::clicked, this, [this]() {
+            if (m_pageIndex > 0) {
+                const int previousPageIndex = m_pageIndex;
+                --m_pageIndex;
+                if (!reload()) m_pageIndex = previousPageIndex;
+            }
+        });
+        connect(m_nextButton, &QPushButton::clicked, this, [this]() {
+            const int pageSize = qMax(1, m_widget.prop(QStringLiteral("pageSize")).toInt());
+            if ((m_pageIndex + 1) * pageSize < m_widget.prop(QStringLiteral("rows")).toList().size()) {
+                const int previousPageIndex = m_pageIndex;
+                ++m_pageIndex;
+                if (!reload()) m_pageIndex = previousPageIndex;
+            }
+        });
+        applyContainerAppearance();
+        reload();
+    }
+
+    ~CUiListWidget()
+    {
+        clearHostedPages();
+    }
+
+    QVariantList rows() const
+    {
+        return m_widget.prop(QStringLiteral("rows")).toList();
+    }
+
+    bool isListView() const
+    {
+        return m_isListView;
+    }
+
+    bool setRows(const QVariantList& rows)
+    {
+        if (QThread::currentThread() != thread())
+        {
+            const QPointer<CUiListWidget> safeThis(this);
+            QMetaObject::invokeMethod(this, [safeThis, rows]() {
+                if (safeThis != NULL) safeThis->setRows(rows);
+            }, Qt::QueuedConnection);
+            return true;
+        }
+        if (this->rows() == rows)
+        {
+            return true;
+        }
+        m_lastReloadAccepted = true;
+        setProperty("rows", rows);
+        return m_lastReloadAccepted;
+    }
+
+    int currentRow() const
+    {
+        return m_selectedRow;
+    }
+
+    bool setCurrentRow(int row)
+    {
+        if (row < -1 || row >= rows().size()) return false;
+        if (row < 0)
+        {
+            m_selectedRow = -1;
+            setProperty("selectedIndex", -1);
+            applyRowAppearance();
+            return true;
+        }
+        return selectRow(row);
+    }
+
+    int columnCount() const
+    {
+        return visibleColumnCount();
+    }
+
+    bool setColumnCount(int columns)
+    {
+        if (columns <= 0) return false;
+        m_lastReloadAccepted = true;
+        setProperty("layoutMode", QStringLiteral("fixed"));
+        if (!m_lastReloadAccepted) return false;
+        setProperty("columnCount", qBound(1, columns, 32));
+        return m_lastReloadAccepted;
+    }
+
+    QWidget* childControl(int row, const QString& childId) const
+    {
+        if (row < 0 || childId.trimmed().isEmpty()) return NULL;
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        if (ownerPageHost == NULL) return NULL;
+        const std::vector<CRuntimePageHost*> children = ownerPageHost->childPages();
+        for (std::size_t index = 0; index < children.size(); ++index)
+        {
+            CRuntimePageHost* host = children[index];
+            QWidget* pageWidget = host != NULL ? host->pageWidget() : NULL;
+            if (pageWidget != NULL && pageWidget->property("runtimeOwnedContainer").toULongLong() == qulonglong(quintptr(this))
+                && pageWidget->property("uiListRowIndex").toInt() == row)
+            {
+                return host->getWidget(childId.toStdString());
+            }
+        }
+        return NULL;
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent* event)
+    {
+        if (event != NULL && (event->key() == Qt::Key_Up || event->key() == Qt::Key_Down))
+        {
+            moveSelection(event->key() == Qt::Key_Up ? -1 : 1);
+            event->accept();
+            return;
+        }
+        QWidget::keyPressEvent(event);
+    }
+
+    void wheelEvent(QWheelEvent* event)
+    {
+        if (moveSelectionFromWheel(event)) return;
+        QWidget::wheelEvent(event);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event)
+    {
+        if (watched == m_scrollArea->viewport() && event != NULL
+            && event->type() == QEvent::Wheel
+            && moveSelectionFromWheel(static_cast<QWheelEvent*>(event)))
+        {
+            return true;
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent* event)
+    {
+        QWidget::paintEvent(event);
+        QPainter painter(this);
+        const QColor background(m_widget.prop(QStringLiteral("backgroundColor")).toString());
+        if (background.isValid())
+        {
+            painter.fillRect(rect(), background);
+        }
+
+        const int width = qMax(0, m_widget.prop(QStringLiteral("borderWidth")).toInt());
+        const QColor color(m_widget.prop(QStringLiteral("borderColor")).toString());
+        if (width <= 0 || !color.isValid())
+        {
+            return;
+        }
+
+        const QString style = m_widget.prop(QStringLiteral("borderLineStyle")).toString().trimmed().toLower();
+        const Qt::PenStyle penStyle = style == QStringLiteral("dot") ? Qt::DotLine
+            : style == QStringLiteral("dash") ? Qt::DashLine
+            : style == QStringLiteral("dashdot") ? Qt::DashDotLine
+            : style == QStringLiteral("dashdotdot") ? Qt::DashDotDotLine
+            : Qt::SolidLine;
+        painter.setRenderHint(QPainter::Antialiasing, false);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(color, width, penStyle));
+        const qreal inset = width / 2.0;
+        painter.drawRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset));
+    }
+
+    void resizeEvent(QResizeEvent* event)
+    {
+        QWidget::resizeEvent(event);
+        applyLegacyRowHeights();
+        layoutVisibleRows();
+    }
+
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            if (m_restoringProperty)
+            {
+                return QWidget::event(event);
+            }
+            const QByteArray propertyName = static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName();
+            if (propertyName == "borderWidth" || propertyName == "borderLineStyle" || propertyName == "borderColor")
+            {
+                QVariantMap props = m_widget.props();
+                props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+                m_widget.setProps(props);
+                applyContainerAppearance();
+                update();
+            }
+            if (propertyName == "templateUiCode" || propertyName == "titleTemplateUiCode" || propertyName == "title" || propertyName == "pageSize" || propertyName == "rows"
+                || propertyName == "minRowHeight" || propertyName == "legacyMinRowHeight"
+                || propertyName == "legacyRowSizing" || propertyName == "titleHeight" || propertyName == "showPager"
+                || propertyName == "layoutMode" || propertyName == "columnCount"
+                || propertyName == "itemWidth" || propertyName == "itemHeight"
+                || propertyName == "backgroundColor" || propertyName == "selectionBackgroundColor"
+                || propertyName == "titleBackgroundColor" || propertyName == "separatorColor"
+                || propertyName == "separatorWidth")
+            {
+                const QString key = QString::fromUtf8(propertyName);
+                const QVariantMap previousProps = m_widget.props();
+                const bool hadPreviousValue = previousProps.contains(key);
+                const QVariant previousValue = previousProps.value(key);
+                const QVariant requestedValue = property(propertyName.constData());
+                QVariantMap props = previousProps;
+                props.insert(key, requestedValue);
+                m_restoringProperty = true;
+                setProperty(propertyName.constData(),
+                             hadPreviousValue ? previousValue : QVariant());
+                m_restoringProperty = false;
+                if (!clearHostedPages())
+                {
+                    m_lastReloadAccepted = false;
+                }
+                else
+                {
+                    m_widget.setProps(props);
+                    m_restoringProperty = true;
+                    setProperty(propertyName.constData(), requestedValue);
+                    m_restoringProperty = false;
+                    rebuildAfterHostedPagesClosed();
+                    m_lastReloadAccepted = true;
+                }
+            }
+        }
+        return QWidget::event(event);
+    }
+
+private:
+    void applyContainerAppearance()
+    {
+        const int width = qMax(0, m_widget.prop(QStringLiteral("borderWidth")).toInt());
+        if (m_rootLayout != NULL)
+        {
+            m_rootLayout->setContentsMargins(width, width, width, width);
+        }
+    }
+
+    bool clearHostedPages()
+    {
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        if (ownerPageHost == NULL)
+        {
+            return true;
+        }
+
+        const qulonglong ownerToken = qulonglong(quintptr(this));
+        const std::vector<CRuntimePageHost*> children = ownerPageHost->childPages();
+        std::vector<CRuntimePageHost*> hostedPages;
+        for (std::size_t index = 0; index < children.size(); ++index)
+        {
+            QWidget* pageWidget = children[index] != NULL ? children[index]->pageWidget() : NULL;
+            if (pageWidget == NULL
+                || pageWidget->property("runtimeOwnedContainer").toULongLong() != ownerToken)
+            {
+                continue;
+            }
+
+            hostedPages.push_back(children[index]);
+        }
+
+        // Check every hosted page before closing any of them.  If a later
+        // child vetoes, earlier approved pages must remain attached to their
+        // existing rows so the caller can leave the old list intact.
+        for (std::size_t index = 0; index < hostedPages.size(); ++index)
+        {
+            if (hostedPages[index] != NULL && !hostedPages[index]->requestClose())
+            {
+                return false;
+            }
+        }
+
+        for (std::size_t index = 0; index < hostedPages.size(); ++index)
+        {
+            CRuntimePageHost* childHost = hostedPages[index];
+            QWidget* pageWidget = childHost != NULL ? childHost->pageWidget() : NULL;
+            const bool isTitlePage = pageWidget != NULL && pageWidget == m_titlePage;
+            if (!ownerPageHost->closeChildPage(childHost))
+            {
+                return false;
+            }
+            if (isTitlePage)
+            {
+                m_titlePage = NULL;
+            }
+        }
+        return true;
+    }
+
+    QWidget* createRowPage(const QString& uiCode, int rowIndex, const QVariantMap& rowData)
+    {
+        CRuntimeProject* project = CWidgetFactory::sharedProject();
+        if (uiCode.isEmpty() || project == NULL || !project->isLoaded() || hostedPageWouldReenter(this, uiCode))
+            return NULL;
+        ScopedHostedPageBuild scope(this, uiCode);
+        CRuntimePage page;
+        CRuntimePageLoader loader;
+        if (!loader.loadPage(*project, uiCode.toStdString(), page)) return NULL;
+        CRuntimePageHost* host = new CRuntimePageHost();
+        CWidgetFactory factory;
+        host->setPage(page);
+        if (!host->buildPage(factory)) { delete host; return NULL; }
+        const QString instanceId = QStringLiteral("ui_list:%1:%2:%3")
+            .arg(reinterpret_cast<quintptr>(this), 0, 16).arg(uiCode).arg(rowIndex);
+        if (!registerHostedPageBindings(CWidgetFactory::sharedBindingService(), host, page, instanceId)) {
+            delete host;
+            return NULL;
+        }
+        QWidget* pageWidget = host->pageWidget();
+        if (pageWidget == NULL) {
+            if (CWidgetFactory::sharedBindingService() != NULL)
+                CWidgetFactory::sharedBindingService()->removePageInstanceBindings(instanceId.toStdString());
+            delete host;
+            return NULL;
+        }
+        pageWidget->setFixedSize(qMax(1, qRound(page.pageWidth())),
+                                 qMax(1, qRound(page.pageHeight())));
+        pageWidget->setProperty("uiListRowIndex", rowIndex);
+        pageWidget->setProperty("uiListRow", rowData);
+        pageWidget->setProperty("runtimeOwnedContainer", qulonglong(quintptr(this)));
+        for (QVariantMap::const_iterator it = rowData.constBegin(); it != rowData.constEnd(); ++it)
+        {
+            QWidget* fieldControl = host->getWidget(it.key().toStdString());
+            if (fieldControl != NULL)
+            {
+                fieldControl->setProperty("value", it.value());
+            }
+        }
+        CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
+        if (ownerPageHost == NULL || !ownerPageHost->adoptChildPage(instanceId.toStdString(), host))
+        {
+            if (CWidgetFactory::sharedBindingService() != NULL)
+            {
+                CWidgetFactory::sharedBindingService()->removePageInstanceBindings(instanceId.toStdString());
+            }
+            delete host;
+            return NULL;
+        }
+        host->setPresentation(NULL, NULL);
+        host->setLocalVar("rowIndex", QString::number(rowIndex).toStdString());
+        host->setLocalHelpVar("row", QString::fromUtf8(
+            QJsonDocument::fromVariant(rowData).toJson(QJsonDocument::Compact)).toStdString());
+        host->executePageScript();
+        host->startLifecycle();
+        host->processDynamicConditions();
+        return pageWidget;
+    }
+
+    bool reload()
+    {
+        if (!clearHostedPages())
+        {
+            return false;
+        }
+        rebuildAfterHostedPagesClosed();
+        return true;
+    }
+
+    void rebuildAfterHostedPagesClosed()
+    {
+        if (m_titlePage != NULL)
+        {
+            m_titleLayout->removeWidget(m_titlePage);
+            delete m_titlePage;
+            m_titlePage = NULL;
+        }
+        while (QLayoutItem* item = m_rowLayout->takeAt(0)) {
+            delete item->widget();
+            delete item;
+        }
+        const QString title = m_widget.prop(QStringLiteral("title")).toString();
+        const QString titleTemplateUiCode = m_widget.prop(QStringLiteral("titleTemplateUiCode")).toString().trimmed();
+        const bool reserveTitle = m_widget.prop(QStringLiteral("legacyRowSizing")).toBool()
+            || !title.trimmed().isEmpty() || !titleTemplateUiCode.isEmpty();
+        const int titleHeight = reserveTitle
+            ? qMax(0, m_widget.prop(QStringLiteral("titleHeight")).toInt()) : 0;
+        const QColor titleBackgroundColor(m_widget.prop(QStringLiteral("titleBackgroundColor")).toString());
+        m_title->setText(title);
+        m_titleHost->setStyleSheet(titleBackgroundColor.isValid()
+            ? QStringLiteral("QWidget { background-color: %1; }").arg(titleBackgroundColor.name(QColor::HexArgb))
+            : QString());
+        m_titleHost->setFixedHeight(titleHeight);
+        // CPaneList always reserves title_h through m_pPaneBaseTitle, even
+        // when no caption is configured.  The blank coloured strip is part
+        // of the old list geometry, not a conditionally-created title.
+        m_titleHost->setVisible(titleHeight > 0);
+        if (!titleTemplateUiCode.isEmpty() && titleHeight > 0)
+        {
+            m_titlePage = createRowPage(titleTemplateUiCode, -1, QVariantMap());
+            if (m_titlePage != NULL)
+            {
+                m_titlePage->setParent(m_titleHost);
+                m_titlePage->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+                m_titleLayout->addWidget(m_titlePage);
+                m_title->hide();
+            }
+            else
+            {
+                m_title->setVisible(!title.isEmpty());
+            }
+        }
+        else
+        {
+            m_title->setVisible(!title.isEmpty());
+        }
+        const QString templateUiCode = m_widget.prop(QStringLiteral("templateUiCode")).toString().trimmed();
+        const int pageSize = qMax(1, m_widget.prop(QStringLiteral("pageSize")).toInt());
+        const bool legacyRowSizing = m_widget.prop(QStringLiteral("legacyRowSizing")).toBool();
+        const QVariant separatorWidthValue = m_widget.prop(QStringLiteral("separatorWidth"));
+        const int separatorWidth = qBound(0,
+            separatorWidthValue.isValid() ? separatorWidthValue.toInt() : 1, 32);
+        m_rowLayout->setSpacing(legacyRowSizing ? 2 : 0);
+        const int configuredMinRowHeight = m_widget.prop(QStringLiteral("minRowHeight")).toInt();
+        const int defaultRowHeight = qMax(1,
+            (qRound(m_widget.height()) - titleHeight) / pageSize);
+        const int minRowHeight = legacyRowSizing
+            ? legacyRowHeight()
+            : (configuredMinRowHeight > 0 ? configuredMinRowHeight : defaultRowHeight);
+        const QVariantList rowValues = m_widget.prop(QStringLiteral("rows")).toList();
+        const int pageCount = rowValues.isEmpty() ? 0 : (rowValues.size() + pageSize - 1) / pageSize;
+        m_pageIndex = qBound(0, m_pageIndex, qMax(0, pageCount - 1));
+        // CPaneList creates its next/previous controls only after the loaded
+        // row count exceeds the visible row count.  Keeping disabled arrows
+        // on an empty or single-page imported list changes the old layout.
+        const bool showPager = (m_isListView || m_widget.prop(QStringLiteral("showPager")).toBool()) && pageCount > 1;
+        m_previousButton->setVisible(showPager);
+        m_nextButton->setVisible(showPager);
+        m_previousButton->setEnabled(m_pageIndex > 0);
+        m_nextButton->setEnabled(m_pageIndex + 1 < pageCount);
+        // The legacy control leaves the body empty before Lua supplies its
+        // CSelectHelp data; it does not render a synthetic placeholder.
+        if (rowValues.isEmpty()) return;
+        const int firstRow = m_pageIndex * pageSize;
+        const int lastRow = qMin(firstRow + pageSize, rowValues.size());
+        for (int index = firstRow; index < lastRow; ++index) {
+            CUiListRowFrame* row = new CUiListRowFrame(index, [this](int rowIndex) {
+                setFocus(Qt::MouseFocusReason);
+                selectRow(rowIndex);
+            }, m_rows);
+            row->setProperty("uiListRowIndex", index);
+            QVBoxLayout* layout = new QVBoxLayout(row);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+            const QVariantMap rowData = rowValues.at(index).toMap();
+            QWidget* childPage = createRowPage(templateUiCode, index, rowData);
+            if (childPage != NULL) {
+                childPage->setParent(row);
+                childPage->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+                layout->addWidget(childPage);
+                row->watchContent(childPage);
+            }
+            const int templateHeight = childPage != NULL ? childPage->height() : 0;
+            const int contentHeight = m_isListView
+                ? qMax(qMax(1, m_widget.prop(QStringLiteral("itemHeight")).toInt()), templateHeight)
+                : qMax(minRowHeight, templateHeight);
+            row->setFixedHeight(contentHeight + separatorWidth);
+            const int slot = index - firstRow;
+            const int columns = visibleColumnCount();
+            m_rowLayout->addWidget(row, slot / columns, slot % columns);
+        }
+        applyRowAppearance();
+        applyLegacyRowHeights();
+        layoutVisibleRows();
+    }
+
+    bool selectRow(int rowIndex)
+    {
+        if (m_selectedRow == rowIndex) return true;
+        const int previousSelectedRow = m_selectedRow;
+        const int previousPageIndex = m_pageIndex;
+        m_selectedRow = rowIndex;
+        setProperty("selectedIndex", rowIndex);
+        const int pageSize = qMax(1, m_widget.prop(QStringLiteral("pageSize")).toInt());
+        const int targetPage = rowIndex / pageSize;
+        if (targetPage != m_pageIndex)
+        {
+            m_pageIndex = targetPage;
+            if (!reload())
+            {
+                m_selectedRow = previousSelectedRow;
+                m_pageIndex = previousPageIndex;
+                setProperty("selectedIndex", previousSelectedRow);
+                applyRowAppearance();
+                return false;
+            }
+        }
+        else
+        {
+            applyRowAppearance();
+        }
+        ensureSelectedRowVisible();
+        RuntimeActionDispatcher dispatcher;
+        dispatcher.dispatch(m_widget, QStringLiteral("click"), this);
+        return true;
+    }
+
+    bool moveSelection(int direction)
+    {
+        const int rowCount = rows().size();
+        if (rowCount <= 0 || direction == 0) return false;
+        const int step = m_isListView ? qMax(1, visibleColumnCount()) : 1;
+        const int target = m_selectedRow < 0
+            ? (direction > 0 ? 0 : rowCount - 1)
+            : qBound(0, m_selectedRow + direction * step, rowCount - 1);
+        if (target != m_selectedRow) return selectRow(target);
+        return true;
+    }
+
+    bool moveSelectionFromWheel(QWheelEvent* event)
+    {
+        if (event == NULL) return false;
+        const int delta = event->angleDelta().y() != 0
+            ? event->angleDelta().y() : event->pixelDelta().y();
+        if (delta == 0 || !moveSelection(delta > 0 ? -1 : 1)) return false;
+        event->accept();
+        return true;
+    }
+
+    void ensureSelectedRowVisible()
+    {
+        const QList<QFrame*> visibleRows =
+            m_rows->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly);
+        for (QFrame* row : visibleRows)
+        {
+            if (row != NULL
+                && row->property("uiListRowIndex").toInt() == m_selectedRow)
+            {
+                m_scrollArea->ensureWidgetVisible(row, 0, 0);
+                return;
+            }
+        }
+    }
+
+    void applyRowAppearance()
+    {
+        const QColor backgroundColor(m_widget.prop(QStringLiteral("backgroundColor")).toString());
+        const QColor selectionColor(m_widget.prop(QStringLiteral("selectionBackgroundColor")).toString());
+        const QColor separatorColor = colorFromString(
+            m_widget.prop(QStringLiteral("separatorColor")).toString(),
+            QColor(QStringLiteral("#D9DEE7")));
+        const QVariant separatorWidthValue = m_widget.prop(QStringLiteral("separatorWidth"));
+        const int separatorWidth = qBound(0,
+            separatorWidthValue.isValid() ? separatorWidthValue.toInt() : 1, 32);
+        // Qt 6 rejects QObject::findChildren<T>() when T has no Q_OBJECT.
+        // The rows are QFrame direct children and are identified by the same
+        // dynamic row-index property used below.
+        const QList<QFrame*> rows = m_rows->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly);
+        for (QFrame* row : rows)
+        {
+            if (row == NULL) continue;
+            const bool selected = row->property("uiListRowIndex").toInt() == m_selectedRow;
+            row->setProperty("tn_ui_list_selected", selected);
+            CUiListRowFrame* listRow = static_cast<CUiListRowFrame*>(row);
+            const QColor color = backgroundColor;
+            row->setStyleSheet(color.isValid()
+                ? QStringLiteral("QFrame#uiListRowFrame { background-color: %1; }").arg(color.name(QColor::HexArgb))
+                : QStringLiteral("QFrame#uiListRowFrame { background-color: transparent; }"));
+            // Apply child layers after the row style.  Setting the parent
+            // stylesheet repolishes descendants and otherwise hides the
+            // separator/selection until the next click refresh.
+            listRow->setSelectedAppearance(
+                selected, selectionColor, separatorColor, separatorWidth);
+        }
+    }
+
+    int legacyRowHeight() const
+    {
+        const int pageSize = qMax(1, m_widget.prop(QStringLiteral("pageSize")).toInt());
+        const int bodyHeight = m_scrollArea != NULL && m_scrollArea->viewport() != NULL
+            ? m_scrollArea->viewport()->height()
+            : 0;
+        return qMax(1, bodyHeight / pageSize);
+    }
+
+    void applyLegacyRowHeights()
+    {
+        if (m_isListView || !m_widget.prop(QStringLiteral("legacyRowSizing")).toBool()) return;
+        const int rowHeight = qMax(1, legacyRowHeight() - 2);
+        const QList<QFrame*> rows = m_rows->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly);
+        for (QFrame* row : rows) {
+            if (row != NULL) row->setFixedHeight(rowHeight);
+        }
+    }
+
+    int visibleColumnCount() const
+    {
+        if (!m_isListView) return 1;
+        const QString mode = m_widget.prop(QStringLiteral("layoutMode")).toString().trimmed().toLower();
+        if (mode == QStringLiteral("single")) return 1;
+        if (mode == QStringLiteral("fixed")) {
+            return qBound(1, m_widget.prop(QStringLiteral("columnCount")).toInt(), 32);
+        }
+        const int width = m_scrollArea != NULL && m_scrollArea->viewport() != NULL
+            ? m_scrollArea->viewport()->width() : this->width();
+        const int itemWidth = qMax(1, m_widget.prop(QStringLiteral("itemWidth")).toInt());
+        return qMax(1, width / itemWidth);
+    }
+
+    void layoutVisibleRows()
+    {
+        if (!m_isListView || m_rowLayout == NULL) return;
+        QList<QFrame*> rows = m_rows->findChildren<QFrame*>(QString(), Qt::FindDirectChildrenOnly);
+        std::sort(rows.begin(), rows.end(), [](QFrame* left, QFrame* right) {
+            return left->property("uiListRowIndex").toInt() < right->property("uiListRowIndex").toInt();
+        });
+        const int columns = visibleColumnCount();
+        for (int column = 0; column < 32; ++column) m_rowLayout->setColumnStretch(column, column < columns ? 1 : 0);
+        for (int slot = 0; slot < rows.size(); ++slot) {
+            m_rowLayout->addWidget(rows.at(slot), slot / columns, slot % columns);
+        }
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    QVBoxLayout* m_rootLayout = NULL;
+    QWidget* m_titleHost;
+    QVBoxLayout* m_titleLayout;
+    QLabel* m_title;
+    QWidget* m_titlePage = NULL;
+    QScrollArea* m_scrollArea;
+    QWidget* m_rows;
+    QGridLayout* m_rowLayout;
+    QPushButton* m_previousButton;
+    QPushButton* m_nextButton;
+    int m_pageIndex = 0;
+    int m_selectedRow = -1;
+    bool m_isListView = false;
+    bool m_lastReloadAccepted = true;
+    bool m_restoringProperty = false;
+};
+
+class CBoundTreeWidget : public QTreeWidget
+{
+public:
+    explicit CBoundTreeWidget(QWidget* parent = NULL)
+        : QTreeWidget(parent)
+    {
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "nodes" || propertyName == "items")
+            {
+                populateTreeWidget(
+                    this,
+                    property("nodes"),
+                    property("items"));
+            }
+        }
+
+        return QTreeWidget::event(event);
+    }
+};
+
+class CLegacyTreeIconDelegate : public QStyledItemDelegate
+{
+public:
+    explicit CLegacyTreeIconDelegate(QObject* parent = NULL)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    void setIconsEnabled(bool enabled) { m_iconsEnabled = enabled; }
+
+protected:
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option, index);
+        if (!m_iconsEnabled || option == NULL || !option->icon.isNull())
+        {
+            return;
+        }
+        const QVariantMap node = index.data(kLegacyTreeNodeMapRole).toMap();
+        if (node.isEmpty())
+        {
+            return;
+        }
+        const QString imageSource = node.value(
+            QStringLiteral("img"),
+            node.value(QStringLiteral("pic_path"))).toString().trimmed();
+        if (!imageSource.isEmpty())
+        {
+            option->icon = cachedLegacyTreeIcon(
+                imageSource,
+                const_cast<QWidget*>(option->widget));
+        }
+        const bool isFolder = treeNodeIsFolder(node, index.model()->rowCount(index) > 0);
+        QStyle* style = option->widget != NULL ? option->widget->style() : QApplication::style();
+        if (option->icon.isNull())
+        {
+            option->icon = style->standardIcon(
+                isFolder ? QStyle::SP_DirIcon : QStyle::SP_FileIcon,
+                option,
+                option->widget);
+        }
+        option->features |= QStyleOptionViewItem::HasDecoration;
+    }
+
+private:
+    bool m_iconsEnabled = false;
+};
+
+class CTreeControlWidget : public QWidget
+{
+public:
+    void refreshActionNodes()
+    {
+        std::function<QVariantMap(QTreeWidgetItem*)> snapshot = [&](QTreeWidgetItem* item) {
+            QVariantMap node = item->data(0, kTreeNodeDataRole).toMap();
+            node.insert(QStringLiteral("id"), item->data(0, kTreeNodeIdRole));
+            node.insert(QStringLiteral("name"), item->text(0));
+            node.insert(QStringLiteral("isforder"), item->data(0, kTreeNodeFolderRole));
+            const QVariantMap legacy = item->data(0, kLegacyTreeNodeMapRole).toMap();
+            node.insert(QStringLiteral("img"), legacy.isEmpty() ? item->data(0, kTreeNodeImageRole)
+                : legacy.value(QStringLiteral("img"), legacy.value(QStringLiteral("pic_path"))));
+            QVariantList children;
+            for (int index = 0; index < item->childCount(); ++index) children.append(snapshot(item->child(index)));
+            node.insert(QStringLiteral("children"), children);
+            return node;
+        };
+        QVariantList nodes;
+        for (int index = 0; index < m_treeWidget->topLevelItemCount(); ++index) nodes.append(snapshot(m_treeWidget->topLevelItem(index)));
+        const QVariant previousUpdating = property("legacyTreeUpdateInProgress");
+        setProperty("legacyTreeUpdateInProgress", true);
+        setProperty("nodes", nodes);
+        setProperty("legacyTreeUpdateInProgress", previousUpdating);
+        const auto configured = [this](const char* name) {
+            return property(name).isValid() ? property(name) : m_widget.prop(QString::fromLatin1(name));
+        };
+        const bool showIcons = configured("showIcons").toBool();
+        const QVariantMap icons = configured("treeIcons").toMap();
+        const QIcon folderIcon = treeIconFromConfig(icons, QStringLiteral("folder"), m_treeWidget);
+        const QIcon fileIcon = treeIconFromConfig(icons, QStringLiteral("child"), m_treeWidget);
+        const QIcon systemFolder = style()->standardIcon(QStyle::SP_DirIcon);
+        const QIcon systemFile = style()->standardIcon(QStyle::SP_FileIcon);
+        for (int index = 0; index < m_treeWidget->topLevelItemCount(); ++index) {
+            QTreeWidgetItem* item = m_treeWidget->topLevelItem(index);
+            assignTreeTextAlignmentRecursive(item, widgetAlignment(m_widget, Qt::AlignLeft, Qt::AlignVCenter));
+            assignTreeCheckBoxesRecursive(item, configured("showBox").toBool());
+            assignTreeIconsRecursive(item, folderIcon, fileIcon, systemFolder, systemFile, m_treeWidget, showIcons);
+        }
+        applySearchFilter();
+        m_treeWidget->viewport()->update();
+    }
+
+    explicit CTreeControlWidget(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_widget(widget)
+        , m_searchRow(new QWidget(this))
+        , m_searchEdit(new QLineEdit(this))
+        , m_treeWidget(new QTreeWidget(this))
+        , m_legacyIconDelegate(new CLegacyTreeIconDelegate(m_treeWidget))
+    {
+        QVBoxLayout* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(6);
+        QHBoxLayout* searchLayout = new QHBoxLayout(m_searchRow);
+        searchLayout->setContentsMargins(0, 0, 0, 0);
+        searchLayout->setSpacing(4);
+        m_searchEdit->setObjectName(QStringLiteral("tn_tree_search_edit"));
+        m_searchEdit->setPlaceholderText(trs("Search"));
+        QToolButton* searchButton = new QToolButton(m_searchRow);
+        QToolButton* expandAllButton = new QToolButton(m_searchRow);
+        QToolButton* collapseAllButton = new QToolButton(m_searchRow);
+        const QSize searchButtonSize(26, 26);
+        for (QToolButton* button : {searchButton, expandAllButton, collapseAllButton})
+        {
+            button->setFixedSize(searchButtonSize);
+            button->setIconSize(QSize(16, 16));
+        }
+        searchButton->setObjectName(QStringLiteral("tn_tree_search_button"));
+        expandAllButton->setObjectName(QStringLiteral("tn_tree_expand_all_button"));
+        collapseAllButton->setObjectName(QStringLiteral("tn_tree_collapse_all_button"));
+        searchButton->setIcon(treeSearchRowIcon(searchButton, QStringLiteral("search")));
+        expandAllButton->setIcon(treeSearchRowIcon(expandAllButton, QStringLiteral("expand")));
+        collapseAllButton->setIcon(treeSearchRowIcon(collapseAllButton, QStringLiteral("collapse")));
+        searchButton->setToolTip(trs("Search"));
+        expandAllButton->setToolTip(trs("Expand All"));
+        collapseAllButton->setToolTip(trs("Collapse All"));
+        searchButton->setAccessibleName(trs("Search"));
+        expandAllButton->setAccessibleName(trs("Expand All"));
+        collapseAllButton->setAccessibleName(trs("Collapse All"));
+        searchLayout->addWidget(m_searchEdit, 1);
+        searchLayout->addWidget(searchButton);
+        searchLayout->addWidget(expandAllButton);
+        searchLayout->addWidget(collapseAllButton);
+        m_treeWidget->setHeaderHidden(true);
+        m_treeWidget->setItemDelegate(m_legacyIconDelegate);
+        layout->addWidget(m_searchRow);
+        layout->addWidget(m_treeWidget, 1);
+
+        applyTextStyle(widget, m_searchEdit);
+        applyTextStyle(widget, m_treeWidget);
+        const QFont applicationFont = QApplication::font();
+        QFont searchFont = m_searchEdit->font();
+        searchFont.setFamily(applicationFont.family());
+        searchFont.setStyleStrategy(QFont::PreferDefault);
+        m_searchEdit->setFont(searchFont);
+        QFont treeFont = m_treeWidget->font();
+        treeFont.setFamily(applicationFont.family());
+        treeFont.setStyleStrategy(QFont::PreferDefault);
+        m_treeWidget->setFont(treeFont);
+        connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString&) {
+            applySearchFilter();
+        });
+        connect(searchButton, &QToolButton::clicked, this, [this]() {
+            applySearchFilter();
+            m_searchEdit->setFocus(Qt::ShortcutFocusReason);
+        });
+        connect(expandAllButton, &QToolButton::clicked, m_treeWidget, &QTreeWidget::expandAll);
+        connect(collapseAllButton, &QToolButton::clicked, m_treeWidget, &QTreeWidget::collapseAll);
+        connect(m_treeWidget, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem*, int) {
+            RuntimeActionDispatcher dispatcher;
+            dispatcher.dispatch(m_widget, QStringLiteral("click"), this);
+        });
+        connect(m_treeWidget, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int) {
+            RuntimeActionDispatcher dispatcher;
+            dispatcher.dispatch(m_widget, QStringLiteral("doubleClick"), this);
+        });
+        connect(m_treeWidget, &QTreeWidget::currentItemChanged, this,
+                [this](QTreeWidgetItem* current, QTreeWidgetItem*) {
+            const QString id = current != NULL
+                ? current->data(0, kTreeNodeIdRole).toString() : QString();
+            const QString text = current != NULL ? current->text(0) : QString();
+            setProperty("value", id);
+            setProperty("currentNodeId", id);
+            setProperty("currentText", text);
+        });
+        m_treeWidget->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(m_treeWidget, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& position) {
+            showContextMenu(position);
+        });
+        // Legacy helpers read the runtime property rather than m_widget.
+        // Mirror the configured mode without a second construction reload.
+        const QVariant previousUpdating = property("legacyTreeUpdateInProgress");
+        setProperty("legacyTreeUpdateInProgress", true);
+        setProperty("showBox", m_widget.prop(QStringLiteral("showBox")).toBool());
+        setProperty("legacyTreeUpdateInProgress", previousUpdating);
+        reload();
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            const QByteArray propertyName =
+                static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName();
+            static const QSet<QByteArray> reloadProperties = {
+                "nodes", "items", "backgroundColor", "showSearchRow",
+                "showHeader", "showLines", "showIcons", "showBox",
+                "autoExpand", "startSelect", "treeIcons"
+            };
+            if (reloadProperties.contains(propertyName)
+                && !property("legacyTreeUpdateInProgress").toBool())
+            {
+                reload();
+            }
+            else if (propertyName == "value" || propertyName == "currentNodeId")
+            {
+                selectByValue(property(propertyName.constData()).toString());
+            }
+        }
+        return QWidget::event(event);
+    }
+
+private:
+    void selectByValue(const QString& value)
+    {
+        if (value.isEmpty())
+        {
+            m_treeWidget->setCurrentItem(NULL);
+            return;
+        }
+        std::function<QTreeWidgetItem*(QTreeWidgetItem*)> findItem =
+            [&findItem, &value](QTreeWidgetItem* item) -> QTreeWidgetItem* {
+                if (item == NULL) return NULL;
+                if (item->data(0, kTreeNodeIdRole).toString() == value
+                    || item->text(0) == value)
+                {
+                    return item;
+                }
+                for (int index = 0; index < item->childCount(); ++index)
+                {
+                    if (QTreeWidgetItem* match = findItem(item->child(index))) return match;
+                }
+                return NULL;
+            };
+        for (int index = 0; index < m_treeWidget->topLevelItemCount(); ++index)
+        {
+            if (QTreeWidgetItem* match = findItem(m_treeWidget->topLevelItem(index)))
+            {
+                m_treeWidget->setCurrentItem(match);
+                return;
+            }
+        }
+    }
+
+    void reload()
+    {
+        const QVariant backgroundValue = property("backgroundColor").isValid()
+            ? property("backgroundColor")
+            : m_widget.prop(QStringLiteral("backgroundColor"));
+        const QColor background = colorFromString(backgroundValue.toString(), QColor());
+        if (background.isValid())
+        {
+            const QString backgroundStyle = background.alpha() == 0
+                ? QStringLiteral("transparent")
+                : background.name(QColor::HexArgb);
+            const QColor text = textColorForWidget(m_widget, QColor());
+            const QString textStyle = text.isValid()
+                ? QStringLiteral("color:%1;").arg(text.name(QColor::HexArgb)) : QString();
+            // reload() replaces the constructor's applyTextStyle stylesheet;
+            // keep its configured foreground when applying the tree background.
+            m_treeWidget->setStyleSheet(
+                QStringLiteral("QTreeWidget{background-color:%1;%2}QTreeWidget::viewport{background-color:%1;}")
+                    .arg(backgroundStyle, textStyle));
+            m_treeWidget->viewport()->setAutoFillBackground(false);
+            setAttribute(Qt::WA_TranslucentBackground, background.alpha() == 0);
+            setAutoFillBackground(background.alpha() != 0);
+        }
+        const QVariant nodes = property("nodes").isValid()
+            ? property("nodes")
+            : m_widget.prop(QStringLiteral("nodes"));
+        const QVariant items = property("items").isValid()
+            ? property("items")
+            : m_widget.prop(QStringLiteral("items"));
+        const bool showSearchRow = property("showSearchRow").isValid()
+            ? property("showSearchRow").toBool()
+            : m_widget.prop(QStringLiteral("showSearchRow")).toBool();
+        const bool showHeader = property("showHeader").isValid()
+            ? property("showHeader").toBool()
+            : m_widget.prop(QStringLiteral("showHeader")).toBool();
+        const bool showLines = property("showLines").isValid()
+            ? property("showLines").toBool()
+            : m_widget.prop(QStringLiteral("showLines")).toBool();
+        const bool showIcons = property("showIcons").isValid()
+            ? property("showIcons").toBool()
+            : m_widget.prop(QStringLiteral("showIcons")).toBool();
+        m_legacyIconDelegate->setIconsEnabled(showIcons);
+        const bool showBox = property("showBox").isValid()
+            ? property("showBox").toBool()
+            : m_widget.prop(QStringLiteral("showBox")).toBool();
+        const bool autoExpand = !property("autoExpand").isValid()
+            ? m_widget.prop(QStringLiteral("autoExpand")).toBool()
+            : property("autoExpand").toBool();
+        const bool startSelect = property("startSelect").isValid()
+            ? property("startSelect").toBool()
+            : m_widget.prop(QStringLiteral("startSelect")).toBool();
+        const QVariantMap treeIcons = property("treeIcons").isValid()
+            ? property("treeIcons").toMap()
+            : m_widget.prop(QStringLiteral("treeIcons")).toMap();
+
+        m_searchRow->setVisible(showSearchRow);
+        m_treeWidget->setHeaderHidden(!showHeader);
+        const bool sortingEnabled = m_treeWidget->isSortingEnabled();
+        m_treeWidget->setUpdatesEnabled(false);
+        m_treeWidget->setSortingEnabled(false);
+        populateTreeWidget(m_treeWidget, nodes, items, false);
+        m_treeWidget->setRootIsDecorated(showLines || showIcons);
+        m_treeWidget->setItemsExpandable(showLines || showIcons);
+        m_treeWidget->setIndentation(showLines || showIcons ? 20 : 0);
+
+        const QIcon systemFolderIcon = style()->standardIcon(QStyle::SP_DirIcon);
+        const QIcon systemFileIcon = style()->standardIcon(QStyle::SP_FileIcon);
+        const QIcon folderIcon = treeIconFromConfig(
+            treeIcons,
+            QStringLiteral("folder"),
+            m_treeWidget);
+        const QIcon fileIcon = treeIconFromConfig(
+            treeIcons,
+            QStringLiteral("child"),
+            m_treeWidget);
+        const Qt::Alignment textAlignment =
+            widgetAlignment(m_widget, Qt::AlignLeft, Qt::AlignVCenter);
+        for (int index = 0; index < m_treeWidget->topLevelItemCount(); ++index)
+        {
+            assignTreeTextAlignmentRecursive(m_treeWidget->topLevelItem(index), textAlignment);
+            assignTreeCheckBoxesRecursive(m_treeWidget->topLevelItem(index), showBox);
+            assignTreeIconsRecursive(m_treeWidget->topLevelItem(index),
+                                     folderIcon,
+                                     fileIcon,
+                                     systemFolderIcon,
+                                     systemFileIcon,
+                                     m_treeWidget,
+                                     showIcons);
+        }
+
+        if (autoExpand)
+        {
+            m_treeWidget->expandAll();
+        }
+        else
+        {
+            m_treeWidget->collapseAll();
+        }
+
+        applySearchFilter();
+
+        if (startSelect)
+        {
+            QTreeWidgetItem* firstItem = m_treeWidget->topLevelItem(0);
+            if (firstItem != NULL && !firstItem->isHidden())
+            {
+                m_treeWidget->setCurrentItem(firstItem);
+            }
+        }
+        m_treeWidget->setSortingEnabled(sortingEnabled);
+        m_treeWidget->setUpdatesEnabled(true);
+        m_treeWidget->viewport()->update();
+    }
+
+    void applySearchFilter()
+    {
+        const QString keyword = m_searchEdit->text().trimmed();
+        for (int index = 0; index < m_treeWidget->topLevelItemCount(); ++index)
+        {
+            filterTreeItemRecursive(m_treeWidget->topLevelItem(index), keyword);
+        }
+    }
+
+    void showContextMenu(const QPoint& position)
+    {
+        const QVariant menusValue = property("contextMenu").isValid()
+            ? property("contextMenu")
+            : m_widget.prop(QStringLiteral("contextMenu"));
+        const QVariantList menus = menusValue.toList();
+        if (menus.isEmpty())
+        {
+            return;
+        }
+
+        QMenu menu(this);
+        for (int index = 0; index < menus.size(); ++index)
+        {
+            const QVariantMap entry = menus.at(index).toMap();
+            const QString title = entry.value(QStringLiteral("name")).toString().trimmed();
+            if (title.isEmpty())
+            {
+                continue;
+            }
+
+            QAction* action = menu.addAction(title);
+            const QIcon icon = control_runtime_utils::entryIcon(entry);
+            if (!icon.isNull())
+            {
+                action->setIcon(icon);
+            }
+            action->setEnabled(!entry.contains(QStringLiteral("enabled")) || entry.value(QStringLiteral("enabled")).toBool());
+            action->setData(entry.value(QStringLiteral("function"), entry.value(QStringLiteral("id"))).toString());
+        }
+
+        QAction* triggered = menu.exec(m_treeWidget->viewport()->mapToGlobal(position));
+        if (triggered == NULL)
+        {
+            return;
+        }
+
+        const QString functionName = triggered->data().toString().trimmed();
+        if (!functionName.isEmpty())
+        {
+            if (CRuntimePageHost* pageHost = runtimePageHostForWidget(this))
+            {
+                pageHost->invokeScriptFunction(functionName.toStdString());
+            }
+        }
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    QWidget* m_searchRow;
+    QLineEdit* m_searchEdit;
+    QTreeWidget* m_treeWidget;
+    CLegacyTreeIconDelegate* m_legacyIconDelegate;
+};
+
+}
+
+int addRuntimeTabPage(QWidget* tabWidget, const QString& uiCode, const QString& label, CIntent* input)
+{
+    CBoundTabWidget* tab = dynamic_cast<CBoundTabWidget*>(tabWidget);
+    return tab != NULL ? tab->addLegacyPage(uiCode, label, input) : -1;
+}
+
+bool closeRuntimeTabPage(QWidget* tabWidget, const QString& label)
+{
+    CBoundTabWidget* tab = dynamic_cast<CBoundTabWidget*>(tabWidget);
+    return tab != NULL && tab->closeLegacyPage(label);
+}
+
+bool clearRuntimeTabPages(QWidget* tabWidget)
+{
+    CBoundTabWidget* tab = dynamic_cast<CBoundTabWidget*>(tabWidget);
+    return tab != NULL && tab->closeAllLegacyPages();
+}
+
+QWidget* createGroupControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundGroupBox* groupBox = new CBoundGroupBox(parent);
+    applyTextStyle(widget, groupBox);
+    groupBox->setStyleSheet(QString());
+    groupBox->setSourceWidget(widget);
+    groupBox->setTitle(widgetText(widget));
+    groupBox->setFlat(widget.prop(QStringLiteral("flat")).toBool());
+    applyCommonState(widget, groupBox);
+    return groupBox;
+}
+
+QWidget* createTabControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundTabWidget* tabWidget = new CBoundTabWidget(parent);
+    tabWidget->setSourceWidget(widget);
+    applyCommonState(widget, tabWidget);
+    return tabWidget;
+}
+
+QWidget* createUiListControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CUiListWidget* list = new CUiListWidget(widget, parent);
+    applyTextStyle(widget, list);
+    applyCommonState(widget, list);
+    return list;
+}
+
+bool runtimeUiListSetRows(QWidget* control, const QVariantList& rows)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    if (list == NULL) return false;
+    return list->setRows(rows);
+}
+
+bool isRuntimeUiListControl(QWidget* control)
+{
+    return dynamic_cast<CUiListWidget*>(control) != NULL;
+}
+
+bool runtimeUiListIsListView(QWidget* control)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL && list->isListView();
+}
+
+QVariantList runtimeUiListRows(QWidget* control)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL ? list->rows() : QVariantList();
+}
+
+int runtimeUiListCurrentRow(QWidget* control)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL ? list->currentRow() : -1;
+}
+
+bool runtimeUiListSetCurrentRow(QWidget* control, int row)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL && list->setCurrentRow(row);
+}
+
+int runtimeUiListColumnCount(QWidget* control)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL ? list->columnCount() : 0;
+}
+
+bool runtimeUiListSetColumnCount(QWidget* control, int columns)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL && list->setColumnCount(columns);
+}
+
+QWidget* runtimeUiListChildControl(QWidget* control, int row, const QString& childId)
+{
+    CUiListWidget* list = dynamic_cast<CUiListWidget*>(control);
+    return list != NULL ? list->childControl(row, childId) : NULL;
+}
+
+QWidget* createTreeControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CTreeControlWidget* treeWidget = new CTreeControlWidget(widget, parent);
+    applyCommonState(widget, treeWidget);
+    return treeWidget;
+}
+
+QTreeWidgetItem* runtimeTreeCreateNode(const QVariantMap& node)
+{
+    QVariantMap normalized = node;
+    if (!normalized.contains(QStringLiteral("name")))
+        normalized.insert(QStringLiteral("name"), node.value(QStringLiteral("text"), node.value(QStringLiteral("id"))));
+    normalized.remove(QStringLiteral("children"));
+    QTreeWidgetItem holder;
+    appendTreeNodes(&holder, QVariantList{normalized});
+    QTreeWidgetItem* item = holder.takeChild(0);
+    if (item != NULL) {
+        for (const QVariant& child : node.value(QStringLiteral("children")).toList()) {
+            if (QTreeWidgetItem* childItem = runtimeTreeCreateNode(child.toMap())) item->addChild(childItem);
+        }
+        if (!node.contains(QStringLiteral("isforder")))
+            item->setData(0, kTreeNodeFolderRole, item->childCount() > 0);
+    }
+    return item;
+}
+
+void runtimeTreeUpdateNode(QTreeWidgetItem* item, const QVariantMap& patch)
+{
+    if (item == NULL) return;
+    QVariantMap original = item->data(0, kTreeNodeDataRole).toMap();
+    for (auto value = patch.cbegin(); value != patch.cend(); ++value) original.insert(value.key(), value.value());
+    item->setData(0, kTreeNodeDataRole, original);
+    if (patch.contains(QStringLiteral("name")) || patch.contains(QStringLiteral("text")))
+        item->setText(0, patch.value(QStringLiteral("name"), patch.value(QStringLiteral("text"))).toString());
+    if (patch.contains(QStringLiteral("id"))) item->setData(0, kTreeNodeIdRole, patch.value(QStringLiteral("id")));
+    QVariantMap legacy = item->data(0, kLegacyTreeNodeMapRole).toMap();
+    if (!legacy.isEmpty()) {
+        for (auto value = patch.cbegin(); value != patch.cend(); ++value) legacy.insert(value.key(), value.value());
+        item->setData(0, kLegacyTreeNodeMapRole, legacy);
+    }
+    if (patch.contains(QStringLiteral("img"))) item->setData(0, kTreeNodeImageRole, patch.value(QStringLiteral("img")));
+    if (patch.contains(QStringLiteral("isforder")))
+        item->setData(0, kTreeNodeFolderRole, treeNodeIsFolder(patch, false));
+}
+
+void runtimeTreeRefresh(QWidget* control)
+{
+    if (CTreeControlWidget* tree = dynamic_cast<CTreeControlWidget*>(control)) tree->refreshActionNodes();
+}

@@ -1,0 +1,1896 @@
+#include "editor/PipeControl.h"
+
+#include <QCryptographicHash>
+#include <QHash>
+#include <QImage>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QMetaType>
+#include <QPainter>
+#include <QSet>
+#include <QStringList>
+
+#include <cmath>
+
+namespace {
+
+constexpr qreal kPipePreviewBodyHeight = 14.0;
+constexpr qreal kPipeInsertBodyHeight = 20.0;
+constexpr qreal kPipeStaticPreviewPadding = 4.0;
+constexpr int kMaxPipeStaticPreviewCacheSize = 96;
+
+struct CachedPipeStaticPreview
+{
+    QImage image;
+    QPointF drawOffset;
+};
+
+QHash<QString, CachedPipeStaticPreview> &pipeStaticPreviewCache()
+{
+    static QHash<QString, CachedPipeStaticPreview> cache;
+    return cache;
+}
+
+QStringList &pipeStaticPreviewCacheOrder()
+{
+    static QStringList order;
+    return order;
+}
+
+QString pipeStaticPreviewCacheKey(const QVariantMap &props, const QSizeF &size)
+{
+    QJsonObject root{
+        {QStringLiteral("width"), size.width()},
+        {QStringLiteral("height"), size.height()},
+        {QStringLiteral("props"), QJsonObject::fromVariantMap(props)}
+    };
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Md5).toHex());
+}
+
+void storePipeStaticPreviewCache(const QString &key, const CachedPipeStaticPreview &preview)
+{
+    if (key.isEmpty() || preview.image.isNull()) {
+        return;
+    }
+
+    QHash<QString, CachedPipeStaticPreview> &cache = pipeStaticPreviewCache();
+    QStringList &order = pipeStaticPreviewCacheOrder();
+    if (!cache.contains(key)) {
+        order.push_back(key);
+    }
+    cache.insert(key, preview);
+
+    while (order.size() > kMaxPipeStaticPreviewCacheSize) {
+        const QString expiredKey = order.takeFirst();
+        cache.remove(expiredKey);
+    }
+}
+
+QString pipeTypeKey(TnDrawPipeMainType type)
+{
+    return tnDrawPipeTypeMetadata(type).key;
+}
+
+TnDrawPipeMainType pipeTypeFromKey(const QString &key)
+{
+    static const QHash<QString, TnDrawPipeMainType> kTypeByKey = {
+        {QStringLiteral("straight"), TnDrawPipeMainType::Straight},
+        {QStringLiteral("tee"), TnDrawPipeMainType::Tee},
+        {QStringLiteral("cross"), TnDrawPipeMainType::Cross},
+        {QStringLiteral("four_corner_bypass"), TnDrawPipeMainType::FourCornerBypass},
+        {QStringLiteral("elbow_east"), TnDrawPipeMainType::ElbowEast},
+        {QStringLiteral("elbow_south"), TnDrawPipeMainType::ElbowSouth},
+        {QStringLiteral("elbow_west"), TnDrawPipeMainType::ElbowWest},
+        {QStringLiteral("elbow_north"), TnDrawPipeMainType::ElbowNorth},
+        {QStringLiteral("straight_coupling"), TnDrawPipeMainType::StraightCoupling},
+        {QStringLiteral("multi_bend_spool"), TnDrawPipeMainType::MultiBendSpool},
+        {QStringLiteral("u_shape_tray"), TnDrawPipeMainType::UShapeTray}
+    };
+    return kTypeByKey.value(key.trimmed().toLower(), TnDrawPipeMainType::Straight);
+}
+
+int enumValue(const QVariantMap &props, const char *key, int fallback)
+{
+    const auto it = props.constFind(QString::fromLatin1(key));
+    return it == props.constEnd() ? fallback : it->toInt();
+}
+
+qreal realValue(const QVariantMap &props, const char *key, qreal fallback)
+{
+    const auto it = props.constFind(QString::fromLatin1(key));
+    return it == props.constEnd() ? fallback : it->toDouble();
+}
+
+QString stringValue(const QVariantMap &props, const char *key, const QString &fallback = QString())
+{
+    const auto it = props.constFind(QString::fromLatin1(key));
+    return it == props.constEnd() ? fallback : it->toString();
+}
+
+QColor colorValue(const QVariantMap &props, const char *key, const QColor &fallback = QColor())
+{
+    const QColor color(stringValue(props, key));
+    return color.isValid() ? color : fallback;
+}
+
+QStringList connectedPipeEndpointKeys(const QVariantMap &props)
+{
+    QStringList endpoints;
+    const QVariantMap entries =
+        props.value(QStringLiteral("pipe.connections")).toMap();
+    for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+        const QString endpoint = it.key().trimmed();
+        if (!endpoint.isEmpty() && !endpoints.contains(endpoint)) {
+            endpoints.append(endpoint);
+        }
+    }
+
+    if (endpoints.isEmpty()) {
+        const QString localEndpoint =
+            props.value(QStringLiteral("pipe.connection_local_endpoint")).toString().trimmed();
+        const QString peerId =
+            props.value(QStringLiteral("pipe.connection_peer_id")).toString().trimmed();
+        const QString peerEndpoint =
+            props.value(QStringLiteral("pipe.connection_peer_endpoint")).toString().trimmed();
+        if (!localEndpoint.isEmpty() && !peerId.isEmpty() && !peerEndpoint.isEmpty()) {
+            endpoints.append(localEndpoint);
+        }
+    }
+
+    std::sort(endpoints.begin(), endpoints.end());
+    return endpoints;
+}
+
+QVariantMap pipeConnectionEntries(const QVariantMap &props)
+{
+    const QVariantMap entries = props.value(QStringLiteral("pipe.connections")).toMap();
+    if (!entries.isEmpty()) {
+        return entries;
+    }
+
+    const QString localEndpoint =
+        props.value(QStringLiteral("pipe.connection_local_endpoint")).toString().trimmed();
+    const QString peerId =
+        props.value(QStringLiteral("pipe.connection_peer_id")).toString().trimmed();
+    const QString peerEndpoint =
+        props.value(QStringLiteral("pipe.connection_peer_endpoint")).toString().trimmed();
+    if (localEndpoint.isEmpty() || peerId.isEmpty() || peerEndpoint.isEmpty()) {
+        return {};
+    }
+
+    return {{localEndpoint,
+             QVariantMap{{QStringLiteral("peer_id"), peerId},
+                         {QStringLiteral("peer_endpoint"), peerEndpoint}}}};
+}
+
+QColor blendColor(const QColor &base, const QColor &overlay, qreal ratio)
+{
+    const qreal clamped = qBound<qreal>(0.0, ratio, 1.0);
+    return QColor::fromRgbF(base.redF() + (overlay.redF() - base.redF()) * clamped,
+                            base.greenF() + (overlay.greenF() - base.greenF()) * clamped,
+                            base.blueF() + (overlay.blueF() - base.blueF()) * clamped,
+                            base.alphaF() + (overlay.alphaF() - base.alphaF()) * clamped);
+}
+
+QColor defaultConfiguredFluidColor(TnDrawPipeFluidType fluidType)
+{
+    switch (fluidType) {
+    case TnDrawPipeFluidType::Steam:
+        return QColor(QStringLiteral("#E2E8F0"));
+    case TnDrawPipeFluidType::Air:
+        return QColor(QStringLiteral("#93C5FD"));
+    case TnDrawPipeFluidType::Gas:
+        return QColor(QStringLiteral("#FDE68A"));
+    case TnDrawPipeFluidType::Oil:
+        return QColor(QStringLiteral("#F59E0B"));
+    case TnDrawPipeFluidType::Chemical:
+        return QColor(QStringLiteral("#A78BFA"));
+    case TnDrawPipeFluidType::Custom:
+        return QColor(QStringLiteral("#60A5FA"));
+    case TnDrawPipeFluidType::Water:
+    default:
+        return QColor(QStringLiteral("#38BDF8"));
+    }
+}
+
+QColor defaultFluidPreviewColor(TnDrawPipeFluidType fluidType)
+{
+    switch (fluidType) {
+    case TnDrawPipeFluidType::Steam:
+        return QColor(QStringLiteral("#E2E8F0"));
+    case TnDrawPipeFluidType::Air:
+        return QColor(QStringLiteral("#93C5FD"));
+    case TnDrawPipeFluidType::Gas:
+        return QColor(QStringLiteral("#FDE68A"));
+    case TnDrawPipeFluidType::Oil:
+        return QColor(QStringLiteral("#F59E0B"));
+    case TnDrawPipeFluidType::Chemical:
+        return QColor(QStringLiteral("#A78BFA"));
+    case TnDrawPipeFluidType::Custom:
+        return QColor(QStringLiteral("#60A5FA"));
+    case TnDrawPipeFluidType::Water:
+    default:
+        return QColor(QStringLiteral("#38BDF8"));
+    }
+}
+
+QColor fluidPreviewAccentColor(const TnDrawPipeProperties &properties)
+{
+    if (properties.fluid_color_override.isValid()) {
+        return properties.fluid_color_override;
+    }
+    return defaultFluidPreviewColor(properties.fluid_type);
+}
+
+void applyFluidDensityOverlay(QImage *image,
+                              const TnDrawPipeProperties &properties,
+                              qreal fluidWidthRatio)
+{
+    if (image == nullptr || image->isNull()) {
+        return;
+    }
+
+    const qreal ratio = qBound<qreal>(0.2, fluidWidthRatio, 2.0);
+    if (qAbs(ratio - 1.0) < 0.001) {
+        return;
+    }
+
+    const QRectF bounds(QPointF(0.0, 0.0), image->size());
+    const QColor fluidColor = fluidPreviewAccentColor(properties);
+    const QColor innerColor = properties.inner_wall_color.isValid()
+        ? properties.inner_wall_color
+        : QColor(QStringLiteral("#E5E7EB"));
+
+    QImage overlay(image->size(), QImage::Format_ARGB32_Premultiplied);
+    overlay.fill(Qt::transparent);
+
+    QPainter overlayPainter(&overlay);
+    overlayPainter.setRenderHint(QPainter::Antialiasing, true);
+
+    if (ratio < 1.0) {
+        const qreal fade = (1.0 - ratio) / 0.8;
+        QColor washColor = blendColor(innerColor, QColor(Qt::white), 0.65);
+        washColor.setAlphaF(qBound<qreal>(0.0, 0.10 + fade * 0.22, 0.38));
+        overlayPainter.fillRect(bounds, washColor);
+
+        const int stripeCount = qMax(2, int(std::round(4.0 - fade * 2.0)));
+        const qreal spacing = bounds.width() / qMax(1, stripeCount);
+        const qreal stripeWidth = qMax<qreal>(2.0, bounds.height() * 0.08);
+        QColor sparseStripe = fluidColor;
+        sparseStripe.setAlphaF(qBound<qreal>(0.0, 0.04 + (1.0 - fade) * 0.05, 0.10));
+        overlayPainter.setPen(Qt::NoPen);
+        overlayPainter.setBrush(sparseStripe);
+        for (int index = 0; index < stripeCount; ++index) {
+            const qreal centerX = spacing * (index + 0.5);
+            QPolygonF stripe;
+            stripe << QPointF(centerX - stripeWidth, bounds.bottom())
+                   << QPointF(centerX, bounds.bottom())
+                   << QPointF(centerX + stripeWidth, bounds.top())
+                   << QPointF(centerX, bounds.top());
+            overlayPainter.drawPolygon(stripe);
+        }
+    } else {
+        const qreal boost = ratio - 1.0;
+        QColor fillColor = fluidColor;
+        fillColor.setAlphaF(qBound<qreal>(0.0, 0.04 + boost * 0.12, 0.16));
+        overlayPainter.fillRect(bounds, fillColor);
+
+        const int stripeCount = qMax(4, int(std::round(5.0 + boost * 5.0)));
+        const qreal spacing = bounds.width() / qMax(1, stripeCount);
+        const qreal stripeWidth = qMax<qreal>(3.0, bounds.height() * (0.10 + boost * 0.03));
+        QColor denseStripe = fluidColor;
+        denseStripe.setAlphaF(qBound<qreal>(0.0, 0.10 + boost * 0.10, 0.24));
+        overlayPainter.setPen(Qt::NoPen);
+        overlayPainter.setBrush(denseStripe);
+        for (int index = -1; index <= stripeCount; ++index) {
+            const qreal centerX = spacing * index;
+            QPolygonF stripe;
+            stripe << QPointF(centerX - stripeWidth, bounds.bottom())
+                   << QPointF(centerX + stripeWidth * 0.15, bounds.bottom())
+                   << QPointF(centerX + stripeWidth * 1.6, bounds.top())
+                   << QPointF(centerX + stripeWidth * 0.45, bounds.top());
+            overlayPainter.drawPolygon(stripe);
+        }
+    }
+    overlayPainter.end();
+
+    QPainter overlayMaskPainter(&overlay);
+    overlayMaskPainter.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+    overlayMaskPainter.drawImage(QPoint(0, 0), *image);
+    overlayMaskPainter.end();
+
+    QPainter imagePainter(image);
+    imagePainter.drawImage(QPoint(0, 0), overlay);
+}
+
+QVariantMap mergedPipeProps(TnDrawPipeMainType type)
+{
+    const TnDrawPipeProperties properties = tnDrawPipeDefaultProperties();
+
+    QVariantMap props;
+    props.insert(QStringLiteral("pipe.type"), pipeTypeKey(type));
+    props.insert(QStringLiteral("pipe.rotation.orientation"),
+                 int(TnDrawPipeOrientation::Right));
+    props.insert(QStringLiteral("pipe.rotation.angle_degrees"), 0.0);
+    props.insert(QStringLiteral("pipe.fluid_type"), int(properties.fluid_type));
+    props.insert(QStringLiteral("pipe.flow_direction"), 1);
+    props.insert(QStringLiteral("pipe.main_run_flow_direction"), 1);
+    props.insert(QStringLiteral("pipe.branch_run_flow_direction"), 1);
+    props.insert(QStringLiteral("pipe.endpoint_flow_directions"), QVariantMap());
+    props.insert(QStringLiteral("pipe.flow_speed"), properties.flow_speed);
+    props.insert(QStringLiteral("pipe.flow_phase"), properties.flow_phase);
+    props.insert(QStringLiteral("pipe.enable_flow"), false);
+    props.insert(QStringLiteral("pipe.flow_particle_length"),
+                 properties.flow_particle_length);
+    props.insert(QStringLiteral("pipe.flow_particle_spacing"),
+                 properties.flow_particle_spacing);
+    props.insert(QStringLiteral("pipe.flow_particle_size_scale"),
+                 properties.flow_particle_size_scale);
+    props.insert(QStringLiteral("pipe.outer_wall_subtype"), int(properties.outer_wall_subtype));
+    props.insert(QStringLiteral("pipe.outer_width_override"), properties.outer_width_override);
+    props.insert(QStringLiteral("pipe.main_run_outer_width_override"),
+                 properties.main_run_outer_width_override);
+    props.insert(QStringLiteral("pipe.branch_run_outer_width_override"),
+                 properties.branch_run_outer_width_override);
+    props.insert(QStringLiteral("pipe.fluid_width_ratio"), 1.0);
+    props.insert(QStringLiteral("pipe.state"), int(properties.state));
+    props.insert(QStringLiteral("pipe.geometry_anchor_x"), properties.geometry_anchor_x);
+    props.insert(QStringLiteral("pipe.geometry_anchor_y"), properties.geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.secondary_geometry_anchor_x"),
+                 properties.secondary_geometry_anchor_x);
+    props.insert(QStringLiteral("pipe.secondary_geometry_anchor_y"),
+                 properties.secondary_geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.tertiary_geometry_anchor_x"),
+                 properties.tertiary_geometry_anchor_x);
+    props.insert(QStringLiteral("pipe.quaternary_geometry_anchor_y"),
+                 properties.quaternary_geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.quinary_geometry_anchor_y"),
+                 properties.quinary_geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.inner_wall_color"),
+                 properties.inner_wall_color.name(QColor::HexRgb));
+    props.insert(QStringLiteral("pipe.outer_wall_color"),
+                 properties.outer_wall_color.name(QColor::HexRgb));
+    props.insert(QStringLiteral("pipe.fluid_color_override"),
+                 defaultConfiguredFluidColor(properties.fluid_type).name(QColor::HexRgb));
+    if (properties.flow_symbol_color_override.isValid()) {
+        props.insert(QStringLiteral("pipe.flow_symbol_color_override"),
+                     properties.flow_symbol_color_override.name(QColor::HexRgb));
+    }
+    props.insert(QStringLiteral("pipe.join_auto"),
+                 properties.join_options.auto_join_enabled);
+    props.insert(QStringLiteral("pipe.join_same_type"),
+                 properties.join_options.require_same_main_type);
+    props.insert(QStringLiteral("pipe.join_collinear"),
+                 properties.join_options.require_collinear_axis);
+    props.insert(QStringLiteral("pipe.join_facing"),
+                 properties.join_options.require_facing_endpoints);
+    props.insert(QStringLiteral("pipe.join_max_angle"),
+                 properties.join_options.max_angle_delta_degrees);
+    props.insert(QStringLiteral("pipe.join_max_distance"),
+                 properties.join_options.max_endpoint_distance);
+    props.insert(QStringLiteral("pipe.connections"), QVariantMap());
+    props.insert(QStringLiteral("pipe.connection_peer_id"), QString());
+    props.insert(QStringLiteral("pipe.connection_local_endpoint"), QString());
+    props.insert(QStringLiteral("pipe.connection_peer_endpoint"), QString());
+
+    return props;
+}
+
+CachedPipeStaticPreview cachedPipeStaticPreview(const QRectF &rect,
+                                               const QVariantMap &props)
+{
+    CachedPipeStaticPreview preview;
+    if (!rect.isValid() || rect.isEmpty()) {
+        return preview;
+    }
+
+    const QVariantMap normalized = normalizedPipeProps(props);
+    const QRectF localRect(QPointF(0.0, 0.0), rect.size());
+    const QString cacheKey = pipeStaticPreviewCacheKey(normalized, localRect.size());
+    const auto cached = pipeStaticPreviewCache().constFind(cacheKey);
+    if (cached != pipeStaticPreviewCache().constEnd()) {
+        return cached.value();
+    }
+
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+    const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+    const TnDrawPipeGeometryMetadata geometry =
+        tnDrawPipeResolvedGeometryMetadata(type, localRect, properties);
+    QRectF imageBounds = geometry.bounds.isValid() ? geometry.bounds : localRect;
+    imageBounds = imageBounds.united(localRect).adjusted(-kPipeStaticPreviewPadding,
+                                                         -kPipeStaticPreviewPadding,
+                                                         kPipeStaticPreviewPadding,
+                                                         kPipeStaticPreviewPadding);
+    const QSize imageSize(qMax(1, int(std::ceil(imageBounds.width()))),
+                          qMax(1, int(std::ceil(imageBounds.height()))));
+
+    preview.image = QImage(imageSize, QImage::Format_ARGB32_Premultiplied);
+    preview.image.fill(Qt::transparent);
+
+    QPainter imagePainter(&preview.image);
+    imagePainter.setRenderHint(QPainter::Antialiasing, true);
+    imagePainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    imagePainter.translate(-imageBounds.topLeft());
+    drawPipe(&imagePainter, type, localRect, properties);
+    imagePainter.end();
+
+    applyFluidDensityOverlay(&preview.image,
+                             properties,
+                             realValue(normalized, "pipe.fluid_width_ratio", 1.0));
+    preview.drawOffset = imageBounds.topLeft();
+    storePipeStaticPreviewCache(cacheKey, preview);
+    return preview;
+}
+
+QRectF pipePreviewImageBounds(const QSizeF &size, const QVariantMap &props)
+{
+    if (!size.isValid() || size.isEmpty()) {
+        return QRectF();
+    }
+
+    const QVariantMap normalized = normalizedPipeProps(props);
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+    const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+    const QRectF localRect(QPointF(0.0, 0.0), size);
+    const TnDrawPipeGeometryMetadata geometry =
+        tnDrawPipeResolvedGeometryMetadata(type, localRect, properties);
+    QRectF imageBounds = geometry.bounds.isValid() ? geometry.bounds : localRect;
+    return imageBounds.united(localRect).adjusted(-kPipeStaticPreviewPadding,
+                                                  -kPipeStaticPreviewPadding,
+                                                  kPipeStaticPreviewPadding,
+                                                  kPipeStaticPreviewPadding);
+}
+
+qreal orientationDegrees(TnDrawPipeOrientation orientation)
+{
+    switch (orientation) {
+    case TnDrawPipeOrientation::Right:
+        return 0.0;
+    case TnDrawPipeOrientation::Down:
+        return 90.0;
+    case TnDrawPipeOrientation::Left:
+        return 180.0;
+    case TnDrawPipeOrientation::Up:
+        return 270.0;
+    }
+    return 0.0;
+}
+
+qreal normalizeLinearPreviewDegrees(qreal degrees)
+{
+    qreal value = std::fmod(degrees, 180.0);
+    if (value < 0.0) {
+        value += 180.0;
+    }
+    return value;
+}
+
+bool usesVerticalLinearPreview(const QVariantMap &props)
+{
+    const TnDrawPipeProperties properties = pipePropertiesFromProps(props);
+    const qreal degrees = normalizeLinearPreviewDegrees(
+        orientationDegrees(properties.rotation.orientation) + properties.rotation.angle_degrees);
+    return std::abs(degrees - 90.0) <= 45.0;
+}
+
+QRectF centeredRect(const QRectF &bounds, const QSizeF &size)
+{
+    return QRectF(bounds.center().x() - (size.width() * 0.5),
+                  bounds.center().y() - (size.height() * 0.5),
+                  size.width(),
+                  size.height());
+}
+
+QVariantMap pipePropsWithBodyHeight(const QVariantMap &props, qreal bodyHeight)
+{
+    const QVariantMap normalized = normalizedPipeProps(props);
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+    TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+
+    properties.outer_width_override = bodyHeight;
+    properties.main_run_outer_width_override = 0.0;
+    properties.branch_run_outer_width_override = 0.0;
+
+    if (type == TnDrawPipeMainType::Tee || type == TnDrawPipeMainType::Cross) {
+        properties.main_run_outer_width_override = bodyHeight;
+        properties.branch_run_outer_width_override = bodyHeight;
+    }
+
+    return pipePropsWithProperties(normalized, properties);
+}
+
+QVariantMap previewPipeProps(const QVariantMap &props)
+{
+    return pipePropsWithBodyHeight(props, kPipePreviewBodyHeight);
+}
+
+QVariantMap makeGalleryPresetProps(TnDrawPipeMainType type,
+                                   const QSizeF &insertSize,
+                                   const QVariantMap &overrides = QVariantMap())
+{
+    QVariantMap props = defaultPipeProps(type);
+    for (auto it = overrides.constBegin(); it != overrides.constEnd(); ++it) {
+        props.insert(it.key(), it.value());
+    }
+    props = pipePropsWithBodyHeight(props, kPipeInsertBodyHeight);
+    props.insert(QStringLiteral("insertDefaultSize"), insertSize);
+    return props;
+}
+
+QRectF previewPipeRect(const QRectF &outerRect, const QVariantMap &props)
+{
+    const QRectF availableRect = outerRect.adjusted(6.0, 6.0, -6.0, -6.0);
+    if (!availableRect.isValid()) {
+        return availableRect;
+    }
+
+    const QVariantMap previewProps = previewPipeProps(props);
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(previewProps);
+    QSizeF pipeSize;
+    if (type == TnDrawPipeMainType::Straight || type == TnDrawPipeMainType::StraightCoupling) {
+        if (usesVerticalLinearPreview(previewProps)) {
+            pipeSize = QSizeF(qMin(kPipePreviewBodyHeight, availableRect.width()),
+                              qMax<qreal>(40.0, availableRect.height() - 4.0));
+        } else {
+            pipeSize = QSizeF(qMax<qreal>(40.0, availableRect.width() - 4.0),
+                              qMin(kPipePreviewBodyHeight, availableRect.height()));
+        }
+    } else {
+        pipeSize = fittedPipeRect(availableRect, type).size();
+    }
+
+    QRectF completeBounds = pipePreviewImageBounds(pipeSize, previewProps);
+    if (completeBounds.isValid() && completeBounds.width() > 0.0 && completeBounds.height() > 0.0) {
+        const qreal scale = qMin(availableRect.width() / completeBounds.width(),
+                                 availableRect.height() / completeBounds.height());
+        if (std::isfinite(scale) && scale > 0.0) {
+            pipeSize *= scale;
+            completeBounds = pipePreviewImageBounds(pipeSize, previewProps);
+        }
+    }
+
+    if (!completeBounds.isValid()) {
+        return centeredRect(availableRect, pipeSize);
+    }
+
+    return QRectF(availableRect.center() - completeBounds.center(), pipeSize);
+}
+
+PipeGalleryEntry makeGalleryEntry(const QString &id,
+                                  const QString &label,
+                                  TnDrawPipeMainType type,
+                                  const QSizeF &insertSize,
+                                  const QVariantMap &overrides = QVariantMap())
+{
+    PipeGalleryEntry entry;
+    entry.id = id;
+    entry.label = label;
+    entry.presetProps = makeGalleryPresetProps(type, insertSize, overrides);
+    entry.presetProps.insert(QStringLiteral("pipe.preset_id"), id);
+    return entry;
+}
+
+} // namespace
+
+QPointF pipeBindingLabelAnchor(const QRectF &rect, const QVariantMap &props)
+{
+    const QVariantMap normalized = normalizedPipeProps(props);
+    return tnDrawPipeResolvedGeometryMetadata(
+               pipeMainTypeFromProps(normalized), rect, pipePropertiesFromProps(normalized))
+        .center;
+}
+
+QVector<PipeGalleryEntry> pipeGalleryEntries()
+{
+    return {
+        makeGalleryEntry(QStringLiteral("straight"),
+                         QStringLiteral("Straight"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 28.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("straight-coupling"),
+                         QStringLiteral("Straight Coupling"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 58.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 52.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::ThickWall)}
+                         }),
+        makeGalleryEntry(QStringLiteral("elbow-south"),
+                         QStringLiteral("Elbow South"),
+                         TnDrawPipeMainType::ElbowSouth,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Steam)},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)}
+                         }),
+        makeGalleryEntry(QStringLiteral("tee"),
+                         QStringLiteral("Tee"),
+                         TnDrawPipeMainType::Tee,
+                         QSizeF(220.0, 220.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Warning)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Oil)}
+                         }),
+        makeGalleryEntry(QStringLiteral("cross"),
+                         QStringLiteral("Cross"),
+                         TnDrawPipeMainType::Cross,
+                         QSizeF(220.0, 220.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Alarm)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Chemical)}
+                         }),
+        makeGalleryEntry(QStringLiteral("multi-bend"),
+                         QStringLiteral("Multi Bend"),
+                         TnDrawPipeMainType::MultiBendSpool,
+                         QSizeF(300.0, 220.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 48.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)}
+                         }),
+        makeGalleryEntry(QStringLiteral("u-shape"),
+                         QStringLiteral("U Shape"),
+                         TnDrawPipeMainType::UShapeTray,
+                         QSizeF(320.0, 220.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 34.0},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Warning)}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-water"),
+                         QStringLiteral("Water"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 18.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-steam"),
+                         QStringLiteral("Steam"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Steam)},
+                             {QStringLiteral("pipe.flow_speed"), 27.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-air"),
+                         QStringLiteral("Air"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Air)},
+                             {QStringLiteral("pipe.flow_speed"), 36.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-gas"),
+                         QStringLiteral("Gas"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 45.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-oil"),
+                         QStringLiteral("Oil"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Oil)},
+                             {QStringLiteral("pipe.flow_speed"), 54.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-chemical"),
+                         QStringLiteral("Chemical"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Chemical)},
+                             {QStringLiteral("pipe.flow_speed"), 63.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("fluid-custom"),
+                         QStringLiteral("Custom"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(100.0, 44.0),
+                         {
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Custom)},
+                             {QStringLiteral("pipe.flow_speed"), 72.0},
+                             {QStringLiteral("pipe.fluid_color_override"), QStringLiteral("#ff7ac4")}
+                         }),
+        makeGalleryEntry(QStringLiteral("state-normal"),
+                         QStringLiteral("State Normal"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 54.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Normal)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 32.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("state-warning"),
+                         QStringLiteral("State Warning"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 54.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Warning)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 32.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("state-alarm"),
+                         QStringLiteral("State Alarm"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 54.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Alarm)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 32.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("state-error"),
+                         QStringLiteral("State Error"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 54.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Error)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 32.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("state-disabled"),
+                         QStringLiteral("State Disabled"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 54.0),
+                         {
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Disabled)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)},
+                             {QStringLiteral("pipe.flow_speed"), 32.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("wall-standard"),
+                         QStringLiteral("Wall Standard"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(56.0, 100.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Down)},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Normal)},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::Standard)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 26.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("wall-thick"),
+                         QStringLiteral("Wall Thick"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(56.0, 100.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Down)},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Warning)},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::ThickWall)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 26.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("wall-metallic"),
+                         QStringLiteral("Wall Metallic"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(56.0, 100.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Down)},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Alarm)},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 26.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("wall-dark"),
+                         QStringLiteral("Wall Dark"),
+                         TnDrawPipeMainType::Straight,
+                         QSizeF(56.0, 100.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Down)},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Disabled)},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::DarkIndustrial)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Gas)},
+                             {QStringLiteral("pipe.flow_speed"), 26.0}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-elbow-right"),
+                         QStringLiteral("Elbow Right"),
+                         TnDrawPipeMainType::ElbowEast,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.flow_speed"), 24.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-elbow-down"),
+                         QStringLiteral("Elbow Down"),
+                         TnDrawPipeMainType::ElbowSouth,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.flow_speed"), 30.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::DarkIndustrial)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-elbow-left"),
+                         QStringLiteral("Elbow Left"),
+                         TnDrawPipeMainType::ElbowWest,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.flow_speed"), 36.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-elbow-up"),
+                         QStringLiteral("Elbow Up"),
+                         TnDrawPipeMainType::ElbowNorth,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.flow_speed"), 42.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::DarkIndustrial)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-coupling-right"),
+                         QStringLiteral("Coupling Right"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 52.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Right)},
+                             {QStringLiteral("pipe.flow_speed"), 28.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-coupling-down"),
+                         QStringLiteral("Coupling Down"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(52.0, 100.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Down)},
+                             {QStringLiteral("pipe.flow_speed"), 34.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::ThickWall)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-coupling-left"),
+                         QStringLiteral("Coupling Left"),
+                         TnDrawPipeMainType::StraightCoupling,
+                         QSizeF(100.0, 52.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Left)},
+                             {QStringLiteral("pipe.flow_speed"), 40.0},
+                             {QStringLiteral("pipe.outer_wall_subtype"),
+                              int(TnDrawPipeOuterWallSubtype::MetallicHighlight)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-tee-right"),
+                         QStringLiteral("Tee Right"),
+                         TnDrawPipeMainType::Tee,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Right)},
+                             {QStringLiteral("pipe.flow_speed"), 22.0},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Normal)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-tee-down"),
+                         QStringLiteral("Tee Down"),
+                         TnDrawPipeMainType::Tee,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Down)},
+                             {QStringLiteral("pipe.flow_speed"), 27.0},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Warning)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Oil)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-tee-left"),
+                         QStringLiteral("Tee Left"),
+                         TnDrawPipeMainType::Tee,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Left)},
+                             {QStringLiteral("pipe.flow_speed"), 32.0},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Normal)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Water)}
+                         }),
+        makeGalleryEntry(QStringLiteral("dir-tee-up"),
+                         QStringLiteral("Tee Up"),
+                         TnDrawPipeMainType::Tee,
+                         QSizeF(180.0, 180.0),
+                         {
+                             {QStringLiteral("pipe.rotation.orientation"), int(TnDrawPipeOrientation::Up)},
+                             {QStringLiteral("pipe.flow_speed"), 37.0},
+                             {QStringLiteral("pipe.state"), int(TnDrawPipeState::Warning)},
+                             {QStringLiteral("pipe.fluid_type"), int(TnDrawPipeFluidType::Oil)}
+                         })
+    };
+}
+
+QString resolvePipeGalleryPresetId(const QVariantMap &props)
+{
+    const QVector<PipeGalleryEntry> entries = pipeGalleryEntries();
+    const QString storedId = props.value(QStringLiteral("pipe.preset_id")).toString().trimmed();
+    if (!storedId.isEmpty()) {
+        for (const PipeGalleryEntry &entry : entries) {
+            if (entry.id == storedId) return storedId;
+        }
+    }
+
+    const QVariantMap current = normalizedPipeProps(props);
+    const QString currentType = current.value(QStringLiteral("pipe.type")).toString();
+    int bestScore = -1;
+    QString bestId;
+    for (const PipeGalleryEntry &entry : entries) {
+        const QVariantMap candidate = normalizedPipeProps(entry.presetProps);
+        if (candidate.value(QStringLiteral("pipe.type")).toString() != currentType) continue;
+
+        int score = 100;
+        for (const QString &key : {QStringLiteral("pipe.rotation.orientation"),
+                                   QStringLiteral("pipe.fluid_type"),
+                                   QStringLiteral("pipe.state"),
+                                   QStringLiteral("pipe.outer_wall_subtype")}) {
+            if (candidate.value(key).toInt() == current.value(key).toInt()) score += 10;
+        }
+        if (qFuzzyCompare(candidate.value(QStringLiteral("pipe.flow_speed")).toDouble() + 1.0,
+                          current.value(QStringLiteral("pipe.flow_speed")).toDouble() + 1.0)) {
+            score += 3;
+        }
+        if (candidate.value(QStringLiteral("pipe.fluid_color_override")).toString().compare(
+                current.value(QStringLiteral("pipe.fluid_color_override")).toString(),
+                Qt::CaseInsensitive) == 0) {
+            ++score;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            bestId = entry.id;
+        }
+    }
+    return bestId;
+}
+
+QString pipeDisplayName(TnDrawPipeMainType type)
+{
+    return tnDrawPipeTypeMetadata(type).display_name;
+}
+
+QVariantMap defaultPipeProps(TnDrawPipeMainType type)
+{
+    return mergedPipeProps(type);
+}
+
+QVariantMap normalizedPipeProps(const QVariantMap &props)
+{
+    QVariantMap normalized = mergedPipeProps(pipeMainTypeFromProps(props));
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+        normalized.insert(it.key(), it.value());
+    }
+    const int legacyFlowDirection =
+        normalized.value(QStringLiteral("pipe.flow_direction"), 1).toInt() < 0 ? -1 : 1;
+    if (!props.contains(QStringLiteral("pipe.main_run_flow_direction"))) {
+        normalized.insert(QStringLiteral("pipe.main_run_flow_direction"), legacyFlowDirection);
+    }
+    if (!props.contains(QStringLiteral("pipe.branch_run_flow_direction"))) {
+        normalized.insert(QStringLiteral("pipe.branch_run_flow_direction"), legacyFlowDirection);
+    }
+    const QString fluidColorText =
+        normalized.value(QStringLiteral("pipe.fluid_color_override")).toString().trimmed();
+    if (fluidColorText.isEmpty()) {
+        const TnDrawPipeFluidType fluidType = static_cast<TnDrawPipeFluidType>(
+            enumValue(normalized,
+                      "pipe.fluid_type",
+                      int(TnDrawPipeFluidType::Water)));
+        normalized.insert(QStringLiteral("pipe.fluid_color_override"),
+                          defaultConfiguredFluidColor(fluidType).name(QColor::HexRgb));
+    }
+    return normalized;
+}
+
+TnDrawPipeMainType pipeMainTypeFromProps(const QVariantMap &props)
+{
+    const QString key = stringValue(props, "pipe.type");
+    if (!key.isEmpty()) {
+        return pipeTypeFromKey(key);
+    }
+    const int legacyOrientation = enumValue(props, "vertical", 0);
+    return legacyOrientation != 0 ? TnDrawPipeMainType::Straight : TnDrawPipeMainType::Straight;
+}
+
+TnDrawPipeProperties pipePropertiesFromProps(const QVariantMap &props)
+{
+    const QVariantMap normalized = normalizedPipeProps(props);
+    TnDrawPipeProperties properties = tnDrawPipeDefaultProperties();
+    properties.rotation.orientation = static_cast<TnDrawPipeOrientation>(
+        enumValue(normalized, "pipe.rotation.orientation", int(properties.rotation.orientation)));
+    properties.rotation.angle_degrees = realValue(normalized,
+                                                  "pipe.rotation.angle_degrees",
+                                                  properties.rotation.angle_degrees);
+    properties.fluid_type = static_cast<TnDrawPipeFluidType>(
+        enumValue(normalized, "pipe.fluid_type", int(properties.fluid_type)));
+    properties.flow_speed = realValue(normalized, "pipe.flow_speed", properties.flow_speed);
+    properties.flow_phase = realValue(normalized, "pipe.flow_phase", properties.flow_phase);
+    properties.flow_direction = enumValue(normalized,
+                                          "pipe.flow_direction",
+                                          properties.flow_direction);
+    properties.main_run_flow_direction = enumValue(
+        normalized,
+        "pipe.main_run_flow_direction",
+        properties.flow_direction);
+    properties.branch_run_flow_direction = enumValue(
+        normalized,
+        "pipe.branch_run_flow_direction",
+        properties.flow_direction);
+    const QVariantMap endpointFlowDirections =
+        normalized.value(QStringLiteral("pipe.endpoint_flow_directions")).toMap();
+    for (auto it = endpointFlowDirections.constBegin();
+         it != endpointFlowDirections.constEnd(); ++it) {
+        const int direction = it.value().toInt();
+        properties.endpoint_flow_directions.insert(
+            it.key(), direction < 0 ? -1 : (direction > 0 ? 1 : 0));
+    }
+    properties.flow_particle_length = realValue(
+        normalized,
+        "pipe.flow_particle_length",
+        properties.flow_particle_length);
+    properties.flow_particle_spacing = realValue(
+        normalized,
+        "pipe.flow_particle_spacing",
+        properties.flow_particle_spacing);
+    const qreal flowParticleSizeScale = realValue(
+        normalized,
+        "pipe.flow_particle_size_scale",
+        properties.flow_particle_size_scale);
+    properties.flow_particle_size_scale =
+        flowParticleSizeScale > 0.0 ? flowParticleSizeScale
+                                    : tnDrawPipeDefaultProperties().flow_particle_size_scale;
+    properties.outer_wall_subtype = static_cast<TnDrawPipeOuterWallSubtype>(
+        enumValue(normalized, "pipe.outer_wall_subtype", int(properties.outer_wall_subtype)));
+    properties.outer_width_override = realValue(normalized,
+                                                "pipe.outer_width_override",
+                                                properties.outer_width_override);
+    properties.main_run_outer_width_override = realValue(
+        normalized,
+        "pipe.main_run_outer_width_override",
+        properties.main_run_outer_width_override);
+    properties.branch_run_outer_width_override = realValue(
+        normalized,
+        "pipe.branch_run_outer_width_override",
+        properties.branch_run_outer_width_override);
+    properties.state = static_cast<TnDrawPipeState>(
+        enumValue(normalized, "pipe.state", int(properties.state)));
+    properties.geometry_anchor_x = realValue(normalized,
+                                             "pipe.geometry_anchor_x",
+                                             properties.geometry_anchor_x);
+    properties.geometry_anchor_y = realValue(normalized,
+                                             "pipe.geometry_anchor_y",
+                                             properties.geometry_anchor_y);
+    properties.secondary_geometry_anchor_x = realValue(
+        normalized,
+        "pipe.secondary_geometry_anchor_x",
+        properties.secondary_geometry_anchor_x);
+    properties.secondary_geometry_anchor_y = realValue(
+        normalized,
+        "pipe.secondary_geometry_anchor_y",
+        properties.secondary_geometry_anchor_y);
+    properties.tertiary_geometry_anchor_x = realValue(
+        normalized,
+        "pipe.tertiary_geometry_anchor_x",
+        properties.tertiary_geometry_anchor_x);
+    properties.quaternary_geometry_anchor_y = realValue(
+        normalized,
+        "pipe.quaternary_geometry_anchor_y",
+        properties.quaternary_geometry_anchor_y);
+    properties.quinary_geometry_anchor_y = realValue(
+        normalized,
+        "pipe.quinary_geometry_anchor_y",
+        properties.quinary_geometry_anchor_y);
+    properties.join_options.auto_join_enabled = normalized.value(QStringLiteral("pipe.join_auto"),
+                                                                 properties.join_options.auto_join_enabled).toBool();
+    properties.join_options.require_same_main_type = normalized.value(QStringLiteral("pipe.join_same_type"),
+                                                                      properties.join_options.require_same_main_type).toBool();
+    properties.join_options.require_collinear_axis = normalized.value(QStringLiteral("pipe.join_collinear"),
+                                                                      properties.join_options.require_collinear_axis).toBool();
+    properties.join_options.require_facing_endpoints = normalized.value(QStringLiteral("pipe.join_facing"),
+                                                                        properties.join_options.require_facing_endpoints).toBool();
+    properties.join_options.max_angle_delta_degrees = realValue(
+        normalized,
+        "pipe.join_max_angle",
+        properties.join_options.max_angle_delta_degrees);
+    properties.join_options.max_endpoint_distance = realValue(
+        normalized,
+        "pipe.join_max_distance",
+        properties.join_options.max_endpoint_distance);
+
+    const QColor innerWallColor = colorValue(normalized,
+                                             "pipe.inner_wall_color",
+                                             properties.inner_wall_color);
+    const QColor outerWallColor = colorValue(normalized,
+                                             "pipe.outer_wall_color",
+                                             properties.outer_wall_color);
+    const QColor fluidColor = colorValue(normalized, "pipe.fluid_color_override");
+    const QColor flowSymbolColor = colorValue(normalized, "pipe.flow_symbol_color_override");
+    if (innerWallColor.isValid()) {
+        properties.inner_wall_color = innerWallColor;
+    }
+    if (outerWallColor.isValid()) {
+        properties.outer_wall_color = outerWallColor;
+    }
+    if (fluidColor.isValid()) {
+        properties.fluid_color_override = fluidColor;
+    }
+    if (flowSymbolColor.isValid()) {
+        properties.flow_symbol_color_override = flowSymbolColor;
+    }
+    properties.connected_endpoints = connectedPipeEndpointKeys(normalized);
+    return properties;
+}
+
+QVariantMap pipePropsWithProperties(const QVariantMap &baseProps,
+                                    const TnDrawPipeProperties &properties)
+{
+    QVariantMap props = normalizedPipeProps(baseProps);
+    props.insert(QStringLiteral("pipe.rotation.orientation"),
+                 int(properties.rotation.orientation));
+    props.insert(QStringLiteral("pipe.rotation.angle_degrees"),
+                 properties.rotation.angle_degrees);
+    props.insert(QStringLiteral("pipe.fluid_type"), int(properties.fluid_type));
+    props.insert(QStringLiteral("pipe.flow_speed"), properties.flow_speed);
+    props.insert(QStringLiteral("pipe.flow_phase"), properties.flow_phase);
+    props.insert(QStringLiteral("pipe.flow_direction"), properties.flow_direction);
+    props.insert(QStringLiteral("pipe.main_run_flow_direction"),
+                 properties.main_run_flow_direction);
+    props.insert(QStringLiteral("pipe.branch_run_flow_direction"),
+                 properties.branch_run_flow_direction);
+    if (!properties.endpoint_flow_directions.isEmpty()) {
+        QVariantMap endpointFlowDirections;
+        for (auto it = properties.endpoint_flow_directions.constBegin();
+             it != properties.endpoint_flow_directions.constEnd(); ++it) {
+            const int direction = it.value();
+            endpointFlowDirections.insert(
+                it.key(), direction < 0 ? -1 : (direction > 0 ? 1 : 0));
+        }
+        props.insert(QStringLiteral("pipe.endpoint_flow_directions"),
+                     endpointFlowDirections);
+    } else {
+        props.remove(QStringLiteral("pipe.endpoint_flow_directions"));
+    }
+    props.insert(QStringLiteral("pipe.outer_wall_subtype"), int(properties.outer_wall_subtype));
+    props.insert(QStringLiteral("pipe.join_auto"),
+                 properties.join_options.auto_join_enabled);
+    props.insert(QStringLiteral("pipe.join_same_type"),
+                 properties.join_options.require_same_main_type);
+    props.insert(QStringLiteral("pipe.join_collinear"),
+                 properties.join_options.require_collinear_axis);
+    props.insert(QStringLiteral("pipe.join_facing"),
+                 properties.join_options.require_facing_endpoints);
+    props.insert(QStringLiteral("pipe.join_max_angle"),
+                 properties.join_options.max_angle_delta_degrees);
+    props.insert(QStringLiteral("pipe.join_max_distance"),
+                 properties.join_options.max_endpoint_distance);
+    props.insert(QStringLiteral("pipe.outer_width_override"),
+                 properties.outer_width_override);
+    props.insert(QStringLiteral("pipe.main_run_outer_width_override"),
+                 properties.main_run_outer_width_override);
+    props.insert(QStringLiteral("pipe.branch_run_outer_width_override"),
+                 properties.branch_run_outer_width_override);
+    props.insert(QStringLiteral("pipe.state"), int(properties.state));
+    props.insert(QStringLiteral("pipe.geometry_anchor_x"),
+                 properties.geometry_anchor_x);
+    props.insert(QStringLiteral("pipe.geometry_anchor_y"),
+                 properties.geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.secondary_geometry_anchor_x"),
+                 properties.secondary_geometry_anchor_x);
+    props.insert(QStringLiteral("pipe.secondary_geometry_anchor_y"),
+                 properties.secondary_geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.tertiary_geometry_anchor_x"),
+                 properties.tertiary_geometry_anchor_x);
+    props.insert(QStringLiteral("pipe.quaternary_geometry_anchor_y"),
+                 properties.quaternary_geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.quinary_geometry_anchor_y"),
+                 properties.quinary_geometry_anchor_y);
+    props.insert(QStringLiteral("pipe.inner_wall_color"),
+                 properties.inner_wall_color.name(QColor::HexRgb));
+    props.insert(QStringLiteral("pipe.outer_wall_color"),
+                 properties.outer_wall_color.name(QColor::HexRgb));
+    const QColor fluidColor = properties.fluid_color_override.isValid()
+        ? properties.fluid_color_override
+        : defaultConfiguredFluidColor(properties.fluid_type);
+    props.insert(QStringLiteral("pipe.fluid_color_override"),
+                 fluidColor.name(QColor::HexRgb));
+    if (properties.flow_symbol_color_override.isValid()) {
+        props.insert(QStringLiteral("pipe.flow_symbol_color_override"),
+                     properties.flow_symbol_color_override.name(QColor::HexRgb));
+    } else {
+        props.remove(QStringLiteral("pipe.flow_symbol_color_override"));
+    }
+    return props;
+}
+
+QRectF fittedPipeRect(const QRectF &rect, TnDrawPipeMainType type)
+{
+    const TnDrawPipeGeometryMetadata geometry = tnDrawPipeNormalizedGeometryMetadata(type);
+    const QRectF bounds = geometry.bounds.isValid() ? geometry.bounds : QRectF(0.0, 0.0, 1.0, 1.0);
+    if (!rect.isValid() || bounds.width() <= 0.0 || bounds.height() <= 0.0) {
+        return rect;
+    }
+
+    QSizeF fitted = bounds.size();
+    fitted.scale(rect.size(), Qt::KeepAspectRatio);
+    return QRectF(rect.center().x() - (fitted.width() / 2.0),
+                  rect.center().y() - (fitted.height() / 2.0),
+                  fitted.width(),
+                  fitted.height());
+}
+
+QPixmap renderPipePreviewPixmap(const QVariantMap &props,
+                                const QSize &size,
+                                const QColor &background)
+{
+    if (!size.isValid()) {
+        return QPixmap();
+    }
+
+    QImage image(size, QImage::Format_ARGB32_Premultiplied);
+    image.fill(background.rgba());
+
+    const QRectF outerRect(QPointF(0.0, 0.0), QSizeF(size));
+    const QVariantMap previewProps = previewPipeProps(props);
+    const QRectF pipeRect = previewPipeRect(outerRect, previewProps);
+    const CachedPipeStaticPreview preview = cachedPipeStaticPreview(pipeRect, previewProps);
+
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    if (!preview.image.isNull()) {
+        painter.drawImage(pipeRect.topLeft() + preview.drawOffset, preview.image);
+    }
+    painter.end();
+
+    return QPixmap::fromImage(image);
+}
+
+void paintPipePreview(QPainter *painter,
+                      const QRectF &rect,
+                      const QVariantMap &props)
+{
+    paintPipeStaticPreview(painter, rect, props);
+}
+
+void paintPipeStaticPreview(QPainter *painter,
+                            const QRectF &rect,
+                            const QVariantMap &props)
+{
+    if (painter == nullptr || !rect.isValid()) {
+        return;
+    }
+
+    const CachedPipeStaticPreview preview = cachedPipeStaticPreview(rect, props);
+    if (!preview.image.isNull()) {
+        painter->drawImage(rect.topLeft() + preview.drawOffset, preview.image);
+    }
+}
+
+QJsonObject analyzeDedicatedPipeNetwork(
+    const QHash<QString, QVariantMap> &nodes,
+    bool requireConnected)
+{
+    QJsonArray diagnostics;
+    int directedConnections = 0;
+    QSet<QString> reportedMediumPairs;
+    for (auto nodeIt = nodes.cbegin(); nodeIt != nodes.cend(); ++nodeIt) {
+        const QString nodeId = nodeIt.key();
+        const QVariantMap props = normalizedPipeProps(nodeIt.value());
+        const TnDrawPipeMainType type = pipeMainTypeFromProps(props);
+        QSet<QString> endpointKeys;
+        for (const TnDrawPipeEndpointMetadata &endpoint
+             : tnDrawPipeNormalizedGeometryMetadata(type).endpoints) {
+            endpointKeys.insert(endpoint.key);
+        }
+        const QVariantMap connections = props.value(QStringLiteral("pipe.connections")).toMap();
+        if (requireConnected && nodes.size() > 1 && connections.isEmpty()) {
+            diagnostics.append(QJsonObject{
+                {QStringLiteral("severity"), QStringLiteral("blocking")},
+                {QStringLiteral("code"), QStringLiteral("pipe_node_disconnected")},
+                {QStringLiteral("widgetId"), nodeId}});
+        }
+        for (auto connectionIt = connections.cbegin();
+             connectionIt != connections.cend(); ++connectionIt) {
+            ++directedConnections;
+            const QString endpoint = connectionIt.key();
+            const QVariantMap peer = connectionIt.value().toMap();
+            const QString peerId = peer.value(QStringLiteral("peer_id")).toString();
+            const QString peerEndpoint = peer.value(QStringLiteral("peer_endpoint")).toString();
+            if (!endpointKeys.contains(endpoint)) {
+                diagnostics.append(QJsonObject{
+                    {QStringLiteral("severity"), QStringLiteral("blocking")},
+                    {QStringLiteral("code"), QStringLiteral("pipe_endpoint_unknown")},
+                    {QStringLiteral("widgetId"), nodeId},
+                    {QStringLiteral("endpoint"), endpoint}});
+                continue;
+            }
+            if (!nodes.contains(peerId)) {
+                diagnostics.append(QJsonObject{
+                    {QStringLiteral("severity"), QStringLiteral("blocking")},
+                    {QStringLiteral("code"), QStringLiteral("pipe_peer_missing")},
+                    {QStringLiteral("widgetId"), nodeId},
+                    {QStringLiteral("endpoint"), endpoint}});
+                continue;
+            }
+            const QVariantMap peerProps = normalizedPipeProps(nodes.value(peerId));
+            QSet<QString> peerEndpointKeys;
+            for (const TnDrawPipeEndpointMetadata &peerMetadata
+                 : tnDrawPipeNormalizedGeometryMetadata(
+                       pipeMainTypeFromProps(peerProps)).endpoints) {
+                peerEndpointKeys.insert(peerMetadata.key);
+            }
+            if (!peerEndpointKeys.contains(peerEndpoint)) {
+                diagnostics.append(QJsonObject{
+                    {QStringLiteral("severity"), QStringLiteral("blocking")},
+                    {QStringLiteral("code"), QStringLiteral("pipe_peer_endpoint_unknown")},
+                    {QStringLiteral("widgetId"), peerId},
+                    {QStringLiteral("endpoint"), peerEndpoint}});
+                continue;
+            }
+            const QVariantMap reverse = peerProps.value(QStringLiteral("pipe.connections"))
+                                            .toMap().value(peerEndpoint).toMap();
+            if (reverse.value(QStringLiteral("peer_id")).toString() != nodeId
+                || reverse.value(QStringLiteral("peer_endpoint")).toString() != endpoint) {
+                diagnostics.append(QJsonObject{
+                    {QStringLiteral("severity"), QStringLiteral("blocking")},
+                    {QStringLiteral("code"), QStringLiteral("pipe_reverse_link_missing")},
+                    {QStringLiteral("widgetId"), nodeId},
+                    {QStringLiteral("endpoint"), endpoint}});
+            }
+            const QString medium = props.value(QStringLiteral("ai.pipeMedium")).toString();
+            const QString peerMedium = peerProps.value(QStringLiteral("ai.pipeMedium")).toString();
+            const QString pairKey = nodeId < peerId ? nodeId + QLatin1Char('|') + peerId
+                                                    : peerId + QLatin1Char('|') + nodeId;
+            if (!medium.isEmpty() && !peerMedium.isEmpty()
+                && medium.compare(peerMedium, Qt::CaseInsensitive) != 0
+                && !reportedMediumPairs.contains(pairKey)) {
+                reportedMediumPairs.insert(pairKey);
+                diagnostics.append(QJsonObject{
+                    {QStringLiteral("severity"), QStringLiteral("blocking")},
+                    {QStringLiteral("code"), QStringLiteral("pipe_medium_conflict")},
+                    {QStringLiteral("widgetId"), nodeId},
+                    {QStringLiteral("peerId"), peerId},
+                    {QStringLiteral("medium"), medium},
+                    {QStringLiteral("peerMedium"), peerMedium}});
+            }
+        }
+    }
+    return QJsonObject{
+        {QStringLiteral("pipeCount"), nodes.size()},
+        {QStringLiteral("connectionCount"), directedConnections / 2},
+        {QStringLiteral("diagnostics"), diagnostics},
+        {QStringLiteral("blockingCount"), diagnostics.size()},
+        {QStringLiteral("passed"), diagnostics.isEmpty()}};
+}
+
+QJsonObject analyzePipeConnectionGeometry(
+    const QHash<QString, PipeGeometryDiagnosticNode> &nodes,
+    qreal endpointTolerancePixels)
+{
+    struct ResolvedNode
+    {
+        QString widgetType;
+        QVariantMap props;
+        QVariantMap connections;
+        QRectF rect;
+        TnDrawPipeMainType type = TnDrawPipeMainType::Unknown;
+        TnDrawPipeAutoJoinMetadata join;
+        QHash<QString, TnDrawPipeEndpointMetadata> endpoints;
+        bool isPipe = false;
+        bool geometryResolved = false;
+        bool legacyRenderer = false;
+    };
+
+    QJsonArray nodeRecords;
+    QJsonArray joins;
+    QJsonArray diagnostics;
+    QHash<QString, ResolvedNode> resolvedNodes;
+    QStringList nodeIds = nodes.keys();
+    nodeIds.sort(Qt::CaseSensitive);
+
+    int pipeCount = 0;
+    int directedConnections = 0;
+    int blockingCount = 0;
+    int warningCount = 0;
+    bool complete = true;
+    const bool toleranceValid = std::isfinite(endpointTolerancePixels)
+        && endpointTolerancePixels >= 0.0;
+    const qreal tolerance = toleranceValid ? endpointTolerancePixels : 1.0;
+
+    const auto addDiagnostic = [&](const QString &severity,
+                                   const QString &code,
+                                   const QString &widgetId,
+                                   const QString &message,
+                                   const QJsonObject &extra = QJsonObject()) {
+        QJsonObject entry{
+            {QStringLiteral("severity"), severity},
+            {QStringLiteral("code"), code},
+            {QStringLiteral("widgetId"), widgetId},
+            {QStringLiteral("message"), message}
+        };
+        for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) {
+            entry.insert(it.key(), it.value());
+        }
+        diagnostics.append(entry);
+        if (severity == QStringLiteral("error")) {
+            ++blockingCount;
+        } else if (severity == QStringLiteral("warning")) {
+            ++warningCount;
+        }
+    };
+
+    if (!toleranceValid) {
+        complete = false;
+        addDiagnostic(QStringLiteral("error"),
+                      QStringLiteral("invalid_endpoint_tolerance"),
+                      QString(),
+                      QStringLiteral("endpointTolerancePixels must be finite and non-negative; using 1.0 for diagnostics."));
+    }
+
+    const auto finitePoint = [](const QPointF &point) {
+        return std::isfinite(point.x()) && std::isfinite(point.y());
+    };
+    const auto endpointDirectionName = [](TnDrawPipeEndpointDirection direction) {
+        switch (direction) {
+        case TnDrawPipeEndpointDirection::Left: return QStringLiteral("left");
+        case TnDrawPipeEndpointDirection::Right: return QStringLiteral("right");
+        case TnDrawPipeEndpointDirection::Up: return QStringLiteral("up");
+        case TnDrawPipeEndpointDirection::Down: return QStringLiteral("down");
+        case TnDrawPipeEndpointDirection::Custom: return QStringLiteral("custom");
+        case TnDrawPipeEndpointDirection::None: return QStringLiteral("none");
+        }
+        return QStringLiteral("none");
+    };
+    const auto pointJson = [](const QPointF &point) {
+        return QJsonObject{{QStringLiteral("x"), point.x()},
+                           {QStringLiteral("y"), point.y()}};
+    };
+    const auto endpointToken = [](const QString &widgetId, const QString &endpoint) {
+        return widgetId + QChar(0x1f) + endpoint;
+    };
+    const auto normalized = [](const QPointF &vector) {
+        const qreal length = std::hypot(vector.x(), vector.y());
+        if (!std::isfinite(length) || length <= 0.0001) {
+            return QPointF();
+        }
+        return QPointF(vector.x() / length, vector.y() / length);
+    };
+    const auto facingAngleDegrees = [&](const QPointF &from, const QPointF &to) {
+        const QPointF first = normalized(from);
+        const QPointF second = normalized(QPointF(-to.x(), -to.y()));
+        if (first.isNull() || second.isNull()) {
+            return qreal(180.0);
+        }
+        const qreal dot = qBound<qreal>(-1.0,
+                                        QPointF::dotProduct(first, second),
+                                        1.0);
+        return std::acos(dot) * (180.0 / 3.14159265358979323846);
+    };
+
+    for (const QString &widgetId : nodeIds) {
+        const PipeGeometryDiagnosticNode &input = nodes.value(widgetId);
+        ResolvedNode state;
+        state.widgetType = input.widgetType.trimmed().toCaseFolded();
+        state.props = normalizedPipeProps(input.props);
+        state.connections = pipeConnectionEntries(state.props);
+        state.rect = input.pageRect;
+        state.isPipe = state.widgetType == QStringLiteral("pipe");
+        if (!state.isPipe) {
+            resolvedNodes.insert(widgetId, state);
+            continue;
+        }
+
+        ++pipeCount;
+        QJsonObject nodeRecord{
+            {QStringLiteral("widgetId"), widgetId},
+            {QStringLiteral("widgetType"), QStringLiteral("pipe")},
+            {QStringLiteral("pageRect"), QJsonObject{
+                 {QStringLiteral("x"), state.rect.x()},
+                 {QStringLiteral("y"), state.rect.y()},
+                 {QStringLiteral("width"), state.rect.width()},
+                 {QStringLiteral("height"), state.rect.height()}}}
+        };
+
+        const QVariant rawConnections = input.props.value(QStringLiteral("pipe.connections"));
+        if (input.props.contains(QStringLiteral("pipe.connections"))
+            && rawConnections.metaType().id() != QMetaType::QVariantMap
+            && rawConnections.metaType().id() != QMetaType::QVariantHash) {
+            addDiagnostic(QStringLiteral("error"),
+                          QStringLiteral("pipe_connections_not_object"),
+                          widgetId,
+                          QStringLiteral("pipe.connections must be an object."));
+        }
+
+        state.legacyRenderer = input.props.value(QStringLiteral("legacyPipe")).toBool();
+        if (state.legacyRenderer) {
+            complete = false;
+            nodeRecord.insert(QStringLiteral("geometryStatus"),
+                              QStringLiteral("unsupported_legacy_renderer"));
+            nodeRecord.insert(QStringLiteral("endpoints"), QJsonArray());
+            addDiagnostic(QStringLiteral("warning"),
+                          QStringLiteral("legacy_pipe_geometry_unavailable"),
+                          widgetId,
+                          QStringLiteral("This widget uses the legacy renderer; modern resolved endpoint geometry was not applied."));
+            resolvedNodes.insert(widgetId, state);
+            nodeRecords.append(nodeRecord);
+            continue;
+        }
+
+        const QString declaredType =
+            input.props.value(QStringLiteral("pipe.type")).toString().trimmed();
+        if (declaredType.isEmpty() && !state.connections.isEmpty()) {
+            complete = false;
+            addDiagnostic(QStringLiteral("error"),
+                          QStringLiteral("connected_pipe_type_missing"),
+                          widgetId,
+                          QStringLiteral("A connected pipe requires an explicit pipe.type; runtime fallback was not used for geometry validation."));
+            nodeRecord.insert(QStringLiteral("geometryStatus"),
+                              QStringLiteral("missing_explicit_type"));
+            nodeRecord.insert(QStringLiteral("endpoints"), QJsonArray());
+            resolvedNodes.insert(widgetId, state);
+            nodeRecords.append(nodeRecord);
+            continue;
+        }
+
+        const bool finiteRect = state.rect.isValid()
+            && std::isfinite(state.rect.x()) && std::isfinite(state.rect.y())
+            && std::isfinite(state.rect.width()) && std::isfinite(state.rect.height())
+            && state.rect.width() > 0.0 && state.rect.height() > 0.0;
+        if (!finiteRect) {
+            complete = false;
+            addDiagnostic(QStringLiteral("error"),
+                          QStringLiteral("pipe_geometry_rect_invalid"),
+                          widgetId,
+                          QStringLiteral("Pipe pageRect must be finite, valid, and have positive width and height."));
+            nodeRecord.insert(QStringLiteral("geometryStatus"),
+                              QStringLiteral("invalid_rect"));
+            nodeRecord.insert(QStringLiteral("endpoints"), QJsonArray());
+            resolvedNodes.insert(widgetId, state);
+            nodeRecords.append(nodeRecord);
+            continue;
+        }
+
+        state.type = pipeMainTypeFromProps(state.props);
+        const TnDrawPipeTypeMetadata typeMetadata = tnDrawPipeTypeMetadata(state.type);
+        if (state.type == TnDrawPipeMainType::Unknown
+            || (!declaredType.isEmpty()
+                && typeMetadata.key.compare(declaredType, Qt::CaseInsensitive) != 0)) {
+            complete = false;
+            addDiagnostic(QStringLiteral("error"),
+                          QStringLiteral("pipe_type_unresolved"),
+                          widgetId,
+                          QStringLiteral("pipe.type is not resolved by the shared pipe metadata."),
+                          QJsonObject{{QStringLiteral("declaredType"), declaredType},
+                                      {QStringLiteral("resolvedType"), typeMetadata.key}});
+            nodeRecord.insert(QStringLiteral("geometryStatus"),
+                              QStringLiteral("unresolved_type"));
+            nodeRecord.insert(QStringLiteral("endpoints"), QJsonArray());
+            resolvedNodes.insert(widgetId, state);
+            nodeRecords.append(nodeRecord);
+            continue;
+        }
+
+        nodeRecord.insert(QStringLiteral("typeKey"), typeMetadata.key);
+        if (typeMetadata.key.endsWith(QStringLiteral("_removed"))
+            || typeMetadata.endpoint_count <= 0) {
+            complete = false;
+            addDiagnostic(state.connections.isEmpty() ? QStringLiteral("warning")
+                                                       : QStringLiteral("error"),
+                          QStringLiteral("pipe_type_has_no_connectable_endpoints"),
+                          widgetId,
+                          QStringLiteral("The resolved pipe type has no connectable endpoints."),
+                          QJsonObject{{QStringLiteral("typeKey"), typeMetadata.key}});
+            nodeRecord.insert(QStringLiteral("geometryStatus"),
+                              QStringLiteral("no_connectable_endpoints"));
+            nodeRecord.insert(QStringLiteral("endpoints"), QJsonArray());
+            resolvedNodes.insert(widgetId, state);
+            nodeRecords.append(nodeRecord);
+            continue;
+        }
+
+        const TnDrawPipeProperties properties = pipePropertiesFromProps(state.props);
+        state.join = tnDrawPipeResolvedAutoJoinMetadata(state.type, state.rect, properties);
+        const TnDrawPipeGeometryMetadata geometry =
+            tnDrawPipeResolvedGeometryMetadata(state.type, state.rect, properties);
+        if (geometry.normalized_space || geometry.endpoints.size() != typeMetadata.endpoint_count) {
+            complete = false;
+            addDiagnostic(QStringLiteral("error"),
+                          QStringLiteral("pipe_resolved_geometry_incomplete"),
+                          widgetId,
+                          QStringLiteral("Resolved geometry did not return the declared instance endpoints."),
+                          QJsonObject{{QStringLiteral("expectedEndpointCount"), typeMetadata.endpoint_count},
+                                      {QStringLiteral("actualEndpointCount"), geometry.endpoints.size()},
+                                      {QStringLiteral("normalizedSpace"), geometry.normalized_space}});
+            nodeRecord.insert(QStringLiteral("geometryStatus"),
+                              QStringLiteral("incomplete_resolved_geometry"));
+            nodeRecord.insert(QStringLiteral("endpoints"), QJsonArray());
+            resolvedNodes.insert(widgetId, state);
+            nodeRecords.append(nodeRecord);
+            continue;
+        }
+
+        QJsonArray endpointRecords;
+        bool endpointsValid = true;
+        for (const TnDrawPipeEndpointMetadata &endpoint : geometry.endpoints) {
+            const qreal vectorLength = std::hypot(endpoint.outward_vector.x(),
+                                                 endpoint.outward_vector.y());
+            if (endpoint.key.isEmpty() || !finitePoint(endpoint.anchor)
+                || !finitePoint(endpoint.outward_vector)
+                || !std::isfinite(vectorLength) || vectorLength <= 0.0001) {
+                complete = false;
+                endpointsValid = false;
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_endpoint_geometry_degenerate"),
+                              widgetId,
+                              QStringLiteral("Resolved endpoint has an empty key or non-finite/zero geometry."),
+                              QJsonObject{{QStringLiteral("endpoint"), endpoint.key}});
+                continue;
+            }
+            if (state.endpoints.contains(endpoint.key)) {
+                complete = false;
+                endpointsValid = false;
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_endpoint_key_duplicate"),
+                              widgetId,
+                              QStringLiteral("Resolved geometry contains a duplicate endpoint key."),
+                              QJsonObject{{QStringLiteral("endpoint"), endpoint.key}});
+                continue;
+            }
+            state.endpoints.insert(endpoint.key, endpoint);
+            endpointRecords.append(QJsonObject{
+                {QStringLiteral("key"), endpoint.key},
+                {QStringLiteral("index"), endpoint.index},
+                {QStringLiteral("anchor"), pointJson(endpoint.anchor)},
+                {QStringLiteral("outwardVector"), pointJson(endpoint.outward_vector)},
+                {QStringLiteral("direction"), endpointDirectionName(endpoint.direction)},
+                {QStringLiteral("supportsAutoJoin"), endpoint.supports_auto_join}
+            });
+        }
+        state.geometryResolved = endpointsValid
+            && state.endpoints.size() == typeMetadata.endpoint_count;
+        nodeRecord.insert(QStringLiteral("geometryStatus"),
+                          state.geometryResolved ? QStringLiteral("resolved")
+                                                 : QStringLiteral("invalid_endpoints"));
+        nodeRecord.insert(QStringLiteral("endpoints"), endpointRecords);
+        resolvedNodes.insert(widgetId, state);
+        nodeRecords.append(nodeRecord);
+    }
+
+    QHash<QString, QString> endpointOwners;
+    QSet<QString> visitedReciprocalPairs;
+    for (const QString &widgetId : nodeIds) {
+        const ResolvedNode &node = resolvedNodes[widgetId];
+        if (!node.isPipe || !node.geometryResolved) {
+            continue;
+        }
+        for (auto connectionIt = node.connections.constBegin();
+             connectionIt != node.connections.constEnd(); ++connectionIt) {
+            ++directedConnections;
+            const QString localEndpoint = connectionIt.key();
+            const QVariant rawLink = connectionIt.value();
+            if (rawLink.metaType().id() != QMetaType::QVariantMap) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_not_object"),
+                              widgetId,
+                              QStringLiteral("A pipe connection value must be an object."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint}});
+                continue;
+            }
+            const QVariantMap link = rawLink.toMap();
+            const QString peerId = link.value(QStringLiteral("peer_id")).toString();
+            const QString peerEndpoint = link.value(QStringLiteral("peer_endpoint")).toString();
+            if (localEndpoint.isEmpty() || localEndpoint.trimmed() != localEndpoint) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_local_endpoint_invalid"),
+                              widgetId,
+                              QStringLiteral("Local endpoint must be nonempty and have no surrounding whitespace."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint}});
+                continue;
+            }
+            if (!node.endpoints.contains(localEndpoint)) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_endpoint_unknown"),
+                              widgetId,
+                              QStringLiteral("Connection names an endpoint absent from resolved geometry."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint}});
+                continue;
+            }
+            if (peerId.isEmpty() || peerId.trimmed() != peerId
+                || peerEndpoint.isEmpty() || peerEndpoint.trimmed() != peerEndpoint) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_peer_invalid"),
+                              widgetId,
+                              QStringLiteral("Peer id and endpoint must be nonempty and have no surrounding whitespace."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId},
+                                          {QStringLiteral("peerEndpoint"), peerEndpoint}});
+                continue;
+            }
+
+            const auto peerIt = resolvedNodes.constFind(peerId);
+            if (peerIt == resolvedNodes.constEnd()) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_peer_missing"),
+                              widgetId,
+                              QStringLiteral("Peer id does not resolve to a page widget."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId}});
+                continue;
+            }
+            const ResolvedNode &peer = peerIt.value();
+            if (!peer.isPipe) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_peer_not_pipe"),
+                              widgetId,
+                              QStringLiteral("Peer id resolves to a non-pipe widget."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId},
+                                          {QStringLiteral("peerWidgetType"), peer.widgetType}});
+                continue;
+            }
+            if (peer.legacyRenderer || !peer.geometryResolved) {
+                addDiagnostic(QStringLiteral("warning"),
+                              QStringLiteral("pipe_connection_peer_geometry_unavailable"),
+                              widgetId,
+                              QStringLiteral("Peer endpoint geometry is unavailable; alignment was not guessed."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId},
+                                          {QStringLiteral("peerEndpoint"), peerEndpoint}});
+                continue;
+            }
+            if (!peer.endpoints.contains(peerEndpoint)) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_peer_endpoint_unknown"),
+                              widgetId,
+                              QStringLiteral("Peer endpoint is absent from resolved geometry."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId},
+                                          {QStringLiteral("peerEndpoint"), peerEndpoint}});
+                continue;
+            }
+
+            const QString localToken = endpointToken(widgetId, localEndpoint);
+            const QString peerToken = endpointToken(peerId, peerEndpoint);
+            const QString previousOwner = endpointOwners.value(peerToken);
+            if (!previousOwner.isEmpty() && previousOwner != localToken) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_endpoint_claim_conflict"),
+                              peerId,
+                              QStringLiteral("A resolved endpoint is claimed by more than one peer."),
+                              QJsonObject{{QStringLiteral("endpoint"), peerEndpoint},
+                                          {QStringLiteral("firstOwner"), previousOwner},
+                                          {QStringLiteral("secondOwner"), localToken}});
+            } else {
+                endpointOwners.insert(peerToken, localToken);
+            }
+
+            const QVariantMap reverse = pipeConnectionEntries(peer.props)
+                                            .value(peerEndpoint).toMap();
+            const bool reciprocal =
+                reverse.value(QStringLiteral("peer_id")).toString() == widgetId
+                && reverse.value(QStringLiteral("peer_endpoint")).toString() == localEndpoint;
+            if (!reciprocal) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_connection_reverse_missing"),
+                              widgetId,
+                              QStringLiteral("Peer endpoint does not contain the exact reciprocal connection."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId},
+                                          {QStringLiteral("peerEndpoint"), peerEndpoint}});
+                continue;
+            }
+
+            const QString pairKey = localToken < peerToken
+                ? localToken + QChar(0x1e) + peerToken
+                : peerToken + QChar(0x1e) + localToken;
+            if (visitedReciprocalPairs.contains(pairKey)) {
+                continue;
+            }
+            visitedReciprocalPairs.insert(pairKey);
+
+            const TnDrawPipeEndpointMetadata &local = node.endpoints.value(localEndpoint);
+            const TnDrawPipeEndpointMetadata &remote = peer.endpoints.value(peerEndpoint);
+            const qreal dx = remote.anchor.x() - local.anchor.x();
+            const qreal dy = remote.anchor.y() - local.anchor.y();
+            const qreal distance = std::hypot(dx, dy);
+            const qreal angle = facingAngleDegrees(local.outward_vector,
+                                                   remote.outward_vector);
+            const qreal allowedAngle = qMax<qreal>(
+                qMax<qreal>(0.0, node.join.max_angle_delta_degrees),
+                qMax<qreal>(0.0, peer.join.max_angle_delta_degrees));
+            const bool aligned = std::isfinite(distance) && std::isfinite(angle)
+                && distance <= tolerance && angle <= allowedAngle;
+
+            joins.append(QJsonObject{
+                {QStringLiteral("from"), QJsonObject{
+                     {QStringLiteral("widgetId"), widgetId},
+                     {QStringLiteral("endpoint"), localEndpoint}}},
+                {QStringLiteral("to"), QJsonObject{
+                     {QStringLiteral("widgetId"), peerId},
+                     {QStringLiteral("endpoint"), peerEndpoint}}},
+                {QStringLiteral("reciprocal"), true},
+                {QStringLiteral("fromAnchor"), pointJson(local.anchor)},
+                {QStringLiteral("toAnchor"), pointJson(remote.anchor)},
+                {QStringLiteral("distancePx"), distance},
+                {QStringLiteral("facingAngleDegrees"), angle},
+                {QStringLiteral("allowedAngleDegrees"), allowedAngle},
+                {QStringLiteral("aligned"), aligned},
+                {QStringLiteral("supportsAutoJoin"),
+                     local.supports_auto_join && remote.supports_auto_join}
+            });
+
+            if (!aligned) {
+                addDiagnostic(QStringLiteral("error"),
+                              QStringLiteral("pipe_endpoints_not_aligned"),
+                              widgetId,
+                              QStringLiteral("Reciprocal endpoints are not within position tolerance and facing-angle limits."),
+                              QJsonObject{{QStringLiteral("endpoint"), localEndpoint},
+                                          {QStringLiteral("peerId"), peerId},
+                                          {QStringLiteral("peerEndpoint"), peerEndpoint},
+                                          {QStringLiteral("distancePx"), distance},
+                                          {QStringLiteral("tolerancePx"), tolerance},
+                                          {QStringLiteral("facingAngleDegrees"), angle},
+                                          {QStringLiteral("allowedAngleDegrees"), allowedAngle}});
+            }
+        }
+    }
+
+    return QJsonObject{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("coordinateSpace"), QStringLiteral("page-world-pixels")},
+        {QStringLiteral("geometrySource"), QStringLiteral("tnDrawPipeResolvedGeometryMetadata")},
+        {QStringLiteral("endpointTolerancePx"), tolerance},
+        {QStringLiteral("nodeCount"), nodes.size()},
+        {QStringLiteral("pipeCount"), pipeCount},
+        {QStringLiteral("directedConnectionCount"), directedConnections},
+        {QStringLiteral("uniqueReciprocalJoinCount"), joins.size()},
+        {QStringLiteral("nodes"), nodeRecords},
+        {QStringLiteral("joins"), joins},
+        {QStringLiteral("diagnostics"), diagnostics},
+        {QStringLiteral("blockingCount"), blockingCount},
+        {QStringLiteral("warningCount"), warningCount},
+        {QStringLiteral("complete"), complete},
+        {QStringLiteral("passed"), complete && blockingCount == 0}
+    };
+}
+
+QSet<QString> connectedPipeNodeIds(const QHash<QString, QVariantMap> &nodes,
+                                   const QString &seedNodeId)
+{
+    const QString seed = seedNodeId.trimmed();
+    if (seed.isEmpty() || !nodes.contains(seed)) {
+        return {};
+    }
+
+    QSet<QString> connected{seed};
+    QStringList pending{seed};
+    while (!pending.isEmpty()) {
+        const QString nodeId = pending.takeFirst();
+        const QVariantMap entries = pipeConnectionEntries(nodes.value(nodeId));
+        for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+            const QVariantMap entry = it.value().toMap();
+            const QString peerId = entry.value(QStringLiteral("peer_id")).toString().trimmed();
+            const QString peerEndpoint =
+                entry.value(QStringLiteral("peer_endpoint")).toString().trimmed();
+            if (peerId.isEmpty() || peerEndpoint.isEmpty() || !nodes.contains(peerId)
+                || connected.contains(peerId)) {
+                continue;
+            }
+
+            const QVariantMap reverse = pipeConnectionEntries(nodes.value(peerId))
+                                            .value(peerEndpoint).toMap();
+            if (reverse.value(QStringLiteral("peer_id")).toString().trimmed() != nodeId
+                || reverse.value(QStringLiteral("peer_endpoint")).toString().trimmed()
+                       != it.key().trimmed()) {
+                continue;
+            }
+
+            connected.insert(peerId);
+            pending.push_back(peerId);
+        }
+    }
+    return connected;
+}

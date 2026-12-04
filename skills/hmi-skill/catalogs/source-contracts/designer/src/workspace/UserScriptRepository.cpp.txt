@@ -1,0 +1,125 @@
+#include "workspace/UserScriptRepository.h"
+#include "database/DesignerSQLiteDatabase.h"
+#include "document/CommonFunctionModels.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QSet>
+
+namespace {
+struct CloseDatabase { ~CloseDatabase() { closeDesignerSQLiteDatabase(); } };
+bool initialize(QString *error)
+{
+    DesignerSqlQuery query;
+    if (!query.exec(QStringLiteral("PRAGMA user_version")) || !query.next()) {
+        if (error) *error = query.lastError().text();
+        return false;
+    }
+    if (query.value(0).toInt() > 1) {
+        if (error) *error = QStringLiteral("User script database is newer than this designer.");
+        return false;
+    }
+    const QStringList sql{
+        QStringLiteral("CREATE TABLE IF NOT EXISTS user_script_type (type_id TEXT PRIMARY KEY, type_name TEXT NOT NULL UNIQUE, show_seq INTEGER NOT NULL DEFAULT 0)"),
+        QStringLiteral("CREATE TABLE IF NOT EXISTS user_script (script_id TEXT PRIMARY KEY, type_id TEXT NOT NULL, script_code TEXT NOT NULL UNIQUE COLLATE NOCASE, script_name TEXT, description TEXT, lua_cont TEXT NOT NULL, functions_json TEXT NOT NULL, check_sum_lua TEXT, update_time TEXT, show_seq INTEGER NOT NULL DEFAULT 0)"),
+        QStringLiteral("PRAGMA user_version=1")};
+    if (!g_designerSQLiteDatabase.beginImmediate()) return false;
+    for (const QString &statement : sql) {
+        if (!query.exec(statement)) {
+            if (error) *error = query.lastError().text();
+            g_designerSQLiteDatabase.rollback();
+            return false;
+        }
+    }
+    return g_designerSQLiteDatabase.commit();
+}
+}
+
+UserScriptRepository::UserScriptRepository(const QString &path)
+    : m_path(path.isEmpty() ? QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ini/user_script.db")) : path)
+{}
+QString UserScriptRepository::databasePath() const { return m_path; }
+
+bool UserScriptRepository::load(QJsonArray *types, QJsonArray *scripts, QString *error) const
+{
+    DesignerDatabaseOperationGuard guard;
+    if (!QDir().mkpath(QFileInfo(m_path).absolutePath()) || !openDesignerSQLiteDatabase(m_path, false, error)) return false;
+    CloseDatabase close;
+    if (!initialize(error)) return false;
+    QJsonArray loadedTypes, loadedScripts;
+    DesignerSqlQuery query;
+    if (!query.exec(QStringLiteral("SELECT type_id,type_name FROM user_script_type ORDER BY show_seq,type_name"))) {
+        if (error) *error = query.lastError().text();
+        return false;
+    }
+    while (query.next()) loadedTypes.append(QJsonObject{{QStringLiteral("id"), query.value(0).toString()}, {QStringLiteral("name"), query.value(1).toString()}});
+    if (!query.exec(QStringLiteral("SELECT s.script_id,s.type_id,s.script_code,s.script_name,s.description,s.lua_cont,s.functions_json,s.check_sum_lua,s.update_time,t.type_name FROM user_script s LEFT JOIN user_script_type t ON s.type_id=t.type_id ORDER BY s.show_seq,s.script_code"))) {
+        if (error) *error = query.lastError().text();
+        return false;
+    }
+    while (query.next()) {
+        loadedScripts.append(QJsonObject{
+            {QStringLiteral("sourceId"), query.value(0).toString()}, {QStringLiteral("typeId"), query.value(1).toString()},
+            {QStringLiteral("moduleCode"), query.value(2).toString()}, {QStringLiteral("name"), query.value(3).toString()},
+            {QStringLiteral("description"), query.value(4).toString()}, {QStringLiteral("luaSource"), query.value(5).toString()},
+            {QStringLiteral("functions"), QJsonDocument::fromJson(query.value(6).toString().toUtf8()).array()},
+            {QStringLiteral("checksum"), query.value(7).toString()}, {QStringLiteral("updatedAt"), query.value(8).toString()},
+            {QStringLiteral("typeName"), query.value(9).toString()}});
+    }
+    if (!CommonFunctionModels::validate(loadedScripts, error)) return false;
+    *types = loadedTypes;
+    *scripts = loadedScripts;
+    return true;
+}
+
+bool UserScriptRepository::save(const QJsonArray &types, const QJsonArray &scripts, QString *error) const
+{
+    if (!CommonFunctionModels::validate(scripts, error)) return false;
+    QSet<QString> ids, names, scriptIds;
+    for (const QJsonValue &value : types) {
+        const auto type = value.toObject();
+        const auto id = type.value(QStringLiteral("id")).toString();
+        const auto name = type.value(QStringLiteral("name")).toString().trimmed();
+        if (id.isEmpty() || name.isEmpty() || ids.contains(id) || names.contains(name.toCaseFolded())) {
+            if (error) *error = QStringLiteral("Invalid or duplicate script type.");
+            return false;
+        }
+        ids.insert(id); names.insert(name.toCaseFolded());
+    }
+    for (const auto &value : scripts) {
+        const auto script = value.toObject();
+        const auto id = script.value(QStringLiteral("sourceId")).toString();
+        if (id.isEmpty() || scriptIds.contains(id) || !ids.contains(script.value(QStringLiteral("typeId")).toString())) {
+            if (error) *error = QStringLiteral("Invalid script type or identity.");
+            return false;
+        }
+        scriptIds.insert(id);
+    }
+    DesignerDatabaseOperationGuard guard;
+    if (!QDir().mkpath(QFileInfo(m_path).absolutePath()) || !openDesignerSQLiteDatabase(m_path, false, error)) return false;
+    CloseDatabase close;
+    if (!initialize(error) || !g_designerSQLiteDatabase.beginImmediate()) return false;
+    DesignerSqlQuery query;
+    bool ok = query.exec(QStringLiteral("DELETE FROM user_script")) && query.exec(QStringLiteral("DELETE FROM user_script_type"));
+    for (int i = 0; ok && i < types.size(); ++i) {
+        const auto type = types.at(i).toObject();
+        query.prepare(QStringLiteral("INSERT INTO user_script_type(type_id,type_name,show_seq) VALUES(?,?,?)"));
+        query.addBindValue(type.value(QStringLiteral("id")).toString());
+        query.addBindValue(type.value(QStringLiteral("name")).toString().trimmed()); query.addBindValue(i);
+        ok = query.exec();
+    }
+    for (int i = 0; ok && i < scripts.size(); ++i) {
+        const auto script = scripts.at(i).toObject();
+        query.prepare(QStringLiteral("INSERT INTO user_script(script_id,type_id,script_code,script_name,description,lua_cont,functions_json,check_sum_lua,update_time,show_seq) VALUES(?,?,?,?,?,?,?,?,?,?)"));
+        for (const char *key : {"sourceId", "typeId", "moduleCode", "name", "description", "luaSource"})
+            query.addBindValue(script.value(QLatin1String(key)).toString());
+        query.addBindValue(QString::fromUtf8(QJsonDocument(script.value(QStringLiteral("functions")).toArray()).toJson(QJsonDocument::Compact)));
+        query.addBindValue(CommonFunctionModels::checksum(script.value(QStringLiteral("luaSource")).toString()));
+        query.addBindValue(script.value(QStringLiteral("updatedAt")).toString()); query.addBindValue(i);
+        ok = query.exec();
+    }
+    if (!ok) { if (error) *error = query.lastError().text(); g_designerSQLiteDatabase.rollback(); return false; }
+    return g_designerSQLiteDatabase.commit();
+}

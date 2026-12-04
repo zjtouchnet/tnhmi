@@ -1,0 +1,2663 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "common/TranslationManager.h"
+#include "widget_factory/controls/edit_control_runtime_utils.h"
+#include "workspace/EditDataFormatUtils.h"
+
+#include "app/runtime_service_registry.h"
+#include "database/baselib_bridge.h"
+#include "database/sqlite_session.h"
+#include "document/runtime_variable_write_result.h"
+#include "document/runtime_widget.h"
+#include "service/virtual_plc_service.h"
+#include "runtime/runtime_lua_engine.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/controls/soft_keyboard_layout.h"
+#include "widget_factory/widget_factory.h"
+#include "widget_factory/widget_style_utils.h"
+#include "hmi_draw.h"
+
+#include <Qsci/qsciscintilla.h>
+
+#include <QCoreApplication>
+#include <QDoubleValidator>
+#include <QDynamicPropertyChangeEvent>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFocusEvent>
+#include <QIcon>
+#include <QIntValidator>
+#include <QLineEdit>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPlainTextEdit>
+#include <QPolygonF>
+#include <QPixmap>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QStringList>
+#include <QStyle>
+#include <QSvgRenderer>
+#include <QTextCodec>
+#include <QTextBlock>
+#include <QTextBlockFormat>
+#include <QTextDocument>
+#include <QResizeEvent>
+#include <QTimer>
+#include <QToolTip>
+#include <QValidator>
+#include <QVector>
+#include <QtMath>
+
+#include <cmath>
+#include <limits>
+
+namespace
+{
+
+const int kEditSpinButtonWidth = 18;
+const int kEditSpinContentMargin = 8;
+
+class EditIntegerValidator : public QValidator
+{
+public:
+    EditIntegerValidator(qint64 minimum, qint64 maximum, QObject* parent)
+        : QValidator(parent), m_signed(true), m_signedMinimum(minimum), m_signedMaximum(maximum)
+    {
+    }
+
+    EditIntegerValidator(qulonglong minimum, qulonglong maximum, QObject* parent)
+        : QValidator(parent), m_unsignedMinimum(minimum), m_unsignedMaximum(maximum)
+    {
+    }
+
+    State validate(QString& input, int&) const override
+    {
+        const QString text = input.trimmed();
+        if (text.isEmpty() || (m_signed && text == QStringLiteral("-")))
+        {
+            return Intermediate;
+        }
+        if (m_signed)
+        {
+            bool ok = false;
+            const qlonglong value = text.toLongLong(&ok);
+            if (!ok) return Invalid;
+            if (value >= m_signedMinimum && value <= m_signedMaximum) return Acceptable;
+            return (value >= 0 && value < m_signedMinimum)
+                    || (value < 0 && value > m_signedMaximum)
+                ? Intermediate
+                : Invalid;
+        }
+
+        bool ok = false;
+        const qulonglong value = text.toULongLong(&ok);
+        if (!ok || text.startsWith(QLatin1Char('-'))) return Invalid;
+        if (value >= m_unsignedMinimum && value <= m_unsignedMaximum) return Acceptable;
+        return value < m_unsignedMinimum ? Intermediate : Invalid;
+    }
+
+private:
+    bool m_signed = false;
+    qint64 m_signedMinimum = 0;
+    qint64 m_signedMaximum = 0;
+    qulonglong m_unsignedMinimum = 0;
+    qulonglong m_unsignedMaximum = 0;
+};
+
+bool editUnsignedIntegerRange(const QString& dataFormat,
+                              qulonglong* minimum,
+                              qulonglong* maximum)
+{
+    qulonglong upper = 0;
+    if (dataFormat == QStringLiteral("uint8")) upper = 255ULL;
+    else if (dataFormat == QStringLiteral("uint16")) upper = 65535ULL;
+    else if (dataFormat == QStringLiteral("uint32")) upper = 4294967295ULL;
+    else if (dataFormat == QStringLiteral("uint64")) upper = std::numeric_limits<qulonglong>::max();
+    else if (dataFormat == QStringLiteral("bcd16")) upper = 9999ULL;
+    else if (dataFormat == QStringLiteral("bcd32")) upper = 99999999ULL;
+    else if (dataFormat == QStringLiteral("bcd64")) upper = 9999999999999999ULL;
+    else return false;
+    if (minimum != NULL) *minimum = 0;
+    if (maximum != NULL) *maximum = upper;
+    return true;
+}
+
+bool editSignedIntegerRange(const QString& dataFormat, qint64* minimum, qint64* maximum)
+{
+    qint64 lower = 0;
+    qint64 upper = 0;
+    if (dataFormat == QStringLiteral("int8")) { lower = -128LL; upper = 127LL; }
+    else if (dataFormat == QStringLiteral("int16")) { lower = -32768LL; upper = 32767LL; }
+    else if (dataFormat == QStringLiteral("int32")) { lower = -2147483647LL - 1LL; upper = 2147483647LL; }
+    else if (dataFormat == QStringLiteral("int64")) {
+        lower = std::numeric_limits<qint64>::min();
+        upper = std::numeric_limits<qint64>::max();
+    } else return false;
+    if (minimum != NULL) *minimum = lower;
+    if (maximum != NULL) *maximum = upper;
+    return true;
+}
+
+QString defaultProjectDatabasePath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("ini/tn_app.xdp"));
+}
+
+QTextCodec* gbkCodec()
+{
+    static QTextCodec* codec = QTextCodec::codecForName("GBK");
+    return codec;
+}
+
+QByteArray encodeGbkText(const QString& text)
+{
+    QTextCodec* codec = gbkCodec();
+    return codec == NULL ? text.toLocal8Bit() : codec->fromUnicode(text);
+}
+
+std::string blobWhereClauseForFileName(const QString& imageSource)
+{
+    const QByteArray gbkBytes = encodeGbkText(imageSource.trimmed());
+    return QStringLiteral("CAST(file_name AS BLOB)=CAST(X'%1' AS BLOB)")
+        .arg(QString::fromLatin1(gbkBytes.toHex()))
+        .toStdString();
+}
+
+bool loadProjectPictureBytes(const QString& imageSource, QByteArray& outContent, QString& outFileExt)
+{
+    outContent.clear();
+    outFileExt.clear();
+
+    const QString databasePath = defaultProjectDatabasePath();
+    if (!QFileInfo::exists(databasePath))
+    {
+        return false;
+    }
+
+    CSqliteSession session;
+    if (!session.openReadonly(databasePath.toStdString()))
+    {
+        return false;
+    }
+
+    const std::string whereClause = blobWhereClauseForFileName(imageSource);
+    CSelectHelp help;
+    std::string error;
+    const std::string sizeSql =
+        "select length(file_cont) as blob_size, file_ext from bs_file where "
+        + whereClause + " limit 1";
+    if (session.select(sizeSql, help, error) < 0 || help._count <= 0)
+    {
+        return false;
+    }
+
+    bool ok = false;
+    const int blobSize = QString::fromStdString(help.valueString(0, 0, true)).toInt(&ok);
+    if (!ok || blobSize <= 0)
+    {
+        return false;
+    }
+
+    outFileExt = QString::fromStdString(help.valueString(0, 1, true)).trimmed();
+    if (outFileExt.isEmpty())
+    {
+        outFileExt = QFileInfo(imageSource).suffix().trimmed();
+    }
+
+    QVector<unsigned char> blobBuffer(blobSize);
+    const std::string blobSql =
+        "select file_cont from bs_file where " + whereClause + " limit 1";
+    const int readSize = session.handle()->getBlob(
+        blobSql,
+        "file_cont",
+        blobBuffer.data());
+    if (readSize <= 0)
+    {
+        return false;
+    }
+
+    outContent = QByteArray(reinterpret_cast<const char*>(blobBuffer.constData()), readSize);
+    return !outContent.isEmpty();
+}
+
+QIcon iconFromConfiguredSource(const QVariant& iconSource, QWidget* control)
+{
+    const QVariantMap picture = iconSource.toMap();
+    if (!picture.isEmpty())
+    {
+        const QIcon commonIcon = iconFromPictureConfig(picture, QVariantMap(), control);
+        if (!commonIcon.isNull())
+        {
+            return commonIcon;
+        }
+    }
+
+    const QString trimmedSource = iconSource.toString().trimmed();
+    if (trimmedSource.isEmpty())
+    {
+        return QIcon();
+    }
+
+    if (trimmedSource.startsWith(QStringLiteral(":/")))
+    {
+        const QIcon resourceIcon(trimmedSource);
+        if (!resourceIcon.isNull())
+        {
+            return resourceIcon;
+        }
+    }
+
+    QByteArray pictureBytes;
+    QString fileExt;
+    if (loadSharedProjectPictureBytes(trimmedSource, pictureBytes, fileExt))
+    {
+        if (pictureBytes.startsWith(QByteArray("HMIRES1\0", 8)))
+            return iconFromResourceSource(trimmedSource, control,
+                qMax(16, control != NULL ? control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control) : 16));
+        const auto resource = HmiDraw::decode(pictureBytes, fileExt);
+        if (!resource.valid) return {};
+        pictureBytes = HmiDraw::imageBytesForRendering(resource); fileExt = resource.extension;
+        const QString loweredExt = fileExt.trimmed().toLower();
+        if (loweredExt == QStringLiteral("svg") || trimmedSource.toLower().endsWith(QStringLiteral(".svg")))
+        {
+            QSvgRenderer renderer(pictureBytes);
+            if (!renderer.isValid())
+            {
+                return QIcon();
+            }
+
+            const int iconSize = qMax(16,
+                control != NULL ? control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control) : 16);
+            QPixmap pixmap(iconSize, iconSize);
+            pixmap.fill(Qt::transparent);
+            QPainter painter(&pixmap);
+            renderer.render(&painter, QRectF(0.0, 0.0, iconSize, iconSize));
+            return QIcon(pixmap);
+        }
+
+        QPixmap pixmap;
+        if (pixmap.loadFromData(pictureBytes))
+        {
+            return QIcon(pixmap);
+        }
+    }
+
+    return QIcon();
+}
+
+QString displayTextFromVariant(const QVariant& value)
+{
+    return control_runtime_utils::valueText(value);
+}
+
+QVariant resolvedEditValue(const CRuntimeWidget& widget)
+{
+    const QVariant boundValue = widget.prop(QStringLiteral("value"));
+    if (boundValue.isValid() && !displayTextFromVariant(boundValue).isEmpty())
+    {
+        return boundValue;
+    }
+
+    const QVariant textValue = widget.prop(QStringLiteral("text"));
+    if (textValue.isValid() && !displayTextFromVariant(textValue).isEmpty())
+    {
+        return textValue;
+    }
+
+    return widget.prop(QStringLiteral("defaultValue"));
+}
+
+QString editDataFormatToken(const QVariantMap& props)
+{
+    static const QSet<QString> supportedDataFormats = {
+        QStringLiteral("bool"), QStringLiteral("int8"), QStringLiteral("uint8"),
+        QStringLiteral("int16"), QStringLiteral("int32"), QStringLiteral("int64"),
+        QStringLiteral("uint16"), QStringLiteral("uint32"), QStringLiteral("uint64"),
+        QStringLiteral("bcd16"), QStringLiteral("bcd32"), QStringLiteral("bcd64"),
+        QStringLiteral("real32"), QStringLiteral("real64"), QStringLiteral("string")
+    };
+    const bool hasExplicitDataFormat = props.contains(QStringLiteral("dataFormat"));
+    QString dataFormat = props.value(QStringLiteral("dataFormat")).toString().trimmed().toLower();
+    if (hasExplicitDataFormat && dataFormat.isEmpty())
+    {
+        return QStringLiteral("string");
+    }
+    if (dataFormat.isEmpty())
+    {
+        const QVariantMap formatConfig = props.value(QStringLiteral("formatConfig")).toMap();
+        if (formatConfig.contains(QStringLiteral("dataFormat")))
+        {
+            dataFormat = formatConfig.value(QStringLiteral("dataFormat")).toString().trimmed().toLower();
+            if (dataFormat.isEmpty())
+            {
+                return QStringLiteral("string");
+            }
+        }
+    }
+    if (supportedDataFormats.contains(dataFormat))
+    {
+        return dataFormat;
+    }
+
+    QString boundDataType = props.value(QStringLiteral("readDevice")).toMap()
+        .value(QStringLiteral("type")).toString().trimmed().toUpper();
+    if (boundDataType.isEmpty())
+    {
+        boundDataType = props.value(QStringLiteral("dataBindingConfig")).toMap()
+            .value(QStringLiteral("source")).toMap()
+            .value(QStringLiteral("type")).toString().trimmed().toUpper();
+    }
+    if (boundDataType.isEmpty())
+    {
+        boundDataType = props.value(QStringLiteral("writeDevice")).toMap()
+            .value(QStringLiteral("type")).toString().trimmed().toUpper();
+    }
+    if (boundDataType == QStringLiteral("BOOL")
+        || boundDataType == QStringLiteral("INT8")
+        || boundDataType == QStringLiteral("UINT8"))
+    {
+        return boundDataType.toLower();
+    }
+
+    const QString dataType = props.value(QStringLiteral("readDevice")).toMap()
+        .value(QStringLiteral("type")).toString().trimmed().toUpper();
+    const QString formatType = props.value(QStringLiteral("formatConfig")).toMap()
+        .value(QStringLiteral("type")).toString().trimmed().toLower();
+    static const QSet<QString> supportedTypes = {
+        QStringLiteral("INT16"), QStringLiteral("INT32"), QStringLiteral("INT64"),
+        QStringLiteral("UINT16"), QStringLiteral("UINT32"), QStringLiteral("UINT64"),
+        QStringLiteral("BCD16"), QStringLiteral("BCD32"), QStringLiteral("BCD64"),
+        QStringLiteral("REAL32"), QStringLiteral("REAL64"), QStringLiteral("STRING")
+    };
+    if (supportedTypes.contains(dataType))
+    {
+        return dataType.toLower();
+    }
+    if (formatType == QStringLiteral("float")) return QStringLiteral("real32");
+    return QStringLiteral("string");
+}
+
+int editDecimalPlaces(const QVariantMap& props)
+{
+    const QVariantMap formatConfig = props.value(QStringLiteral("formatConfig")).toMap();
+    return qBound(0,
+                  props.value(QStringLiteral("decimalPlaces"),
+                              formatConfig.value(QStringLiteral("decimalPlaces"),
+                                                 formatConfig.value(QStringLiteral("precision"), 0))).toInt(),
+                  6);
+}
+
+QVariantMap editDisplayFormatConfig(const QVariantMap& props)
+{
+    const QVariantMap explicitConfig = props.value(QStringLiteral("formatConfig")).toMap();
+    // Preserve the explicit legacy/custom format contract. Native designer
+    // numeric edits publish dataFormat + decimalPlaces at the top level.
+    if (!explicitConfig.isEmpty() || !props.contains(QStringLiteral("decimalPlaces")))
+        return explicitConfig;
+    const QString dataFormat = editDataFormatToken(props);
+    if (dataFormat != QStringLiteral("real32") && dataFormat != QStringLiteral("real64"))
+        return explicitConfig;
+    return QVariantMap{{QStringLiteral("type"), QStringLiteral("float")},
+                       {QStringLiteral("precision"), editDecimalPlaces(props)}};
+}
+
+QString formatValue(const QVariant& value, const QVariantMap& formatConfig, const QString& displayFormat)
+{
+    const QString formatType = formatConfig.value(QStringLiteral("type")).toString().trimmed().toLower();
+    const QString dataFormat = formatConfig.value(QStringLiteral("dataFormat")).toString().trimmed().toLower();
+    const int decimalPlaces = qBound(
+        0,
+        formatConfig.value(QStringLiteral("decimalPlaces"),
+                           formatConfig.value(QStringLiteral("precision"), 0)).toInt(),
+        6);
+
+    QVariant displayValue = value;
+    bool compactRawOk = false;
+    const qulonglong compactRawValue = value.toULongLong(&compactRawOk);
+    if (compactRawOk && dataFormat == QStringLiteral("bool"))
+    {
+        displayValue = compactRawValue == 0ULL ? 0 : 1;
+    }
+    else if (compactRawOk && dataFormat == QStringLiteral("uint8"))
+    {
+        displayValue = static_cast<quint8>(compactRawValue & 0xFFULL);
+    }
+    else if (compactRawOk && dataFormat == QStringLiteral("int8"))
+    {
+        displayValue = static_cast<qint8>(compactRawValue & 0xFFULL);
+    }
+
+    bool isInteger = false;
+    const qint64 intValue = displayValue.toLongLong(&isInteger);
+    bool isUnsignedInteger = false;
+    const qulonglong unsignedValue = displayValue.toULongLong(&isUnsignedInteger);
+
+    bool isFloat = false;
+    const double doubleValue = displayValue.toDouble(&isFloat);
+
+    if (!displayFormat.trimmed().isEmpty())
+    {
+        if (isFloat)
+        {
+            return QString(displayFormat).arg(doubleValue);
+        }
+        else if (isInteger)
+        {
+            return QString(displayFormat).arg(intValue);
+        }
+        else
+        {
+            return QString(displayFormat).arg(control_runtime_utils::valueText(displayValue));
+        }
+    }
+
+    if (formatType == QStringLiteral("hex"))
+    {
+        if (isUnsignedInteger || isInteger)
+        {
+            const QString valueText = QString::number(
+                isUnsignedInteger ? unsignedValue : static_cast<qulonglong>(intValue),
+                16).toUpper();
+            return formatConfig.value(QStringLiteral("showBasePrefix")).toBool()
+                ? QStringLiteral("0x") + valueText : valueText;
+        }
+        return formatConfig.value(QStringLiteral("showBasePrefix")).toBool()
+            ? QStringLiteral("0x0") : QStringLiteral("0");
+    }
+    if (formatType == QStringLiteral("oct"))
+    {
+        if (isInteger)
+        {
+            const QString valueText = QString::number(intValue, 8);
+            return formatConfig.value(QStringLiteral("showBasePrefix")).toBool()
+                ? QStringLiteral("0o") + valueText : valueText;
+        }
+        return QStringLiteral("0");
+    }
+    if (formatType == QStringLiteral("bin"))
+    {
+        if (isUnsignedInteger || isInteger)
+        {
+            const QString valueText = QString::number(
+                isUnsignedInteger ? unsignedValue : static_cast<qulonglong>(intValue),
+                2);
+            return formatConfig.value(QStringLiteral("showBasePrefix")).toBool()
+                ? QStringLiteral("0b") + valueText : valueText;
+        }
+        return formatConfig.value(QStringLiteral("showBasePrefix")).toBool()
+            ? QStringLiteral("0b0") : QStringLiteral("0");
+    }
+    if (formatType == QStringLiteral("float"))
+    {
+        bool decimalsOk = false;
+        const int decimals = formatConfig.value(QStringLiteral("precision"),
+                                                formatConfig.value(QStringLiteral("decimals")))
+                                 .toInt(&decimalsOk);
+        if (isFloat)
+        {
+            return QString::number(doubleValue, 'f', decimalsOk ? decimals : 2);
+        }
+        if (isInteger)
+        {
+            return QString::number(static_cast<double>(intValue), 'f', decimalsOk ? decimals : 2);
+        }
+        return control_runtime_utils::valueText(displayValue);
+    }
+    if (!dataFormat.isEmpty()
+        && decimalPlaces > 0
+        && (isFloat || isInteger))
+    {
+        const double rawValue = isFloat ? doubleValue : static_cast<double>(intValue);
+        return QString::number(rawValue, 'f', decimalPlaces);
+    }
+    if (formatType == QStringLiteral("integer"))
+    {
+        return QString::number(intValue);
+    }
+
+    return control_runtime_utils::valueText(displayValue);
+}
+
+QString editInputMode(const QVariantMap& props)
+{
+    const QString inputMode = props.value(QStringLiteral("inputMode")).toString().trimmed().toLower();
+    return inputMode.isEmpty() ? QStringLiteral("text") : inputMode;
+}
+
+QString editContentType(const QVariantMap& props)
+{
+    const QString contentType = props.value(QStringLiteral("contentType")).toString().trimmed().toLower();
+    return contentType.isEmpty() ? QStringLiteral("text") : contentType;
+}
+
+bool editUsesNumericDataFormat(const QVariantMap& props)
+{
+    const QString contentType = editContentType(props);
+    return contentType != QStringLiteral("file")
+        && contentType != QStringLiteral("directory")
+        && editInputMode(props) != QStringLiteral("password")
+        && editDataFormatToken(props) != QStringLiteral("string");
+}
+
+bool editRightIconClickable(const QVariantMap& props)
+{
+    const QString contentType = editContentType(props);
+    return contentType == QStringLiteral("file") || contentType == QStringLiteral("directory");
+}
+
+bool editSpinEnabled(const QVariantMap& props)
+{
+    if (!props.value(QStringLiteral("spinEnabled")).toBool())
+    {
+        return false;
+    }
+
+    const QString contentType = editContentType(props);
+    return contentType != QStringLiteral("file")
+        && contentType != QStringLiteral("directory")
+        && editInputMode(props) != QStringLiteral("password");
+}
+
+double editSpinStep(const QVariantMap& props)
+{
+    bool ok = false;
+    const double step = props.value(QStringLiteral("spinStep"), 1.0).toDouble(&ok);
+    return ok && step > 0.0 ? step : 1.0;
+}
+
+bool editSpinUsesFloatingPoint(const QVariantMap& props)
+{
+    const QString dataFormat = editDataFormatToken(props);
+    if (dataFormat == QStringLiteral("real32")
+        || dataFormat == QStringLiteral("real64"))
+    {
+        return true;
+    }
+    const QString inputMode = editInputMode(props);
+    const QString keyboardType = props.value(QStringLiteral("softKeyboardType")).toString().trimmed().toLower();
+    if (inputMode == QStringLiteral("float") || keyboardType == QStringLiteral("float"))
+    {
+        return true;
+    }
+
+    const double step = editSpinStep(props);
+    return std::fabs(step - std::floor(step)) > 0.0000001;
+}
+
+bool editWriteEnabled(const QVariantMap& props)
+{
+    // The structured binding is the persisted source of truth. Keep honoring
+    // it when a legacy `writeEnabled=false` flag was left behind by an older
+    // page migration; otherwise a valid write address becomes silently
+    // read-only and the soft-keyboard submit never reaches the PLC service.
+    if (props.value(QStringLiteral("writeDevice")).toMap()
+            .value(QStringLiteral("enabled")).toBool())
+    {
+        return true;
+    }
+
+    if (props.value(QStringLiteral("writeEnabled")).isValid())
+    {
+        return props.value(QStringLiteral("writeEnabled")).toBool();
+    }
+
+    return true;
+}
+
+bool editHasWriteBinding(const QVariantMap& props)
+{
+    const QVariantMap writeDevice = props.value(QStringLiteral("writeDevice")).toMap();
+    if (writeDevice.value(QStringLiteral("enabled")).toBool())
+    {
+        return true;
+    }
+
+    // Legacy pages may persist only writeEnabled=1 and leave the structured
+    // writeDevice map disabled. In that form the read binding is the write
+    // target unless a different address was configured.
+    const QVariantMap readDevice = props.value(QStringLiteral("readDevice")).toMap();
+    const bool readConfigured = readDevice.value(QStringLiteral("enabled")).toBool()
+        || (!readDevice.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+            && !readDevice.value(QStringLiteral("address")).toString().trimmed().isEmpty());
+    return props.value(QStringLiteral("writeEnabled")).toBool() && readConfigured;
+}
+
+CVirtualPlcService* sharedVirtualPlcService()
+{
+    CRuntimeServiceRegistry* serviceRegistry = CWidgetFactory::sharedServiceRegistry();
+    if (serviceRegistry == NULL)
+    {
+        return NULL;
+    }
+
+    return static_cast<CVirtualPlcService*>(serviceRegistry->service("virtual_plc_service"));
+}
+
+QString writeSegmentFromDevice(const QVariantMap& writeDevice)
+{
+    QString segment = writeDevice.value(QStringLiteral("segment")).toString().trimmed();
+    QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    const QString deviceId = writeDevice.value(QStringLiteral("deviceId")).toString().trimmed();
+    if (!deviceId.isEmpty()
+        && address.startsWith(deviceId + QLatin1Char(':'), Qt::CaseInsensitive))
+    {
+        address = address.mid(deviceId.size() + 1).trimmed();
+    }
+    if (segment.isEmpty())
+    {
+        const int separator = address.indexOf(QLatin1Char(':'));
+        if (separator > 0)
+        {
+            segment = address.left(separator).trimmed();
+        }
+        else
+        {
+            int index = 0;
+            while (index < address.size() && address.at(index).isLetter())
+            {
+                ++index;
+            }
+            segment = address.left(index);
+        }
+    }
+    return segment;
+}
+
+QString writeAddressFromDevice(const QVariantMap& writeDevice, const QString& segment)
+{
+    QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    const QString deviceId = writeDevice.value(QStringLiteral("deviceId")).toString().trimmed();
+    if (!deviceId.isEmpty()
+        && address.startsWith(deviceId + QLatin1Char(':'), Qt::CaseInsensitive))
+    {
+        address = address.mid(deviceId.size() + 1).trimmed();
+    }
+    if (!segment.isEmpty() && address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = address.mid(segment.size()).trimmed();
+    }
+    if (address.startsWith(QLatin1Char(':')))
+    {
+        address.remove(0, 1);
+    }
+    return address.trimmed();
+}
+
+bool editDeviceAddressComplete(const QVariantMap& device)
+{
+    if (!device.value(QStringLiteral("enabled")).toBool())
+    {
+        return false;
+    }
+
+    const QString segment = writeSegmentFromDevice(device);
+    return !segment.isEmpty() && !writeAddressFromDevice(device, segment).isEmpty();
+}
+
+QVariantMap resolvedEditWriteDevice(const QVariantMap& props)
+{
+    const QVariantMap writeDevice = props.value(QStringLiteral("writeDevice")).toMap();
+    const QVariantMap readDevice = props.value(QStringLiteral("readDevice")).toMap();
+    const bool legacyWriteEnabled = props.value(QStringLiteral("writeEnabled")).toBool();
+    const QString readSegment = writeSegmentFromDevice(readDevice);
+    const bool readAddressConfigured = !readSegment.isEmpty()
+        && !writeAddressFromDevice(readDevice, readSegment).isEmpty();
+    if (!writeDevice.value(QStringLiteral("enabled")).toBool()
+        && !(legacyWriteEnabled && readAddressConfigured))
+    {
+        return QVariantMap();
+    }
+
+    // The normal edit configuration writes to its read address. If an old or
+    // partially saved page leaves useDiffAddress=true without a complete
+    // independent target, fall back to that read address instead of reporting
+    // "write address incomplete".
+    if ((!writeDevice.value(QStringLiteral("useDiffAddress")).toBool()
+         || !editDeviceAddressComplete(writeDevice))
+        && readAddressConfigured)
+    {
+        return readDevice;
+    }
+
+    return writeDevice;
+}
+
+bool boolFromVariant(const QVariant& value)
+{
+    if (!value.isValid() || value.isNull())
+    {
+        return false;
+    }
+    if (value.type() == QVariant::Bool)
+    {
+        return value.toBool();
+    }
+
+    if (value.type() == QVariant::String)
+    {
+        return value.toString().trimmed() == QStringLiteral("1");
+    }
+
+    bool ok = false;
+    const int intValue = value.toInt(&ok);
+    return ok && intValue != 0;
+}
+
+QVariant coerceValueForSegment(const QString& segment, const QVariant& value)
+{
+    if (segment == QStringLiteral("LB")
+        || segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT"))
+    {
+        return QVariant(boolFromVariant(value));
+    }
+    if (segment == QStringLiteral("LW") || segment == QStringLiteral("RW"))
+    {
+        return value;
+    }
+    return value;
+}
+
+bool editEffectiveReadOnly(const QVariantMap& props, bool fallbackReadOnly)
+{
+    // A failed read binding must not disable a separately configured write
+    // path. The edit will use its inferred/configured soft keyboard and the
+    // write result remains the source of truth for the submitted value.
+    if (props.value(QStringLiteral("tn_bound_read_only")).toBool()
+        && !editHasWriteBinding(props))
+    {
+        return true;
+    }
+
+    const bool readOnly = props.value(QStringLiteral("readOnly")).isValid()
+        ? props.value(QStringLiteral("readOnly")).toBool()
+        : fallbackReadOnly;
+    // A configured write destination is not permission to bypass authored
+    // read-only state. Read failures and manual editability remain separate.
+    return readOnly;
+}
+
+bool resolveSoftKeyboardType(const QVariantMap& props, ESoftKeyboardType* type);
+
+bool editUsesSoftKeyboardDialog(const QVariantMap& props, bool fallbackReadOnly)
+{
+    if (editEffectiveReadOnly(props, fallbackReadOnly))
+    {
+        return false;
+    }
+
+    ESoftKeyboardType type = ESoftKeyboardType::Text;
+    return resolveSoftKeyboardType(props, &type);
+}
+
+bool editShowsRightIcon(const QVariantMap& props)
+{
+    if (props.value(QStringLiteral("showRightIcon")).isValid())
+    {
+        return props.value(QStringLiteral("showRightIcon")).toBool();
+    }
+    if (props.value(QStringLiteral("showSearchIcon")).isValid())
+    {
+        return props.value(QStringLiteral("showSearchIcon")).toBool();
+    }
+    return false;
+}
+
+Qt::InputMethodHints editInputMethodHints(const QVariantMap& props)
+{
+    Qt::InputMethodHints hints = Qt::ImhNone;
+    const QString inputMode = editInputMode(props);
+    const QString dataFormat = editDataFormatToken(props);
+    if (editUsesNumericDataFormat(props) && dataFormat.startsWith(QStringLiteral("hex")))
+    {
+        hints |= Qt::ImhPreferUppercase;
+        hints |= Qt::ImhNoPredictiveText;
+    }
+    else if ((editUsesNumericDataFormat(props)
+              && dataFormat != QStringLiteral("real32")
+              && editDecimalPlaces(props) == 0)
+        || inputMode == QStringLiteral("integer")
+        || (editSpinEnabled(props) && !editSpinUsesFloatingPoint(props)))
+    {
+        hints |= Qt::ImhDigitsOnly;
+    }
+    else if (inputMode == QStringLiteral("float")
+             || (editSpinEnabled(props) && editSpinUsesFloatingPoint(props)))
+    {
+        hints |= Qt::ImhFormattedNumbersOnly;
+    }
+    else if (inputMode == QStringLiteral("password"))
+    {
+        hints |= Qt::ImhHiddenText;
+        hints |= Qt::ImhSensitiveData;
+        hints |= Qt::ImhNoPredictiveText;
+    }
+
+    return hints;
+}
+
+void applyEditInputMethodHints(QWidget* control, const QVariantMap& props)
+{
+    if (control == NULL)
+    {
+        return;
+    }
+
+    control->setInputMethodHints(editInputMethodHints(props));
+    const bool softKeyboardEnabled = !props.value(QStringLiteral("softKeyboardEnabled")).isValid()
+        || props.value(QStringLiteral("softKeyboardEnabled")).toBool();
+    control->setAttribute(Qt::WA_InputMethodEnabled, softKeyboardEnabled);
+    control->setProperty("tn_soft_keyboard_enabled", softKeyboardEnabled);
+}
+
+bool resolveSoftKeyboardType(const QVariantMap& props, ESoftKeyboardType* type)
+{
+    if (type == NULL)
+    {
+        return false;
+    }
+
+    const bool softKeyboardEnabled = !props.value(QStringLiteral("softKeyboardEnabled")).isValid()
+        || props.value(QStringLiteral("softKeyboardEnabled")).toBool();
+    if (!softKeyboardEnabled)
+    {
+        return false;
+    }
+
+    const QString contentType = editContentType(props);
+    if (contentType == QStringLiteral("file") || contentType == QStringLiteral("directory"))
+    {
+        return false;
+    }
+
+    QString keyboardType = props.value(QStringLiteral("softKeyboardType")).toString().trimmed().toLower();
+    // A write-bound edit must still be operable when the designer did not
+    // persist an explicit keyboard type. Infer the smallest keyboard from
+    // the edit's input/data format; an edit with neither configuration keeps
+    // the normal native editor path and is not specially processed.
+    if (keyboardType.isEmpty() && editHasWriteBinding(props))
+    {
+        const QString inputMode = editInputMode(props);
+        const QString dataFormat = editDataFormatToken(props);
+        if (inputMode == QStringLiteral("integer")
+            || dataFormat == QStringLiteral("bool")
+            || dataFormat.startsWith(QStringLiteral("int"))
+            || dataFormat.startsWith(QStringLiteral("uint"))
+            || dataFormat.startsWith(QStringLiteral("bcd")))
+        {
+            keyboardType = QStringLiteral("integer");
+        }
+        else if (inputMode == QStringLiteral("float")
+                 || dataFormat == QStringLiteral("real32")
+                 || dataFormat == QStringLiteral("real64"))
+        {
+            keyboardType = QStringLiteral("float");
+        }
+        else
+        {
+            keyboardType = QStringLiteral("char");
+        }
+    }
+    // Old/imported projects can contain a keyboard incompatible with their
+    // data format. Use the same rule as the designer before opening a dialog.
+    keyboardType = EditDataFormatUtils::compatibleKeyboardType(editDataFormatToken(props), keyboardType);
+    if (keyboardType == QStringLiteral("int") || keyboardType == QStringLiteral("integer"))
+    {
+        *type = ESoftKeyboardType::Integer;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("float"))
+    {
+        *type = ESoftKeyboardType::Float;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("char") || keyboardType == QStringLiteral("text"))
+    {
+        *type = ESoftKeyboardType::Text;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("cn") || keyboardType == QStringLiteral("chinese"))
+    {
+        *type = ESoftKeyboardType::Chinese;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("hex"))
+    {
+        *type = ESoftKeyboardType::Hex;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("datetime"))
+    {
+        *type = ESoftKeyboardType::DateTime;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("date"))
+    {
+        *type = ESoftKeyboardType::Date;
+        return true;
+    }
+    if (keyboardType == QStringLiteral("time"))
+    {
+        *type = ESoftKeyboardType::Time;
+        return true;
+    }
+
+    return false;
+}
+
+bool openSoftKeyboardValueDialog(QWidget* control, const QVariantMap& props, const QString& currentValue)
+{
+    if (control == NULL)
+    {
+        return false;
+    }
+
+    ESoftKeyboardType keyboardType = ESoftKeyboardType::Text;
+    if (!resolveSoftKeyboardType(props, &keyboardType))
+    {
+        return false;
+    }
+
+    QString value = currentValue;
+    if (value.isEmpty())
+    {
+        value = control->property("value").toString();
+    }
+    if (value.isEmpty())
+    {
+        value = control->property("text").toString();
+    }
+
+    SSoftKeyboardDialogConfig config;
+    config.type = keyboardType;
+    config.caption = control->windowTitle();
+    config.value = value;
+    config.passwordMode = editInputMode(props) == QStringLiteral("password");
+
+    if (!showSoftKeyboardDialog(control, config, &value))
+    {
+        return false;
+    }
+
+    CRuntimeVariableWriteResult writeResult;
+    if (commitEditConfirmedValue(control, props, value, &writeResult))
+    {
+        return true;
+    }
+
+    const QString errorText = QString::fromStdString(writeResult.errorText()).trimmed();
+    const QString errorCode = QString::fromStdString(writeResult.errorCode()).trimmed();
+    const QString message = !errorText.isEmpty() ? errorText : errorCode;
+    if (!message.isEmpty())
+    {
+        QToolTip::showText(
+            control->mapToGlobal(QPoint(control->width() / 2, control->height())),
+            message,
+            control);
+    }
+    return false;
+}
+
+double doubleFromVariant(const QVariant& value, double fallback)
+{
+    bool ok = false;
+    const double result = value.toDouble(&ok);
+    return ok ? result : fallback;
+}
+
+QIcon defaultSearchIcon(QWidget* control)
+{
+    const int logicalSize = (control != NULL && control->style() != NULL)
+        ? qMax(12, control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control))
+        : 16;
+    const qreal devicePixelRatio = control != NULL
+        ? qMax<qreal>(1.0, control->devicePixelRatioF())
+        : 1.0;
+    const int physicalSize = qMax(1, qRound(logicalSize * devicePixelRatio));
+
+    QPixmap pixmap(physicalSize, physicalSize);
+    pixmap.fill(Qt::transparent);
+
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.setPen(QPen(QColor(QStringLiteral("#64748B")),
+        qMax(1.2, physicalSize * 0.10),
+        Qt::SolidLine,
+        Qt::RoundCap,
+        Qt::RoundJoin));
+
+    const qreal lensDiameter = physicalSize * 0.46;
+    const qreal lensLeft = physicalSize * 0.16;
+    const qreal lensTop = physicalSize * 0.16;
+    const QRectF lensRect(lensLeft, lensTop, lensDiameter, lensDiameter);
+    painter.drawEllipse(lensRect);
+
+    const QPointF handleStart(lensRect.right() - physicalSize * 0.02,
+        lensRect.bottom() - physicalSize * 0.02);
+    const QPointF handleEnd(physicalSize * 0.82, physicalSize * 0.82);
+    painter.drawLine(handleStart, handleEnd);
+    painter.end();
+
+    pixmap.setDevicePixelRatio(devicePixelRatio);
+    return QIcon(pixmap);
+}
+
+QIcon defaultContentTypeIcon(const QString& contentType, QWidget* control)
+{
+    QStyle* const style = control != NULL ? control->style() : QApplication::style();
+    if (style == NULL)
+    {
+        return QIcon();
+    }
+
+    if (contentType == QStringLiteral("directory"))
+    {
+        return style->standardIcon(QStyle::SP_DirIcon, NULL, control);
+    }
+    if (contentType == QStringLiteral("file"))
+    {
+        return style->standardIcon(QStyle::SP_FileIcon, NULL, control);
+    }
+    return defaultSearchIcon(control);
+}
+
+QIcon resolvedEditRightIcon(const CRuntimeWidget& widget, QWidget* control)
+{
+    const QIcon configuredIcon = iconFromConfiguredSource(
+        widget.prop(QStringLiteral("iconSource")), control);
+    if (!configuredIcon.isNull())
+    {
+        return configuredIcon;
+    }
+
+    if (widget.prop(QStringLiteral("legacySearchIcon")).toBool())
+    {
+        return defaultSearchIcon(control);
+    }
+
+    const QString contentType = widget.prop(QStringLiteral("contentType")).toString().trimmed().toLower();
+    return defaultContentTypeIcon(contentType, control);
+}
+
+QIcon resolvedEditRightIcon(const QVariantMap& props, QWidget* control)
+{
+    const QIcon configuredIcon = iconFromConfiguredSource(
+        props.value(QStringLiteral("iconSource")), control);
+    if (!configuredIcon.isNull())
+    {
+        return configuredIcon;
+    }
+
+    if (props.value(QStringLiteral("legacySearchIcon")).toBool())
+    {
+        return defaultSearchIcon(control);
+    }
+
+    return defaultContentTypeIcon(editContentType(props), control);
+}
+
+QString editFrameStyleSheet(const QVariantMap& props)
+{
+    const bool showBorder = !props.value(QStringLiteral("showBorder")).isValid()
+        || props.value(QStringLiteral("showBorder")).toBool();
+    const QString borderStyle = props.value(QStringLiteral("borderStyle")).toString().trimmed().toLower();
+    const QColor borderColor = colorFromString(
+        props.value(QStringLiteral("borderColor")).toString(),
+        QColor(QStringLiteral("#8C98A8")));
+
+    if (borderStyle == QStringLiteral("none"))
+    {
+        return QStringLiteral("border:none");
+    }
+
+    if (showBorder)
+    {
+        if (borderColor.isValid() && borderColor.alpha() > 0)
+        {
+            return QStringLiteral("border:1px solid %1")
+                .arg(borderColor.name(QColor::HexArgb));
+        }
+        return QString();
+    }
+
+    return QStringLiteral("border:none;border-bottom:1px solid %1")
+        .arg(borderColor.name(QColor::HexArgb));
+}
+
+QVariantMap editTextStyleMap(const QVariantMap& props)
+{
+    return props.value(QStringLiteral("textStyle")).toMap();
+}
+
+QColor resolvedEditDisplayTextColor(const QVariantMap& props, const QVariant& value)
+{
+    const QVariantMap textStyle = editTextStyleMap(props);
+    const QColor baseColor = colorFromString(
+        textStyle.value(QStringLiteral("color"), props.value(QStringLiteral("textColor"))).toString(),
+        QColor());
+
+    const QVariantMap formatConfig = props.value(QStringLiteral("formatConfig")).toMap();
+    if (!formatConfig.value(QStringLiteral("colorEnabled"), true).toBool())
+    {
+        return baseColor;
+    }
+
+    const QString stringValue = control_runtime_utils::valueText(value).trimmed();
+    const QVariantList stringColorRules = formatConfig.value(QStringLiteral("stringColorRules")).toList();
+    for (int index = 0; index < stringColorRules.size(); ++index)
+    {
+        const QVariantMap rule = stringColorRules.at(index).toMap();
+        if (rule.value(QStringLiteral("value")).toString().trimmed() != stringValue)
+        {
+            continue;
+        }
+
+        const QColor ruleColor = colorFromString(rule.value(QStringLiteral("color")).toString(), QColor());
+        if (ruleColor.isValid())
+        {
+            return ruleColor;
+        }
+    }
+
+    bool numericOk = false;
+    const double numericValue = value.toDouble(&numericOk);
+    if (!numericOk)
+    {
+        return baseColor;
+    }
+
+    const QVariantList numericColorRanges =
+        formatConfig.value(QStringLiteral("numericColorRanges")).toList();
+    for (const QVariant& value : numericColorRanges)
+    {
+        const QVariantMap rule = value.toMap();
+        const QString minimumText = rule.value(QStringLiteral("minimum")).toString().trimmed();
+        const QString maximumText = rule.value(QStringLiteral("maximum")).toString().trimmed();
+        bool minimumOk = true;
+        bool maximumOk = true;
+        const double minimum = minimumText.isEmpty() ? 0.0 : minimumText.toDouble(&minimumOk);
+        const double maximum = maximumText.isEmpty() ? 0.0 : maximumText.toDouble(&maximumOk);
+        if (!minimumOk || !maximumOk || (minimumText.isEmpty() && maximumText.isEmpty()))
+        {
+            continue;
+        }
+        const bool minimumInclusive =
+            rule.value(QStringLiteral("minimumInclusive"), true).toBool();
+        const bool maximumInclusive =
+            rule.value(QStringLiteral("maximumInclusive"), false).toBool();
+        const bool aboveMinimum = minimumText.isEmpty()
+            || (minimumInclusive ? numericValue >= minimum : numericValue > minimum);
+        const bool belowMaximum = maximumText.isEmpty()
+            || (maximumInclusive ? numericValue <= maximum : numericValue < maximum);
+        if (!aboveMinimum || !belowMaximum)
+        {
+            continue;
+        }
+        const QColor rangeColor =
+            colorFromString(rule.value(QStringLiteral("color")).toString(), QColor());
+        if (rangeColor.isValid())
+        {
+            return rangeColor;
+        }
+    }
+
+    const QVariantMap colorRules = formatConfig.value(QStringLiteral("colorRules")).toMap();
+    const auto colorForNumericRule = [numericValue](const QVariantMap& rule, bool greaterOrEqual) -> QColor
+    {
+        bool thresholdOk = false;
+        const double threshold = rule.value(QStringLiteral("value")).toDouble(&thresholdOk);
+        if (!thresholdOk)
+        {
+            return QColor();
+        }
+
+        const bool matched = greaterOrEqual ? (numericValue >= threshold) : (numericValue < threshold);
+        if (!matched)
+        {
+            return QColor();
+        }
+
+        return colorFromString(rule.value(QStringLiteral("color")).toString(), QColor());
+    };
+
+    const QColor geColor = colorForNumericRule(colorRules.value(QStringLiteral("ge")).toMap(), true);
+    if (geColor.isValid())
+    {
+        return geColor;
+    }
+
+    const QColor ltColor = colorForNumericRule(colorRules.value(QStringLiteral("lt")).toMap(), false);
+    if (ltColor.isValid())
+    {
+        return ltColor;
+    }
+
+    return baseColor;
+}
+
+QString editVisualStyleSheet(const QVariantMap& props)
+{
+    QStringList styleParts;
+
+    const QVariant currentValue = props.value(QStringLiteral("value")).isValid()
+        ? props.value(QStringLiteral("value"))
+        : props.value(QStringLiteral("text"));
+    const QColor textColor = resolvedEditDisplayTextColor(props, currentValue);
+    if (textColor.isValid())
+    {
+        styleParts.push_back(QStringLiteral("color:%1").arg(textColor.name(QColor::HexArgb)));
+    }
+
+    const QVariantMap textStyle = editTextStyleMap(props);
+    const QColor backgroundColor = colorFromString(
+        textStyle.value(QStringLiteral("backgroundColor"),
+            props.value(QStringLiteral("backgroundColor"))).toString(),
+        QColor());
+    if (backgroundColor.isValid())
+    {
+        if (backgroundColor.alpha() == 0)
+        {
+            styleParts.push_back(QStringLiteral("background-color:transparent"));
+        }
+        else
+        {
+            styleParts.push_back(QStringLiteral("background-color:%1")
+                .arg(backgroundColor.name(QColor::HexArgb)));
+        }
+    }
+
+    return styleParts.join(QStringLiteral(";"));
+}
+
+void applyEditStyleFromProperties(QWidget* control, const QVariantMap& props)
+{
+    if (control == NULL)
+    {
+        return;
+    }
+
+    const QString baseStyle = control->property("tn_base_style_sheet").toString();
+    const QString visualStyle = editVisualStyleSheet(props);
+    const QString frameStyle = editFrameStyleSheet(props);
+
+    QStringList styleParts;
+    if (!baseStyle.trimmed().isEmpty())
+    {
+        styleParts.push_back(baseStyle);
+    }
+    if (!visualStyle.trimmed().isEmpty())
+    {
+        styleParts.push_back(visualStyle);
+    }
+    if (!frameStyle.trimmed().isEmpty())
+    {
+        styleParts.push_back(frameStyle);
+    }
+
+    control->setStyleSheet(styleParts.join(QStringLiteral(";")));
+}
+
+void applyEditFrameStyle(QWidget* control, const QVariantMap& props)
+{
+    applyEditStyleFromProperties(control, props);
+}
+
+void applyInitialEditProperties(QWidget* control, const CRuntimeWidget& widget)
+{
+    if (control == NULL)
+    {
+        return;
+    }
+
+    // Reuse the same startup precedence as createEditControl(). Applying an
+    // authored/default empty value after text must not erase its fallback.
+    // Live value changes still go through the normal event path unchanged.
+    const QVariant initialValue = resolvedEditValue(widget);
+    const QStringList propertyKeys = QStringList()
+        << QStringLiteral("text")
+        << QStringLiteral("value")
+        << QStringLiteral("placeholder")
+        << QStringLiteral("readOnly")
+        << QStringLiteral("backgroundColor")
+        << QStringLiteral("textStyle")
+        << QStringLiteral("showBorder")
+        << QStringLiteral("borderStyle")
+        << QStringLiteral("borderColor")
+        << QStringLiteral("showRightIcon")
+        << QStringLiteral("legacySearchIcon")
+        << QStringLiteral("legacyRequiredMarker")
+        << QStringLiteral("showSearchIcon")
+        << QStringLiteral("iconSource")
+        << QStringLiteral("contentType")
+        << QStringLiteral("fileFilter")
+        << QStringLiteral("inputMode")
+        << QStringLiteral("dataFormat")
+        << QStringLiteral("decimalPlaces")
+        << QStringLiteral("expressionConversionEnabled")
+        << QStringLiteral("readExpressionConversionEnabled")
+        << QStringLiteral("writeExpressionConversionEnabled")
+        << QStringLiteral("readConversionExpression")
+        << QStringLiteral("writeConversionExpression")
+        << QStringLiteral("maxLength")
+        << QStringLiteral("minimum")
+        << QStringLiteral("maximum")
+        << QStringLiteral("spinEnabled")
+        << QStringLiteral("spinStep")
+        << QStringLiteral("readDevice")
+        << QStringLiteral("writeEnabled")
+        << QStringLiteral("writeDevice")
+        << QStringLiteral("formatConfig")
+        << QStringLiteral("displayFormat")
+        << QStringLiteral("softKeyboardEnabled")
+        << QStringLiteral("softKeyboardType")
+        << QStringLiteral("tn_bound_read_only")
+        << QStringLiteral("tn_waiting_bound_value")
+        // Set after initial text/value properties, otherwise append-mode
+        // legacy rich edits would append their startup caption to itself.
+        << QStringLiteral("appendOnValueChange");
+
+    for (int index = 0; index < propertyKeys.size(); ++index)
+    {
+        const QString key = propertyKeys.at(index);
+        const QVariant value = key == QStringLiteral("value")
+            ? initialValue : widget.prop(key);
+        if (value.isValid())
+        {
+            control->setProperty(key.toUtf8().constData(), value);
+        }
+    }
+}
+
+QVariantMap widgetDynamicProps(const QWidget* control)
+{
+    QVariantMap props;
+    if (control == NULL)
+    {
+        return props;
+    }
+
+    const QList<QByteArray> propertyNames = control->dynamicPropertyNames();
+    for (int index = 0; index < propertyNames.size(); ++index)
+    {
+        const QByteArray name = propertyNames.at(index);
+        props.insert(QString::fromUtf8(name), control->property(name.constData()));
+    }
+    return props;
+}
+
+class CBoundPlainTextEdit : public QPlainTextEdit
+{
+public:
+    explicit CBoundPlainTextEdit(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QPlainTextEdit(parent)
+        , m_alignmentWidget(widget)
+        , m_hasDeferredTextUpdate(false)
+    {
+        connect(document(), &QTextDocument::contentsChanged, this, [this]() {
+            refreshTextAlignment();
+        });
+        connect(document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+            this, [this]() { scheduleAlignmentRefresh(); });
+    }
+
+    void refreshTextAlignment()
+    {
+        if (m_applyingAlignment) return;
+        m_applyingAlignment = true;
+        CRuntimeWidget current = m_alignmentWidget;
+        QVariantMap props = current.props();
+        const QVariantMap live = widgetDynamicProps(this);
+        for (auto it = live.cbegin(); it != live.cend(); ++it) props.insert(it.key(), it.value());
+        current.setProps(props);
+        const Qt::Alignment alignment = widgetAlignment(current, Qt::AlignLeft, Qt::AlignVCenter);
+        const Qt::Alignment horizontal = alignment & Qt::AlignHorizontal_Mask;
+        QTextOption option = document()->defaultTextOption();
+        if (option.alignment() != horizontal
+            || document()->firstBlock().blockFormat().alignment() != horizontal) {
+            // setPlainText() replaces block formats. Reapply the document-wide
+            // alignment without moving the user's cursor or emitting a second
+            // textChanged/value action for a formatting-only update.
+            const QSignalBlocker blocker(this);
+            option.setAlignment(horizontal);
+            document()->setDefaultTextOption(option);
+            QTextCursor cursor(document());
+            cursor.select(QTextCursor::Document);
+            QTextBlockFormat format;
+            format.setAlignment(horizontal);
+            cursor.mergeBlockFormat(format);
+        }
+        const QMargins previousMargins = viewportMargins();
+        const int baseTop = previousMargins.top() - m_alignmentTopMargin;
+        const int availableHeight = viewport()->height() + m_alignmentTopMargin;
+        qreal contentHeight = document()->documentMargin() * 2.0;
+        auto *layout = dynamic_cast<QPlainTextDocumentLayout *>(document()->documentLayout());
+        // Only scan enough visual lines to decide whether content fits. Logs
+        // with many paragraphs must not force a full-document layout per tick.
+        for (QTextBlock block = document()->begin(); block.isValid() && contentHeight <= availableHeight;
+             block = block.next()) {
+            if (layout != NULL) layout->ensureBlockLayout(block);
+            contentHeight += document()->documentLayout()->blockBoundingRect(block).height();
+        }
+        const int spare = qMax(0, availableHeight - qCeil(contentHeight));
+        int top = 0;
+        if (alignment.testFlag(Qt::AlignBottom)) top = spare;
+        else if (alignment.testFlag(Qt::AlignVCenter)) top = spare / 2;
+        m_alignmentTopMargin = top;
+        if (previousMargins.top() != baseTop + top) {
+            setViewportMargins(previousMargins.left(), baseTop + top,
+                               previousMargins.right(), previousMargins.bottom());
+        }
+        m_applyingAlignment = false;
+        viewport()->update();
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "value" || propertyName == "text")
+            {
+                if (property("tn_waiting_bound_value").toBool())
+                {
+                    setProperty("tn_waiting_bound_value", false);
+                }
+                applyBoundTextValue(propertyName);
+            }
+            else if (propertyName == "placeholder")
+            {
+                setPlaceholderText(property("placeholder").toString());
+            }
+            else if (propertyName == "readOnly"
+                || propertyName == "writeEnabled"
+                || propertyName == "writeDevice"
+                || propertyName == "tn_bound_read_only")
+            {
+                const QVariantMap props = widgetDynamicProps(this);
+                const bool fallbackReadOnly = property("tn_runtime_read_only").toBool();
+                setReadOnly(editEffectiveReadOnly(props, fallbackReadOnly)
+                    || editUsesSoftKeyboardDialog(props, fallbackReadOnly));
+            }
+            else if (propertyName == "inputMode"
+                || propertyName == "dataFormat"
+                || propertyName == "decimalPlaces"
+                || propertyName == "softKeyboardEnabled"
+                || propertyName == "softKeyboardType")
+            {
+                const QVariantMap props = widgetDynamicProps(this);
+                applyEditInputMethodHints(this, props);
+                const bool fallbackReadOnly = property("tn_runtime_read_only").toBool();
+                setReadOnly(editEffectiveReadOnly(props, fallbackReadOnly)
+                    || editUsesSoftKeyboardDialog(props, fallbackReadOnly));
+                if (propertyName == "dataFormat" || propertyName == "decimalPlaces")
+                    applyBoundTextValue(property("value").isValid() ? QByteArray("value") : QByteArray("text"));
+            }
+            else if (propertyName == "showBorder" || propertyName == "borderStyle" || propertyName == "borderColor")
+            {
+                const QVariantMap props = widgetDynamicProps(this);
+                applyEditFrameStyle(this, props);
+                const bool showBorder = !property("showBorder").isValid()
+                    || property("showBorder").toBool();
+                setFrameStyle(showBorder ? QFrame::StyledPanel : QFrame::NoFrame);
+            }
+            else if (propertyName == "backgroundColor" || propertyName == "textStyle")
+            {
+                applyEditStyleFromProperties(this, widgetDynamicProps(this));
+            }
+            else if (propertyName == "formatConfig"
+                     || propertyName == "displayFormat")
+            {
+                const QVariant currentValue = property("value").isValid()
+                    ? property("value")
+                    : property("text");
+                const QVariantMap fc = editDisplayFormatConfig(widgetDynamicProps(this));
+                const QString df = property("displayFormat").toString();
+                const QString formatted = formatValue(currentValue, fc, df);
+                if (toPlainText() != formatted)
+                {
+                    setPlainText(formatted);
+                }
+                applyEditStyleFromProperties(this, widgetDynamicProps(this));
+            }
+        }
+
+        const bool result = QPlainTextEdit::event(event);
+        if (event != NULL && (event->type() == QEvent::Show || event->type() == QEvent::FontChange
+            || event->type() == QEvent::StyleChange)) scheduleAlignmentRefresh();
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange) {
+            const QByteArray name = static_cast<QDynamicPropertyChangeEvent *>(event)->propertyName();
+            if (name == "textStyle" || name == "textAlign" || name == "verticalAlign"
+                || name == "tn_initial_props") refreshTextAlignment();
+        }
+        return result;
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QPlainTextEdit::resizeEvent(event);
+        scheduleAlignmentRefresh();
+    }
+
+    void focusOutEvent(QFocusEvent* event)
+    {
+        QPlainTextEdit::focusOutEvent(event);
+        applyDeferredTextValue();
+    }
+
+    void mousePressEvent(QMouseEvent* event)
+    {
+        if (event != NULL
+            && event->button() == Qt::LeftButton
+            && editUsesSoftKeyboardDialog(widgetDynamicProps(this), property("tn_runtime_read_only").toBool())
+            && openSoftKeyboardValueDialog(this, widgetDynamicProps(this), toPlainText()))
+        {
+            event->accept();
+            return;
+        }
+
+        QPlainTextEdit::mousePressEvent(event);
+    }
+
+private:
+    void scheduleAlignmentRefresh()
+    {
+        if (m_alignmentRefreshPending) return;
+        m_alignmentRefreshPending = true;
+        QTimer::singleShot(0, this, [this]() {
+            m_alignmentRefreshPending = false;
+            refreshTextAlignment();
+        });
+    }
+
+    CRuntimeWidget m_alignmentWidget;
+    bool m_applyingAlignment = false;
+    bool m_alignmentRefreshPending = false;
+    int m_alignmentTopMargin = 0;
+
+    void applyBoundTextValue(const QByteArray& propertyName)
+    {
+        const QVariant value = property(propertyName.constData());
+        const QVariantMap formatConfig = editDisplayFormatConfig(widgetDynamicProps(this));
+        const QString displayFormat = property("displayFormat").toString();
+
+        const QString nextText = formatValue(value, formatConfig, displayFormat);
+        if (hasFocus() && !isReadOnly())
+        {
+            m_hasDeferredTextUpdate = true;
+            m_sDeferredText = nextText;
+            return;
+        }
+
+        m_hasDeferredTextUpdate = false;
+        m_sDeferredText.clear();
+        // Legacy CTNRichEdit remains a QTextEdit for every mult_edit.  When
+        // its is_mult flag is set, SetValue("caption") appends instead of
+        // replacing the document.  Keep that import-only behavior explicit;
+        // standard new multi-line edits retain the normal replace contract.
+        if (property("appendOnValueChange").toBool() && !nextText.isEmpty())
+        {
+            appendPlainText(nextText);
+            return;
+        }
+        if (toPlainText() != nextText)
+        {
+            setPlainText(nextText);
+        }
+    }
+
+    void applyDeferredTextValue()
+    {
+        if (!m_hasDeferredTextUpdate)
+        {
+            return;
+        }
+
+        m_hasDeferredTextUpdate = false;
+        if (toPlainText() != m_sDeferredText)
+        {
+            setPlainText(m_sDeferredText);
+        }
+        m_sDeferredText.clear();
+    }
+
+private:
+    bool m_hasDeferredTextUpdate;
+    QString m_sDeferredText;
+};
+
+class CBoundLineEdit : public QLineEdit
+{
+public:
+    explicit CBoundLineEdit(QWidget* parent = NULL)
+        : QLineEdit(parent)
+        , m_pValidator(NULL)
+        , m_hasDeferredTextUpdate(false)
+        , m_bShowRightIcon(false)
+        , m_bSpinEnabled(false)
+    {
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "value" || propertyName == "text")
+            {
+                if (property("tn_waiting_bound_value").toBool())
+                {
+                    setProperty("tn_waiting_bound_value", false);
+                }
+                applyBoundTextValue(propertyName);
+            }
+            else if (propertyName == "placeholder")
+            {
+                setPlaceholderText(property("placeholder").toString());
+            }
+            else if (propertyName == "readOnly" || propertyName == "tn_bound_read_only")
+            {
+                applyReadOnlyFromProperties();
+            }
+            else if (propertyName == "showBorder" || propertyName == "borderStyle" || propertyName == "borderColor")
+            {
+                const QVariantMap props = dynamicProps();
+                applyEditFrameStyle(this, props);
+                const bool showBorder = !property("showBorder").isValid()
+                    || property("showBorder").toBool();
+                setFrame(showBorder);
+            }
+            else if (propertyName == "backgroundColor" || propertyName == "textStyle")
+            {
+                applyEditStyleFromProperties(this, dynamicProps());
+            }
+            else if (propertyName == "showRightIcon"
+                || propertyName == "legacySearchIcon"
+                || propertyName == "legacyRequiredMarker"
+                || propertyName == "showSearchIcon"
+                || propertyName == "iconSource"
+                || propertyName == "contentType")
+            {
+                applyBehaviorFromProperties();
+            }
+            else if (propertyName == "inputMode"
+                || propertyName == "minimum"
+                || propertyName == "maximum"
+                || propertyName == "dataFormat"
+                || propertyName == "decimalPlaces"
+                || propertyName == "spinEnabled"
+                || propertyName == "spinStep"
+                || propertyName == "maxLength"
+                || propertyName == "softKeyboardEnabled"
+                || propertyName == "softKeyboardType")
+            {
+                applyInputModeFromProperties();
+                if (propertyName == "dataFormat" || propertyName == "decimalPlaces")
+                    applyBoundTextValue(property("value").isValid() ? QByteArray("value") : QByteArray("text"));
+            }
+            else if (propertyName == "writeEnabled" || propertyName == "writeDevice")
+            {
+                applyReadOnlyFromProperties();
+            }
+            else if (propertyName == "formatConfig"
+                     || propertyName == "displayFormat")
+            {
+                const QVariant currentValue = property("value").isValid()
+                    ? property("value")
+                    : property("text");
+                const QVariantMap fc = editDisplayFormatConfig(widgetDynamicProps(this));
+                const QString df = property("displayFormat").toString();
+                const QString formatted = formatValue(currentValue, fc, df);
+                if (text() != formatted)
+                {
+                    setText(formatted);
+                }
+                applyEditStyleFromProperties(this, dynamicProps());
+            }
+        }
+
+        return QLineEdit::event(event);
+    }
+
+    void focusOutEvent(QFocusEvent* event)
+    {
+        QLineEdit::focusOutEvent(event);
+        applyDeferredTextValue();
+    }
+
+    void mousePressEvent(QMouseEvent* event)
+    {
+        if (event != NULL
+            && event->button() == Qt::LeftButton
+            && isEnabled()
+            && !isReadOnly()
+            && editRightIconClickable(dynamicProps()))
+        {
+            openContentDialog();
+            event->accept();
+            return;
+        }
+
+        if (event != NULL
+            && event->button() == Qt::LeftButton
+            && m_bSpinEnabled
+            && isEnabled()
+            && !isReadOnly()
+            && spinButtonRect().contains(event->pos()))
+        {
+            stepSpinValue(event->pos().y() < spinButtonRect().center().y() ? 1 : -1);
+            event->accept();
+            return;
+        }
+
+        if (event != NULL
+            && event->button() == Qt::LeftButton
+            && editUsesSoftKeyboardDialog(dynamicProps(), property("tn_runtime_read_only").toBool())
+            && openSoftKeyboardValueDialog(this, dynamicProps(), text()))
+        {
+            event->accept();
+            return;
+        }
+
+        QLineEdit::mousePressEvent(event);
+    }
+
+    void paintEvent(QPaintEvent* event)
+    {
+        QLineEdit::paintEvent(event);
+        QPainter painter(this);
+        if (m_bShowRightIcon && !m_rightIcon.isNull())
+        {
+            const QRect iconRect = rightIconRect();
+            if (iconRect.isValid())
+            {
+                m_rightIcon.paint(&painter, iconRect, Qt::AlignCenter,
+                    isEnabled() ? QIcon::Normal : QIcon::Disabled);
+            }
+        }
+        if (m_bSpinEnabled)
+        {
+            const QRect spinRect = spinButtonRect();
+            if (spinRect.isValid())
+            {
+                painter.save();
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                const QColor arrowColor = isEnabled() && !isReadOnly()
+                    ? QColor(QStringLiteral("#64748B"))
+                    : QColor(QStringLiteral("#A8B1BE"));
+                painter.setPen(QPen(QColor(QStringLiteral("#8C98A8")), 1.0));
+                painter.drawLine(spinRect.topLeft(), spinRect.bottomLeft());
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(arrowColor);
+                const qreal centerX = spinRect.center().x();
+                const qreal upY = spinRect.top() + spinRect.height() * 0.28;
+                const qreal downY = spinRect.top() + spinRect.height() * 0.72;
+                QPolygonF upArrow;
+                upArrow << QPointF(centerX, upY - 3.0) << QPointF(centerX - 4.0, upY + 2.0) << QPointF(centerX + 4.0, upY + 2.0);
+                QPolygonF downArrow;
+                downArrow << QPointF(centerX, downY + 3.0) << QPointF(centerX - 4.0, downY - 2.0) << QPointF(centerX + 4.0, downY - 2.0);
+                painter.drawPolygon(upArrow);
+                painter.drawPolygon(downArrow);
+                painter.restore();
+            }
+        }
+        if (property("legacyRequiredMarker").toBool())
+        {
+            QFont markerFont = font();
+            markerFont.setPixelSize(12);
+            painter.setFont(markerFont);
+            painter.setPen(QColor(255, 74, 74));
+            painter.drawText(QRect(width() - requiredMarkerWidth(), 0,
+                                   requiredMarkerWidth(), height()),
+                             Qt::AlignCenter, QStringLiteral("*"));
+        }
+    }
+
+public:
+    void applyBehaviorFromProperties()
+    {
+        applyInputModeFromProperties();
+        applyReadOnlyFromProperties();
+    }
+
+private:
+    QVariantMap dynamicProps() const
+    {
+        return widgetDynamicProps(this);
+    }
+
+    void applyInputModeFromProperties()
+    {
+        const QVariantMap props = dynamicProps();
+        // maxLength is a QLineEdit meta-property, not a dynamic property.
+        // Initial apply/setProp already set it on the native edit; later
+        // behavior refreshes must not replace that authored limit with 32767.
+        const int maxLength = props.value(QStringLiteral("maxLength"), this->maxLength()).toInt();
+        setMaxLength(maxLength > 0 ? maxLength : 32767);
+        const QString inputMode = editInputMode(props);
+        setEchoMode(inputMode == QStringLiteral("password")
+            ? QLineEdit::Password
+            : QLineEdit::Normal);
+        applyEditInputMethodHints(this, props);
+        applyNumericValidatorFromProperties();
+        m_bSpinEnabled = editSpinEnabled(props);
+        applyRightActionFromProperties();
+    }
+
+    void applyRightActionFromProperties()
+    {
+        const QVariantMap props = dynamicProps();
+        m_bShowRightIcon = editShowsRightIcon(props);
+        m_rightIcon = m_bShowRightIcon ? resolvedEditRightIcon(props, this) : QIcon();
+        const int contentMargin = m_bSpinEnabled ? kEditSpinContentMargin : 0;
+        setTextMargins(contentMargin, 0, (m_bShowRightIcon ? rightIconMargin() : 0)
+                           + (m_bSpinEnabled ? spinButtonWidth() : 0)
+                           + (property("legacyRequiredMarker").toBool() ? requiredMarkerWidth() : 0)
+                           + contentMargin, 0);
+        update();
+    }
+
+    void applyNumericValidatorFromProperties()
+    {
+        const QVariantMap props = dynamicProps();
+        if (m_pValidator != NULL)
+        {
+            setValidator(NULL);
+            delete m_pValidator;
+            m_pValidator = NULL;
+        }
+
+        if (!editUsesNumericDataFormat(props))
+        {
+            return;
+        }
+
+        const QString dataFormat = editDataFormatToken(props);
+        const int decimals = editDecimalPlaces(props);
+        if (dataFormat == QStringLiteral("bool"))
+        {
+            qulonglong minimum = 0;
+            qulonglong maximum = 1;
+            bool configuredMinimumOk = false;
+            const qulonglong configuredMinimum = props.value(QStringLiteral("minimum"))
+                .toULongLong(&configuredMinimumOk);
+            bool configuredMaximumOk = false;
+            const qulonglong configuredMaximum = props.value(QStringLiteral("maximum"))
+                .toULongLong(&configuredMaximumOk);
+            if (configuredMinimumOk) minimum = qMax(minimum, configuredMinimum);
+            if (configuredMaximumOk) maximum = qMin(maximum, configuredMaximum);
+            m_pValidator = new EditIntegerValidator(minimum, maximum, this);
+            setValidator(m_pValidator);
+        }
+        else if (dataFormat == QStringLiteral("real32")
+                 || dataFormat == QStringLiteral("real64"))
+        {
+            const double typeLimit = dataFormat == QStringLiteral("real32")
+                ? static_cast<double>(std::numeric_limits<float>::max())
+                : std::numeric_limits<double>::max();
+            const double minimum = props.value(QStringLiteral("minimum")).isValid()
+                ? qMax(-typeLimit, doubleFromVariant(props.value(QStringLiteral("minimum")), -typeLimit))
+                : -typeLimit;
+            const double maximum = props.value(QStringLiteral("maximum")).isValid()
+                ? qMin(typeLimit, doubleFromVariant(props.value(QStringLiteral("maximum")), typeLimit))
+                : typeLimit;
+            QDoubleValidator* validator = new QDoubleValidator(minimum, maximum, decimals, this);
+            validator->setNotation(QDoubleValidator::StandardNotation);
+            m_pValidator = validator;
+            setValidator(m_pValidator);
+        }
+        else
+        {
+            qulonglong unsignedMinimum = 0;
+            qulonglong unsignedMaximum = 0;
+            if (editUnsignedIntegerRange(dataFormat, &unsignedMinimum, &unsignedMaximum))
+            {
+                bool configuredMinimumOk = false;
+                const qulonglong configuredMinimum = props.value(QStringLiteral("minimum"))
+                    .toULongLong(&configuredMinimumOk);
+                bool configuredMaximumOk = false;
+                const qulonglong configuredMaximum = props.value(QStringLiteral("maximum"))
+                    .toULongLong(&configuredMaximumOk);
+                if (configuredMinimumOk) unsignedMinimum = qMax(unsignedMinimum, configuredMinimum);
+                if (configuredMaximumOk) unsignedMaximum = qMin(unsignedMaximum, configuredMaximum);
+                m_pValidator = new EditIntegerValidator(unsignedMinimum, unsignedMaximum, this);
+                setValidator(m_pValidator);
+                return;
+            }
+
+            qint64 signedMinimum = 0;
+            qint64 signedMaximum = 0;
+            if (editSignedIntegerRange(dataFormat, &signedMinimum, &signedMaximum))
+            {
+                bool configuredMinimumOk = false;
+                const qlonglong configuredMinimum = props.value(QStringLiteral("minimum"))
+                    .toLongLong(&configuredMinimumOk);
+                bool configuredMaximumOk = false;
+                const qlonglong configuredMaximum = props.value(QStringLiteral("maximum"))
+                    .toLongLong(&configuredMaximumOk);
+                if (configuredMinimumOk) signedMinimum = qMax(signedMinimum, configuredMinimum);
+                if (configuredMaximumOk) signedMaximum = qMin(signedMaximum, configuredMaximum);
+                m_pValidator = new EditIntegerValidator(signedMinimum, signedMaximum, this);
+                setValidator(m_pValidator);
+            }
+        }
+    }
+
+    void applyReadOnlyFromProperties()
+    {
+        const QVariantMap props = dynamicProps();
+        const bool fallbackReadOnly = props.value(QStringLiteral("tn_runtime_read_only")).toBool();
+        const bool usesSoftKeyboardDialog = editUsesSoftKeyboardDialog(props, fallbackReadOnly);
+        setReadOnly(editEffectiveReadOnly(props, fallbackReadOnly) || usesSoftKeyboardDialog);
+        if (isReadOnly())
+        {
+            applyDeferredTextValue();
+        }
+    }
+
+    void openContentDialog()
+    {
+        const QVariantMap props = dynamicProps();
+        const QString contentType = editContentType(props);
+        if (contentType != QStringLiteral("file")
+            && contentType != QStringLiteral("directory"))
+        {
+            return;
+        }
+
+        QString currentValue = text().trimmed();
+        if (currentValue.isEmpty())
+        {
+            currentValue = property("value").toString().trimmed();
+        }
+
+        QString selectedValue;
+        if (contentType == QStringLiteral("file"))
+        {
+            const QString fileFilter = props.value(QStringLiteral("fileFilter")).toString().trimmed();
+            // A file chooser must not inherit the edit's transparent/colored
+            // stylesheet and palette. Keep it owned by the same HMI window.
+            selectedValue = QFileDialog::getOpenFileName(window(), trs("Select File"), currentValue,
+                                                          fileFilter);
+        }
+        else if (contentType == QStringLiteral("directory"))
+        {
+            selectedValue = QFileDialog::getExistingDirectory(window(), trs("Select Directory"), currentValue);
+        }
+
+        if (selectedValue.isEmpty())
+        {
+            return;
+        }
+
+        if (commitEditConfirmedValue(this, props, selectedValue, NULL))
+        {
+            QMetaObject::invokeMethod(this, "editingFinished", Qt::DirectConnection);
+        }
+    }
+
+    int rightIconMargin() const
+    {
+        const int iconSize = qMax(12, style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, this));
+        return iconSize + 16;
+    }
+
+    int requiredMarkerWidth() const
+    {
+        return 12;
+    }
+
+    int spinButtonWidth() const
+    {
+        return kEditSpinButtonWidth;
+    }
+
+    QRect spinButtonRect() const
+    {
+        if (!m_bSpinEnabled)
+        {
+            return QRect();
+        }
+
+        const int width = spinButtonWidth();
+        const int x = qMax(0, this->width() - width - (property("legacyRequiredMarker").toBool() ? requiredMarkerWidth() : 0));
+        return QRect(x, 1, width, qMax(0, height() - 2));
+    }
+
+    QRect rightIconRect() const
+    {
+        if (!m_bShowRightIcon)
+        {
+            return QRect();
+        }
+
+        const int iconSize = qMax(12, style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, this));
+        const int rightPadding = 6 + (m_bSpinEnabled ? spinButtonWidth() : 0)
+            + (property("legacyRequiredMarker").toBool() ? requiredMarkerWidth() : 0);
+        const int x = qMax(0, width() - iconSize - rightPadding);
+        const int y = qMax(0, (height() - iconSize) / 2);
+        return QRect(x, y, iconSize, iconSize);
+    }
+
+    void stepSpinValue(int direction)
+    {
+        const QVariantMap props = dynamicProps();
+        const bool floatingPoint = editSpinUsesFloatingPoint(props);
+        bool currentOk = false;
+        double currentValue = text().trimmed().toDouble(&currentOk);
+        if (!currentOk)
+        {
+            currentValue = property("value").toDouble(&currentOk);
+        }
+        if (!currentOk)
+        {
+            currentValue = 0.0;
+        }
+
+        double nextValue = currentValue + direction * editSpinStep(props);
+        bool minimumOk = false;
+        const double minimum = props.value(QStringLiteral("minimum")).toDouble(&minimumOk);
+        if (minimumOk)
+        {
+            nextValue = qMax(minimum, nextValue);
+        }
+        bool maximumOk = false;
+        const double maximum = props.value(QStringLiteral("maximum")).toDouble(&maximumOk);
+        if (maximumOk)
+        {
+            nextValue = qMin(maximum, nextValue);
+        }
+
+        const QVariant committedValue = floatingPoint
+            ? QVariant(nextValue)
+            : QVariant(qRound64(nextValue));
+        CRuntimeVariableWriteResult writeResult;
+        if (commitEditConfirmedValue(this, props, committedValue, &writeResult))
+        {
+            QMetaObject::invokeMethod(this, "editingFinished", Qt::DirectConnection);
+            return;
+        }
+
+        const QString errorText = QString::fromStdString(writeResult.errorText()).trimmed();
+        if (!errorText.isEmpty())
+        {
+            QToolTip::showText(mapToGlobal(spinButtonRect().center()), errorText, this);
+        }
+    }
+
+    void applyBoundTextValue(const QByteArray& propertyName)
+    {
+        const QVariant value = property(propertyName.constData());
+        const QVariantMap formatConfig = editDisplayFormatConfig(widgetDynamicProps(this));
+        const QString displayFormat = property("displayFormat").toString();
+
+        const QString nextText = formatValue(value, formatConfig, displayFormat);
+        if (hasFocus() && !isReadOnly())
+        {
+            m_hasDeferredTextUpdate = true;
+            m_sDeferredText = nextText;
+            return;
+        }
+
+        m_hasDeferredTextUpdate = false;
+        m_sDeferredText.clear();
+        if (text() != nextText)
+        {
+            setText(nextText);
+        }
+    }
+
+    void applyDeferredTextValue()
+    {
+        if (!m_hasDeferredTextUpdate)
+        {
+            return;
+        }
+
+        m_hasDeferredTextUpdate = false;
+        if (text() != m_sDeferredText)
+        {
+            setText(m_sDeferredText);
+        }
+        m_sDeferredText.clear();
+    }
+
+private:
+    QValidator* m_pValidator;
+    bool m_hasDeferredTextUpdate;
+    QString m_sDeferredText;
+    bool m_bShowRightIcon;
+    bool m_bSpinEnabled;
+    QIcon m_rightIcon;
+};
+
+bool parseEditLogicalValue(const QVariant& inputValue,
+                           const QVariantMap& props,
+                           QVariant* outValue,
+                           QString* errorText)
+{
+    if (outValue == NULL)
+    {
+        return false;
+    }
+    if (!editUsesNumericDataFormat(props))
+    {
+        *outValue = inputValue;
+        return true;
+    }
+
+    const QString dataFormat = editDataFormatToken(props);
+    const QString text = inputValue.toString().trimmed();
+    bool ok = false;
+    if (dataFormat == QStringLiteral("real32")
+        || dataFormat == QStringLiteral("real64"))
+    {
+        const double parsed = inputValue.toDouble(&ok);
+        if (ok) *outValue = parsed;
+    }
+    else if (dataFormat.startsWith(QStringLiteral("uint"))
+             || dataFormat.startsWith(QStringLiteral("bcd")))
+    {
+        const qulonglong parsed = inputValue.toULongLong(&ok);
+        if (ok) *outValue = QVariant::fromValue(parsed);
+    }
+    else
+    {
+        const qlonglong parsed = inputValue.toLongLong(&ok);
+        if (ok) *outValue = QVariant::fromValue(parsed);
+    }
+
+    if (!ok && errorText != NULL)
+    {
+        *errorText = trs("The input value does not match the configured data format.");
+    }
+    return ok;
+}
+
+bool evaluateEditWriteConversion(QWidget* control,
+                                 const QVariantMap& props,
+                                 const QVariant& inputValue,
+                                 QVariant* outValue,
+                                 QString* errorText)
+{
+    if (outValue == NULL)
+    {
+        return false;
+    }
+    const bool writeConversionEnabled = props.contains(
+        QStringLiteral("writeExpressionConversionEnabled"))
+        ? props.value(QStringLiteral("writeExpressionConversionEnabled")).toBool()
+        : props.value(QStringLiteral("expressionConversionEnabled")).toBool();
+    if (!writeConversionEnabled)
+    {
+        *outValue = inputValue;
+        return true;
+    }
+
+    const QString expression =
+        props.value(QStringLiteral("writeConversionExpression")).toString().trimmed();
+    if (expression.isEmpty())
+    {
+        if (errorText != NULL) *errorText = trs("The write conversion expression is empty.");
+        return false;
+    }
+    CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(control);
+    CRuntimeLuaEngine* luaEngine = pageHost != NULL ? pageHost->luaEngine() : NULL;
+    if (luaEngine == NULL)
+    {
+        if (errorText != NULL) *errorText = trs("The expression engine is unavailable.");
+        return false;
+    }
+
+    const QVariant result = luaEngine->evaluateBindingExpressionValue(expression, inputValue);
+    if (!result.isValid() || result.isNull())
+    {
+        if (errorText != NULL) *errorText = trs("The write conversion expression returned no value.");
+        return false;
+    }
+    *outValue = result;
+    return true;
+}
+
+bool encodeEditDeviceValue(const QVariant& logicalValue,
+                           const QVariantMap& props,
+                           QVariant* outValue,
+                           QString* errorText)
+{
+    if (outValue == NULL)
+    {
+        return false;
+    }
+    if (!editUsesNumericDataFormat(props))
+    {
+        *outValue = logicalValue;
+        return true;
+    }
+
+    bool numberOk = false;
+    const double number = logicalValue.toDouble(&numberOk);
+    if (!numberOk || !std::isfinite(number))
+    {
+        if (errorText != NULL) *errorText = trs("The converted value is not a finite number.");
+        return false;
+    }
+
+    bool minimumOk = false;
+    const double minimum = props.value(QStringLiteral("minimum")).toDouble(&minimumOk);
+    bool maximumOk = false;
+    const double maximum = props.value(QStringLiteral("maximum")).toDouble(&maximumOk);
+    if ((minimumOk && number < minimum) || (maximumOk && number > maximum))
+    {
+        if (errorText != NULL) *errorText = trs("The converted value is outside the configured input range.");
+        return false;
+    }
+
+    const QString dataFormat = editDataFormatToken(props);
+    const QVariantMap writeDevice = resolvedEditWriteDevice(props);
+    const QString writeDataType =
+        writeDevice.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    if (dataFormat == QStringLiteral("real32"))
+    {
+        if (number < -std::numeric_limits<float>::max()
+            || number > std::numeric_limits<float>::max())
+        {
+            if (errorText != NULL) *errorText = trs("The value is outside the 32-bit float range.");
+            return false;
+        }
+        *outValue = number;
+        return true;
+    }
+    if (dataFormat == QStringLiteral("real64"))
+    {
+        *outValue = number;
+        return true;
+    }
+
+    const bool floatingPointFormat = dataFormat == QStringLiteral("real32")
+        || dataFormat == QStringLiteral("real64");
+    if (!floatingPointFormat
+        && std::fabs(number - std::round(number)) > 0.0000001)
+    {
+        if (errorText != NULL) {
+            *errorText = trs("An integer data type cannot store a fractional value.");
+        }
+        return false;
+    }
+    const double scaledNumber = number;
+    if (!std::isfinite(scaledNumber))
+    {
+        if (errorText != NULL) *errorText = trs("The scaled value is invalid.");
+        return false;
+    }
+    bool exactSignedOk = false;
+    const qint64 exactSignedValue = logicalValue.toLongLong(&exactSignedOk);
+    const qint64 signedValue =
+        exactSignedOk
+        ? exactSignedValue
+        : qRound64(qBound(static_cast<double>(std::numeric_limits<qint64>::min()),
+                         scaledNumber,
+                         static_cast<double>(std::numeric_limits<qint64>::max())));
+    bool exactUnsignedOk = false;
+    const qulonglong exactUnsignedValue = logicalValue.toULongLong(&exactUnsignedOk);
+    const qulonglong unsignedValue =
+        exactUnsignedOk
+        ? exactUnsignedValue
+        : (scaledNumber >= 0.0
+               ? static_cast<qulonglong>(qMin(
+                     scaledNumber,
+                     static_cast<double>(std::numeric_limits<qulonglong>::max())))
+               : 0);
+
+    qint64 signedMinimum = std::numeric_limits<qint64>::min();
+    qulonglong unsignedMaximum = std::numeric_limits<qulonglong>::max();
+    bool unsignedFormat = false;
+    if (dataFormat == QStringLiteral("bool"))
+    {
+        if (signedValue < 0LL || signedValue > 1LL)
+        {
+            if (errorText != NULL) *errorText = trs("The BOOL value must be 0 or 1.");
+            return false;
+        }
+        *outValue = writeDataType == QStringLiteral("BOOL")
+            ? QVariant::fromValue(signedValue != 0LL)
+            : QVariant::fromValue(static_cast<quint16>(signedValue != 0LL ? 1 : 0));
+        return true;
+    }
+    if (dataFormat == QStringLiteral("bcd16"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = 9999ULL;
+    }
+    else if (dataFormat == QStringLiteral("bcd32"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = 99999999ULL;
+    }
+    else if (dataFormat == QStringLiteral("bcd64"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = 9999999999999999ULL;
+    }
+    else if (dataFormat == QStringLiteral("uint8"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = 255ULL;
+    }
+    else if (dataFormat == QStringLiteral("uint16"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = 65535ULL;
+    }
+    else if (dataFormat == QStringLiteral("uint32"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = 4294967295ULL;
+    }
+    else if (dataFormat == QStringLiteral("uint64"))
+    {
+        unsignedFormat = true;
+        unsignedMaximum = std::numeric_limits<qulonglong>::max();
+    }
+    else if (dataFormat == QStringLiteral("int8"))
+    {
+        signedMinimum = -128LL;
+        if (signedValue < signedMinimum || signedValue > 127LL)
+        {
+            if (errorText != NULL) *errorText = trs("The value is outside the 8-bit signed range.");
+            return false;
+        }
+        *outValue = writeDataType == QStringLiteral("INT8")
+            ? QVariant::fromValue(static_cast<qint8>(signedValue))
+            : QVariant::fromValue(
+                static_cast<quint16>(static_cast<qint16>(static_cast<qint8>(signedValue))));
+        return true;
+    }
+    else if (dataFormat == QStringLiteral("int16"))
+    {
+        signedMinimum = -32768LL;
+        if (signedValue < signedMinimum || signedValue > 32767LL)
+        {
+            if (errorText != NULL) *errorText = trs("The value is outside the 16-bit signed range.");
+            return false;
+        }
+    }
+    else if (dataFormat == QStringLiteral("int32"))
+    {
+        signedMinimum = -2147483648LL;
+        if (signedValue < signedMinimum || signedValue > 2147483647LL)
+        {
+            if (errorText != NULL) *errorText = trs("The value is outside the 32-bit signed range.");
+            return false;
+        }
+    }
+    else if (dataFormat == QStringLiteral("int64"))
+    {
+        signedMinimum = std::numeric_limits<qint64>::min();
+    }
+
+    if (unsignedFormat)
+    {
+        if (scaledNumber < 0.0 || unsignedValue > unsignedMaximum)
+        {
+            if (errorText != NULL) *errorText = trs("The value is outside the configured unsigned data range.");
+            return false;
+        }
+        *outValue = dataFormat == QStringLiteral("uint8")
+                && writeDataType == QStringLiteral("UINT8")
+            ? QVariant::fromValue(static_cast<quint8>(unsignedValue))
+            : QVariant::fromValue(unsignedValue);
+        return true;
+    }
+
+    *outValue = QVariant::fromValue(signedValue);
+    return true;
+}
+
+}
+
+QVariantMap effectiveEditWriteDevice(const QVariantMap& props)
+{
+    return resolvedEditWriteDevice(props);
+}
+
+bool validateEditInputValue(const QVariantMap& props,
+                            const QVariant& value,
+                            QString* errorText)
+{
+    const QString text = value.toString();
+    if (text.isEmpty())
+    {
+        if (props.value(QStringLiteral("legacyRequiredMarker"), false).toBool())
+        {
+            if (errorText != NULL) *errorText = trs("This field is required.");
+            return false;
+        }
+        return true;
+    }
+
+    QVariant logicalValue;
+    QVariant deviceValue;
+    return parseEditLogicalValue(value, props, &logicalValue, errorText)
+        && encodeEditDeviceValue(logicalValue, props, &deviceValue, errorText);
+}
+
+bool commitEditConfirmedValue(QWidget* control,
+                              const QVariantMap& props,
+                              const QVariant& value,
+                              CRuntimeVariableWriteResult* outResult)
+{
+    if (outResult != NULL)
+    {
+        outResult->reset();
+    }
+
+    if (props.value(QStringLiteral("legacyRequiredMarker"), false).toBool()
+        && value.toString().isEmpty())
+    {
+        QString validationError;
+        if (!validateEditInputValue(props, value, &validationError))
+        {
+            if (outResult != NULL)
+            {
+                outResult->setErrorCode("edit_input_validation_failed");
+                outResult->setErrorText(validationError.toStdString());
+            }
+            return false;
+        }
+    }
+
+    QVariant logicalValue;
+    QVariant convertedValue;
+    QVariant deviceValue;
+    QString conversionError;
+    if (!parseEditLogicalValue(value, props, &logicalValue, &conversionError)
+        || !evaluateEditWriteConversion(control,
+                                        props,
+                                        logicalValue,
+                                        &convertedValue,
+                                        &conversionError)
+        || !encodeEditDeviceValue(convertedValue,
+                                  props,
+                                  &deviceValue,
+                                  &conversionError))
+    {
+        if (outResult != NULL)
+        {
+            outResult->setErrorCode("edit_value_conversion_failed");
+            outResult->setErrorText(conversionError.toStdString());
+        }
+        return false;
+    }
+
+    const QVariantMap writeDevice = effectiveEditWriteDevice(props);
+    if (writeDevice.isEmpty())
+    {
+        // A keyboard-enabled edit without a write binding is still a normal
+        // local input field.  Keep its confirmed value in sync with direct
+        // keyboard input instead of silently discarding it.
+        const QString displayText = formatValue(deviceValue,
+                                                editDisplayFormatConfig(props),
+                                                props.value(QStringLiteral("displayFormat")).toString());
+        if (control != NULL)
+        {
+            control->setProperty("value", deviceValue);
+            control->setProperty("text", deviceValue);
+            if (QLineEdit* lineEdit = qobject_cast<QLineEdit*>(control))
+            {
+                lineEdit->setText(displayText);
+            }
+            else if (QsciScintilla* sciEdit = qobject_cast<QsciScintilla*>(control))
+            {
+                sciEdit->setText(displayText);
+            }
+            else if (QPlainTextEdit* plainTextEdit = qobject_cast<QPlainTextEdit*>(control))
+            {
+                plainTextEdit->setPlainText(displayText);
+            }
+        }
+        return true;
+    }
+
+    const QString segment = writeSegmentFromDevice(writeDevice);
+    const QString address = writeAddressFromDevice(writeDevice, segment);
+    if (segment.isEmpty() || address.isEmpty())
+    {
+        if (outResult != NULL)
+        {
+            outResult->setErrorCode("edit_write_address_invalid");
+            outResult->setErrorText("edit write address is incomplete");
+        }
+        return false;
+    }
+
+    CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+    if (virtualPlcService == NULL)
+    {
+        if (outResult != NULL)
+        {
+            outResult->setErrorCode("virtual_plc_service_missing");
+            outResult->setErrorText("virtual plc service is missing");
+        }
+        return false;
+    }
+
+    CRuntimeVariableWriteResult writeResult;
+    if (!virtualPlcService->queueRuntimeAddressWrite(
+            writeDevice,
+            coerceValueForSegment(segment, deviceValue),
+            writeResult))
+    {
+        if (outResult != NULL)
+        {
+            *outResult = writeResult;
+        }
+        return false;
+    }
+
+    const QString displayText = formatValue(deviceValue,
+                                            editDisplayFormatConfig(props),
+                                            props.value(QStringLiteral("displayFormat")).toString());
+    if (control != NULL)
+    {
+        control->setProperty("value", deviceValue);
+        control->setProperty("text", deviceValue);
+        if (QLineEdit* lineEdit = qobject_cast<QLineEdit*>(control))
+        {
+            lineEdit->setText(displayText);
+        }
+        else if (QsciScintilla* sciEdit = qobject_cast<QsciScintilla*>(control))
+        {
+            sciEdit->setText(displayText);
+        }
+        else if (QPlainTextEdit* plainTextEdit = qobject_cast<QPlainTextEdit*>(control))
+        {
+            plainTextEdit->setPlainText(displayText);
+        }
+    }
+
+    if (outResult != NULL)
+    {
+        *outResult = writeResult;
+    }
+    return true;
+}
+
+QWidget* createEditControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    const CRuntimeWidget initialWidget = control_runtime_utils::widgetWithoutInitialBoundValue(widget);
+    // `mult_edit` is the legacy multiline-edit alias.  Keep its historical
+    // semantics even when a designer serializes a false/missing multiline
+    // property; only the regular `edit` control follows that property.
+    const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed().toLower();
+    const bool multiline = widgetType == QStringLiteral("mult_edit")
+        || widget.prop(QStringLiteral("multiline")).toBool();
+    const bool readOnly = editEffectiveReadOnly(initialWidget.props(), widget.isReadOnly());
+    const QString placeholder = initialWidget.prop(QStringLiteral("placeholder")).toString();
+    const QVariantMap formatConfig = editDisplayFormatConfig(initialWidget.props());
+    const QString displayFormat = initialWidget.prop(QStringLiteral("displayFormat")).toString();
+    const QVariant initialValue = resolvedEditValue(initialWidget);
+
+    const QString initialText = formatValue(initialValue, formatConfig, displayFormat);
+
+    if (multiline)
+    {
+        CBoundPlainTextEdit* edit = new CBoundPlainTextEdit(initialWidget, parent);
+        edit->setPlainText(initialText);
+        edit->setReadOnly(readOnly);
+        edit->setPlaceholderText(placeholder);
+        edit->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        // readOnly is a Qt meta-property, so later dynamic-property snapshots
+        // omit it. Keep the authored flag available before binding properties
+        // can recompute editability; do not capture a soft-keyboard lock here.
+        edit->setProperty("tn_runtime_read_only",
+            initialWidget.prop(QStringLiteral("readOnly")).isValid()
+                ? initialWidget.prop(QStringLiteral("readOnly")).toBool()
+                : widget.isReadOnly());
+        applyInitialEditProperties(edit, initialWidget);
+        applyTextStyle(initialWidget, edit);
+        edit->setProperty("tn_base_style_sheet", edit->styleSheet());
+        applyEditInputMethodHints(edit, initialWidget.props());
+        edit->setFrameStyle((!initialWidget.prop(QStringLiteral("showBorder")).isValid()
+            || initialWidget.prop(QStringLiteral("showBorder")).toBool())
+                ? QFrame::StyledPanel
+                : QFrame::NoFrame);
+        applyEditFrameStyle(edit, initialWidget.props());
+        applyCommonState(widget, edit);
+        edit->refreshTextAlignment();
+        return edit;
+    }
+
+    CBoundLineEdit* edit = new CBoundLineEdit(parent);
+    edit->setText(initialText);
+    edit->setReadOnly(readOnly);
+    edit->setPlaceholderText(placeholder);
+    edit->setAlignment(widgetAlignment(initialWidget, Qt::AlignLeft, Qt::AlignVCenter));
+    // Match the multiline path: readOnly is a Qt meta-property and is absent
+    // from later dynamic-property snapshots. Preserve its authored fallback
+    // before initial properties can recompute editability.
+    edit->setProperty("tn_runtime_read_only",
+        initialWidget.prop(QStringLiteral("readOnly")).isValid()
+            ? initialWidget.prop(QStringLiteral("readOnly")).toBool()
+            : widget.isReadOnly());
+    applyInitialEditProperties(edit, initialWidget);
+
+    applyTextStyle(initialWidget, edit);
+    edit->setProperty("tn_base_style_sheet", edit->styleSheet());
+    edit->setFrame(!initialWidget.prop(QStringLiteral("showBorder")).isValid()
+        || initialWidget.prop(QStringLiteral("showBorder")).toBool());
+    applyEditFrameStyle(edit, initialWidget.props());
+    edit->applyBehaviorFromProperties();
+    applyCommonState(widget, edit);
+    return edit;
+}

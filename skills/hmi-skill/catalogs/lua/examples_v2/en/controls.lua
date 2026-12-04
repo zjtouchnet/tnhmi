@@ -1,0 +1,11 @@
+local code = ui:get('cm1')
+
+ui:set('cm2', code)
+ui:disable('cm1')
+ui:enable('cm1')
+ui:setReadOnly('cm2', true)
+ui:setToolTip('cm2', '由 cm1 同步的设备编号')
+ui:hide('status_text')
+ui:set('status_text', '已同步：' .. code)
+ui:show('status_text')
+ui:focus('cm2')

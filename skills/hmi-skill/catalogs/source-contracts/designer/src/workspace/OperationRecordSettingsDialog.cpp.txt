@@ -1,0 +1,431 @@
+#include "workspace/OperationRecordSettingsDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/CanonicalJson.h"
+#include "document/SourceProjectManifest.h"
+#include "document/SourceProjectTransaction.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStringList>
+#include <QTabWidget>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QVBoxLayout>
+
+namespace {
+constexpr int kPageIdRole = Qt::UserRole + 1;
+constexpr int kControlIdRole = Qt::UserRole + 2;
+constexpr int kTargetItemRole = Qt::UserRole + 3;
+constexpr int kControlTypeRole = Qt::UserRole + 4;
+
+QString targetKey(const QString &pageId, const QString &controlId)
+{
+    return pageId + QChar(0x1f) + controlId;
+}
+
+QJsonObject readJsonObject(const QString &filePath, QString *errorMessage)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage != nullptr) *errorMessage = file.errorString();
+        return {};
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (errorMessage != nullptr) *errorMessage = parseError.errorString();
+        return {};
+    }
+    return document.object();
+}
+
+QString actionDescription(const QJsonObject &widget)
+{
+    QStringList actions;
+    const QJsonObject props = widget.value(QStringLiteral("props")).toObject();
+    const QJsonArray events = props.value(QStringLiteral("interactions")).toObject()
+                                  .value(QStringLiteral("events")).toArray();
+    for (const QJsonValue &eventValue : events) {
+        const QJsonObject event = eventValue.toObject();
+        if (!event.value(QStringLiteral("enabled")).toBool(true)) continue;
+        const QString trigger = event.value(QStringLiteral("trigger")).toObject()
+                                    .value(QStringLiteral("type")).toString();
+        bool hasStep = false;
+        for (const QJsonValue &stepValue : event.value(QStringLiteral("steps")).toArray()) {
+            const QJsonObject step = stepValue.toObject();
+            const QString type = step.value(QStringLiteral("actionType")).toString(
+                step.value(QStringLiteral("type")).toString());
+            if (type.trimmed().isEmpty()) continue;
+            hasStep = true;
+            const QString text = trigger.isEmpty() ? type : trigger + QStringLiteral(": ") + type;
+            if (!text.trimmed().isEmpty()) actions.push_back(text);
+        }
+        if (!hasStep && !trigger.trimmed().isEmpty()) actions.push_back(trigger);
+    }
+    if (props.value(QStringLiteral("writeDevice")).toObject()
+            .value(QStringLiteral("enabled")).toBool()) {
+        actions.push_back(trs("Write Binding"));
+    }
+    actions.removeDuplicates();
+    return actions.join(QStringLiteral(", "));
+}
+}
+
+OperationRecordSettingsDialog::OperationRecordSettingsDialog(
+    const QString &projectFilePath, QWidget *parent)
+    : QDialog(parent)
+    , m_projectFilePath(QFileInfo(projectFilePath).absoluteFilePath())
+{
+    setWindowTitle(trs("Operation Records"));
+    QString errorMessage;
+    m_projectRoot = readJsonObject(m_projectFilePath, &errorMessage);
+    if (m_projectRoot.isEmpty()) {
+        QMessageBox::warning(this, trs("Operation Records"), errorMessage);
+        return;
+    }
+    m_configuration = m_projectRoot.value(QStringLiteral("settings")).toObject()
+                          .value(QStringLiteral("operationRecord")).toObject();
+    buildUi();
+    loadTargets();
+    m_loaded = true;
+}
+
+bool OperationRecordSettingsDialog::isLoaded() const
+{
+    return m_loaded;
+}
+
+void OperationRecordSettingsDialog::buildUi()
+{
+    setMinimumWidth(UiScale::px(600, this));
+    resize(UiScale::px(760, this), UiScale::px(520, this));
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(6);
+    m_enabledCheck = new QCheckBox(trs("Enable Operation Records"), this);
+    m_enabledCheck->setChecked(m_configuration.value(QStringLiteral("enabled")).toBool());
+    root->addWidget(m_enabledCheck);
+
+    m_tabs = new QTabWidget(this);
+    auto *targetsPage = new QWidget(m_tabs);
+    auto *targetsLayout = new QVBoxLayout(targetsPage);
+    targetsLayout->setContentsMargins(8, 8, 8, 8);
+    targetsLayout->setSpacing(6);
+    auto *searchLayout = new QHBoxLayout();
+    searchLayout->addWidget(new QLabel(trs("Control Type"), targetsPage));
+    m_controlTypeCombo = new QComboBox(targetsPage);
+    m_controlTypeCombo->setMinimumContentsLength(14);
+    searchLayout->addWidget(m_controlTypeCombo);
+    searchLayout->addWidget(new QLabel(trs("Search"), targetsPage));
+    m_searchEdit = new QLineEdit(targetsPage);
+    m_searchEdit->setPlaceholderText(trs("Page, control ID, name or action"));
+    searchLayout->addWidget(m_searchEdit, 1);
+    targetsLayout->addLayout(searchLayout);
+
+    m_targetTree = new QTreeWidget(targetsPage);
+    m_targetTree->setColumnCount(3);
+    m_targetTree->setHeaderLabels(
+        {trs("Page / Control"), trs("Record"), trs("Description")});
+    m_targetTree->setAlternatingRowColors(true);
+    m_targetTree->setUniformRowHeights(true);
+    m_targetTree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_targetTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_targetTree->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    targetsLayout->addWidget(m_targetTree, 1);
+
+    auto *treeButtons = new QHBoxLayout();
+    auto *expandButton = new QPushButton(trs("Expand All"), targetsPage);
+    auto *collapseButton = new QPushButton(trs("Collapse All"), targetsPage);
+    auto *selectAllButton = new QPushButton(trs("Select All"), targetsPage);
+    auto *clearAllButton = new QPushButton(trs("Clear All"), targetsPage);
+    treeButtons->addWidget(expandButton);
+    treeButtons->addWidget(collapseButton);
+    treeButtons->addWidget(selectAllButton);
+    treeButtons->addWidget(clearAllButton);
+    treeButtons->addStretch(1);
+    targetsLayout->addLayout(treeButtons);
+    m_autoNewControlsCheck = new QCheckBox(
+        trs("Automatically record operations for newly added controls"), targetsPage);
+    m_autoNewControlsCheck->setChecked(
+        m_configuration.value(QStringLiteral("autoNewControls")).toBool());
+    targetsLayout->addWidget(m_autoNewControlsCheck);
+    m_tabs->addTab(targetsPage, trs("Record Targets"));
+
+    auto *storagePage = new QWidget(m_tabs);
+    auto *storageLayout = new QVBoxLayout(storagePage);
+    storageLayout->setContentsMargins(8, 8, 8, 8);
+    storageLayout->setSpacing(6);
+    auto *historyGroup = new QGroupBox(trs("History"), storagePage);
+    auto *historyForm = new QFormLayout(historyGroup);
+    historyForm->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    historyForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    historyForm->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_maxRecordsSpin = new QSpinBox(historyGroup);
+    m_maxRecordsSpin->setRange(100, 1000000);
+    m_maxRecordsSpin->setValue(
+        m_configuration.value(QStringLiteral("maxRecords")).toInt(10000));
+    m_retentionDaysSpin = new QSpinBox(historyGroup);
+    m_retentionDaysSpin->setRange(1, 3650);
+    m_retentionDaysSpin->setValue(
+        m_configuration.value(QStringLiteral("retentionDays")).toInt(90));
+    historyForm->addRow(trs("Maximum Records"), m_maxRecordsSpin);
+    historyForm->addRow(trs("Retention Days"), m_retentionDaysSpin);
+    storageLayout->addWidget(historyGroup);
+
+    auto *fullGroup = new QGroupBox(trs("When Storage Is Full"), storagePage);
+    auto *fullForm = new QFormLayout(fullGroup);
+    fullForm->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    fullForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    fullForm->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_fullPolicyCombo = new QComboBox(fullGroup);
+    m_fullPolicyCombo->addItem(trs("Delete Oldest Records"), QStringLiteral("deleteOldest"));
+    m_fullPolicyCombo->addItem(trs("Stop Recording"), QStringLiteral("stop"));
+    const int policyIndex = m_fullPolicyCombo->findData(
+        m_configuration.value(QStringLiteral("fullPolicy")).toString(
+            QStringLiteral("deleteOldest")));
+    m_fullPolicyCombo->setCurrentIndex(policyIndex >= 0 ? policyIndex : 0);
+    fullForm->addRow(trs("Policy"), m_fullPolicyCombo);
+    storageLayout->addWidget(fullGroup);
+
+    auto *externalGroup = new QGroupBox(trs("External Synchronization"), storagePage);
+    auto *externalForm = new QFormLayout(externalGroup);
+    externalForm->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+    externalForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    externalForm->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_externalTargetCombo = new QComboBox(externalGroup);
+    m_externalTargetCombo->addItem(trs("None"), QStringLiteral("none"));
+    const int externalIndex = m_externalTargetCombo->findData(
+        m_configuration.value(QStringLiteral("externalTarget")).toString(
+            QStringLiteral("none")));
+    m_externalTargetCombo->setCurrentIndex(externalIndex >= 0 ? externalIndex : 0);
+    externalForm->addRow(trs("Target"), m_externalTargetCombo);
+    externalGroup->hide();
+    storageLayout->addWidget(externalGroup);
+    storageLayout->addStretch(1);
+    m_tabs->addTab(storagePage, trs("Storage"));
+    root->addWidget(m_tabs, 1);
+
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    root->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        if (save()) accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_enabledCheck, &QCheckBox::toggled,
+            this, &OperationRecordSettingsDialog::updateContentVisibility);
+    connect(m_searchEdit, &QLineEdit::textChanged,
+            this, &OperationRecordSettingsDialog::applyFilter);
+    connect(m_controlTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { applyFilter(m_searchEdit->text()); });
+    connect(expandButton, &QPushButton::clicked, m_targetTree, &QTreeWidget::expandAll);
+    connect(collapseButton, &QPushButton::clicked, m_targetTree, &QTreeWidget::collapseAll);
+    connect(selectAllButton, &QPushButton::clicked, this,
+            [this]() { setAllTargetsChecked(true); });
+    connect(clearAllButton, &QPushButton::clicked, this,
+            [this]() { setAllTargetsChecked(false); });
+    updateContentVisibility(m_enabledCheck->isChecked());
+}
+
+void OperationRecordSettingsDialog::loadTargets()
+{
+    QStringList controlTypes;
+    QHash<QString, bool> configuredTargets;
+    for (const QJsonValue &value : m_configuration.value(QStringLiteral("targets")).toArray()) {
+        const QJsonObject target = value.toObject();
+        configuredTargets.insert(
+            targetKey(target.value(QStringLiteral("pageId")).toString(),
+                      target.value(QStringLiteral("controlId")).toString()),
+            target.value(QStringLiteral("enabled")).toBool());
+    }
+    SourceProjectManifest manifest;
+    QString errorMessage;
+    if (!SourceProjectManifest::load(m_projectFilePath, &manifest, &errorMessage)) {
+        QMessageBox::warning(this, trs("Operation Records"), errorMessage);
+        return;
+    }
+    const QDir pagesDirectory(manifest.resolvePath(m_projectFilePath, manifest.paths.pages));
+    const QFileInfoList pageFiles = pagesDirectory.entryInfoList(
+        {QStringLiteral("*.tui")}, QDir::Files, QDir::Name | QDir::IgnoreCase);
+    for (const QFileInfo &pageFile : pageFiles) {
+        const QJsonObject page = readJsonObject(pageFile.absoluteFilePath(), nullptr);
+        const QString pageId = page.value(QStringLiteral("ui_code")).toString(pageFile.completeBaseName());
+        const QString pageName = page.value(QStringLiteral("displayName")).toString(pageId);
+        QTreeWidgetItem *pageItem = nullptr;
+        for (const QJsonValue &widgetValue : page.value(QStringLiteral("widgets")).toArray()) {
+            const QJsonObject widget = widgetValue.toObject();
+            const QString controlId = widget.value(QStringLiteral("widgetId")).toString();
+            if (controlId.trimmed().isEmpty()) continue;
+            const QString description = actionDescription(widget);
+            if (description.trimmed().isEmpty()) continue;
+            if (pageItem == nullptr) {
+                pageItem = new QTreeWidgetItem(m_targetTree);
+                pageItem->setText(0, QStringLiteral("%1 (%2)").arg(pageName, pageId));
+                pageItem->setFlags(
+                    pageItem->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsAutoTristate);
+            }
+            const QString controlName = widget.value(QStringLiteral("displayName")).toString(controlId);
+            auto *controlItem = new QTreeWidgetItem(pageItem);
+            controlItem->setText(0, QStringLiteral("%1 (%2)").arg(controlName, controlId));
+            controlItem->setText(1, trs("Enabled"));
+            controlItem->setText(2, description);
+            controlItem->setData(0, kPageIdRole, pageId);
+            controlItem->setData(0, kControlIdRole, controlId);
+            controlItem->setData(0, kTargetItemRole, true);
+            const QString controlType = widget.value(QStringLiteral("widgetType")).toString().trimmed();
+            controlItem->setData(0, kControlTypeRole, controlType);
+            if (!controlType.isEmpty() && !controlTypes.contains(controlType, Qt::CaseInsensitive))
+                controlTypes.push_back(controlType);
+            controlItem->setFlags(controlItem->flags() | Qt::ItemIsUserCheckable);
+            const QString key = targetKey(pageId, controlId);
+            const bool enabled = configuredTargets.contains(key)
+                ? configuredTargets.value(key) : m_autoNewControlsCheck->isChecked();
+            controlItem->setCheckState(0, enabled ? Qt::Checked : Qt::Unchecked);
+        }
+    }
+
+    auto *systemItem = new QTreeWidgetItem(m_targetTree);
+    systemItem->setText(0, trs("System Operations"));
+    systemItem->setFlags(systemItem->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsAutoTristate);
+    const QList<QPair<QString, QString>> systemTargets{
+        {QStringLiteral("userSession"), trs("User Login and Logout")},
+        {QStringLiteral("password"), trs("Password Changes")},
+        {QStringLiteral("eventHandling"), trs("Event Acknowledge and Ignore")},
+        {QStringLiteral("recipe"), trs("Recipe Operations")},
+        {QStringLiteral("dataTransfer"), trs("Import and Export")},
+        {QStringLiteral("systemSettings"), trs("System Settings")},
+    };
+    for (const auto &target : systemTargets) {
+        auto *item = new QTreeWidgetItem(systemItem);
+        item->setText(0, target.second);
+        item->setText(1, trs("Enabled"));
+        item->setData(0, kPageIdRole, QStringLiteral("__system__"));
+        item->setData(0, kControlIdRole, target.first);
+        item->setData(0, kTargetItemRole, true);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        const QString key = targetKey(QStringLiteral("__system__"), target.first);
+        const bool enabled = configuredTargets.contains(key) ? configuredTargets.value(key) : false;
+        item->setCheckState(0, enabled ? Qt::Checked : Qt::Unchecked);
+    }
+    controlTypes.sort(Qt::CaseInsensitive);
+    {
+        const QSignalBlocker blocker(m_controlTypeCombo);
+        m_controlTypeCombo->clear();
+        m_controlTypeCombo->addItem(trs("All Control Types"), QString());
+        for (const QString &controlType : controlTypes)
+            m_controlTypeCombo->addItem(controlType, controlType);
+    }
+    m_targetTree->expandToDepth(0);
+}
+
+void OperationRecordSettingsDialog::updateContentVisibility(bool enabled)
+{
+    if (m_tabs == nullptr) return;
+    m_tabs->setVisible(enabled);
+    if (enabled) {
+        if (height() < UiScale::px(420, this))
+            resize(UiScale::px(760, this), UiScale::px(520, this));
+    } else {
+        resize(UiScale::px(600, this), UiScale::px(130, this));
+    }
+}
+
+void OperationRecordSettingsDialog::applyFilter(const QString &text)
+{
+    const QString keyword = text.trimmed();
+    const QString selectedType = m_controlTypeCombo == nullptr
+        ? QString() : m_controlTypeCombo->currentData().toString();
+    for (int rootIndex = 0; rootIndex < m_targetTree->topLevelItemCount(); ++rootIndex) {
+        QTreeWidgetItem *root = m_targetTree->topLevelItem(rootIndex);
+        const bool rootKeywordMatch = !keyword.isEmpty()
+            && root->text(0).contains(keyword, Qt::CaseInsensitive);
+        bool childVisible = false;
+        for (int childIndex = 0; childIndex < root->childCount(); ++childIndex) {
+            QTreeWidgetItem *child = root->child(childIndex);
+            const bool keywordMatch = keyword.isEmpty() || rootKeywordMatch
+                || child->text(0).contains(keyword, Qt::CaseInsensitive)
+                || child->text(2).contains(keyword, Qt::CaseInsensitive);
+            const bool typeMatch = selectedType.isEmpty()
+                || child->data(0, kControlTypeRole).toString().compare(
+                    selectedType, Qt::CaseInsensitive) == 0;
+            const bool match = keywordMatch && typeMatch;
+            child->setHidden(!match);
+            childVisible = childVisible || match;
+        }
+        root->setHidden(!childVisible);
+    }
+}
+
+void OperationRecordSettingsDialog::setAllTargetsChecked(bool checked)
+{
+    QTreeWidgetItemIterator iterator(m_targetTree);
+    while (*iterator != nullptr) {
+        QTreeWidgetItem *item = *iterator;
+        if (item->data(0, kTargetItemRole).toBool() && !item->isHidden())
+            item->setCheckState(0, checked ? Qt::Checked : Qt::Unchecked);
+        ++iterator;
+    }
+}
+
+bool OperationRecordSettingsDialog::save()
+{
+    QJsonArray targets;
+    QTreeWidgetItemIterator iterator(m_targetTree);
+    while (*iterator != nullptr) {
+        QTreeWidgetItem *item = *iterator;
+        if (item->data(0, kTargetItemRole).toBool()) {
+            targets.append(QJsonObject{
+                {QStringLiteral("pageId"), item->data(0, kPageIdRole).toString()},
+                {QStringLiteral("controlId"), item->data(0, kControlIdRole).toString()},
+                {QStringLiteral("enabled"), item->checkState(0) == Qt::Checked},
+            });
+        }
+        ++iterator;
+    }
+    const QJsonObject configuration{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("enabled"), m_enabledCheck->isChecked()},
+        {QStringLiteral("autoNewControls"), m_autoNewControlsCheck->isChecked()},
+        {QStringLiteral("maxRecords"), m_maxRecordsSpin->value()},
+        {QStringLiteral("retentionDays"), m_retentionDaysSpin->value()},
+        {QStringLiteral("fullPolicy"), m_fullPolicyCombo->currentData().toString()},
+        {QStringLiteral("externalTarget"), m_externalTargetCombo->currentData().toString()},
+        {QStringLiteral("targets"), targets},
+    };
+    QJsonObject root = m_projectRoot;
+    QJsonObject settings = root.value(QStringLiteral("settings")).toObject();
+    settings.insert(QStringLiteral("operationRecord"), configuration);
+    root.insert(QStringLiteral("settings"), settings);
+    const QString projectDirectory = QFileInfo(m_projectFilePath).absolutePath();
+    QString errorMessage;
+    if (!SourceProjectTransaction::commit(
+            projectDirectory,
+            {{QDir(projectDirectory).relativeFilePath(m_projectFilePath), CanonicalJson::serialize(root)}},
+            {}, &errorMessage)) {
+        QMessageBox::warning(this, trs("Operation Records"), errorMessage);
+        return false;
+    }
+    m_projectRoot = root;
+    m_configuration = configuration;
+    return true;
+}

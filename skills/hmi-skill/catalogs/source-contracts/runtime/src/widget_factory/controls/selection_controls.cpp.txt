@@ -1,0 +1,2302 @@
+#include "widget_factory/controls/control_builders.h"
+#include "common/ThermometerRenderUtils.h"
+
+#include "common/TranslationManager.h"
+#include "database/project_db.h"
+#include "document/runtime_project.h"
+#include "document/runtime_widget.h"
+#include "runtime/runtime_action_dispatcher.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/controls/runtime_write_utils.h"
+#include "widget_factory/widget_factory.h"
+#include "widget_factory/widget_style_utils.h"
+
+#include <algorithm>
+
+#include <QAbstractItemView>
+#include <QAbstractSocket>
+#include <QApplication>
+#include <QCoreApplication>
+#include <QDynamicPropertyChangeEvent>
+#include <QComboBox>
+#include <QDir>
+#include <QHostAddress>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QLinearGradient>
+#include <QNetworkAddressEntry>
+#include <QNetworkInterface>
+#include <QPrinterInfo>
+#include <QShowEvent>
+#include <QStandardItemModel>
+#include <QStorageInfo>
+#include <QStyledItemDelegate>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPaintEvent>
+#include <QProgressBar>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QStringList>
+#include <QWheelEvent>
+
+namespace
+{
+
+void setObjectPropertyIfChanged(QObject* object, const char* name, const QVariant& value)
+{
+    if (object != NULL && name != NULL && object->property(name) != value)
+    {
+        object->setProperty(name, value);
+    }
+}
+
+QStringList stringListFromVariant(const QVariant& variant)
+{
+    if (variant.type() == QVariant::StringList)
+    {
+        return variant.toStringList();
+    }
+
+    if (variant.type() == QVariant::List)
+    {
+        QStringList result;
+        const QVariantList values = variant.toList();
+        for (int index = 0; index < values.size(); ++index)
+        {
+            const QVariant value = values.at(index);
+            if (value.type() == QVariant::Map)
+            {
+                const QVariantMap item = value.toMap();
+                const QString label = item.value(QStringLiteral("label"),
+                    item.value(QStringLiteral("text"),
+                        item.value(QStringLiteral("name"),
+                            item.value(QStringLiteral("value"))))).toString().trimmed();
+                if (!label.isEmpty())
+                {
+                    result.push_back(label);
+                }
+            }
+            else
+            {
+                const QString text = value.toString().trimmed();
+                if (!text.isEmpty())
+                {
+                    result.push_back(text);
+                }
+            }
+        }
+        return result;
+    }
+
+    const QString text = variant.toString().trimmed();
+    if (text.isEmpty())
+    {
+        return QStringList();
+    }
+
+    const QStringList lines = text.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+    return lines.isEmpty() ? QStringList() << text : lines;
+}
+
+struct CSelectionOption
+{
+    QString label;
+    QVariant value;
+    bool selected;
+};
+
+QList<CSelectionOption> selectionOptionsFromVariant(const QVariant& variant)
+{
+    QList<CSelectionOption> options;
+    if (variant.type() == QVariant::List)
+    {
+        const QVariantList values = variant.toList();
+        for (int index = 0; index < values.size(); ++index)
+        {
+            const QVariantMap item = values.at(index).toMap();
+            if (item.isEmpty())
+            {
+                const QString text = values.at(index).toString().trimmed();
+                if (!text.isEmpty()) options.push_back({text, text, false});
+                continue;
+            }
+            const QString label = item.value(QStringLiteral("label"),
+                item.value(QStringLiteral("text"), item.value(QStringLiteral("name"),
+                    item.value(QStringLiteral("value"))))).toString().trimmed();
+            if (label.isEmpty()) continue;
+            options.push_back({label, item.value(QStringLiteral("id"),
+                item.value(QStringLiteral("value"), label)),
+                item.value(QStringLiteral("selected")).toBool()});
+        }
+        return options;
+    }
+
+    const QStringList labels = stringListFromVariant(variant);
+    for (int index = 0; index < labels.size(); ++index)
+    {
+        options.push_back({labels.at(index), labels.at(index), false});
+    }
+    return options;
+}
+
+QVariant selectionDefinitionSource(const CRuntimeWidget& widget)
+{
+    const QString itemSource = widget.prop(QStringLiteral("itemSource")).toString().trimmed();
+    if (!itemSource.isEmpty() && itemSource != QStringLiteral("static"))
+    {
+        QVariantList options;
+        const auto appendOption = [&options](const QString& id, const QString& name) {
+            const QString normalizedName = name.trimmed();
+            if (normalizedName.isEmpty()) return;
+            QVariantMap option;
+            option.insert(QStringLiteral("id"), id.trimmed().isEmpty() ? normalizedName : id.trimmed());
+            option.insert(QStringLiteral("name"), normalizedName);
+            options.push_back(option);
+        };
+        CRuntimeProject* project = CWidgetFactory::sharedProject();
+
+        if (itemSource == QStringLiteral("users") && project != NULL)
+        {
+            CProjectDb database;
+            if (database.open(project->projectPath()))
+            {
+                std::vector<RuntimeUserRecord> users;
+                std::string failureReason;
+                if (database.loadUsers(users, failureReason))
+                {
+                    for (const RuntimeUserRecord& user : users)
+                    {
+                        appendOption(QString::fromStdString(user.userId),
+                            QString::fromStdString(user.userCnName.empty() ? user.userName : user.userCnName));
+                    }
+                }
+                database.close();
+            }
+        }
+        else if (itemSource == QStringLiteral("storage")
+            || itemSource == QStringLiteral("removableStorage"))
+        {
+            QList<QStorageInfo> volumes = QStorageInfo::mountedVolumes();
+            std::sort(volumes.begin(), volumes.end(), [](const QStorageInfo& left, const QStorageInfo& right) {
+                return left.rootPath().compare(right.rootPath(), Qt::CaseInsensitive) < 0;
+            });
+            const QString systemRoot = QStorageInfo(QCoreApplication::applicationDirPath()).rootPath();
+            for (const QStorageInfo& volume : volumes)
+            {
+                if (!volume.isValid() || !volume.isReady()) continue;
+                const QString rootPath = QDir::cleanPath(volume.rootPath());
+                bool removable = false;
+#ifdef Q_OS_WIN
+                removable = !volume.isReadOnly()
+                    && rootPath.compare(systemRoot, Qt::CaseInsensitive) != 0;
+#else
+                removable = rootPath.startsWith(QStringLiteral("/media/"))
+                    || rootPath.startsWith(QStringLiteral("/run/media/"))
+                    || rootPath.startsWith(QStringLiteral("/mnt/usb"), Qt::CaseInsensitive)
+                    || rootPath.startsWith(QStringLiteral("/mnt/sd"), Qt::CaseInsensitive);
+#endif
+                if (itemSource == QStringLiteral("removableStorage") && !removable) continue;
+                const QString displayName = volume.displayName().trimmed();
+                appendOption(rootPath, displayName.isEmpty() || displayName == rootPath
+                    ? rootPath : QStringLiteral("%1 (%2)").arg(displayName, rootPath));
+            }
+        }
+        else if (itemSource == QStringLiteral("printers"))
+        {
+            QList<QPrinterInfo> printers = QPrinterInfo::availablePrinters();
+            std::sort(printers.begin(), printers.end(), [](const QPrinterInfo& left, const QPrinterInfo& right) {
+                return left.printerName().compare(right.printerName(), Qt::CaseInsensitive) < 0;
+            });
+            for (const QPrinterInfo& printer : printers)
+            {
+                appendOption(printer.printerName(), printer.description().trimmed().isEmpty()
+                    ? printer.printerName() : printer.description());
+            }
+        }
+        else if (itemSource == QStringLiteral("devices") && project != NULL)
+        {
+            for (const RuntimeCollectedDeviceRecord& device : project->collectedDeviceRecords())
+            {
+                QString name = device.description.trimmed();
+                if (name.isEmpty()) name = device.deviceModelName.trimmed();
+                appendOption(device.deviceId, name.isEmpty() ? device.deviceId : name);
+            }
+        }
+        else if (itemSource == QStringLiteral("recipes") && project != NULL)
+        {
+            for (const RuntimeRecipeDefinitionRecord& recipe : project->recipeSnapshot().definitions)
+            {
+                appendOption(QString::fromStdString(recipe.recipeId),
+                    QString::fromStdString(recipe.recipeName.empty() ? recipe.recipeId : recipe.recipeName));
+            }
+        }
+        else if (itemSource == QStringLiteral("recipeRecords") && project != NULL)
+        {
+            const QString recipeId = widget.prop(QStringLiteral("itemSourceParam")).toString().trimmed();
+            for (const RuntimeRecipeDataRecord& record : project->recipeSnapshot().records)
+            {
+                if (!recipeId.isEmpty()
+                    && QString::fromStdString(record.recipeId).compare(recipeId, Qt::CaseInsensitive) != 0)
+                {
+                    continue;
+                }
+                appendOption(QString::fromStdString(record.recordName), QString::fromStdString(record.recordName));
+            }
+        }
+        else if (itemSource == QStringLiteral("pages") && project != NULL)
+        {
+            for (const std::string& uiCode : project->uiCodes())
+            {
+                const CRuntimePage* page = project->page(uiCode);
+                const QString code = QString::fromStdString(uiCode);
+                const QString pageName = page == NULL ? QString() : QString::fromStdString(page->pageName()).trimmed();
+                appendOption(code, pageName.isEmpty() ? code : pageName);
+            }
+        }
+        else if (itemSource == QStringLiteral("languages"))
+        {
+            for (const QString& languageId : TranslationManager::supportedLanguageIds())
+            {
+                appendOption(languageId, TranslationManager::languageDisplayName(languageId));
+            }
+        }
+        else if (itemSource == QStringLiteral("networkInterfaces"))
+        {
+            for (const QNetworkInterface& networkInterface : QNetworkInterface::allInterfaces())
+            {
+                const QNetworkInterface::InterfaceFlags flags = networkInterface.flags();
+                if (!flags.testFlag(QNetworkInterface::IsUp)
+                    || flags.testFlag(QNetworkInterface::IsLoopBack))
+                {
+                    continue;
+                }
+                QString ipv4;
+                for (const QNetworkAddressEntry& entry : networkInterface.addressEntries())
+                {
+                    if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                    {
+                        ipv4 = entry.ip().toString();
+                        break;
+                    }
+                }
+                QString name = networkInterface.humanReadableName().trimmed();
+                if (name.isEmpty()) name = networkInterface.name();
+                appendOption(networkInterface.name(), ipv4.isEmpty()
+                    ? name : QStringLiteral("%1 (%2)").arg(name, ipv4));
+            }
+        }
+        return options;
+    }
+
+    const QVariant value = widget.prop(QStringLiteral("value"));
+    if (value.type() == QVariant::List)
+    {
+        const QVariantList rows = value.toList();
+        for (int index = 0; index < rows.size(); ++index)
+        {
+            const QVariantMap row = rows.at(index).toMap();
+            if (!row.isEmpty()
+                && (row.contains(QStringLiteral("id"))
+                    || row.contains(QStringLiteral("value"))))
+            {
+                return value;
+            }
+        }
+    }
+
+    const QVariant items = widget.prop(QStringLiteral("items"));
+    return items.isValid() ? items : value;
+}
+
+QStringList comboItemsFromWidget(const CRuntimeWidget& widget)
+{
+    QStringList items = stringListFromVariant(widget.prop(QStringLiteral("items")));
+    if (!items.isEmpty())
+    {
+        return items;
+    }
+
+    const QVariant value = widget.prop(QStringLiteral("value"));
+    if (value.type() == QVariant::StringList || value.type() == QVariant::List)
+    {
+        return stringListFromVariant(value);
+    }
+
+    const QString text = value.toString();
+    if (text.contains(QChar('\n')) || text.contains(QChar('\r')))
+    {
+        return stringListFromVariant(value);
+    }
+
+    return QStringList();
+}
+
+QStringList listBoxItemsFromWidget(const CRuntimeWidget& widget)
+{
+    QStringList items = stringListFromVariant(widget.prop(QStringLiteral("items")));
+    if (!items.isEmpty())
+    {
+        return items;
+    }
+
+    const QVariant value = widget.prop(QStringLiteral("value"));
+    if (value.type() == QVariant::StringList || value.type() == QVariant::List)
+    {
+        return stringListFromVariant(value);
+    }
+
+    const QString text = value.toString();
+    if (text.contains(QChar('\n')) || text.contains(QChar('\r')))
+    {
+        return stringListFromVariant(value);
+    }
+
+    return QStringList();
+}
+
+QStringList selectionValuesFromVariant(const QVariant& variant)
+{
+    if (!variant.isValid())
+    {
+        return QStringList();
+    }
+
+    if (variant.type() == QVariant::StringList)
+    {
+        return variant.toStringList();
+    }
+
+    if (variant.type() == QVariant::List)
+    {
+        QStringList result;
+        const QVariantList values = variant.toList();
+        for (int index = 0; index < values.size(); ++index)
+        {
+            const QVariantMap entry = values.at(index).toMap();
+            const QString selectedValue = entry.isEmpty()
+                ? values.at(index).toString().trimmed()
+                : entry.value(QStringLiteral("id"), entry.value(QStringLiteral("value"))).toString().trimmed();
+            if (!selectedValue.isEmpty()) result.push_back(selectedValue);
+        }
+        return result;
+    }
+
+    const QString text = variant.toString().trimmed();
+    if (text.isEmpty())
+    {
+        return QStringList();
+    }
+
+    if (text.contains(QRegularExpression(QStringLiteral("[\r\n]+"))))
+    {
+        return text.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+    }
+
+    if (text.contains(QChar(',')))
+    {
+        QStringList parts;
+        const QStringList values = text.split(QChar(','), Qt::SkipEmptyParts);
+        for (int index = 0; index < values.size(); ++index)
+        {
+            const QString part = values.at(index).trimmed();
+            if (!part.isEmpty())
+            {
+                parts.push_back(part);
+            }
+        }
+        if (!parts.isEmpty())
+        {
+            return parts;
+        }
+    }
+
+    return QStringList() << text;
+}
+
+bool valueRepresentsCollectionItems(const QVariant& value, const QVariant& explicitItems)
+{
+    // An explicit (even empty) definition is separate from a live selection.
+    if (explicitItems.isValid())
+    {
+        return false;
+    }
+
+    if (value.type() == QVariant::StringList || value.type() == QVariant::List)
+    {
+        return true;
+    }
+
+    const QString text = value.toString();
+    return text.contains(QChar('\n')) || text.contains(QChar('\r'));
+}
+
+Qt::Orientation orientationFromWidget(const CRuntimeWidget& widget)
+{
+    const QString orientation = widget.prop(QStringLiteral("orientation")).toString().trimmed().toLower();
+    if (orientation == QStringLiteral("vertical"))
+    {
+        return Qt::Vertical;
+    }
+    if (orientation == QStringLiteral("horizontal"))
+    {
+        return Qt::Horizontal;
+    }
+
+    if (widget.prop(QStringLiteral("vertical")).isValid())
+    {
+        return widget.prop(QStringLiteral("vertical")).toBool() ? Qt::Vertical : Qt::Horizontal;
+    }
+
+    const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed().toLower();
+    return widgetType == QStringLiteral("pro_v") ? Qt::Vertical : Qt::Horizontal;
+}
+
+int rangeValue(const CRuntimeWidget& widget, const QString& key, int fallback)
+{
+    if (widget.prop(key).isValid())
+    {
+        return widget.prop(key).toInt();
+    }
+    if (key == QStringLiteral("min") && widget.prop(QStringLiteral("minimum")).isValid())
+    {
+        return widget.prop(QStringLiteral("minimum")).toInt();
+    }
+    if (key == QStringLiteral("max") && widget.prop(QStringLiteral("maximum")).isValid())
+    {
+        return widget.prop(QStringLiteral("maximum")).toInt();
+    }
+    return fallback;
+}
+
+int rangeValueFromVariant(const QVariant& value, int fallback)
+{
+    if (!value.isValid())
+    {
+        return fallback;
+    }
+    return value.toInt();
+}
+
+Qt::Orientation orientationFromVariant(const QVariant& value, Qt::Orientation fallback)
+{
+    const QString orientation = value.toString().trimmed().toLower();
+    if (orientation == QStringLiteral("vertical"))
+    {
+        return Qt::Vertical;
+    }
+    if (orientation == QStringLiteral("horizontal"))
+    {
+        return Qt::Horizontal;
+    }
+    return fallback;
+}
+
+QVariant runtimeProperty(const QObject* object, const CRuntimeWidget& widget, const QString& key)
+{
+    if (object != NULL)
+    {
+        const QByteArray utf8Key = key.toUtf8();
+        const QVariant dynamicValue = object->property(utf8Key.constData());
+        if (dynamicValue.isValid())
+        {
+            return dynamicValue;
+        }
+    }
+
+    return widget.prop(key);
+}
+
+bool interactiveReadOnly(const QObject* object)
+{
+    if (object == NULL)
+    {
+        return false;
+    }
+
+    return object->property("readOnly").toBool()
+        || object->property("tn_runtime_read_only").toBool()
+        || (object->property("tn_bound_read_only").toBool()
+            && !runtime_write_utils::hasWriteBinding(object));
+}
+
+void dispatchSelectionAction(const CRuntimeWidget& widget, QWidget* control)
+{
+    RuntimeActionDispatcher dispatcher;
+    dispatcher.dispatch(widget, QStringLiteral("selectionChanged"), control);
+}
+
+qreal normalizedProgressRatio(int minimum, int maximum, int value)
+{
+    if (maximum <= minimum)
+    {
+        return value > minimum ? 1.0 : 0.0;
+    }
+
+    return qBound<qreal>(0.0,
+        qreal(value - minimum) / qreal(maximum - minimum),
+        1.0);
+}
+
+QColor mixedColor(const QColor& base, const QColor& mix, qreal factor)
+{
+    if (!base.isValid())
+    {
+        return mix;
+    }
+    if (!mix.isValid())
+    {
+        return base;
+    }
+
+    const qreal clamped = qBound<qreal>(0.0, factor, 1.0);
+    QColor result;
+    result.setRedF(base.redF() * (1.0 - clamped) + mix.redF() * clamped);
+    result.setGreenF(base.greenF() * (1.0 - clamped) + mix.greenF() * clamped);
+    result.setBlueF(base.blueF() * (1.0 - clamped) + mix.blueF() * clamped);
+    result.setAlphaF(base.alphaF() * (1.0 - clamped) + mix.alphaF() * clamped);
+    return result;
+}
+
+QColor progressFillColor(const CRuntimeWidget& widget, double value, const QColor& fallback)
+{
+    const QVariantMap formatConfig = widget.prop(QStringLiteral("formatConfig")).toMap();
+    if (!formatConfig.value(QStringLiteral("colorEnabled"), false).toBool())
+    {
+        return fallback;
+    }
+
+    const QVariantList ranges = formatConfig.value(QStringLiteral("numericColorRanges")).toList();
+    for (const QVariant& rangeValue : ranges)
+    {
+        const QVariantMap range = rangeValue.toMap();
+        const QString minimumText = range.value(QStringLiteral("minimum")).toString().trimmed();
+        const QString maximumText = range.value(QStringLiteral("maximum")).toString().trimmed();
+        bool minimumOk = true;
+        bool maximumOk = true;
+        const double minimum = minimumText.isEmpty() ? 0.0 : minimumText.toDouble(&minimumOk);
+        const double maximum = maximumText.isEmpty() ? 0.0 : maximumText.toDouble(&maximumOk);
+        if (!minimumOk || !maximumOk || (minimumText.isEmpty() && maximumText.isEmpty()))
+        {
+            continue;
+        }
+        const bool aboveMinimum = minimumText.isEmpty()
+            || (range.value(QStringLiteral("minimumInclusive"), true).toBool()
+                    ? value >= minimum : value > minimum);
+        const bool belowMaximum = maximumText.isEmpty()
+            || (range.value(QStringLiteral("maximumInclusive"), false).toBool()
+                    ? value <= maximum : value < maximum);
+        if (aboveMinimum && belowMaximum)
+        {
+            const QColor color = colorFromString(range.value(QStringLiteral("color")).toString(), QColor());
+            if (color.isValid())
+            {
+                return color;
+            }
+        }
+    }
+
+    const QVariantMap colorRules = formatConfig.value(QStringLiteral("colorRules")).toMap();
+    const QVariantMap greaterOrEqual = colorRules.value(QStringLiteral("ge")).toMap();
+    bool thresholdOk = false;
+    const double threshold = greaterOrEqual.value(QStringLiteral("value")).toDouble(&thresholdOk);
+    if (thresholdOk && value >= threshold)
+    {
+        const QColor color = colorFromString(greaterOrEqual.value(QStringLiteral("color")).toString(), QColor());
+        if (color.isValid())
+        {
+            return color;
+        }
+    }
+
+    const QVariantMap lessThan = colorRules.value(QStringLiteral("lt")).toMap();
+    const double lessThanThreshold = lessThan.value(QStringLiteral("value")).toDouble(&thresholdOk);
+    if (thresholdOk && value < lessThanThreshold)
+    {
+        const QColor color = colorFromString(lessThan.value(QStringLiteral("color")).toString(), QColor());
+        if (color.isValid())
+        {
+            return color;
+        }
+    }
+    return fallback;
+}
+
+QString progressTextFormat(const CRuntimeWidget& widget)
+{
+    const QString legacyFormat = widget.prop(QStringLiteral("format")).toString().trimmed();
+    if (!legacyFormat.isEmpty())
+    {
+        return legacyFormat;
+    }
+
+    QString displayFormat = widget.prop(QStringLiteral("displayFormat")).toString().trimmed();
+    if (displayFormat.isEmpty()) displayFormat = QStringLiteral("value_percent");
+    if (displayFormat == QStringLiteral("value")) return QStringLiteral("%v");
+    if (displayFormat == QStringLiteral("value_max")) return QStringLiteral("%v / %m");
+    if (displayFormat == QStringLiteral("percent_value_max")) return QStringLiteral("%p% (%v / %m)");
+    return QStringLiteral("%p%");
+}
+
+void applyProgressVisuals(const CRuntimeWidget& widget, QProgressBar* progressBar)
+{
+    if (progressBar == NULL)
+    {
+        return;
+    }
+
+    progressBar->setFont(fontFromWidget(widget, progressBar->font()));
+    // The custom painter owns the track. A QProgressBar stylesheet would also
+    // paint the full widget background outside the configured bar thickness.
+    progressBar->setAutoFillBackground(false);
+    progressBar->setAttribute(Qt::WA_OpaquePaintEvent, false);
+}
+
+void applyComboValue(QComboBox* comboBox, const QVariant& value)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+
+    const QString valueText = value.toString().trimmed();
+    if (valueText.isEmpty())
+    {
+        return;
+    }
+
+    const int dataIndex = comboBox->findData(valueText, Qt::UserRole, Qt::MatchExactly);
+    if (dataIndex >= 0)
+    {
+        comboBox->setCurrentIndex(dataIndex);
+        return;
+    }
+
+    bool ok = false;
+    const int indexValue = valueText.toInt(&ok);
+    if (ok && indexValue >= 0 && indexValue < comboBox->count())
+    {
+        comboBox->setCurrentIndex(indexValue);
+        return;
+    }
+
+    const int textIndex = comboBox->findText(valueText);
+    if (textIndex >= 0)
+    {
+        comboBox->setCurrentIndex(textIndex);
+        return;
+    }
+
+    // A custom edit is not the still-highlighted old option. Clear its item
+    // identity before restoring/programmatically applying unmatched content.
+    if (comboBox->isEditable()
+        && comboBox->property("inputSearchMode").toString() == QStringLiteral("custom"))
+        comboBox->setCurrentIndex(-1);
+    comboBox->setCurrentText(valueText);
+}
+
+void reloadComboItems(QComboBox* comboBox, const QVariant& items)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+
+    const QSignalBlocker blocker(comboBox);
+    comboBox->clear();
+    const QList<CSelectionOption> options = selectionOptionsFromVariant(items);
+    for (int index = 0; index < options.size(); ++index)
+    {
+        comboBox->addItem(options.at(index).label, options.at(index).value);
+        if (options.at(index).selected)
+        {
+            if (QStandardItemModel* model = qobject_cast<QStandardItemModel*>(comboBox->model()))
+                if (QStandardItem* item = model->item(index)) item->setCheckState(Qt::Checked);
+        }
+    }
+}
+
+void applyComboArrowVisibility(QComboBox* comboBox, bool showArrow)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+
+    const QString baseStyle = comboBox->property("tn_base_style_sheet").toString();
+    if (showArrow)
+    {
+        comboBox->setStyleSheet(baseStyle);
+        return;
+    }
+
+    comboBox->setStyleSheet(baseStyle
+        + QStringLiteral(";QComboBox::drop-down{border:0px;width:0px;}QComboBox::down-arrow{image:none;width:0px;height:0px;}"));
+}
+
+class ComboPopupSpacingDelegate : public QStyledItemDelegate
+{
+public:
+    explicit ComboPopupSpacingDelegate(QObject* parent = NULL)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        QSize result = QStyledItemDelegate::sizeHint(option, index);
+        result.rheight() += 3;
+        return result;
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        // Keep a real three-pixel interval between popup values.  This does not
+        // add horizontal/vertical text padding, so multi-select checkboxes and
+        // configured legacy item heights stay aligned with the old control.
+        QStyleOptionViewItem itemOption(option);
+        itemOption.rect.adjust(0, 0, 0, -3);
+        QStyledItemDelegate::paint(painter, itemOption, index);
+    }
+};
+
+void applyComboItemHeight(QComboBox* comboBox, int itemHeight)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+
+    const int height = qMax(0, itemHeight);
+    comboBox->setIconSize(height > 10 ? QSize(1, height) : QSize());
+    if (comboBox->view() != NULL)
+    {
+        if (height > 10)
+        {
+            comboBox->view()->setStyleSheet(QStringLiteral("QAbstractItemView::item{height:%1px;}").arg(height));
+        }
+        else
+        {
+            comboBox->view()->setStyleSheet(QString());
+        }
+    }
+}
+
+void applyComboMultiSelectMode(QComboBox* comboBox, bool multiSelect)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+
+    QStandardItemModel* model = qobject_cast<QStandardItemModel*>(comboBox->model());
+    if (model == NULL)
+    {
+        return;
+    }
+
+    for (int row = 0; row < model->rowCount(); ++row)
+    {
+        QStandardItem* item = model->item(row);
+        if (item == NULL)
+        {
+            continue;
+        }
+        Qt::ItemFlags flags = item->flags();
+        if (multiSelect)
+        {
+            flags |= Qt::ItemIsUserCheckable;
+            item->setCheckState(item->checkState() == Qt::Checked ? Qt::Checked : Qt::Unchecked);
+        }
+        else
+        {
+            flags &= ~Qt::ItemIsUserCheckable;
+            item->setData(QVariant(), Qt::CheckStateRole);
+        }
+        item->setFlags(flags);
+    }
+}
+
+void applyListBoxSelectionPalette(QListWidget* listBox);
+
+void applyListBoxItemHeight(QListWidget* listBox, int itemHeight)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+
+    const int height = qMax(0, itemHeight);
+    for (int row = 0; row < listBox->count(); ++row)
+    {
+        QListWidgetItem* item = listBox->item(row);
+        if (item != NULL && height > 0)
+        {
+            item->setSizeHint(QSize(item->sizeHint().width(), height));
+        }
+    }
+    applyListBoxSelectionPalette(listBox);
+}
+
+void applyComboStateFromProperties(QComboBox* comboBox)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+
+    if (comboBox->property("selectedIndex").isValid())
+    {
+        comboBox->setCurrentIndex(comboBox->property("selectedIndex").toInt());
+        return;
+    }
+
+    if (comboBox->property("currentText").isValid())
+    {
+        applyComboValue(comboBox, comboBox->property("currentText"));
+        return;
+    }
+
+    if (comboBox->property("value").isValid()
+        && !valueRepresentsCollectionItems(comboBox->property("value"), comboBox->property("items")))
+    {
+        applyComboValue(comboBox, comboBox->property("value"));
+    }
+}
+
+void reloadListBoxItems(QListWidget* listBox, const QVariant& items)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+
+    const QSignalBlocker blocker(listBox);
+    listBox->clear();
+    const QList<CSelectionOption> options = selectionOptionsFromVariant(items);
+    for (int index = 0; index < options.size(); ++index)
+    {
+        QListWidgetItem* item = new QListWidgetItem(options.at(index).label, listBox);
+        item->setData(Qt::UserRole, options.at(index).value);
+        item->setData(Qt::UserRole + 1, options.at(index).selected);
+    }
+    applyListBoxItemHeight(listBox, listBox->property("itemHeight").toInt());
+}
+
+void applyListBoxMultiSelect(QListWidget* listBox, bool multiSelect)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+
+    listBox->setSelectionMode(
+        multiSelect ? QAbstractItemView::MultiSelection : QAbstractItemView::SingleSelection);
+    const QSignalBlocker blocker(listBox);
+    for (int row = 0; row < listBox->count(); ++row)
+    {
+        QListWidgetItem* item = listBox->item(row);
+        if (item == NULL)
+        {
+            continue;
+        }
+
+        Qt::ItemFlags flags = item->flags();
+        if (multiSelect)
+        {
+            item->setFlags(flags | Qt::ItemIsUserCheckable);
+            item->setCheckState(item->isSelected() ? Qt::Checked : Qt::Unchecked);
+        }
+        else
+        {
+            item->setFlags(flags & ~Qt::ItemIsUserCheckable);
+            item->setData(Qt::CheckStateRole, QVariant());
+        }
+    }
+}
+
+QVariantList listBoxConfiguredSelections(const QVariant& items)
+{
+    QVariantList selections;
+    const QList<CSelectionOption> options = selectionOptionsFromVariant(items);
+    for (int index = 0; index < options.size(); ++index)
+    {
+        if (options.at(index).selected)
+        {
+            selections.push_back(options.at(index).value);
+        }
+    }
+    return selections;
+}
+
+void syncListBoxCheckStates(QListWidget* listBox)
+{
+    if (listBox == NULL
+        || listBox->selectionMode() == QAbstractItemView::SingleSelection)
+    {
+        return;
+    }
+
+    const QSignalBlocker blocker(listBox);
+    for (int row = 0; row < listBox->count(); ++row)
+    {
+        QListWidgetItem* item = listBox->item(row);
+        if (item != NULL)
+        {
+            item->setCheckState(item->isSelected() ? Qt::Checked : Qt::Unchecked);
+        }
+    }
+}
+
+void applyListBoxSelection(QListWidget* listBox, const QVariant& value)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+
+    const QStringList selectionValues = selectionValuesFromVariant(value);
+    const bool multiSelect = listBox->selectionMode() != QAbstractItemView::SingleSelection;
+    const QSignalBlocker blocker(listBox);
+    listBox->clearSelection();
+
+    if (selectionValues.isEmpty())
+    {
+        listBox->setCurrentRow(-1);
+        return;
+    }
+
+    bool currentSet = false;
+    for (int selectionIndex = 0; selectionIndex < selectionValues.size(); ++selectionIndex)
+    {
+        const QString selectionValue = selectionValues.at(selectionIndex).trimmed();
+        if (selectionValue.isEmpty())
+        {
+            continue;
+        }
+
+        int matchedRow = -1;
+        for (int row = 0; row < listBox->count(); ++row)
+        {
+            QListWidgetItem* item = listBox->item(row);
+            if (item != NULL && item->data(Qt::UserRole).toString() == selectionValue)
+            {
+                matchedRow = row;
+                break;
+            }
+        }
+        bool ok = false;
+        const int indexValue = selectionValue.toInt(&ok);
+        if (matchedRow < 0 && ok && indexValue >= 0 && indexValue < listBox->count())
+        {
+            matchedRow = indexValue;
+        }
+        else if (matchedRow < 0)
+        {
+            const QList<QListWidgetItem*> items = listBox->findItems(selectionValue, Qt::MatchExactly);
+            if (!items.isEmpty())
+            {
+                matchedRow = listBox->row(items.first());
+            }
+        }
+
+        if (matchedRow < 0)
+        {
+            continue;
+        }
+
+        QListWidgetItem* item = listBox->item(matchedRow);
+        if (item == NULL)
+        {
+            continue;
+        }
+
+        item->setSelected(true);
+        if (!currentSet)
+        {
+            listBox->setCurrentRow(matchedRow);
+            currentSet = true;
+        }
+
+        if (!multiSelect)
+        {
+            break;
+        }
+    }
+
+    if (!currentSet)
+    {
+        listBox->setCurrentRow(-1);
+    }
+}
+
+void applyListBoxStateFromProperties(QListWidget* listBox)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+
+    if (listBox->property("selectedIndex").isValid())
+    {
+        applyListBoxSelection(listBox, listBox->property("selectedIndex"));
+        return;
+    }
+
+    if (listBox->property("currentText").isValid())
+    {
+        applyListBoxSelection(listBox, listBox->property("currentText"));
+        return;
+    }
+
+    if (listBox->property("value").isValid()
+        && !valueRepresentsCollectionItems(listBox->property("value"), listBox->property("items")))
+    {
+        applyListBoxSelection(listBox, listBox->property("value"));
+    }
+}
+
+void applyComboTextAlignment(const CRuntimeWidget& widget, QComboBox* comboBox)
+{
+    if (comboBox == NULL)
+    {
+        return;
+    }
+    const Qt::Alignment alignment = widgetAlignment(widget, Qt::AlignLeft, Qt::AlignVCenter);
+    for (int index = 0; index < comboBox->count(); ++index)
+    {
+        comboBox->setItemData(index, int(alignment), Qt::TextAlignmentRole);
+    }
+    if (comboBox->lineEdit() != NULL)
+    {
+        comboBox->lineEdit()->setAlignment(alignment);
+    }
+}
+
+void applyListBoxTextAlignment(const CRuntimeWidget& widget, QListWidget* listBox)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+    const Qt::Alignment alignment = widgetAlignment(widget, Qt::AlignLeft, Qt::AlignVCenter);
+    for (int row = 0; row < listBox->count(); ++row)
+    {
+        if (QListWidgetItem* item = listBox->item(row))
+        {
+            item->setTextAlignment(alignment);
+        }
+    }
+}
+
+void applyListBoxSelectionPalette(QListWidget* listBox)
+{
+    if (listBox == NULL)
+    {
+        return;
+    }
+
+    QPalette palette = listBox->palette();
+    QColor highlight = QApplication::palette(listBox).color(QPalette::Active, QPalette::Highlight);
+    QColor highlightedText = QApplication::palette(listBox).color(QPalette::Active, QPalette::HighlightedText);
+    const QColor base = palette.color(QPalette::Base);
+    if (!highlight.isValid()
+        || qAbs(qGray(highlight.rgb()) - qGray(base.rgb())) < 48)
+    {
+        highlight = QColor(QStringLiteral("#0078D4"));
+        highlightedText = Qt::white;
+    }
+    palette.setColor(QPalette::Active, QPalette::Highlight, highlight);
+    palette.setColor(QPalette::Active, QPalette::HighlightedText, highlightedText);
+    palette.setColor(QPalette::Inactive, QPalette::Highlight, highlight);
+    palette.setColor(QPalette::Inactive, QPalette::HighlightedText, highlightedText);
+    listBox->setPalette(palette);
+
+    const QString baseStyle = listBox->property("tn_base_style_sheet").toString();
+    const int itemHeight = qMax(0, listBox->property("itemHeight").toInt());
+    QString itemStyle = QStringLiteral(
+        "QListWidget::item{border:2px solid transparent;}"
+        "QListWidget::item:hover:!selected{background-color:#F3F4F6;}"
+        "QListWidget::item:selected{background-color:%1;color:%2;}"
+        "QListWidget::item:selected:!active{background-color:%1;color:%2;}"
+        "QListWidget::item:focus{border-color:#005FB8;}"
+        "QListWidget::item:selected:focus{border-color:%2;}")
+        .arg(highlight.name(QColor::HexRgb), highlightedText.name(QColor::HexRgb));
+    if (itemHeight > 0)
+    {
+        itemStyle.prepend(QStringLiteral("QListWidget::item{height:%1px;}").arg(itemHeight));
+    }
+    listBox->setStyleSheet((baseStyle.isEmpty()
+        ? QString()
+        : QStringLiteral("QListWidget{%1}").arg(baseStyle)) + itemStyle);
+}
+
+class CBoundComboBox : public QComboBox
+{
+public:
+    explicit CBoundComboBox(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QComboBox(parent)
+        , m_widget(widget)
+        , m_bRuntimeReadOnly(false)
+        , m_bSyncingSelection(false)
+        , m_bDispatchEnabled(false)
+    {
+        if (view() != NULL && view()->viewport() != NULL)
+        {
+            view()->setItemDelegate(new ComboPopupSpacingDelegate(view()));
+            view()->viewport()->installEventFilter(this);
+        }
+        connect(this,
+            QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this,
+            [this](int) {
+                syncSelectionProperties();
+                if (!m_bSyncingSelection && m_bDispatchEnabled)
+                {
+                    const QVariant selectedValue = property("value");
+                    if (!runtime_write_utils::writeBoundValue(this, selectedValue))
+                    {
+                        applySelectionValue(m_committedValue);
+                        setProperty("tn_write_failed", true);
+                        return;
+                    }
+                    m_committedValue = selectedValue;
+                    setProperty("tn_write_failed", false);
+                    dispatchSelectionAction(m_widget, this);
+                }
+            });
+        connect(this,
+            &QComboBox::currentTextChanged,
+            this,
+            [this](const QString&) {
+                syncSelectionProperties();
+            });
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (m_bSyncingSelection
+                && (propertyName == "selectedIndex"
+                    || propertyName == "value"
+                    || propertyName == "currentText"
+                    || propertyName == "currentIndex"))
+            {
+                return QComboBox::event(event);
+            }
+            if (propertyName == "items")
+            {
+                m_bSyncingSelection = true;
+                reloadComboItems(this, property("items"));
+                applyComboTextAlignment(m_widget, this);
+                applyMultiSelectFromProperties();
+                applyComboStateFromProperties(this);
+                syncSelectionPropertiesInternal();
+                m_committedValue = property("value");
+                m_bSyncingSelection = false;
+            }
+            else if (propertyName == "selectedIndex")
+            {
+                applySelectionValue(property("selectedIndex"));
+            }
+            else if (propertyName == "value" || propertyName == "currentText")
+            {
+                const QVariant value = property(propertyName.constData());
+                if (propertyName == "value"
+                    && valueRepresentsCollectionItems(value, property("items")))
+                {
+                    m_bSyncingSelection = true;
+                    reloadComboItems(this, value);
+                    applyComboTextAlignment(m_widget, this);
+                    applyComboStateFromProperties(this);
+                    syncSelectionPropertiesInternal();
+                    m_committedValue = property("value");
+                    m_bSyncingSelection = false;
+                }
+                else
+                {
+                    applySelectionValue(value);
+                }
+            }
+            else if (propertyName == "currentIndex")
+            {
+                applySelectionValue(property("currentIndex"));
+            }
+            else if (propertyName == "editable" || propertyName == "inputSearchMode")
+            {
+                applyReadOnlyFromProperties();
+            }
+            else if (propertyName == "multiSelect")
+            {
+                applyMultiSelectFromProperties();
+                applySelectionValue(property("value"));
+            }
+            else if (propertyName == "showArrow")
+            {
+                applyComboArrowVisibility(this, property("showArrow").toBool());
+            }
+            else if (propertyName == "itemHeight")
+            {
+                applyComboItemHeight(this, property("itemHeight").toInt());
+            }
+            else if (propertyName == "readOnly" || propertyName == "tn_bound_read_only")
+            {
+                applyReadOnlyFromProperties();
+            }
+        }
+
+        return QComboBox::event(event);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event)
+    {
+        if (property("multiSelect").toBool()
+            && view() != NULL
+            && watched == view()->viewport()
+            && event != NULL
+            && event->type() == QEvent::MouseButtonRelease)
+        {
+            QMouseEvent* mouseEvent = static_cast<QMouseEvent*>(event);
+            const QModelIndex index = view()->indexAt(mouseEvent->pos());
+            QStandardItemModel* model = qobject_cast<QStandardItemModel*>(this->model());
+            QStandardItem* item = model != NULL && index.isValid() ? model->itemFromIndex(index) : NULL;
+            if (item != NULL)
+            {
+                item->setCheckState(item->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
+                syncSelectionProperties();
+                const QVariant selectedValue = property("value");
+                if (!m_bSyncingSelection && m_bDispatchEnabled
+                    && runtime_write_utils::writeBoundValue(this, selectedValue))
+                {
+                    m_committedValue = selectedValue;
+                    setProperty("tn_write_failed", false);
+                    dispatchSelectionAction(m_widget, this);
+                }
+                else if (!m_bSyncingSelection && m_bDispatchEnabled)
+                {
+                    applySelectionValue(m_committedValue);
+                    setProperty("tn_write_failed", true);
+                }
+                return true;
+            }
+        }
+        return QComboBox::eventFilter(watched, event);
+    }
+
+    void showPopup()
+    {
+        refreshRuntimeSource();
+        if (m_bRuntimeReadOnly)
+        {
+            return;
+        }
+        QComboBox::showPopup();
+    }
+
+    void wheelEvent(QWheelEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QComboBox::wheelEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QComboBox::keyPressEvent(event);
+    }
+
+public:
+    void applyReadOnlyFromProperties()
+    {
+        const bool multiSelect = property("multiSelect").toBool();
+        const QString inputSearchMode = property("inputSearchMode").toString().trimmed().toLower();
+        // CTNComboBox mode 1 only completes against the configured rows and
+        // mode 2 permits a free text value, but neither mode adds that text to
+        // the configured drop-down table.  QComboBox defaults to
+        // InsertAtBottom for editable controls, which silently changes the
+        // imported list after a user commits a value.
+        setInsertPolicy((inputSearchMode == QStringLiteral("suggest")
+                         || inputSearchMode == QStringLiteral("custom"))
+                            ? QComboBox::NoInsert
+                            : QComboBox::InsertAtBottom);
+        // CTNComboBox deliberately ignores SetReadOnly for its checklist mode:
+        // it remains a selectable list while the edit text is display-only.
+        m_bRuntimeReadOnly = !multiSelect && interactiveReadOnly(this);
+        const bool shouldBeEditable = multiSelect || (!m_bRuntimeReadOnly && property("editable").toBool());
+        if (!shouldBeEditable)
+        {
+            m_inputCommitLineEdit = NULL;
+        }
+        setEditable(shouldBeEditable);
+        if (lineEdit() != NULL)
+        {
+            lineEdit()->setReadOnly(multiSelect || m_bRuntimeReadOnly);
+            if (lineEdit() != m_inputCommitLineEdit)
+            {
+                m_inputCommitLineEdit = lineEdit();
+                connect(lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+                    // Legacy mode 1 accepts only an existing option. Mode 2
+                    // deliberately retains unmatched text as a custom value.
+                    if (property("multiSelect").toBool() || lineEdit() == NULL)
+                    {
+                        return;
+                    }
+                    const QString mode = property("inputSearchMode").toString();
+                    if (mode == QStringLiteral("custom"))
+                    {
+                        // NoInsert deliberately does not select/append an
+                        // unmatched edit. Commit that text with no stale ID.
+                        const QString typed = lineEdit()->text();
+                        const int match = findText(typed, Qt::MatchFixedString);
+                        {
+                            const QSignalBlocker blocker(this);
+                            m_bSyncingSelection = true;
+                            setCurrentIndex(match);
+                            if (match < 0) lineEdit()->setText(typed);
+                            syncSelectionPropertiesInternal();
+                            m_bSyncingSelection = false;
+                        }
+                        const QVariant selectedValue = property("value");
+                        if (selectedValue != m_committedValue && m_bDispatchEnabled)
+                        {
+                            if (!runtime_write_utils::writeBoundValue(this, selectedValue))
+                            {
+                                applySelectionValue(m_committedValue);
+                                setProperty("tn_write_failed", true);
+                                return;
+                            }
+                            setProperty("tn_write_failed", false);
+                            m_committedValue = selectedValue;
+                            dispatchSelectionAction(m_widget, this);
+                        }
+                        return;
+                    }
+                    if (mode != QStringLiteral("suggest")) return;
+                    const QString typed = lineEdit()->text();
+                    const int match = findText(typed, Qt::MatchFixedString);
+                    if (match >= 0)
+                    {
+                        setCurrentIndex(match);
+                    }
+                    else
+                    {
+                        const int previousIndex = property("selectedIndex").toInt();
+                        if (previousIndex >= 0 && previousIndex < count())
+                        {
+                            setCurrentIndex(previousIndex);
+                        }
+                        else
+                        {
+                            lineEdit()->setText(currentText());
+                        }
+                    }
+                    syncSelectionProperties();
+                });
+            }
+        }
+    }
+
+    void syncSelectionProperties()
+    {
+        if (m_bSyncingSelection)
+        {
+            return;
+        }
+
+        m_bSyncingSelection = true;
+        syncSelectionPropertiesInternal();
+        m_bSyncingSelection = false;
+    }
+
+    void enableActionDispatch()
+    {
+        m_committedValue = property("value");
+        m_bDispatchEnabled = true;
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    bool m_bRuntimeReadOnly;
+    QLineEdit* m_inputCommitLineEdit = NULL;
+
+    void applySelectionValue(const QVariant& value)
+    {
+        if (property("multiSelect").toBool())
+        {
+            const QStringList values = selectionValuesFromVariant(value);
+            QStandardItemModel* model = qobject_cast<QStandardItemModel*>(this->model());
+            if (model != NULL)
+            {
+                const QSignalBlocker blocker(model);
+                for (int row = 0; row < model->rowCount(); ++row)
+                {
+                    QStandardItem* item = model->item(row);
+                    if (item == NULL) continue;
+                    const QString itemValue = item->data(Qt::UserRole).toString();
+                    item->setCheckState(values.contains(itemValue) ? Qt::Checked : Qt::Unchecked);
+                }
+            }
+            syncSelectionProperties();
+            m_committedValue = property("value");
+            return;
+        }
+        const QSignalBlocker blocker(this);
+        m_bSyncingSelection = true;
+        applyComboValue(this, value);
+        syncSelectionPropertiesInternal();
+        m_committedValue = property("value");
+        m_bSyncingSelection = false;
+    }
+
+    void syncSelectionPropertiesInternal()
+    {
+        if (property("multiSelect").toBool())
+        {
+            QVariantList selectedValues;
+            QStringList selectedLabels;
+            QStandardItemModel* model = qobject_cast<QStandardItemModel*>(this->model());
+            if (model != NULL)
+            {
+                for (int row = 0; row < model->rowCount(); ++row)
+                {
+                    QStandardItem* item = model->item(row);
+                    if (item == NULL || item->checkState() != Qt::Checked) continue;
+                    selectedValues.push_back(item->data(Qt::UserRole));
+                    selectedLabels.push_back(item->text());
+                }
+            }
+            const QString selectedText = selectedLabels.join(QStringLiteral(";"));
+            if (lineEdit() != NULL && lineEdit()->text() != selectedText)
+            {
+                lineEdit()->setText(selectedText);
+            }
+            setObjectPropertyIfChanged(this, "selectedIndex", selectedValues.isEmpty() ? -1 : 0);
+            setObjectPropertyIfChanged(this, "currentText", selectedText);
+            setObjectPropertyIfChanged(this, "value", selectedValues);
+            return;
+        }
+        const int selectedIndex = currentIndex();
+        const QString selectedText = currentText();
+        const QVariant selectedValue = currentData(Qt::UserRole).isValid()
+            ? currentData(Qt::UserRole) : QVariant(selectedText);
+        if (!property("selectedIndex").isValid() || property("selectedIndex").toInt() != selectedIndex)
+        {
+            setProperty("selectedIndex", selectedIndex);
+        }
+        if (property("currentText") != QVariant(selectedText))
+        {
+            setProperty("currentText", selectedText);
+        }
+        if (property("value") != selectedValue)
+        {
+            setProperty("value", selectedValue);
+        }
+    }
+
+    bool m_bSyncingSelection;
+    bool m_bDispatchEnabled;
+    QVariant m_committedValue;
+
+    void refreshRuntimeSource()
+    {
+        const QString source = m_widget.prop(QStringLiteral("itemSource")).toString().trimmed();
+        if (source.isEmpty() || source == QStringLiteral("static")) return;
+        const QVariant selectedValue = property("value");
+        m_bSyncingSelection = true;
+        {
+            const QSignalBlocker blocker(this);
+            reloadComboItems(this, selectionDefinitionSource(m_widget));
+            applyComboTextAlignment(m_widget, this);
+            applyMultiSelectFromProperties();
+            applySelectionValue(selectedValue);
+        }
+        m_committedValue = property("value");
+        m_bSyncingSelection = false;
+    }
+
+    void applyMultiSelectFromProperties()
+    {
+        applyComboMultiSelectMode(this, property("multiSelect").toBool());
+        applyReadOnlyFromProperties();
+    }
+};
+
+class CBoundListBox : public QListWidget
+{
+public:
+    explicit CBoundListBox(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QListWidget(parent)
+        , m_widget(widget)
+        , m_bRuntimeReadOnly(false)
+        , m_bSyncingSelection(false)
+        , m_bDispatchEnabled(false)
+    {
+        connect(this, &QListWidget::currentRowChanged, this, [this](int row) {
+            const QVariant previous = property("selectedIndex");
+            if (m_bSyncingSelection || (previous.isValid() && previous.toInt() == row))
+                return;
+            // Current-row navigation need not change the selected ID set.
+            QPointer<CBoundListBox> live(this);
+            m_bSyncingSelection = true;
+            setProperty("selectedIndex", row);
+            if (!live.isNull())
+                m_bSyncingSelection = false;
+        });
+        connect(this, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
+            if (m_bSyncingSelection || !m_bDispatchEnabled || item == NULL
+                || selectionMode() == QAbstractItemView::SingleSelection
+                || !(item->flags() & Qt::ItemIsUserCheckable))
+                return;
+            if (m_bRuntimeReadOnly)
+            {
+                syncListBoxCheckStates(this);
+                return;
+            }
+            const bool checked = item->checkState() == Qt::Checked;
+            if (item->isSelected() == checked)
+                return;
+            // Delegate checkbox/Space changes must enter the existing bound
+            // selection commit/rollback/action path, not a second dispatch.
+            item->setSelected(checked);
+        });
+        connect(this, &QListWidget::itemSelectionChanged, this, [this]() {
+            syncSelectionProperties();
+            if (!m_bSyncingSelection && m_bDispatchEnabled)
+            {
+                const QVariant selectedValue = property("value");
+                if (!runtime_write_utils::writeBoundValue(this, selectedValue))
+                {
+                    applySelectionValue(m_committedValue);
+                    setProperty("tn_write_failed", true);
+                    return;
+                }
+                m_committedValue = selectedValue;
+                setProperty("tn_write_failed", false);
+                dispatchSelectionAction(m_widget, this);
+            }
+        });
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (m_bSyncingSelection
+                && (propertyName == "selectedIndex"
+                    || propertyName == "currentText"
+                    || propertyName == "value"))
+            {
+                return QListWidget::event(event);
+            }
+            if (propertyName == "items")
+            {
+                reloadListBoxItems(this, property("items"));
+                applyListBoxTextAlignment(m_widget, this);
+                applyListBoxStateFromProperties(this);
+                syncSelectionProperties();
+            }
+            else if (propertyName == "itemHeight")
+            {
+                applyListBoxItemHeight(this, property("itemHeight").toInt());
+            }
+            else if (propertyName == "multiSelect")
+            {
+                applyReadOnlyFromProperties();
+                applyListBoxStateFromProperties(this);
+                syncSelectionProperties();
+            }
+            else if (propertyName == "selectedIndex")
+            {
+                applySelectionValue(property("selectedIndex"));
+            }
+            else if (propertyName == "currentText" || propertyName == "value")
+            {
+                const QVariant value = property(propertyName.constData());
+                if (propertyName == "value"
+                    && valueRepresentsCollectionItems(value, property("items")))
+                {
+                    reloadListBoxItems(this, value);
+                    applyListBoxTextAlignment(m_widget, this);
+                    applyListBoxStateFromProperties(this);
+                    syncSelectionProperties();
+                }
+                else
+                {
+                    applySelectionValue(value);
+                }
+            }
+            else if (propertyName == "readOnly" || propertyName == "tn_bound_read_only")
+            {
+                applyReadOnlyFromProperties();
+            }
+        }
+
+        return QListWidget::event(event);
+    }
+
+    void showEvent(QShowEvent* event)
+    {
+        refreshRuntimeSource();
+        QListWidget::showEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QListWidget::mousePressEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QListWidget::keyPressEvent(event);
+    }
+
+public:
+    void applyReadOnlyFromProperties()
+    {
+        m_bRuntimeReadOnly = interactiveReadOnly(this);
+        // Readonly blocks user input; it must not change the selection model
+        // or discard the existing multi-value/check state.
+        applyListBoxMultiSelect(this, property("multiSelect").toBool());
+    }
+
+    void syncSelectionProperties()
+    {
+        if (m_bSyncingSelection)
+        {
+            return;
+        }
+
+        m_bSyncingSelection = true;
+        syncSelectionPropertiesInternal();
+        m_bSyncingSelection = false;
+    }
+
+    void enableActionDispatch()
+    {
+        m_committedValue = property("value");
+        m_bDispatchEnabled = true;
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    bool m_bRuntimeReadOnly;
+
+    void applySelectionValue(const QVariant& value)
+    {
+        m_bSyncingSelection = true;
+        applyListBoxSelection(this, value);
+        syncSelectionPropertiesInternal();
+        m_committedValue = property("value");
+        m_bSyncingSelection = false;
+    }
+
+    void syncSelectionPropertiesInternal()
+    {
+        syncListBoxCheckStates(this);
+        const QList<QListWidgetItem*> currentItems = selectedItems();
+        QVariant valueVariant;
+        QString currentTextValue;
+        if (selectionMode() == QAbstractItemView::SingleSelection)
+        {
+            QListWidgetItem* currentSelectionItem =
+                currentItems.isEmpty() ? this->currentItem() : currentItems.first();
+            currentTextValue = currentSelectionItem != NULL ? currentSelectionItem->text() : QString();
+            valueVariant = currentSelectionItem != NULL && currentSelectionItem->data(Qt::UserRole).isValid()
+                ? currentSelectionItem->data(Qt::UserRole) : QVariant(currentTextValue);
+        }
+        else
+        {
+            QVariantList values;
+            for (int index = 0; index < currentItems.size(); ++index)
+            {
+                values.push_back(currentItems.at(index)->data(Qt::UserRole).isValid()
+                    ? currentItems.at(index)->data(Qt::UserRole)
+                    : QVariant(currentItems.at(index)->text()));
+            }
+            if (!currentItems.isEmpty())
+            {
+                currentTextValue = currentItems.first()->text();
+            }
+            valueVariant = values;
+        }
+
+        const int selectedIndex = currentRow();
+        if (!property("selectedIndex").isValid() || property("selectedIndex").toInt() != selectedIndex)
+        {
+            setProperty("selectedIndex", selectedIndex);
+        }
+        if (property("currentText") != QVariant(currentTextValue))
+        {
+            setProperty("currentText", currentTextValue);
+        }
+        if (property("value") != valueVariant)
+        {
+            setProperty("value", valueVariant);
+        }
+    }
+
+    bool m_bSyncingSelection;
+    bool m_bDispatchEnabled;
+    QVariant m_committedValue;
+
+    void refreshRuntimeSource()
+    {
+        const QString source = m_widget.prop(QStringLiteral("itemSource")).toString().trimmed();
+        if (source.isEmpty() || source == QStringLiteral("static")) return;
+        const QVariant selectedValue = property("value");
+        m_bSyncingSelection = true;
+        {
+            const QSignalBlocker blocker(this);
+            reloadListBoxItems(this, selectionDefinitionSource(m_widget));
+            applyListBoxTextAlignment(m_widget, this);
+            applyReadOnlyFromProperties();
+            applySelectionValue(selectedValue);
+        }
+        m_committedValue = property("value");
+        m_bSyncingSelection = false;
+    }
+};
+
+class CBoundSlider : public QSlider
+{
+public:
+    explicit CBoundSlider(Qt::Orientation orientation, QWidget* parent = NULL)
+        : QSlider(orientation, parent)
+        , m_bRuntimeReadOnly(false)
+    {
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "value")
+            {
+                if (property("tn_waiting_bound_value").toBool())
+                {
+                    setProperty("tn_waiting_bound_value", false);
+                }
+                const QSignalBlocker blocker(this);
+                setValue(property("value").toInt());
+            }
+            else if (propertyName == "min" || propertyName == "minimum")
+            {
+                setMinimum(rangeValueFromVariant(property(propertyName.constData()), minimum()));
+            }
+            else if (propertyName == "max" || propertyName == "maximum")
+            {
+                setMaximum(rangeValueFromVariant(property(propertyName.constData()), maximum()));
+            }
+            else if (propertyName == "step" || propertyName == "singleStep")
+            {
+                setSingleStep(rangeValueFromVariant(property(propertyName.constData()), singleStep()));
+            }
+            else if (propertyName == "orientation")
+            {
+                setOrientation(orientationFromVariant(property("orientation"), orientation()));
+            }
+            else if (propertyName == "readOnly")
+            {
+                applyReadOnlyFromProperties();
+            }
+        }
+
+        return QSlider::event(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QSlider::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QSlider::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QSlider::mouseReleaseEvent(event);
+    }
+
+    void wheelEvent(QWheelEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QSlider::wheelEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event)
+    {
+        if (m_bRuntimeReadOnly)
+        {
+            event->ignore();
+            return;
+        }
+        QSlider::keyPressEvent(event);
+    }
+
+public:
+    void applyReadOnlyFromProperties()
+    {
+        m_bRuntimeReadOnly = interactiveReadOnly(this);
+    }
+
+private:
+    bool m_bRuntimeReadOnly;
+};
+
+class CBoundProgressBar : public QProgressBar
+{
+public:
+    explicit CBoundProgressBar(const CRuntimeWidget& widget, bool pipeMode, QWidget* parent = NULL)
+        : QProgressBar(parent)
+        , m_widget(widget)
+        , m_pipeMode(pipeMode)
+    {
+    }
+
+protected:
+    void paintEvent(QPaintEvent*)
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+
+        const qreal designWidth = qMax<qreal>(1.0, m_widget.width());
+        const qreal designHeight = qMax<qreal>(1.0, m_widget.height());
+        const qreal scaleX = qreal(width()) / designWidth;
+        const qreal scaleY = qreal(height()) / designHeight;
+        const QRectF widgetRect(rect());
+        const bool vertical = orientation() == Qt::Vertical;
+        const qreal thickness = qBound<qreal>(1.0,
+            m_widget.prop(vertical ? QStringLiteral("barWidth") : QStringLiteral("barHeight")).isValid()
+                ? m_widget.prop(vertical ? QStringLiteral("barWidth") : QStringLiteral("barHeight")).toInt()
+                : (vertical ? 20.0 : 16.0),
+            qMax<qreal>(1.0, vertical ? designWidth : designHeight));
+        const QRectF track = vertical
+            ? QRectF(widgetRect.center().x() - thickness / 2.0 * scaleX,
+                     8.0 * scaleY,
+                     thickness * scaleX,
+                     qMax<qreal>(0.0, height() - 16.0 * scaleY))
+            : QRectF(8.0 * scaleX,
+                     widgetRect.center().y() - thickness / 2.0 * scaleY,
+                     qMax<qreal>(0.0, width() - 16.0 * scaleX),
+                     thickness * scaleY);
+        if (!track.isValid() || track.isEmpty())
+        {
+            return;
+        }
+
+        const QColor background = colorFromString(
+            m_widget.prop(QStringLiteral("emptyFillColor")).toString(),
+            colorFromString(m_widget.prop(QStringLiteral("backgroundColor")).toString(),
+                QColor(QStringLiteral("#E2E8F0"))));
+        const QColor baseFill = colorFromString(
+            m_widget.prop(QStringLiteral("fillColor")).toString(),
+            QColor(m_pipeMode ? QStringLiteral("#22C55E") : QStringLiteral("#2563EB")));
+        const QColor fill = progressFillColor(m_widget, value(), baseFill);
+        const QColor border = colorFromString(
+            m_widget.prop(QStringLiteral("borderColor")).toString(),
+            QColor(QStringLiteral("#CBD5E1")));
+        const qreal lineWidth = qMax<qreal>(1.0,
+            m_widget.prop(QStringLiteral("lineWidth")).toInt()) * qMin(scaleX, scaleY);
+        const qreal radius = (m_widget.prop(QStringLiteral("cornerRadius")).isValid()
+            ? qMax(0, m_widget.prop(QStringLiteral("cornerRadius")).toInt()) : 8.0) * qMin(scaleX, scaleY);
+
+        const auto boundedRadius = [](const QRectF& area, qreal requested) {
+            return qMin(qMax<qreal>(0.0, requested), qMin(area.width(), area.height()) / 2.0);
+        };
+        const qreal trackRadius = boundedRadius(track, radius);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(background);
+        painter.drawRoundedRect(track, trackRadius, trackRadius);
+        const qreal borderInset = lineWidth / 2.0;
+        const QRectF strokeRect = track.adjusted(borderInset, borderInset, -borderInset, -borderInset);
+        if (!strokeRect.isEmpty() && border.alpha() > 0) {
+            const qreal strokeRadius = boundedRadius(strokeRect, qMax<qreal>(0.0, trackRadius - borderInset));
+            painter.setPen(QPen(border, lineWidth));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(strokeRect, strokeRadius, strokeRadius);
+        }
+
+        const qreal ratio = normalizedProgressRatio(minimum(), maximum(), value());
+        const qreal insetX = qMin<qreal>(2.0 * scaleX, qMax<qreal>(0.0, (track.width() - scaleX) / 2.0));
+        const qreal insetY = qMin<qreal>(2.0 * scaleY, qMax<qreal>(0.0, (track.height() - scaleY) / 2.0));
+        QRectF fillRect;
+        if (vertical)
+        {
+            const qreal available = qMax<qreal>(0.0, track.height() - 2.0 * insetY);
+            fillRect = QRectF(track.left() + insetX,
+                              track.bottom() - insetY - available * ratio,
+                              qMax<qreal>(0.0, track.width() - 2.0 * insetX),
+                              available * ratio);
+        }
+        else
+        {
+            fillRect = QRectF(track.left() + insetX,
+                              track.top() + insetY,
+                              qMax<qreal>(0.0, track.width() - 2.0 * insetX) * ratio,
+                              qMax<qreal>(0.0, track.height() - 2.0 * insetY));
+        }
+        if (fillRect.isValid() && !fillRect.isEmpty())
+        {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(fill);
+            const qreal fillRadius = boundedRadius(fillRect, radius);
+            painter.drawRoundedRect(fillRect, fillRadius, fillRadius);
+        }
+
+        if (isTextVisible() && (!vertical
+            || QString::fromStdString(m_widget.widgetType()) == QStringLiteral("pro_v")
+            || QString::fromStdString(m_widget.widgetType()) == QStringLiteral("prograss")))
+        {
+            const QVariantMap textStyle = m_widget.prop(QStringLiteral("textStyle")).toMap();
+            const QColor textColor = colorFromString(
+                textStyle.value(QStringLiteral("color")).toString(),
+                QColor(QStringLiteral("#334155")));
+            painter.setPen(textColor);
+            painter.setFont(font());
+            painter.drawText(widgetRect, Qt::AlignCenter, text());
+        }
+    }
+
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "value")
+            {
+                if (property("tn_waiting_bound_value").toBool())
+                {
+                    setProperty("tn_waiting_bound_value", false);
+                    setTextVisible(m_widget.prop(QStringLiteral("showPercent")).isValid()
+                        ? m_widget.prop(QStringLiteral("showPercent")).toBool()
+                        : property("tn_bound_text_visible").toBool());
+                }
+                setValue(property("value").toInt());
+            }
+            else if (propertyName == "min" || propertyName == "minimum")
+            {
+                setMinimum(rangeValueFromVariant(property(propertyName.constData()), minimum()));
+            }
+            else if (propertyName == "max" || propertyName == "maximum")
+            {
+                setMaximum(rangeValueFromVariant(property(propertyName.constData()), maximum()));
+            }
+            else if (propertyName == "orientation")
+            {
+                setOrientation(orientationFromVariant(property("orientation"), orientation()));
+            }
+            else if (propertyName == "vertical")
+            {
+                setOrientation(property("vertical").toBool() ? Qt::Vertical : Qt::Horizontal);
+            }
+            else if (propertyName == "textVisible")
+            {
+                const bool visible = m_widget.prop(QStringLiteral("showPercent")).isValid()
+                    ? m_widget.prop(QStringLiteral("showPercent")).toBool()
+                    : property("textVisible").toBool();
+                setProperty("tn_bound_text_visible", visible);
+                if (!property("tn_waiting_bound_value").toBool()) setTextVisible(visible);
+            }
+            else if (propertyName == "showPercent")
+            {
+                const bool visible = property("showPercent").toBool();
+                setProperty("tn_bound_text_visible", visible);
+                if (!property("tn_waiting_bound_value").toBool()) setTextVisible(visible);
+            }
+            else if (propertyName == "format")
+            {
+                setFormat(property("format").toString());
+            }
+            else if (propertyName == "displayFormat")
+            {
+                setFormat(progressTextFormat(m_widget));
+            }
+            else if (propertyName == "fillColor"
+                || propertyName == "emptyFillColor"
+                || propertyName == "backgroundColor"
+                || propertyName == "borderColor"
+                || propertyName == "lineWidth"
+                || propertyName == "barHeight"
+                || propertyName == "barWidth"
+                || propertyName == "cornerRadius"
+                || propertyName == "textStyle")
+            {
+                QVariantMap props = m_widget.props();
+                props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+                m_widget.setProps(props);
+                applyProgressVisuals(m_widget, this);
+                update();
+            }
+        }
+
+        return QProgressBar::event(event);
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    bool m_pipeMode;
+};
+
+class CThermometerControl : public QWidget
+{
+public:
+    explicit CThermometerControl(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_widget(widget)
+    {
+        setAttribute(Qt::WA_TranslucentBackground, true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        ThermometerRender::paint(&painter, QRectF(rect()), effectiveProps(), font());
+    }
+
+private:
+    QVariantMap effectiveProps() const
+    {
+        QVariantMap props = m_widget.props();
+        for (const QString& key : ThermometerRender::propertyKeys()) {
+            const QVariant current = property(key.toLatin1().constData());
+            if (current.isValid()) props.insert(key, current);
+        }
+        return props;
+    }
+
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange) update();
+        return QWidget::event(event);
+    }
+
+    CRuntimeWidget m_widget;
+};
+
+}
+
+QWidget* createComboBoxControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundComboBox* comboBox = new CBoundComboBox(widget, parent);
+    reloadComboItems(comboBox, selectionDefinitionSource(widget));
+    comboBox->setEditable(widget.prop(QStringLiteral("editable")).toBool());
+    comboBox->setProperty("editable", widget.prop(QStringLiteral("editable")));
+    comboBox->setProperty("inputSearchMode", widget.prop(QStringLiteral("inputSearchMode")));
+    comboBox->setProperty("multiSelect", widget.prop(QStringLiteral("multiSelect")));
+    comboBox->setProperty("itemHeight", widget.prop(QStringLiteral("itemHeight")));
+    comboBox->setProperty("readDevice", widget.prop(QStringLiteral("readDevice")));
+    comboBox->setProperty("writeDevice", widget.prop(QStringLiteral("writeDevice")));
+    comboBox->setProperty("writeEnabled", widget.prop(QStringLiteral("writeEnabled")));
+    comboBox->setProperty("readOnly", widget.prop(QStringLiteral("readOnly")));
+    comboBox->setProperty("tn_runtime_read_only", widget.isReadOnly());
+
+    if (widget.prop(QStringLiteral("selectedIndex")).isValid())
+    {
+        comboBox->setCurrentIndex(widget.prop(QStringLiteral("selectedIndex")).toInt());
+    }
+    else if (widget.prop(QStringLiteral("currentText")).isValid())
+    {
+        applyComboValue(comboBox, widget.prop(QStringLiteral("currentText")));
+    }
+    else if (widget.prop(QStringLiteral("value")).type() != QVariant::List)
+    {
+        applyComboValue(comboBox, widget.prop(QStringLiteral("value")));
+    }
+    else
+    {
+        applyComboValue(comboBox, widgetText(widget));
+    }
+
+    applyTextStyle(widget, comboBox);
+    applyComboTextAlignment(widget, comboBox);
+    comboBox->setProperty("tn_base_style_sheet", comboBox->styleSheet());
+    applyComboArrowVisibility(comboBox,
+        !widget.prop(QStringLiteral("showArrow")).isValid()
+            || widget.prop(QStringLiteral("showArrow")).toBool());
+    applyComboItemHeight(comboBox, widget.prop(QStringLiteral("itemHeight")).toInt());
+    comboBox->applyReadOnlyFromProperties();
+    comboBox->syncSelectionProperties();
+    const QVariant definitions = selectionDefinitionSource(widget);
+    comboBox->setProperty("items", definitions.isValid() ? definitions : QVariant(QVariantList()));
+    if (widget.prop(QStringLiteral("multiSelect")).toBool())
+    {
+        // Keep definition rows separate from selected IDs. Initialization used
+        // to discard both selected flags and the authored ID list, then exposed
+        // an empty checklist. Apply a nonempty ID list before enabling dispatch.
+        const QVariant value = widget.prop(QStringLiteral("value"));
+        const QVariantList ids = value.toList();
+        bool idList = !ids.isEmpty();
+        for (const QVariant& id : ids)
+            if (id.type() == QVariant::Map || id.type() == QVariant::List) idList = false;
+        if (idList) comboBox->setProperty("value", value);
+    }
+    comboBox->enableActionDispatch();
+    applyCommonState(widget, comboBox);
+    return comboBox;
+}
+
+QWidget* createListBoxControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundListBox* listBox = new CBoundListBox(widget, parent);
+    reloadListBoxItems(listBox, selectionDefinitionSource(widget));
+    listBox->setProperty("multiSelect", widget.prop(QStringLiteral("multiSelect")));
+    listBox->setProperty("itemHeight", widget.prop(QStringLiteral("itemHeight")));
+    listBox->setProperty("readDevice", widget.prop(QStringLiteral("readDevice")));
+    listBox->setProperty("writeDevice", widget.prop(QStringLiteral("writeDevice")));
+    listBox->setProperty("writeEnabled", widget.prop(QStringLiteral("writeEnabled")));
+    listBox->setProperty("readOnly", widget.prop(QStringLiteral("readOnly")));
+    listBox->setProperty("tn_runtime_read_only", widget.isReadOnly());
+    applyListBoxMultiSelect(listBox, widget.prop(QStringLiteral("multiSelect")).toBool());
+
+    const QVariant definitionSource = selectionDefinitionSource(widget);
+    // Publish definitions before the final initial selection. The items
+    // handler reloads and applies the current-row fallback, which otherwise
+    // overwrote an authored multi-selection after it had already been set.
+    listBox->setProperty("items", definitionSource.isValid() ? definitionSource : QVariant(QVariantList()));
+    const QVariantList configuredSelections = listBoxConfiguredSelections(definitionSource);
+    if (widget.prop(QStringLiteral("multiSelect")).toBool() && !configuredSelections.isEmpty())
+    {
+        applyListBoxSelection(listBox, configuredSelections);
+    }
+    else if (widget.prop(QStringLiteral("selectedIndex")).isValid())
+    {
+        applyListBoxSelection(listBox, widget.prop(QStringLiteral("selectedIndex")));
+    }
+    else if (widget.prop(QStringLiteral("currentText")).isValid())
+    {
+        applyListBoxSelection(listBox, widget.prop(QStringLiteral("currentText")));
+    }
+    else if (!valueRepresentsCollectionItems(widget.prop(QStringLiteral("value")),
+        widget.prop(QStringLiteral("items"))))
+    {
+        applyListBoxSelection(listBox, widget.prop(QStringLiteral("value")));
+    }
+
+    applyTextStyle(widget, listBox);
+    listBox->setProperty("tn_base_style_sheet", listBox->styleSheet());
+    applyListBoxSelectionPalette(listBox);
+    applyListBoxTextAlignment(widget, listBox);
+    listBox->applyReadOnlyFromProperties();
+    listBox->syncSelectionProperties();
+    listBox->enableActionDispatch();
+    applyCommonState(widget, listBox);
+    return listBox;
+}
+
+QWidget* createSliderControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundSlider* slider = new CBoundSlider(orientationFromWidget(widget), parent);
+    const int minimum = rangeValue(widget, QStringLiteral("min"), 0);
+    const int maximum = rangeValue(widget, QStringLiteral("max"), 100);
+    slider->setRange(minimum, maximum < minimum ? minimum : maximum);
+    slider->setValue(widget.prop(QStringLiteral("value")).toInt());
+    slider->setSingleStep(rangeValue(widget, QStringLiteral("step"), 1));
+    slider->setProperty("readOnly", widget.prop(QStringLiteral("readOnly")));
+    slider->setProperty("tn_runtime_read_only", widget.isReadOnly());
+    applyTextStyle(widget, slider);
+    // A page slider has no panel of its own. Keep the control background
+    // transparent even when the application theme styles generic widgets.
+    slider->setAutoFillBackground(false);
+    slider->setAttribute(Qt::WA_TranslucentBackground, true);
+    slider->setStyleSheet(slider->styleSheet()
+                              + QStringLiteral(";QSlider { background: transparent; }"));
+    slider->applyReadOnlyFromProperties();
+    applyCommonState(widget, slider);
+    return slider;
+}
+
+QWidget* createProgressControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundProgressBar* progressBar = new CBoundProgressBar(widget, false, parent);
+    const int minimum = rangeValue(widget, QStringLiteral("min"), 0);
+    const int maximum = rangeValue(widget, QStringLiteral("max"), 100);
+    const bool waitingBoundValue = control_runtime_utils::waitingBoundValueEnabled(widget);
+    const bool textVisible = widget.prop(QStringLiteral("showPercent")).isValid()
+        ? widget.prop(QStringLiteral("showPercent")).toBool()
+        : (!widget.prop(QStringLiteral("textVisible")).isValid()
+            || widget.prop(QStringLiteral("textVisible")).toBool());
+    progressBar->setOrientation(orientationFromWidget(widget));
+    progressBar->setRange(minimum, maximum < minimum ? minimum : maximum);
+    progressBar->setProperty("tn_waiting_bound_value", waitingBoundValue);
+    progressBar->setProperty("tn_bound_text_visible", textVisible);
+    progressBar->setValue(waitingBoundValue ? minimum : widget.prop(QStringLiteral("value")).toInt());
+    progressBar->setTextVisible(waitingBoundValue ? false : textVisible);
+    progressBar->setFormat(progressTextFormat(widget));
+    applyProgressVisuals(widget, progressBar);
+    applyCommonState(widget, progressBar);
+    return progressBar;
+}
+
+QWidget* createThermometerControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CThermometerControl* thermometer = new CThermometerControl(widget, parent);
+    const bool waitingBoundValue = control_runtime_utils::waitingBoundValueEnabled(widget);
+    thermometer->setProperty("tn_waiting_bound_value", waitingBoundValue);
+    const QVariantMap props = widget.props();
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it)
+        thermometer->setProperty(it.key().toUtf8().constData(), it.value());
+    if (waitingBoundValue)
+        thermometer->setProperty("value", widget.prop(QStringLiteral("minimum")));
+    applyTextStyle(widget, thermometer);
+    applyCommonState(widget, thermometer);
+    return thermometer;
+}

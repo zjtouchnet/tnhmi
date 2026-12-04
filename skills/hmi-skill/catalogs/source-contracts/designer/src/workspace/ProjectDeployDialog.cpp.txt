@@ -1,0 +1,384 @@
+#include "workspace/ProjectDeployDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include <QCheckBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QMetaObject>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QThread>
+#include <QVBoxLayout>
+
+namespace {
+
+const int kDetailsColumn = 6;
+
+QString detailsJsonText(const TerminalDeviceRecord &device)
+{
+    QJsonObject object;
+    for (auto it = device.discoveryFields.constBegin(); it != device.discoveryFields.constEnd(); ++it) {
+        object.insert(it.key(), it.value());
+    }
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+} // namespace
+
+ProjectDeployDialog::ProjectDeployDialog(QWidget *parent)
+    : ProjectDeployDialog({}, {}, {}, parent)
+{
+}
+
+ProjectDeployDialog::ProjectDeployDialog(ScanDevicesFn scanDevicesFn, QWidget *parent)
+    : ProjectDeployDialog(scanDevicesFn, {}, {}, parent)
+{
+}
+
+ProjectDeployDialog::ProjectDeployDialog(ScanDevicesFn scanDevicesFn,
+                                         ProjectDeployService::BuildProjectFn buildProjectFn,
+                                         CurrentProjectFilePathFn currentProjectFilePathFn,
+                                         QWidget *parent)
+    : QDialog(parent)
+    , m_scanDevicesFn(scanDevicesFn)
+    , m_buildProjectFn(buildProjectFn)
+    , m_currentProjectFilePathFn(currentProjectFilePathFn)
+{
+    buildUi();
+    updateActionState();
+}
+
+void ProjectDeployDialog::reject()
+{
+    if (m_scanInProgress || m_deployInProgress) {
+        return;
+    }
+    QDialog::reject();
+}
+
+void ProjectDeployDialog::buildUi()
+{
+    setWindowTitle(trs("Deploy Project"));
+    resize(UiScale::size(920, 640, this));
+
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(10, this),
+                               UiScale::px(10, this),
+                               UiScale::px(10, this),
+                               UiScale::px(10, this));
+    layout->setSpacing(UiScale::px(8, this));
+
+    m_scanDevicesButton = new QPushButton(trs("Scan Devices"), this);
+    m_scanDevicesButton->setObjectName(QStringLiteral("projectDeployScanDevicesButton"));
+    connect(m_scanDevicesButton, &QPushButton::clicked, this, &ProjectDeployDialog::startScan);
+    layout->addWidget(m_scanDevicesButton, 0, Qt::AlignLeft);
+
+    m_discoveryTable = new QTableWidget(this);
+    m_discoveryTable->setObjectName(QStringLiteral("projectDeployDiscoveryTable"));
+    m_discoveryTable->setColumnCount(7);
+    m_discoveryTable->setHorizontalHeaderLabels({trs("Device Name"),
+                                                 trs("Discovery Time"),
+                                                 trs("CPU Model"),
+                                                 trs("LAN 1 IP"),
+                                                 trs("LAN 2 IP"),
+                                                 trs("WiFi IP"),
+                                                 QStringLiteral("__details__")});
+    m_discoveryTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_discoveryTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_discoveryTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_discoveryTable->verticalHeader()->setVisible(false);
+    m_discoveryTable->horizontalHeader()->setStretchLastSection(true);
+    m_discoveryTable->setColumnHidden(kDetailsColumn, true);
+    m_discoveryTable->setColumnWidth(1, UiScale::px(180, this));
+    m_discoveryTable->setColumnWidth(3, UiScale::px(100, this));
+    m_discoveryTable->setColumnWidth(4, UiScale::px(100, this));
+    m_discoveryTable->setColumnWidth(5, UiScale::px(100, this));
+    connect(m_discoveryTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        if (m_discoveryTable == nullptr || m_ipEdit == nullptr) {
+            return;
+        }
+        const int row = m_discoveryTable->currentRow();
+        if (row >= 0 && row < m_discoveredDevices.size()) {
+            m_ipEdit->setText(preferredTargetIp(m_discoveredDevices.at(row)));
+        }
+        updateActionState();
+    });
+    layout->addWidget(m_discoveryTable, 1);
+
+    auto *formLayout = new QFormLayout();
+    formLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+    auto *targetRow = new QWidget(this);
+    auto *targetRowLayout = new QHBoxLayout(targetRow);
+    targetRowLayout->setContentsMargins(0, 0, 0, 0);
+    targetRowLayout->setSpacing(UiScale::px(8, this));
+
+    m_ipEdit = new QLineEdit(this);
+    m_ipEdit->setObjectName(QStringLiteral("projectDeployIpEdit"));
+    connect(m_ipEdit, &QLineEdit::textChanged, this, [this]() {
+        updateActionState();
+    });
+    targetRowLayout->addWidget(m_ipEdit, 1);
+
+    m_overwriteRecipeCheckBox = new QCheckBox(trs("Overwrite Recipe Data"), this);
+    m_overwriteRecipeCheckBox->setObjectName(QStringLiteral("projectDeployOverwriteRecipeCheckbox"));
+    targetRowLayout->addWidget(m_overwriteRecipeCheckBox);
+
+    m_clearHistoryCheckBox = new QCheckBox(trs("Clear History Data"), this);
+    m_clearHistoryCheckBox->setObjectName(QStringLiteral("projectDeployClearHistoryCheckbox"));
+    targetRowLayout->addWidget(m_clearHistoryCheckBox);
+
+    formLayout->addRow(trs("IP"), targetRow);
+    layout->addLayout(formLayout);
+
+    m_logEdit = new QPlainTextEdit(this);
+    m_logEdit->setObjectName(QStringLiteral("projectDeployLogEdit"));
+    m_logEdit->setReadOnly(true);
+    m_logEdit->setPlainText(trs("Project deployment progress will be displayed here."));
+    layout->addWidget(m_logEdit, 1);
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Reset | QDialogButtonBox::Close,
+                                       this);
+    m_buttonBox->setObjectName(QStringLiteral("projectDeployButtonBox"));
+    m_startButton = m_buttonBox->button(QDialogButtonBox::Ok);
+    if (m_startButton != nullptr) {
+        m_startButton->setText(trs("Start Deploy"));
+        connect(m_startButton, &QPushButton::clicked, this, &ProjectDeployDialog::startDeploy);
+    }
+    m_stopButton = m_buttonBox->button(QDialogButtonBox::Reset);
+    if (m_stopButton != nullptr) {
+        m_stopButton->setText(trs("Stop"));
+        m_stopButton->setEnabled(false);
+    }
+    if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+        closeButton->setText(trs("Close"));
+    }
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &ProjectDeployDialog::reject);
+    layout->addWidget(m_buttonBox);
+}
+
+void ProjectDeployDialog::startScan()
+{
+    if (m_scanInProgress || m_deployInProgress || !m_scanDevicesFn) {
+        return;
+    }
+
+    m_scanInProgress = true;
+    m_discoveredDevices.clear();
+    if (m_discoveryTable != nullptr) {
+        m_discoveryTable->setRowCount(0);
+    }
+    updateActionState();
+
+    QPointer<ProjectDeployDialog> guard(this);
+    m_scanThread = QThread::create([guard, scanDevicesFn = m_scanDevicesFn]() {
+        QString errorMessage;
+        scanDevicesFn([guard](const TerminalDeviceRecord &device) {
+            if (guard.isNull()) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                guard.data(),
+                [guard, device]() {
+                    if (!guard.isNull()) {
+                        guard->appendOrUpdateDiscoveredDevice(device);
+                    }
+                },
+                Qt::QueuedConnection);
+        },
+                      &errorMessage);
+
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, errorMessage]() {
+                if (guard.isNull()) {
+                    return;
+                }
+                guard->m_scanInProgress = false;
+                guard->updateActionState();
+                if (!errorMessage.trimmed().isEmpty()) {
+                    QMessageBox::warning(guard.data(),
+                                         trs("Deploy Project"),
+                                         trs("Scan failed: %1").arg(errorMessage.trimmed()));
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(m_scanThread, &QThread::finished, this, [this]() {
+        if (m_scanThread != nullptr) {
+            m_scanThread->deleteLater();
+            m_scanThread = nullptr;
+        }
+    });
+    m_scanThread->start();
+}
+
+void ProjectDeployDialog::appendOrUpdateDiscoveredDevice(const TerminalDeviceRecord &device)
+{
+    for (int row = 0; row < m_discoveredDevices.size(); ++row) {
+        if (m_discoveredDevices.at(row).deviceId == device.deviceId
+            && !device.deviceId.trimmed().isEmpty()) {
+            m_discoveredDevices[row] = device;
+            updateDiscoveryRow(row, device);
+            return;
+        }
+    }
+
+    const int row = m_discoveredDevices.size();
+    m_discoveredDevices.append(device);
+    if (m_discoveryTable != nullptr) {
+        m_discoveryTable->insertRow(row);
+    }
+    updateDiscoveryRow(row, device);
+}
+
+void ProjectDeployDialog::updateDiscoveryRow(int row, const TerminalDeviceRecord &device)
+{
+    if (m_discoveryTable == nullptr || row < 0) {
+        return;
+    }
+
+    const QStringList values = {
+        device.deviceName,
+        device.dcTime,
+        device.cpuModel,
+        device.ip1,
+        device.ip2,
+        device.wifiIp,
+        detailsJsonText(device)
+    };
+    for (int column = 0; column < values.size(); ++column) {
+        QTableWidgetItem *item = m_discoveryTable->item(row, column);
+        if (item == nullptr) {
+            item = new QTableWidgetItem();
+            m_discoveryTable->setItem(row, column, item);
+        }
+        item->setText(values.at(column));
+    }
+}
+
+void ProjectDeployDialog::startDeploy()
+{
+    if (m_deployInProgress || m_scanInProgress || m_ipEdit == nullptr) {
+        return;
+    }
+
+    const QString targetIp = m_ipEdit->text().trimmed();
+    const QString localProjectFilePath = m_currentProjectFilePathFn ? m_currentProjectFilePathFn() : QString();
+    if (targetIp.isEmpty()) {
+        QMessageBox::warning(this, trs("Deploy Project"), trs("Target IP is empty."));
+        return;
+    }
+    if (localProjectFilePath.trimmed().isEmpty()) {
+        QMessageBox::warning(this, trs("Deploy Project"), trs("No opened project is available for deployment."));
+        return;
+    }
+
+    m_deployInProgress = true;
+    if (m_logEdit != nullptr) {
+        m_logEdit->clear();
+    }
+    updateActionState();
+
+    ProjectDeployRequest request;
+    request.targetIp = targetIp;
+    request.localProjectFilePath = localProjectFilePath;
+
+    ProjectDeployService service;
+    service.setBuildProjectFn(m_buildProjectFn);
+
+    QPointer<ProjectDeployDialog> guard(this);
+    m_deployThread = QThread::create([guard, request, service]() mutable {
+        QStringList logLines;
+        QString errorMessage;
+        const bool success = service.deployProject(request, &logLines, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, success, logLines, errorMessage]() {
+                if (!guard.isNull()) {
+                    guard->finishDeploy(success, logLines, errorMessage);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(m_deployThread, &QThread::finished, this, [this]() {
+        if (m_deployThread != nullptr) {
+            m_deployThread->deleteLater();
+            m_deployThread = nullptr;
+        }
+    });
+    m_deployThread->start();
+}
+
+void ProjectDeployDialog::finishDeploy(bool success,
+                                       const QStringList &logLines,
+                                       const QString &errorMessage)
+{
+    if (m_logEdit != nullptr) {
+        for (const QString &line : logLines) {
+            m_logEdit->appendPlainText(line);
+        }
+        m_logEdit->appendPlainText(success ? trs("Project deployment completed.")
+                                           : trs("Project deployment failed: %1").arg(errorMessage.trimmed()));
+    }
+
+    m_deployInProgress = false;
+    updateActionState();
+
+    if (success) {
+        QMessageBox::information(this, trs("Deploy Project"), trs("Project deployment completed successfully."));
+    } else {
+        QMessageBox::warning(this,
+                             trs("Deploy Project"),
+                             trs("Project deployment failed: %1").arg(errorMessage.trimmed()));
+    }
+}
+
+void ProjectDeployDialog::updateActionState()
+{
+    const bool hasIp = m_ipEdit != nullptr && !m_ipEdit->text().trimmed().isEmpty();
+    const bool hasProject = m_currentProjectFilePathFn && !m_currentProjectFilePathFn().trimmed().isEmpty();
+    if (m_scanDevicesButton != nullptr) {
+        m_scanDevicesButton->setEnabled(!m_scanInProgress && !m_deployInProgress && static_cast<bool>(m_scanDevicesFn));
+    }
+    if (m_startButton != nullptr) {
+        m_startButton->setEnabled(!m_scanInProgress && !m_deployInProgress && hasIp && hasProject);
+    }
+    if (m_stopButton != nullptr) {
+        m_stopButton->setEnabled(false);
+    }
+    if (m_buttonBox != nullptr) {
+        if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+            closeButton->setEnabled(!m_scanInProgress && !m_deployInProgress);
+        }
+    }
+}
+
+QString ProjectDeployDialog::preferredTargetIp(const TerminalDeviceRecord &device)
+{
+    if (!device.lastConnectedIp.trimmed().isEmpty()) {
+        return device.lastConnectedIp.trimmed();
+    }
+    if (!device.ip1.trimmed().isEmpty()) {
+        return device.ip1.trimmed();
+    }
+    if (!device.ip2.trimmed().isEmpty()) {
+        return device.ip2.trimmed();
+    }
+    return device.wifiIp.trimmed();
+}

@@ -1,0 +1,1141 @@
+#include "document/SourceProjectPatchService.h"
+
+#include "document/AcquisitionDocument.h"
+#include "document/CanonicalJson.h"
+#include "document/DeviceDefinition.h"
+#include "document/ProjectDocument.h"
+#include "document/ProjectStorage.h"
+#include "document/SourceDeviceStorage.h"
+#include "document/SourceProjectDataDocument.h"
+#include "document/SourceProjectManifest.h"
+#include "document/SourceProjectStorage.h"
+#include "document/SourceProjectTransaction.h"
+#include "document/SourceProjectValidator.h"
+#include "document/SimulationConfigStorage.h"
+#include "document/VariableRepository.h"
+#include "device/DevicePluginCatalogService.h"
+#include "device/DevicePluginMetadata.h"
+#include "resource/HmiPictureRepository.h"
+#include "workspace/AddressBindingPayloadUtils.h"
+#include "workspace/BindingSegmentUtils.h"
+#include "workspace/ControlDcBitFieldAddress.h"
+#include "workspace/ControlDcValueSelectDialog.h"
+#include "workspace/SystemVariableCatalog.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMap>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+
+#include <algorithm>
+
+namespace {
+
+ProjectDocumentPatchResult failure(const QString &code, const QString &message)
+{
+    ProjectDocumentPatchResult result;
+    result.errorCode = code;
+    result.message = message;
+    return result;
+}
+
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) *errorMessage = message;
+    return false;
+}
+
+QString pidTypeForValidation(const QString &sourceType)
+{
+    const QString type = sourceType.trimmed().toUpper();
+    if (type == QStringLiteral("FLOAT") || type == QStringLiteral("REAL"))
+        return QStringLiteral("REAL32");
+    if (type == QStringLiteral("DOUBLE")) return QStringLiteral("REAL64");
+    return sourceType.trimmed();
+}
+
+int pidAddressSpanInSegmentUnits(const QString &dataType,
+                                 const QString &segmentBitWord,
+                                 int requestedLength,
+                                 int bitStart = -1)
+{
+    const int segmentBits = addressBindingSegmentUnitBits(segmentBitWord);
+    const int valueBits = addressBindingTypeBits(dataType);
+    int span = qMax(1, requestedLength);
+    if (segmentBits > 0 && valueBits > 0) {
+        const int storageUnits = (valueBits + segmentBits - 1) / segmentBits;
+        span = bitStart >= 0 ? storageUnits : qMax(span, storageUnits);
+    }
+    return span;
+}
+
+QStringList pidAllBindingTypes()
+{
+    return {QStringLiteral("BOOL"), QStringLiteral("INT8"), QStringLiteral("INT16"),
+            QStringLiteral("INT32"), QStringLiteral("INT64"), QStringLiteral("UINT8"),
+            QStringLiteral("UINT16"), QStringLiteral("UINT32"), QStringLiteral("UINT64"),
+            QStringLiteral("BCD16"), QStringLiteral("BCD32"), QStringLiteral("BCD64"),
+            QStringLiteral("REAL32"), QStringLiteral("REAL64"), QStringLiteral("String"),
+            QStringLiteral("Raw")};
+}
+
+bool pidIsS7DbRange(const QString &range)
+{
+    static const QRegularExpression prefixedPattern(QStringLiteral(
+        R"(^\s*DB\d+\.DB[XBWD]\d+(?:\.\d+)?\s*-\s*DB\d+\.DB[XBWD]\d+(?:\.\d+)?\s*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression tuplePattern(QStringLiteral(R"(^\s*\d+\.\d+\s*-\s*\d+\.\d+\s*$)"));
+    return prefixedPattern.match(range).hasMatch()
+        || tuplePattern.match(range).hasMatch();
+}
+
+QString pidDeviceProtocolToken(const DeviceDefinition *device)
+{
+    if (device == nullptr) return QString();
+    QString effectiveName = device->displayName().trimmed();
+    if (effectiveName.isEmpty()) effectiveName = device->deviceCode().trimmed();
+    if (effectiveName.isEmpty()) effectiveName = device->deviceId().trimmed();
+    return QStringLiteral("%1 %2 %3 %4")
+        .arg(device->interfaceId(), device->driverName(), device->driverFile(), effectiveName)
+        .toLower();
+}
+
+bool pidUsesStrictPluginGrammar(const DeviceDefinition *device,
+                                const DeviceInterfaceSegment &segment)
+{
+    if (device == nullptr) return false;
+    const QString token = pidDeviceProtocolToken(device);
+    const bool s7 = token.contains(QStringLiteral("s7"))
+        || token.contains(QStringLiteral("siemens"));
+    const QString driverFile = QFileInfo(device->driverFile()).completeBaseName();
+    const bool fanuc = device->driverName().trimmed().compare(
+                           QStringLiteral("fanuc_focas"), Qt::CaseInsensitive) == 0
+        || driverFile.compare(QStringLiteral("fanuc_focas"), Qt::CaseInsensitive) == 0;
+    return fanuc || (s7 && pidIsS7DbRange(segment.addrRange));
+}
+
+bool validateLocalPidAddress(const QJsonObject &address,
+                              const DeviceInterfaceSegment &segment,
+                              bool requireWrite,
+                              QString *errorMessage)
+{
+    const QString segmentName = bindingSegmentName(segment).trimmed();
+    const QString addressText = address.value(QStringLiteral("address")).toString().trimmed();
+    const QString type = address.value(QStringLiteral("type")).toString().trimmed();
+    const QString validationType = pidTypeForValidation(type);
+    const int length = address.value(QStringLiteral("length")).toInt(1);
+    const int bitStart = address.value(QStringLiteral("bitStart")).toInt(-1);
+    const auto reject = [errorMessage, &segmentName](const QString &reason) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("PID address does not satisfy local segment %1: %2")
+                                .arg(segmentName, reason);
+        }
+        return false;
+    };
+    if (!addressBindingSegmentAllowsAccess(segment.rwMode, requireWrite)) {
+        return reject(requireWrite ? QStringLiteral("the segment is not writable")
+                                  : QStringLiteral("the segment is not readable"));
+    }
+
+    const QString normalizedSegment = segmentName.toUpper();
+    if (normalizedSegment == QStringLiteral("LSYSVAR")) {
+        SystemVariableCatalog catalog;
+        if (!catalog.loadFromJsonFile(QStringLiteral(":/app/catalog/system_register_catalog.json"))) {
+            return reject(QStringLiteral("the native system-variable catalog is unavailable"));
+        }
+        const auto bindingTypeFor = [](const QString &dataType) {
+            const QString normalized = dataType.trimmed().toLower();
+            if (normalized == QStringLiteral("bool")) return QStringLiteral("BOOL");
+            if (normalized == QStringLiteral("int32")) return QStringLiteral("INT32");
+            if (normalized == QStringLiteral("uint64")) return QStringLiteral("UINT64");
+            if (normalized == QStringLiteral("double")) return QStringLiteral("REAL64");
+            if (normalized == QStringLiteral("string") || normalized == QStringLiteral("datetime"))
+                return QStringLiteral("String");
+            return QStringLiteral("Raw");
+        };
+        for (const SystemVariableEntry &entry : catalog.entries()) {
+            if (entry.sysVar.compare(addressText, Qt::CaseInsensitive) == 0
+                && SystemVariableCatalog::isSelectableBindingEntry(
+                    entry, !requireWrite, requireWrite)
+                && bindingTypeFor(entry.dataType).compare(type, Qt::CaseInsensitive) == 0
+                && length == 1 && bitStart < 0) {
+                return true;
+            }
+        }
+        return reject(QStringLiteral("the system variable, access mode, type, or scalar length is not selectable"));
+    }
+
+    const QStringList allowedTypes = addressBindingTypesForSegmentBitWord(segment.bitWord);
+    if (!allowedTypes.contains(validationType, Qt::CaseInsensitive)) {
+        return reject(QStringLiteral("the data type is not published for this segment"));
+    }
+
+    const QRegularExpression rangePattern(QStringLiteral("^\\s*(\\d+)\\s*[-~]\\s*(\\d+)\\s*$"));
+    const QRegularExpressionMatch rangeMatch = rangePattern.match(segment.addrRange.trimmed());
+    if (!rangeMatch.hasMatch()) {
+        return reject(QStringLiteral("the native local address range is not numeric"));
+    }
+    bool minOk = false;
+    bool maxOk = false;
+    const qlonglong minimum = rangeMatch.captured(1).toLongLong(&minOk);
+    const qlonglong maximum = rangeMatch.captured(2).toLongLong(&maxOk);
+    if (!minOk || !maxOk || minimum > maximum) {
+        return reject(QStringLiteral("the native local address range is invalid"));
+    }
+
+    qlonglong start = -1;
+    if (normalizedSegment == QStringLiteral("LW_BIT")
+        || normalizedSegment == QStringLiteral("RW_BIT")) {
+        static const QRegularExpression bitAddressPattern(QStringLiteral("^(\\d+)\\.(\\d+)$"));
+        const QRegularExpressionMatch bitMatch = bitAddressPattern.match(addressText);
+        if (!bitMatch.hasMatch()) return reject(QStringLiteral("the address must use word.bit form"));
+        bool wordOk = false;
+        bool bitOk = false;
+        start = bitMatch.captured(1).toLongLong(&wordOk);
+        const int bit = bitMatch.captured(2).toInt(&bitOk);
+        if (!wordOk || !bitOk || bit < 0 || bit > 15) {
+            return reject(QStringLiteral("the word or bit index is outside the native range"));
+        }
+        if (length != 1 || bitStart >= 0) {
+            return reject(QStringLiteral("native word-bit segments accept one selected bit"));
+        }
+    } else {
+        bool addressOk = false;
+        start = addressText.toLongLong(&addressOk);
+        if (!addressOk) return reject(QStringLiteral("the address must be an integer offset"));
+    }
+    const int span = pidAddressSpanInSegmentUnits(validationType, segment.bitWord,
+                                                  length, bitStart);
+    if (start < minimum || start > maximum
+        || (span > 1 && start > maximum - (span - 1))) {
+        return reject(QStringLiteral("the address and length exceed the native segment range"));
+    }
+    if (bitStart >= 0) {
+        const int typeBits = ControlDcBitFieldAddress::integerTypeBits(validationType);
+        const int segmentBits = addressBindingSegmentUnitBits(segment.bitWord);
+        if (typeBits <= 0 || segmentBits <= 1 || bitStart >= typeBits
+            || length > typeBits - bitStart) {
+            return reject(QStringLiteral("the requested bit field exceeds the selected native type"));
+        }
+    }
+    return true;
+}
+
+bool validatePidAddress(const QJsonObject &address,
+                        ProjectDocument *projectDocument,
+                        bool requireWrite,
+                        const QString &context,
+                        QString *errorMessage)
+{
+    const QString deviceId = address.value(QStringLiteral("deviceId")).toString().trimmed();
+    const QString requestedSegment = address.value(QStringLiteral("segment")).toString().trimmed();
+    const QString addressText = address.value(QStringLiteral("address")).toString().trimmed();
+    const QString dataType = address.value(QStringLiteral("type")).toString().trimmed();
+    const QString validationType = pidTypeForValidation(dataType);
+    const int length = address.value(QStringLiteral("length")).toInt(1);
+    const int bitStart = address.value(QStringLiteral("bitStart")).toInt(-1);
+    const auto reject = [errorMessage, &context](const QString &reason) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("%1: %2").arg(context, reason);
+        }
+        return false;
+    };
+    if (projectDocument == nullptr || projectDocument->acquisitionDocument() == nullptr) {
+        return reject(QStringLiteral("the native acquisition document is unavailable"));
+    }
+    DeviceDefinition *device = projectDocument->acquisitionDocument()->findDevice(deviceId);
+    if (device == nullptr) return reject(QStringLiteral("deviceId is not a configured device"));
+    const QVector<DeviceInterfaceSegment> segments =
+        controlDcValueSegments(projectDocument, deviceId);
+    const auto segmentIt = std::find_if(segments.cbegin(), segments.cend(),
+        [&requestedSegment](const DeviceInterfaceSegment &candidate) {
+            return bindingSegmentName(candidate).compare(requestedSegment, Qt::CaseInsensitive) == 0;
+        });
+    if (segmentIt == segments.cend()) {
+        return reject(QStringLiteral("segment is not published by the selected device's native address selector"));
+    }
+
+    if (device == projectDocument->acquisitionDocument()->localHmiDevice()) {
+        QString localError;
+        if (!validateLocalPidAddress(address, *segmentIt, requireWrite, &localError))
+            return reject(localError);
+        return true;
+    }
+
+    const DeviceInterfaceSegment &segment = *segmentIt;
+    const QString segmentName = bindingSegmentName(segment).trimmed();
+    if (!addressBindingSegmentAllowsAccess(segment.rwMode, requireWrite)) {
+        return reject(requireWrite ? QStringLiteral("the native segment is not writable")
+                                  : QStringLiteral("the native segment is not readable"));
+    }
+    const QString normalizedSegment = segmentName.toUpper();
+    const bool namedValueSegment = normalizedSegment == QStringLiteral("RECIPE")
+        || normalizedSegment == QStringLiteral("LSYSVAR")
+        || segment.formatStr.compare(QStringLiteral("TagName"), Qt::CaseInsensitive) == 0;
+    QStringList allowedTypes = namedValueSegment
+        ? pidAllBindingTypes() : addressBindingTypesForSegmentBitWord(segment.bitWord);
+    const QString deviceToken = pidDeviceProtocolToken(device);
+    const bool opcDevice = deviceToken.contains(QStringLiteral("opc"));
+    const bool strictPluginGrammar = pidUsesStrictPluginGrammar(device, segment);
+    if (allowedTypes.isEmpty() && opcDevice) allowedTypes = pidAllBindingTypes();
+    if (!allowedTypes.contains(validationType, Qt::CaseInsensitive)) {
+        return reject(QStringLiteral("the type is not offered by the native selector for this address segment"));
+    }
+
+    const int span = pidAddressSpanInSegmentUnits(validationType, segment.bitWord,
+                                                  length, bitStart);
+    if (!strictPluginGrammar && isModbusAddressBindingSegment(segmentName)) {
+        QString normalizedAddress;
+        QString addressError;
+        if (!normalizeModbusAddressBinding(segmentName, addressText, segment.addrRange,
+                                           span, &normalizedAddress, &addressError)) {
+            return reject(QStringLiteral("native Modbus address validation failed: %1")
+                              .arg(addressError));
+        }
+    } else if (!strictPluginGrammar && !opcDevice) {
+        static const QRegularExpression rangePattern(
+            QStringLiteral("^\\s*(-?\\d+)\\s*[-~]\\s*(-?\\d+)\\s*$"));
+        const QRegularExpressionMatch rangeMatch = rangePattern.match(segment.addrRange.trimmed());
+        if (rangeMatch.hasMatch()) {
+            bool minimumOk = false;
+            bool maximumOk = false;
+            bool addressOk = false;
+            const qlonglong minimum = rangeMatch.captured(1).toLongLong(&minimumOk);
+            const qlonglong maximum = rangeMatch.captured(2).toLongLong(&maximumOk);
+            qlonglong start = addressText.toLongLong(&addressOk);
+            if (!addressOk || !minimumOk || !maximumOk || minimum > maximum
+                || start < minimum || start > maximum
+                || (span > 1 && start > maximum - (span - 1))) {
+                return reject(QStringLiteral("address/type width exceeds the native segment range"));
+            }
+        }
+    }
+
+    if (strictPluginGrammar) {
+        DevicePluginCatalogService catalog;
+        DevicePluginCatalogEntry entry;
+        QString catalogError;
+        if (!catalog.loadEntryForDevice(*device, &entry, &catalogError)) {
+            return reject(QStringLiteral("cannot load the native device capability: %1").arg(catalogError));
+        }
+        QString protocol = normalizePluginProtocolToken(
+            device->extProperties().value(QStringLiteral("protocol")).toString());
+        if (protocol.isEmpty()) {
+            protocol = device->interfaceMode() == 2 || device->interfaceCode() == 3
+                ? QStringLiteral("tcp") : QStringLiteral("com");
+        }
+        const QJsonObject nativePoint{
+            {QStringLiteral("segment"), segmentName},
+            {QStringLiteral("address"), addressText},
+            // The original spelling is retained in the source; this branch mirrors
+            // the selector's exact plugin-capability call for S7 DB/Fanuc ranges.
+            {QStringLiteral("dataType"), dataType},
+            {QStringLiteral("accessMode"), requireWrite ? QStringLiteral("write") : QStringLiteral("read")},
+            {QStringLiteral("length"), length}};
+        QString pointError;
+        if (!DevicePluginCatalogService::validatePointCapability(
+                entry, protocol, nativePoint,
+                QJsonObject::fromVariantMap(device->extProperties()), &pointError)) {
+            return reject(QStringLiteral("native plugin grammar validation failed: %1").arg(pointError));
+        }
+    }
+    if (bitStart >= 0) {
+        const int typeBits = ControlDcBitFieldAddress::integerTypeBits(validationType);
+        const int segmentBits = addressBindingSegmentUnitBits(segment.bitWord);
+        if (typeBits <= 0 || segmentBits <= 1 || bitStart >= typeBits
+            || length > typeBits - bitStart) {
+            return reject(QStringLiteral("bitStart/length is outside the native integer bit-field contract"));
+        }
+    }
+    return true;
+}
+
+bool validatePidLoopAddresses(const QJsonArray &loops,
+                              ProjectDocument *projectDocument,
+                              QString *errorMessage)
+{
+    for (int index = 0; index < loops.size(); ++index) {
+        if (!loops.at(index).isObject()) continue;
+        const QJsonObject loop = loops.at(index).toObject();
+        const QString prefix = QStringLiteral("pidLoops[%1] (%2)")
+                                   .arg(index)
+                                   .arg(loop.value(QStringLiteral("name")).toString());
+        if (!validatePidAddress(loop.value(QStringLiteral("pv")).toObject(),
+                                projectDocument, false, prefix + QStringLiteral(".pv"), errorMessage)
+            || !validatePidAddress(loop.value(QStringLiteral("out")).toObject(),
+                                   projectDocument, true, prefix + QStringLiteral(".out"), errorMessage)) {
+            return false;
+        }
+        const QJsonObject sp = loop.value(QStringLiteral("sp")).toObject();
+        if (sp.value(QStringLiteral("source")).toString() == QStringLiteral("device")
+            && !validatePidAddress(sp.value(QStringLiteral("address")).toObject(),
+                                   projectDocument, false, prefix + QStringLiteral(".sp.address"), errorMessage)) {
+            return false;
+        }
+        const QJsonObject mode = loop.value(QStringLiteral("mode")).toObject();
+        if (mode.value(QStringLiteral("enabled")).toBool()
+            && !validatePidAddress(mode.value(QStringLiteral("address")).toObject(),
+                                   projectDocument, false, prefix + QStringLiteral(".mode.address"), errorMessage)) {
+            return false;
+        }
+        const QJsonObject manualOutput = loop.value(QStringLiteral("manualOutput")).toObject();
+        if (manualOutput.value(QStringLiteral("enabled")).toBool()
+            && !validatePidAddress(manualOutput.value(QStringLiteral("address")).toObject(),
+                                   projectDocument, false,
+                                   prefix + QStringLiteral(".manualOutput.address"), errorMessage)) {
+            return false;
+        }
+        const QJsonObject statusOutput = loop.value(QStringLiteral("statusOutput")).toObject();
+        if (statusOutput.value(QStringLiteral("enabled")).toBool()
+            && !validatePidAddress(statusOutput.value(QStringLiteral("address")).toObject(),
+                                   projectDocument, true,
+                                   prefix + QStringLiteral(".statusOutput.address"), errorMessage)) {
+            return false;
+        }
+    }
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+bool persistPidLoops(const QString &manifestPath,
+                     const QJsonArray &loops,
+                     QString *errorMessage)
+{
+    SourceProjectDataDocument dataDocument;
+    if (!dataDocument.load(manifestPath, errorMessage)) return false;
+    SourceProjectData data = dataDocument.data();
+    data.pidLoops = loops;
+    dataDocument.setData(data);
+    if (!dataDocument.validate(errorMessage)) return false;
+
+    QFile manifestFile(manifestPath);
+    if (!manifestFile.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot read staged TNP before PID update: %1")
+                        .arg(manifestFile.errorString()));
+    }
+    QJsonParseError parseError;
+    const QJsonDocument json = QJsonDocument::fromJson(manifestFile.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !json.isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot parse staged TNP before PID update: %1")
+                        .arg(parseError.errorString()));
+    }
+    QJsonObject root = json.object();
+    root.insert(QStringLiteral("pidLoops"), loops);
+    const QString projectDirectory = QFileInfo(manifestPath).absolutePath();
+    const QString relativePath = QDir(projectDirectory).relativeFilePath(manifestPath);
+    return SourceProjectTransaction::commit(
+        projectDirectory,
+        {{relativePath, CanonicalJson::serialize(root)}}, {}, errorMessage);
+}
+
+QString normalizedPath(const QString &path)
+{
+    return path.trimmed().isEmpty()
+        ? QString()
+        : QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+}
+
+QString safeOperationId(const QJsonObject &patch)
+{
+    QString operationId =
+        patch.value(QStringLiteral("operationId")).toString().trimmed();
+    operationId.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")),
+                        QStringLiteral("_"));
+    return operationId;
+}
+
+using FileHashes = QMap<QString, QByteArray>;
+
+QString projectRevision(const FileHashes &hashes)
+{
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    for (auto iterator = hashes.constBegin(); iterator != hashes.constEnd();
+         ++iterator) {
+        digest.addData(iterator.key().toUtf8());
+        digest.addData(QByteArrayView("\0", 1));
+        digest.addData(iterator.value());
+        digest.addData(QByteArrayView("\n", 1));
+    }
+    return QString::fromLatin1(digest.result().toHex());
+}
+
+void addFileHash(const QString &projectDirectory,
+                 const QString &absolutePath,
+                 FileHashes *hashes)
+{
+    QFile file(absolutePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QString relativePath =
+        QDir::fromNativeSeparators(
+            QDir(projectDirectory).relativeFilePath(absolutePath));
+    hashes->insert(
+        relativePath,
+        QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256).toHex());
+}
+
+void addDirectoryHashes(const QString &projectDirectory,
+                        const QString &absoluteDirectory,
+                        FileHashes *hashes)
+{
+    QDirIterator iterator(absoluteDirectory, QDir::Files,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        addFileHash(projectDirectory, iterator.next(), hashes);
+    }
+}
+
+FileHashes captureHashes(const QString &manifestFilePath,
+                         const SourceProjectManifest &manifest)
+{
+    FileHashes hashes;
+    const QString projectDirectory = QFileInfo(manifestFilePath).absolutePath();
+    addFileHash(projectDirectory, manifestFilePath, &hashes);
+    addDirectoryHashes(projectDirectory,
+                       manifest.resolvePath(manifestFilePath, manifest.paths.pages),
+                       &hashes);
+    addDirectoryHashes(projectDirectory,
+                       manifest.resolvePath(manifestFilePath, manifest.paths.devices),
+                       &hashes);
+    const QString simulationPath =
+        SimulationConfigStorage::filePath(manifestFilePath);
+    if (QFileInfo::exists(simulationPath)) {
+        addFileHash(projectDirectory, simulationPath, &hashes);
+    }
+    return hashes;
+}
+
+QJsonArray validationDiagnostics(
+    const SourceProjectValidationResult &validation)
+{
+    QJsonArray result;
+    for (const SourceProjectDiagnostic &diagnostic :
+         validation.diagnostics) {
+        result.append(QJsonObject{
+            {QStringLiteral("severity"), diagnostic.severity},
+            {QStringLiteral("code"), diagnostic.code},
+            {QStringLiteral("message"), diagnostic.message},
+            {QStringLiteral("filePath"), diagnostic.filePath},
+            {QStringLiteral("jsonPointer"), diagnostic.jsonPointer},
+            {QStringLiteral("entityId"), diagnostic.entityId},
+            {QStringLiteral("line"), diagnostic.line},
+            {QStringLiteral("column"), diagnostic.column}
+        });
+    }
+    return result;
+}
+
+QJsonArray createFileChanges(const FileHashes &before, const FileHashes &after)
+{
+    QJsonArray changes;
+    QSet<QString> paths(before.keyBegin(), before.keyEnd());
+    paths.unite(QSet<QString>(after.keyBegin(), after.keyEnd()));
+    QStringList sortedPaths(paths.begin(), paths.end());
+    sortedPaths.sort(Qt::CaseInsensitive);
+    for (const QString &path : sortedPaths) {
+        if (before.value(path) == after.value(path)
+            && before.contains(path) == after.contains(path)) {
+            continue;
+        }
+        QString changeType = QStringLiteral("modified");
+        if (!before.contains(path)) {
+            changeType = QStringLiteral("created");
+        } else if (!after.contains(path)) {
+            changeType = QStringLiteral("deleted");
+        }
+        changes.append(QJsonObject{
+            {QStringLiteral("path"), path},
+            {QStringLiteral("changeType"), changeType},
+            {QStringLiteral("beforeSha256"), QString::fromLatin1(before.value(path))},
+            {QStringLiteral("afterSha256"), QString::fromLatin1(after.value(path))},
+        });
+    }
+    return changes;
+}
+
+bool restoreSource(const QString &manifestFilePath,
+                   const QString &backupManifestFilePath,
+                   QString *errorMessage)
+{
+    ProjectDocument backupDocument;
+    SourceProjectManifest backupManifest;
+    if (!SourceProjectStorage::loadProject(
+            &backupDocument, backupManifestFilePath, &backupManifest, errorMessage)) {
+        return false;
+    }
+    if (backupDocument.acquisitionDocument() != nullptr) {
+        backupDocument.acquisitionDocument()->setDirty(true);
+    }
+    return SourceProjectStorage::saveProject(
+        &backupDocument, manifestFilePath, backupManifest, errorMessage);
+}
+
+bool applyProjectSections(const QJsonObject &projectPatch,
+                          SourceProjectManifest *manifest,
+                          ProjectDocument *projectDocument,
+                          QString *errorMessage)
+{
+    static const QSet<QString> allowedFields{
+        QStringLiteral("displayName"),
+        QStringLiteral("settings"),
+        QStringLiteral("history"),
+        QStringLiteral("events"),
+        QStringLiteral("security"),
+        QStringLiteral("variables"),
+        QStringLiteral("recipes"),
+        QStringLiteral("pidLoops"),
+    };
+    for (auto iterator = projectPatch.constBegin();
+         iterator != projectPatch.constEnd(); ++iterator) {
+        if (!allowedFields.contains(iterator.key())) {
+            return fail(errorMessage,
+                        QStringLiteral("Unsupported project.tnp patch field: %1")
+                            .arg(iterator.key()));
+        }
+    }
+    const QStringList objectFields{
+        QStringLiteral("settings"),
+        QStringLiteral("history"),
+        QStringLiteral("events"),
+        QStringLiteral("security"),
+    };
+    for (const QString &field : objectFields) {
+        if (projectPatch.contains(field) && !projectPatch.value(field).isObject()) {
+            return fail(errorMessage,
+                        QStringLiteral("project.%1 must be an object.").arg(field));
+        }
+    }
+    if (projectPatch.contains(QStringLiteral("recipes"))
+        && !projectPatch.value(QStringLiteral("recipes")).isArray()) {
+        return fail(errorMessage, QStringLiteral("project.recipes must be an array."));
+    }
+    if (projectPatch.contains(QStringLiteral("variables"))
+        && !projectPatch.value(QStringLiteral("variables")).isArray()) {
+        return fail(errorMessage, QStringLiteral("project.variables must be an array."));
+    }
+    if (projectPatch.contains(QStringLiteral("pidLoops"))
+        && !projectPatch.value(QStringLiteral("pidLoops")).isArray()) {
+        return fail(errorMessage, QStringLiteral("project.pidLoops must be an array."));
+    }
+
+    QJsonObject root = manifest->toJson();
+    if (projectPatch.contains(QStringLiteral("pidLoops"))) {
+        SourceProjectDataDocument existingData;
+        if (projectDocument->sourceProjectDataPath().trimmed().isEmpty()
+            || !existingData.load(projectDocument->sourceProjectDataPath(), errorMessage)) {
+            return false;
+        }
+        root.insert(QStringLiteral("pidLoops"),
+                    existingData.toJson().value(QStringLiteral("pidLoops")));
+    }
+    for (const QString &field : objectFields) {
+        if (projectPatch.contains(field)) {
+            root.insert(field, projectPatch.value(field));
+        }
+    }
+    if (projectPatch.contains(QStringLiteral("recipes"))) {
+        root.insert(QStringLiteral("recipes"),
+                    projectPatch.value(QStringLiteral("recipes")));
+    }
+    if (projectPatch.contains(QStringLiteral("variables"))) {
+        root.insert(QStringLiteral("variables"),
+                    projectPatch.value(QStringLiteral("variables")));
+    }
+    if (projectPatch.contains(QStringLiteral("pidLoops"))) {
+        root.insert(QStringLiteral("pidLoops"),
+                    projectPatch.value(QStringLiteral("pidLoops")));
+    }
+    SourceProjectDataDocument projectDataDocument;
+    if (!projectDataDocument.loadJson(root, errorMessage)) {
+        return false;
+    }
+    const SourceProjectData data = projectDataDocument.data();
+    if (projectPatch.contains(QStringLiteral("pidLoops"))
+        && !validatePidLoopAddresses(data.pidLoops, projectDocument, errorMessage)) {
+        return false;
+    }
+    manifest->settings = data.settings;
+    manifest->history = data.history;
+    manifest->events = data.events;
+    manifest->recipes = root.value(QStringLiteral("recipes")).toArray();
+    manifest->security = root.value(QStringLiteral("security")).toObject();
+    if (projectPatch.contains(QStringLiteral("security"))) {
+        QVector<UserAccountRecord> users;
+        for (const QJsonValue &value : manifest->security.value(QStringLiteral("users")).toArray()) {
+            const QJsonObject object = value.toObject();
+            UserAccountRecord user;
+            user.userId = object.value(QStringLiteral("userId")).toString().trimmed();
+            user.userName = object.value(QStringLiteral("userName")).toString().trimmed();
+            user.userCnName = object.value(QStringLiteral("displayName")).toString().trimmed();
+            user.roleId = object.value(QStringLiteral("roleId")).toString().trimmed();
+            user.rightLevel = qBound(0, object.value(QStringLiteral("rightLevel")).toInt(), 9);
+            user.deliveryRequired = object.value(QStringLiteral("deliveryRequired")).toBool(false);
+            user.isLock = true;
+            user.remark = object.value(QStringLiteral("remark")).toString().trimmed();
+            users.push_back(user);
+        }
+        projectDocument->setUserAccounts(users);
+    }
+    if (projectPatch.contains(QStringLiteral("displayName"))) {
+        const QString displayName =
+            projectPatch.value(QStringLiteral("displayName")).toString().trimmed();
+        if (displayName.isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("project.displayName cannot be empty."));
+        }
+        manifest->displayName = displayName;
+    }
+    projectDocument->setRecipeDefinitions(data.definitions);
+    projectDocument->setRecipeParameters(data.parameters);
+    projectDocument->setRecipeDataRecords(data.records);
+    projectDocument->setRecipePlcTargets(data.plcTargets);
+    projectDocument->setRecipePlcFieldMappings(data.plcMappings);
+    if (projectPatch.contains(QStringLiteral("variables"))
+        && projectDocument->variableRepository() != nullptr) {
+        VariableRepository *repository =
+            projectDocument->variableRepository();
+        const QVector<VariableDefinition *> existing =
+            repository->variables();
+        for (VariableDefinition *variable : existing) {
+            if (variable != nullptr
+                && (variable->scope() == VariableDefinition::Scope::Local
+                    || variable->scope() == VariableDefinition::Scope::Global)) {
+                repository->removeVariable(variable->variableId());
+            }
+        }
+        for (const QJsonValue &value : data.variables) {
+            const QJsonObject object = value.toObject();
+            const QString scope =
+                object.value(QStringLiteral("scope")).toString().toLower();
+            VariableDefinition *variable = repository->addVariable(
+                object.value(QStringLiteral("id")).toString(),
+                object.value(QStringLiteral("name")).toString(),
+                scope == QStringLiteral("global")
+                    ? VariableDefinition::Scope::Global
+                    : VariableDefinition::Scope::Local,
+                object.value(QStringLiteral("address")).toString());
+            if (variable == nullptr) {
+                return fail(errorMessage,
+                            QStringLiteral("Cannot apply project variable: %1")
+                                .arg(object.value(QStringLiteral("id")).toString()));
+            }
+            variable->setTypeName(
+                object.value(QStringLiteral("type")).toString());
+            variable->setDescription(
+                object.value(QStringLiteral("description")).toString());
+            variable->setOwnerName(
+                object.value(QStringLiteral("owner")).toString());
+            if (object.contains(QStringLiteral("value"))) {
+                variable->setValue(
+                    object.value(QStringLiteral("value")).toVariant());
+            }
+        }
+    }
+    return true;
+}
+
+bool replaceDevices(const QJsonArray &devices,
+                    AcquisitionDocument *acquisitionDocument,
+                    QString *errorMessage)
+{
+    if (acquisitionDocument == nullptr) {
+        return fail(errorMessage,
+                    QStringLiteral("Acquisition document is not available."));
+    }
+    QTemporaryDir temporaryDirectory;
+    if (!temporaryDirectory.isValid()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create the device validation directory."));
+    }
+    QSet<QString> deviceIds;
+    for (int index = 0; index < devices.size(); ++index) {
+        if (!devices.at(index).isObject()) {
+            return fail(errorMessage,
+                        QStringLiteral("devices[%1] must be an object.").arg(index));
+        }
+        const QJsonObject device = devices.at(index).toObject();
+        const QString deviceId =
+            device.value(QStringLiteral("deviceId")).toString().trimmed();
+        const QString key = deviceId.toCaseFolded();
+        if (deviceId.isEmpty()
+            || deviceId != QFileInfo(deviceId).fileName()
+            || deviceId == QStringLiteral(".")
+            || deviceId == QStringLiteral("..")
+            || deviceId.endsWith(QLatin1Char('.'))
+            || deviceId.endsWith(QLatin1Char(' '))
+            || deviceIds.contains(key)) {
+            return fail(errorMessage,
+                        QStringLiteral("Invalid or duplicate devices[%1].deviceId.")
+                            .arg(index));
+        }
+        deviceIds.insert(key);
+        const QString deviceFileBaseName = deviceId == QStringLiteral("0")
+            ? QStringLiteral("local_hmi") : deviceId;
+        QFile file(QDir(temporaryDirectory.path())
+                       .filePath(deviceFileBaseName + QStringLiteral(".json")));
+        const QByteArray bytes = CanonicalJson::serialize(device);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+            || file.write(bytes) != bytes.size()) {
+            return fail(errorMessage,
+                        QStringLiteral("Cannot stage device %1: %2")
+                            .arg(deviceId, file.errorString()));
+        }
+    }
+    if (!SourceDeviceStorage::loadDirectory(
+            acquisitionDocument, temporaryDirectory.path(), errorMessage)) {
+        return false;
+    }
+    acquisitionDocument->setDirty(true);
+    return true;
+}
+
+bool rollbackImportedResources(const ProjectDocumentPatchResult &result,
+                               const QString &pictureDatabasePath,
+                               QString *errorMessage)
+{
+    QStringList fileIds;
+    const QJsonArray resources =
+        result.details.value(QStringLiteral("resources")).toArray();
+    for (const QJsonValue &value : resources) {
+        const QJsonObject resource = value.toObject();
+        if (!resource.value(QStringLiteral("reused")).toBool()) {
+            const QString fileId =
+                resource.value(QStringLiteral("fileId")).toString().trimmed();
+            if (!fileId.isEmpty()) fileIds.push_back(fileId);
+        }
+    }
+    if (fileIds.isEmpty()) return true;
+    HmiPictureRepository repository(pictureDatabasePath);
+    return repository.deletePicturesAtomically(fileIds, errorMessage);
+}
+
+} // namespace
+
+ProjectDocumentPatchResult SourceProjectPatchService::inspect(
+    const QString &manifestFilePath)
+{
+    const QString sourcePath = normalizedPath(manifestFilePath);
+    SourceProjectManifest manifest;
+    QString manifestError;
+    if (!SourceProjectManifest::load(
+            sourcePath, &manifest, &manifestError)) {
+        return failure(QStringLiteral("source_inspection_load_failed"),
+                       manifestError);
+    }
+    const SourceProjectValidationResult validation =
+        SourceProjectValidator::validate(sourcePath, true);
+    const FileHashes hashes = captureHashes(sourcePath, manifest);
+    QJsonArray files;
+    for (auto iterator = hashes.constBegin(); iterator != hashes.constEnd();
+         ++iterator) {
+        files.append(QJsonObject{
+            {QStringLiteral("path"), iterator.key()},
+            {QStringLiteral("sha256"), QString::fromLatin1(iterator.value())}
+        });
+    }
+    ProjectDocumentPatchResult result;
+    result.success = true;
+    result.message = validation.isValid()
+        ? QStringLiteral("Source project inspection passed.")
+        : QStringLiteral("Source project inspection found validation issues.");
+    result.details.insert(QStringLiteral("sourceProjectPath"), sourcePath);
+    result.details.insert(QStringLiteral("projectRevision"),
+                          projectRevision(hashes));
+    result.details.insert(QStringLiteral("valid"), validation.isValid());
+    result.details.insert(QStringLiteral("files"), files);
+    result.details.insert(QStringLiteral("diagnostics"),
+                          validationDiagnostics(validation));
+    result.details.insert(QStringLiteral("pageCount"), validation.pageCount);
+    result.details.insert(QStringLiteral("deviceCount"), validation.deviceCount);
+    result.details.insert(QStringLiteral("pointCount"), validation.pointCount);
+    result.details.insert(QStringLiteral("eventCount"), validation.eventCount);
+    result.details.insert(QStringLiteral("historyTaskCount"),
+                          validation.historyTaskCount);
+    result.details.insert(QStringLiteral("recipeCount"),
+                          validation.recipeCount);
+    return result;
+}
+
+ProjectDocumentPatchResult SourceProjectPatchService::apply(
+    const QString &manifestFilePath,
+    const QJsonObject &patch,
+    bool dryRun,
+    const QString &pictureDatabasePath)
+{
+    const QString sourcePath = normalizedPath(manifestFilePath);
+    if (sourcePath.isEmpty()
+        || QFileInfo(sourcePath).suffix().compare(
+               QStringLiteral("tnp"), Qt::CaseInsensitive) != 0) {
+        return failure(QStringLiteral("source_patch_path_invalid"),
+                       QStringLiteral("A .tnp source project path is required."));
+    }
+    if (!QFileInfo::exists(sourcePath)) {
+        return failure(QStringLiteral("source_patch_project_missing"),
+                       QStringLiteral("Source project does not exist."));
+    }
+
+    const QString operationId = safeOperationId(patch);
+    if (operationId.isEmpty()) {
+        return failure(QStringLiteral("source_patch_operation_id_missing"),
+                       QStringLiteral("Source patch operationId is required."));
+    }
+
+    ProjectDocument projectDocument;
+    SourceProjectManifest manifest;
+    QString loadError;
+    if (!SourceProjectStorage::loadProject(
+            &projectDocument, sourcePath, &manifest, &loadError)) {
+        return failure(QStringLiteral("source_patch_load_failed"), loadError);
+    }
+
+    const FileHashes beforeHashes = captureHashes(sourcePath, manifest);
+    const QString beforeRevision = projectRevision(beforeHashes);
+    const QString expectedRevision =
+        patch.value(QStringLiteral("expectedProjectRevision"))
+            .toString().trimmed();
+    if (!expectedRevision.isEmpty() && expectedRevision != beforeRevision) {
+        ProjectDocumentPatchResult result =
+            failure(QStringLiteral("source_patch_revision_conflict"),
+                    QStringLiteral(
+                        "The source project changed after it was read. Read the "
+                        "current project revision before applying the patch."));
+        result.details.insert(QStringLiteral("expectedProjectRevision"),
+                              expectedRevision);
+        result.details.insert(QStringLiteral("actualProjectRevision"),
+                              beforeRevision);
+        return result;
+    }
+
+    if (patch.contains(QStringLiteral("project"))) {
+        if (!patch.value(QStringLiteral("project")).isObject()) {
+            return failure(QStringLiteral("source_patch_project_invalid"),
+                           QStringLiteral("project must be an object."));
+        }
+        QString projectError;
+        if (!applyProjectSections(
+                patch.value(QStringLiteral("project")).toObject(),
+                &manifest, &projectDocument, &projectError)) {
+            return failure(QStringLiteral("source_patch_project_invalid"),
+                           projectError);
+        }
+    }
+    if (patch.contains(QStringLiteral("devices"))) {
+        if (!patch.value(QStringLiteral("devices")).isArray()) {
+            return failure(QStringLiteral("source_patch_devices_invalid"),
+                           QStringLiteral("devices must be an array."));
+        }
+        QString deviceError;
+        if (!replaceDevices(
+                patch.value(QStringLiteral("devices")).toArray(),
+                projectDocument.acquisitionDocument(), &deviceError)) {
+            return failure(QStringLiteral("source_patch_devices_invalid"),
+                           deviceError);
+        }
+    }
+
+    QJsonObject resolvedPatch = patch;
+    resolvedPatch.remove(QStringLiteral("project"));
+    resolvedPatch.remove(QStringLiteral("devices"));
+    resolvedPatch.remove(QStringLiteral("expectedProjectRevision"));
+    resolvedPatch.insert(QStringLiteral("expectedProjectPath"),
+                         projectDocument.projectFilePath());
+    resolvedPatch.insert(QStringLiteral("save"), false);
+    const bool hasDocumentMutation =
+        !resolvedPatch.value(QStringLiteral("pages")).toArray().isEmpty()
+        || !resolvedPatch.value(QStringLiteral("resources")).toArray().isEmpty()
+        || resolvedPatch.contains(QStringLiteral("pageFolders"))
+        || !resolvedPatch.value(QStringLiteral("defaultHomePageCode"))
+                .toString().trimmed().isEmpty();
+    if (!hasDocumentMutation
+        && !patch.contains(QStringLiteral("project"))
+        && !patch.contains(QStringLiteral("devices"))) {
+        return failure(QStringLiteral("source_patch_empty"),
+                       QStringLiteral("Source patch contains no changes."));
+    }
+    ProjectDocumentPatchResult result;
+    if (hasDocumentMutation) {
+        result = ProjectDocumentPatchService::apply(
+            &projectDocument, resolvedPatch, dryRun, pictureDatabasePath);
+    } else {
+        QString validationError;
+        if (!ProjectStorage::validateProjectArtifacts(
+                &projectDocument, &validationError)) {
+            return failure(QStringLiteral("source_patch_preflight_failed"),
+                           validationError);
+        }
+        result.success = true;
+        result.message = dryRun
+            ? QStringLiteral("Source project patch validation succeeded.")
+            : QStringLiteral("Source project patch staged successfully.");
+        result.details.insert(QStringLiteral("dryRun"), dryRun);
+    }
+    result.details.insert(QStringLiteral("projectUpdated"),
+                          patch.contains(QStringLiteral("project")));
+    result.details.insert(QStringLiteral("devicesReplaced"),
+                          patch.contains(QStringLiteral("devices")));
+    QJsonArray sourceChangePreview =
+        result.details.value(QStringLiteral("changePreview")).toArray();
+    if (patch.contains(QStringLiteral("project"))) {
+        sourceChangePreview.prepend(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("project")},
+            {QStringLiteral("mode"), QStringLiteral("update")}
+        });
+    }
+    if (patch.contains(QStringLiteral("devices"))) {
+        sourceChangePreview.prepend(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("devices")},
+            {QStringLiteral("mode"), QStringLiteral("replace")},
+            {QStringLiteral("count"),
+             patch.value(QStringLiteral("devices")).toArray().size()}
+        });
+    }
+    result.details.insert(QStringLiteral("changePreview"),
+                          sourceChangePreview);
+    if (!result.success || dryRun) {
+        result.details.insert(QStringLiteral("sourceProjectPath"), sourcePath);
+        result.details.insert(QStringLiteral("published"), false);
+        result.details.insert(QStringLiteral("projectRevision"),
+                              beforeRevision);
+        return result;
+    }
+
+    const QString taskDirectory =
+        QDir::home().absoluteFilePath(
+            QStringLiteral(".touchnet/tasks/%1").arg(operationId));
+    const QString backupManifestPath =
+        QDir(taskDirectory).absoluteFilePath(
+            QStringLiteral("source-before-v2/project.tnp"));
+    if (!QFileInfo::exists(backupManifestPath)) {
+        QString backupError;
+        if (!SourceProjectStorage::cloneProject(
+                sourcePath, backupManifestPath, &backupError)) {
+            return failure(QStringLiteral("source_patch_backup_failed"), backupError);
+        }
+    }
+
+    const QJsonObject projectPatch = patch.value(QStringLiteral("project")).toObject();
+    const bool hasPidLoopsPatch = projectPatch.contains(QStringLiteral("pidLoops"));
+    const bool pidLoopsOnlyPatch = hasPidLoopsPatch
+        && projectPatch.size() == 1
+        && !patch.contains(QStringLiteral("devices"))
+        && !hasDocumentMutation;
+    QString saveError;
+    if (pidLoopsOnlyPatch) {
+        if (!persistPidLoops(sourcePath,
+                             projectPatch.value(QStringLiteral("pidLoops")).toArray(),
+                             &saveError)) {
+            return failure(QStringLiteral("source_patch_pid_persist_failed"), saveError);
+        }
+    } else if (!SourceProjectStorage::saveProject(
+                   &projectDocument, sourcePath, manifest, &saveError)) {
+        QString resourceRollbackError;
+        rollbackImportedResources(
+            result, pictureDatabasePath, &resourceRollbackError);
+        ProjectDocumentPatchResult publishFailure =
+            failure(QStringLiteral("source_patch_publish_failed"), saveError);
+        publishFailure.details.insert(
+            QStringLiteral("resourceRollbackError"), resourceRollbackError);
+        return publishFailure;
+    } else if (hasPidLoopsPatch
+               && !persistPidLoops(sourcePath,
+                                   projectPatch.value(QStringLiteral("pidLoops")).toArray(),
+                                   &saveError)) {
+        QString restoreError;
+        const bool restored =
+            restoreSource(sourcePath, backupManifestPath, &restoreError);
+        QString resourceRollbackError;
+        rollbackImportedResources(
+            result, pictureDatabasePath, &resourceRollbackError);
+        ProjectDocumentPatchResult publishFailure =
+            failure(QStringLiteral("source_patch_pid_persist_failed"), saveError);
+        publishFailure.details.insert(QStringLiteral("restored"), restored);
+        publishFailure.details.insert(QStringLiteral("restoreError"), restoreError);
+        publishFailure.details.insert(
+            QStringLiteral("resourceRollbackError"), resourceRollbackError);
+        return publishFailure;
+    }
+
+    const SourceProjectValidationResult validation =
+        SourceProjectValidator::validate(sourcePath, true);
+    if (!validation.isValid()) {
+        QString restoreError;
+        const bool restored =
+            restoreSource(sourcePath, backupManifestPath, &restoreError);
+        QString resourceRollbackError;
+        rollbackImportedResources(
+            result, pictureDatabasePath, &resourceRollbackError);
+        ProjectDocumentPatchResult validationFailure =
+            failure(QStringLiteral("source_patch_verification_failed"),
+                    validation.errors.join(QLatin1Char('\n')));
+        validationFailure.details.insert(QStringLiteral("restored"), restored);
+        validationFailure.details.insert(QStringLiteral("restoreError"), restoreError);
+        validationFailure.details.insert(QStringLiteral("backupManifestPath"),
+                                         backupManifestPath);
+        validationFailure.details.insert(
+            QStringLiteral("resourceRollbackError"), resourceRollbackError);
+        validationFailure.details.insert(
+            QStringLiteral("diagnostics"),
+            validationDiagnostics(validation));
+        return validationFailure;
+    }
+
+    SourceProjectManifest publishedManifest;
+    QString manifestError;
+    if (!SourceProjectManifest::load(
+            sourcePath, &publishedManifest, &manifestError)) {
+        return failure(QStringLiteral("source_patch_reload_failed"), manifestError);
+    }
+    const FileHashes afterHashes = captureHashes(sourcePath, publishedManifest);
+    const QString afterRevision = projectRevision(afterHashes);
+    result.message = QStringLiteral("Source project patch published successfully.");
+    result.details.insert(QStringLiteral("saved"), true);
+    result.details.insert(QStringLiteral("published"), true);
+    result.details.insert(QStringLiteral("sourceProjectPath"), sourcePath);
+    result.details.insert(QStringLiteral("backupManifestPath"), backupManifestPath);
+    result.details.insert(QStringLiteral("fileChanges"),
+                          createFileChanges(beforeHashes, afterHashes));
+    result.details.insert(QStringLiteral("beforeProjectRevision"),
+                          beforeRevision);
+    result.details.insert(QStringLiteral("projectRevision"), afterRevision);
+    result.details.insert(QStringLiteral("pageCount"), validation.pageCount);
+    result.details.insert(QStringLiteral("deviceCount"), validation.deviceCount);
+    result.details.insert(QStringLiteral("eventCount"), validation.eventCount);
+    result.details.insert(QStringLiteral("historyTaskCount"),
+                          validation.historyTaskCount);
+    result.details.insert(QStringLiteral("recipeCount"), validation.recipeCount);
+    return result;
+}
+
+ProjectDocumentPatchResult SourceProjectPatchService::restoreBackup(
+    const QString &manifestFilePath,
+    const QString &backupManifestFilePath)
+{
+    const QString sourcePath = normalizedPath(manifestFilePath);
+    const QString backupPath = normalizedPath(backupManifestFilePath);
+    QString restoreError;
+    if (!restoreSource(sourcePath, backupPath, &restoreError)) {
+        return failure(QStringLiteral("source_patch_restore_failed"), restoreError);
+    }
+    const SourceProjectValidationResult validation =
+        SourceProjectValidator::validate(sourcePath, true);
+    if (!validation.isValid()) {
+        return failure(QStringLiteral("source_patch_restore_verification_failed"),
+                       validation.errors.join(QLatin1Char('\n')));
+    }
+    ProjectDocumentPatchResult result;
+    result.success = true;
+    result.message = QStringLiteral("Source project backup restored successfully.");
+    result.details.insert(QStringLiteral("sourceProjectPath"), sourcePath);
+    result.details.insert(QStringLiteral("backupManifestPath"), backupPath);
+    result.details.insert(QStringLiteral("restored"), true);
+    return result;
+}

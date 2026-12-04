@@ -1,0 +1,459 @@
+#include "workspace/GraphicalQuerySqlBuilder.h"
+
+#include "common/ComparisonOperator.h"
+#include "workspace/GraphicalQueryMetadata.h"
+
+#include <QRegularExpression>
+#include <QHash>
+#include <QSet>
+#include <QStringList>
+#include <QtGlobal>
+
+#include <algorithm>
+#include <functional>
+#include <utility>
+
+namespace {
+
+bool identifierValid(const QString &identifier, bool qualified = false)
+{
+    const QStringList parts = qualified ? identifier.split(QLatin1Char('.'))
+                                        : QStringList{identifier};
+    static const QRegularExpression pattern(
+        QStringLiteral("^[A-Za-z_][A-Za-z0-9_$]*$"));
+    if (parts.isEmpty()) return false;
+    for (const QString &part : parts) {
+        if (!pattern.match(part.trimmed()).hasMatch()) return false;
+    }
+    return true;
+}
+
+QString quotedIdentifier(const QString &identifier,
+                         GraphicalQueryDatabaseType databaseType,
+                         bool qualified = false)
+{
+    const QStringList parts = qualified ? identifier.split(QLatin1Char('.'))
+                                        : QStringList{identifier};
+    QStringList quoted;
+    for (QString part : parts) {
+        part = part.trimmed();
+        if (part.isEmpty()) return {};
+        switch (databaseType) {
+        case GraphicalQueryDatabaseType::SqlServer:
+            part.replace(QLatin1Char(']'), QStringLiteral("]]"));
+            quoted.push_back(QLatin1Char('[') + part + QLatin1Char(']'));
+            break;
+        case GraphicalQueryDatabaseType::MySql:
+            part.replace(QLatin1Char('`'), QStringLiteral("``"));
+            quoted.push_back(QLatin1Char('`') + part + QLatin1Char('`'));
+            break;
+        case GraphicalQueryDatabaseType::PostgreSql:
+        case GraphicalQueryDatabaseType::Oracle:
+        case GraphicalQueryDatabaseType::Db2:
+        case GraphicalQueryDatabaseType::Sqlite:
+            part.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+            quoted.push_back(QLatin1Char('"') + part + QLatin1Char('"'));
+            break;
+        default:
+            if (!identifierValid(part)) return {};
+            quoted.push_back(part);
+            break;
+        }
+    }
+    return quoted.join(QLatin1Char('.'));
+}
+
+QString fieldExpression(const QVariantMap &field,
+                        const QHash<QString, QString> &aliases,
+                        GraphicalQueryDatabaseType databaseType,
+                        QString *error)
+{
+    const QString table = field.value(QStringLiteral("table")).toString().trimmed();
+    const QString name = field.value(QStringLiteral("field")).toString().trimmed();
+    const QString quotedName = quotedIdentifier(name, databaseType);
+    if (!aliases.contains(table) || quotedName.isEmpty()) {
+        if (error != nullptr) *error = QStringLiteral("Invalid query field: %1.%2").arg(table, name);
+        return {};
+    }
+    return aliases.value(table) + QLatin1Char('.') + quotedName;
+}
+
+QString conditionSql(const QVariantMap &node,
+                     const QHash<QString, QString> &aliases,
+                     GraphicalQueryDatabaseType databaseType,
+                     QVariantList *parameters,
+                     int *parameterIndex,
+                     QString *error)
+{
+    const QString nodeType = node.value(QStringLiteral("type"), QStringLiteral("condition")).toString();
+    if (nodeType == QStringLiteral("group")) {
+        const QString logic = node.value(QStringLiteral("logic"), QStringLiteral("and")).toString().toLower();
+        if (logic != QStringLiteral("and") && logic != QStringLiteral("or")) {
+            if (error != nullptr) *error = QStringLiteral("Invalid condition group logic.");
+            return {};
+        }
+        QStringList children;
+        for (const QVariant &childValue : node.value(QStringLiteral("children")).toList()) {
+            const QString child = conditionSql(childValue.toMap(), aliases, databaseType, parameters,
+                                               parameterIndex, error);
+            if (error != nullptr && !error->isEmpty()) return {};
+            if (!child.isEmpty()) children.push_back(child);
+        }
+        if (children.isEmpty()) return {};
+        return QStringLiteral("(%1)").arg(children.join(
+            logic == QStringLiteral("and") ? QStringLiteral(" AND ") : QStringLiteral(" OR ")));
+    }
+
+    const QString left = fieldExpression(node, aliases, databaseType, error);
+    if (left.isEmpty()) return {};
+    const QString op = ComparisonOperator::symbol(
+        node.value(QStringLiteral("operator"), QStringLiteral("==")).toString());
+    if (op == QStringLiteral("isNull")) return left + QStringLiteral(" IS NULL");
+    if (op == QStringLiteral("isNotNull")) return left + QStringLiteral(" IS NOT NULL");
+
+    static const QHash<QString, QString> operators{
+        {QStringLiteral("=="), QStringLiteral("=")},
+        {QStringLiteral("!="), QStringLiteral("<>")},
+        {QStringLiteral(">"), QStringLiteral(">")},
+        {QStringLiteral(">="), QStringLiteral(">=")},
+        {QStringLiteral("<"), QStringLiteral("<")},
+        {QStringLiteral("<="), QStringLiteral("<=")},
+        {QStringLiteral("contains"), QStringLiteral("LIKE")},
+        {QStringLiteral("startsWith"), QStringLiteral("LIKE")},
+        {QStringLiteral("endsWith"), QStringLiteral("LIKE")}
+    };
+    if (!operators.contains(op)) {
+        if (error != nullptr) *error = QStringLiteral("Invalid condition operator: %1").arg(op);
+        return {};
+    }
+
+    const QString parameterName = QStringLiteral("p%1").arg(++(*parameterIndex));
+    QVariantMap parameter = node.value(QStringLiteral("source")).toMap();
+    const QString sourceType = parameter.value(QStringLiteral("type"), QStringLiteral("constant")).toString();
+    parameter.insert(QStringLiteral("field"), parameterName);
+    if (sourceType == QStringLiteral("constant")) {
+        parameter.insert(QStringLiteral("source"), QStringLiteral("input"));
+        parameter.insert(QStringLiteral("input"), parameter.value(QStringLiteral("value")));
+    } else if (sourceType == QStringLiteral("control")) {
+        parameter.insert(QStringLiteral("source"), QStringLiteral("control"));
+    } else if (sourceType == QStringLiteral("address")) {
+        parameter.insert(QStringLiteral("source"), QStringLiteral("address"));
+    } else {
+        if (error != nullptr) *error = QStringLiteral("Invalid condition value source: %1").arg(sourceType);
+        return {};
+    }
+    if (op == QStringLiteral("contains") || op == QStringLiteral("startsWith")
+        || op == QStringLiteral("endsWith")) {
+        parameter.insert(QStringLiteral("matchMode"), op);
+    }
+    const QString otlType = node.value(QStringLiteral("otlType")).toString().trimmed();
+    static const QRegularExpression otlTypePattern(
+        QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*(?:\\[[0-9]+\\]|\\([0-9]+\\))?$"));
+    if (!otlTypePattern.match(otlType).hasMatch()) {
+        if (error != nullptr) {
+            *error = QStringLiteral("Missing or invalid OTL type for field: %1.%2")
+                         .arg(node.value(QStringLiteral("table")).toString(),
+                              node.value(QStringLiteral("field")).toString());
+        }
+        return {};
+    }
+    parameters->push_back(parameter);
+    return QStringLiteral("%1 %2 :%3<%4>")
+        .arg(left, operators.value(op), parameterName, otlType);
+}
+
+} // namespace
+
+bool GraphicalQuerySqlBuilder::build(const QVariantMap &visualQuery,
+                                     QVariantMap *runtimeConfig,
+                                     QString *errorMessage)
+{
+    if (runtimeConfig == nullptr) return false;
+    if (errorMessage != nullptr) errorMessage->clear();
+    const auto fail = [errorMessage](const QString &message) {
+        if (errorMessage != nullptr) *errorMessage = message;
+        return false;
+    };
+
+    QVariantList tableValues = visualQuery.value(QStringLiteral("tables")).toList();
+    if (tableValues.isEmpty()) return fail(QStringLiteral("Add a main table first."));
+    const GraphicalQueryDatabaseType databaseType = graphicalQueryDatabaseType(
+        visualQuery.value(QStringLiteral("database_type")).toString());
+    for (int index = 1; index < tableValues.size(); ++index) {
+        if (tableValues.at(index).toMap().value(QStringLiteral("is_main")).toBool()) {
+            tableValues.prepend(tableValues.takeAt(index));
+            break;
+        }
+    }
+    QHash<QString, QString> aliases;
+    QHash<QString, QSet<QString>> declaredFields;
+    QStringList fromTables;
+    for (int i = 0; i < tableValues.size(); ++i) {
+        const QVariantMap table = tableValues.at(i).toMap();
+        const QString name = table.value(QStringLiteral("table_name")).toString().trimmed();
+        QString alias = table.value(QStringLiteral("alias")).toString().trimmed();
+        if (alias.isEmpty()) alias = QStringLiteral("t%1").arg(i + 1);
+        const QString quotedTable = quotedIdentifier(name, databaseType, true);
+        if (quotedTable.isEmpty() || !identifierValid(alias))
+            return fail(QStringLiteral("Invalid table name or alias: %1 / %2").arg(name, alias));
+        if (aliases.contains(name) || aliases.values().contains(alias))
+            return fail(QStringLiteral("Duplicate table name or alias: %1").arg(name));
+        aliases.insert(name, alias);
+        QSet<QString> fields;
+        for (const QVariant &fieldValue : table.value(QStringLiteral("fields")).toList())
+            fields.insert(fieldValue.toMap().value(QStringLiteral("field_name")).toString());
+        declaredFields.insert(name, fields);
+        fromTables.push_back(QStringLiteral("%1 %2").arg(quotedTable, alias));
+    }
+    const auto fieldExists = [&declaredFields](const QVariantMap &field) {
+        const QString table = field.value(QStringLiteral("table")).toString();
+        const QString name = field.value(QStringLiteral("field")).toString();
+        return !table.isEmpty() && !name.isEmpty() && declaredFields.contains(table)
+            && declaredFields.value(table).contains(name);
+    };
+    std::function<bool(const QVariantMap &, QString *)> conditionsValid;
+    conditionsValid = [&conditionsValid, &fieldExists](const QVariantMap &node, QString *missing) {
+        if (node.isEmpty()) return true;
+        if (node.value(QStringLiteral("type"), QStringLiteral("condition")).toString()
+            == QStringLiteral("group")) {
+            for (const QVariant &child : node.value(QStringLiteral("children")).toList()) {
+                if (!conditionsValid(child.toMap(), missing)) return false;
+            }
+            return true;
+        }
+        if (fieldExists(node)) return true;
+        if (missing != nullptr) *missing = QStringLiteral("%1.%2")
+            .arg(node.value(QStringLiteral("table")).toString(),
+                 node.value(QStringLiteral("field")).toString());
+        return false;
+    };
+
+    QStringList selectParts;
+    QVariantList outputs;
+    QVariantMap resultProcessing;
+    QSet<QString> resultNames;
+    QSet<QString> nonAggregateFields;
+    bool hasAggregate = false;
+    for (const QVariant &resultValue : visualQuery.value(QStringLiteral("results")).toList()) {
+        const QVariantMap result = resultValue.toMap();
+        if (!fieldExists(result))
+            return fail(QStringLiteral("Result field no longer exists: %1.%2")
+                .arg(result.value(QStringLiteral("table")).toString(),
+                     result.value(QStringLiteral("field")).toString()));
+        QString fieldError;
+        QString expression = fieldExpression(result, aliases, databaseType, &fieldError);
+        if (expression.isEmpty()) return fail(fieldError);
+        const QString aggregate = result.value(QStringLiteral("aggregate")).toString().toUpper();
+        if (!aggregate.isEmpty() && aggregate != QStringLiteral("NONE")) {
+            static const QSet<QString> supported{
+                QStringLiteral("SUM"), QStringLiteral("COUNT"), QStringLiteral("AVG"),
+                QStringLiteral("MIN"), QStringLiteral("MAX")};
+            if (!supported.contains(aggregate))
+                return fail(QStringLiteral("Invalid aggregate: %1").arg(aggregate));
+            const QString dataType = result.value(QStringLiteral("dataType")).toString().toLower();
+            const bool numeric = dataType.contains(QStringLiteral("int"))
+                || dataType.contains(QStringLiteral("decimal"))
+                || dataType.contains(QStringLiteral("numeric"))
+                || dataType.contains(QStringLiteral("float"))
+                || dataType.contains(QStringLiteral("double"))
+                || dataType.contains(QStringLiteral("real"))
+                || dataType.contains(QStringLiteral("money"))
+                || dataType.contains(QStringLiteral("number"));
+            if ((aggregate == QStringLiteral("SUM") || aggregate == QStringLiteral("AVG")) && !numeric)
+                return fail(QStringLiteral("Aggregate %1 requires a numeric field: %2.%3")
+                    .arg(aggregate, result.value(QStringLiteral("table")).toString(),
+                         result.value(QStringLiteral("field")).toString()));
+            hasAggregate = true;
+            expression = QStringLiteral("%1(%2)").arg(aggregate, expression);
+        } else {
+            nonAggregateFields.insert(QStringLiteral("%1.%2")
+                .arg(result.value(QStringLiteral("table")).toString(),
+                     result.value(QStringLiteral("field")).toString()));
+        }
+        QString resultName = result.value(QStringLiteral("name")).toString().trimmed();
+        if (resultName.isEmpty()) resultName = result.value(QStringLiteral("field")).toString().trimmed();
+        if (!identifierValid(resultName) || resultNames.contains(resultName))
+            return fail(QStringLiteral("Invalid or duplicate result name: %1").arg(resultName));
+        resultNames.insert(resultName);
+        selectParts.push_back(QStringLiteral("%1 AS %2").arg(expression, resultName));
+        const QVariantList processing = result.value(QStringLiteral("processing")).toList();
+        if (!processing.isEmpty()) resultProcessing.insert(resultName, processing);
+        const QVariantMap output = result.value(QStringLiteral("output")).toMap();
+        if (!output.isEmpty() && output.value(QStringLiteral("targetType")).toString() != QStringLiteral("none")) {
+            const QString targetType = output.value(QStringLiteral("targetType")).toString();
+            if (targetType == QStringLiteral("control")) {
+                if (output.value(QStringLiteral("targetControlId")).toString().trimmed().isEmpty())
+                    return fail(QStringLiteral("Output control is missing for result field: %1").arg(resultName));
+            } else if (targetType == QStringLiteral("address")) {
+                if (output.value(QStringLiteral("targetAddress")).toMap().isEmpty())
+                    return fail(QStringLiteral("Output address is missing for result field: %1").arg(resultName));
+            } else {
+                return fail(QStringLiteral("Invalid output target type: %1").arg(targetType));
+            }
+            QVariantMap mapped = output;
+            mapped.insert(QStringLiteral("field"), resultName);
+            mapped.insert(QStringLiteral("processing"), processing);
+            outputs.push_back(mapped);
+        }
+    }
+    if (selectParts.isEmpty()) return fail(QStringLiteral("Select at least one result field."));
+
+    QString sql = QStringLiteral("SELECT ");
+    if (visualQuery.value(QStringLiteral("distinct")).toBool()) sql += QStringLiteral("DISTINCT ");
+    sql += selectParts.join(QStringLiteral(", "));
+    sql += QStringLiteral(" FROM ") + fromTables.first();
+
+    QSet<QString> joinedTables{
+        tableValues.first().toMap().value(QStringLiteral("table_name")).toString()};
+    QVariantList pendingJoins = visualQuery.value(QStringLiteral("joins")).toList();
+    static const QSet<QString> joinTypes{
+        QStringLiteral("INNER JOIN"), QStringLiteral("LEFT JOIN"), QStringLiteral("RIGHT JOIN")};
+    while (!pendingJoins.isEmpty()) {
+        bool progressed = false;
+        for (int index = pendingJoins.size() - 1; index >= 0; --index) {
+            const QVariantMap join = pendingJoins.at(index).toMap();
+            const QString rightTable = join.value(QStringLiteral("rightTable")).toString().trimmed();
+            const QString leftTable = join.value(QStringLiteral("leftTable")).toString().trimmed();
+            const QString leftField = join.value(QStringLiteral("leftField")).toString().trimmed();
+            const QString rightField = join.value(QStringLiteral("rightField")).toString().trimmed();
+            QString joinType = join.value(QStringLiteral("joinType"),
+                                          QStringLiteral("LEFT JOIN")).toString().toUpper();
+            const QString configuredJoinType = joinType;
+            if (!aliases.contains(leftTable) || !aliases.contains(rightTable)
+                || !declaredFields.value(leftTable).contains(leftField)
+                || !declaredFields.value(rightTable).contains(rightField)
+                || quotedIdentifier(leftField, databaseType).isEmpty()
+                || quotedIdentifier(rightField, databaseType).isEmpty()
+                || !joinTypes.contains(joinType)) {
+                return fail(QStringLiteral("Invalid join configuration."));
+            }
+            const bool leftJoined = joinedTables.contains(leftTable);
+            const bool rightJoined = joinedTables.contains(rightTable);
+            if (!leftJoined && !rightJoined) continue;
+            if (leftJoined && rightJoined) {
+                pendingJoins.removeAt(index);
+                progressed = true;
+                continue;
+            }
+            QString addedTable = rightTable;
+            QString joinedTable = leftTable;
+            if (rightJoined) {
+                addedTable = leftTable;
+                joinedTable = rightTable;
+                if (joinType == QStringLiteral("LEFT JOIN")) joinType = QStringLiteral("RIGHT JOIN");
+                else if (joinType == QStringLiteral("RIGHT JOIN")) joinType = QStringLiteral("LEFT JOIN");
+            }
+            const QString quotedAddedTable = quotedIdentifier(addedTable, databaseType, true);
+            QStringList predicates;
+            QList<int> consumed;
+            for (int candidateIndex = pendingJoins.size() - 1; candidateIndex >= 0; --candidateIndex) {
+                const QVariantMap candidate = pendingJoins.at(candidateIndex).toMap();
+                const QString candidateLeftTable = candidate.value(QStringLiteral("leftTable")).toString().trimmed();
+                const QString candidateRightTable = candidate.value(QStringLiteral("rightTable")).toString().trimmed();
+                const QString candidateType = candidate.value(QStringLiteral("joinType"),
+                    QStringLiteral("LEFT JOIN")).toString().toUpper();
+                if (candidateLeftTable != leftTable || candidateRightTable != rightTable
+                    || candidateType != configuredJoinType) continue;
+                const QString candidateJoinedField = candidate.value(leftJoined
+                    ? QStringLiteral("leftField") : QStringLiteral("rightField")).toString().trimmed();
+                const QString candidateAddedField = candidate.value(leftJoined
+                    ? QStringLiteral("rightField") : QStringLiteral("leftField")).toString().trimmed();
+                const QString quotedJoinedField = quotedIdentifier(candidateJoinedField, databaseType);
+                const QString quotedAddedField = quotedIdentifier(candidateAddedField, databaseType);
+                if (quotedJoinedField.isEmpty() || quotedAddedField.isEmpty())
+                    return fail(QStringLiteral("Invalid join configuration."));
+                predicates.push_front(QStringLiteral("%1.%2 = %3.%4")
+                    .arg(aliases.value(joinedTable), quotedJoinedField,
+                         aliases.value(addedTable), quotedAddedField));
+                consumed.push_back(candidateIndex);
+            }
+            sql += QStringLiteral(" %1 %2 %3 ON %4")
+                .arg(joinType, quotedAddedTable, aliases.value(addedTable),
+                     predicates.join(QStringLiteral(" AND ")));
+            joinedTables.insert(addedTable);
+            std::sort(consumed.begin(), consumed.end(), std::greater<int>());
+            for (int consumedIndex : std::as_const(consumed)) pendingJoins.removeAt(consumedIndex);
+            index = pendingJoins.size();
+            progressed = true;
+        }
+        if (!progressed) break;
+    }
+    if (joinedTables.size() != aliases.size())
+        return fail(QStringLiteral("Every child table must have a join."));
+
+    QVariantList parameters;
+    int parameterIndex = 0;
+    QString conditionError;
+    const QVariantMap conditionRoot = visualQuery.value(QStringLiteral("conditions")).toMap();
+    QString missingConditionField;
+    if (!conditionsValid(conditionRoot, &missingConditionField))
+        return fail(QStringLiteral("Condition field no longer exists: %1").arg(missingConditionField));
+    const QString where = conditionSql(conditionRoot,
+                                       aliases, databaseType, &parameters,
+                                       &parameterIndex, &conditionError);
+    if (!conditionError.isEmpty()) return fail(conditionError);
+    if (!where.isEmpty()) sql += QStringLiteral(" WHERE ") + where;
+
+    QStringList groupParts;
+    QSet<QString> groupedFields;
+    for (const QVariant &groupValue : visualQuery.value(QStringLiteral("groups")).toList()) {
+        const QVariantMap group = groupValue.toMap();
+        if (!fieldExists(group))
+            return fail(QStringLiteral("Group field no longer exists: %1.%2")
+                .arg(group.value(QStringLiteral("table")).toString(),
+                     group.value(QStringLiteral("field")).toString()));
+        QString fieldError;
+        const QString expression = fieldExpression(group, aliases, databaseType, &fieldError);
+        if (expression.isEmpty()) return fail(fieldError);
+        groupParts.push_back(expression);
+        groupedFields.insert(QStringLiteral("%1.%2")
+            .arg(group.value(QStringLiteral("table")).toString(),
+                 group.value(QStringLiteral("field")).toString()));
+    }
+    if (hasAggregate) {
+        for (const QString &field : std::as_const(nonAggregateFields)) {
+            if (!groupedFields.contains(field))
+                return fail(QStringLiteral("Non-aggregate result field must be grouped: %1").arg(field));
+        }
+    }
+    if (!groupParts.isEmpty()) sql += QStringLiteral(" GROUP BY ") + groupParts.join(QStringLiteral(", "));
+
+    QStringList orderParts;
+    for (const QVariant &sortValue : visualQuery.value(QStringLiteral("sorts")).toList()) {
+        const QVariantMap sort = sortValue.toMap();
+        if (!fieldExists(sort))
+            return fail(QStringLiteral("Sort field no longer exists: %1.%2")
+                .arg(sort.value(QStringLiteral("table")).toString(),
+                     sort.value(QStringLiteral("field")).toString()));
+        QString fieldError;
+        const QString expression = fieldExpression(sort, aliases, databaseType, &fieldError);
+        if (expression.isEmpty()) return fail(fieldError);
+        const QString direction = sort.value(QStringLiteral("direction"), QStringLiteral("ASC")).toString().toUpper();
+        if (direction != QStringLiteral("ASC") && direction != QStringLiteral("DESC"))
+            return fail(QStringLiteral("Invalid sort direction."));
+        orderParts.push_back(expression + QLatin1Char(' ') + direction);
+    }
+    if (!orderParts.isEmpty()) sql += QStringLiteral(" ORDER BY ") + orderParts.join(QStringLiteral(", "));
+
+    QVariantMap config;
+    config.insert(QStringLiteral("sql"), sql);
+    config.insert(QStringLiteral("parameters"), parameters);
+    config.insert(QStringLiteral("start"), qMax(0, visualQuery.value(QStringLiteral("start"), 0).toInt()));
+    config.insert(QStringLiteral("count"), qMax(1, visualQuery.value(QStringLiteral("count"), 100).toInt()));
+    config.insert(QStringLiteral("fillGrid"), visualQuery.value(QStringLiteral("fillGrid")).toBool());
+    config.insert(QStringLiteral("gridTarget"), visualQuery.value(QStringLiteral("gridTarget")).toString());
+    if (config.value(QStringLiteral("fillGrid")).toBool()
+        && config.value(QStringLiteral("gridTarget")).toString().trimmed().isEmpty())
+        return fail(QStringLiteral("Grid target is required when grid output is enabled."));
+    config.insert(QStringLiteral("writeTargets"),
+                  visualQuery.value(QStringLiteral("writeTargets")).toBool() && !outputs.isEmpty());
+    if (!config.value(QStringLiteral("fillGrid")).toBool()
+        && visualQuery.value(QStringLiteral("writeTargets")).toBool()
+        && outputs.isEmpty())
+        return fail(QStringLiteral("Configure at least one output target first."));
+    config.insert(QStringLiteral("outputs"), outputs);
+    config.insert(QStringLiteral("resultProcessing"), resultProcessing);
+    config.insert(QStringLiteral("visualQuery"), visualQuery);
+    *runtimeConfig = config;
+    return true;
+}

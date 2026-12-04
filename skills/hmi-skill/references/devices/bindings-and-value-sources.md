@@ -1,0 +1,111 @@
+# 控件读写绑定和通用值来源
+
+完整控件外层结构见控件专题和 catalog；本文件中的片段放入相应控件属性或动作参数，不能把它们当独立页面根对象。
+
+外部 DSH 绑定已登记点位时，按[统一流程](device-point-binding-workflow.md)一次解析真实 pointId，再用 `binding.set/binding.batch`。用户明确指定直接地址或表达式、以及图表系列等专属嵌套载荷时，仍按目标控件契约用已有 `page_builder` 修改；不为迁就点位工具增加采集点。直接地址与已登记点位绑定是不同分支，不把所有值来源硬塞进 `binding.set`。
+
+## 控件设备读取
+
+用户说“绑定到某点位”时，先按当前设备与稳定pointId解析该点，再按目标控件保存真实地址载荷。常见readDevice/writeDevice保存deviceId、segment、address、type、length、bitStart，而非永久跟随pointId；源点dataType对应绑定type，不要把pointId、显示名或IP填进deviceId/address。工程另有页面variableId绑定及Lua ByID调用，应按各自契约区分，不能一律当直接地址。批量和改地址/删除的联动规则见[统一流程](device-point-binding-workflow.md)。
+
+典型地址载荷：
+
+```json
+{
+  "readDevice": {
+    "enabled": true,
+    "deviceId": "1001",
+    "segment": "4x",
+    "address": "0",
+    "type": "UINT16",
+    "length": 1,
+    "bitStart": -1
+  },
+  "source": {"type":"UINT16","length":1,"bitStart":-1,"editableSegment":false},
+  "expressionEnabled": false,
+  "readExpression": ""
+}
+```
+
+deviceId 引用内部 ID，不能填 deviceCode 或 IP。address 仍是字符串；type/length 明确保存，不依赖默认猜测。readDevice 和 source 内重复的 type/length/bitStart 应同步。不同控件的属性保存位置可能在 binding 子对象或直接 props 中，严格按该控件 catalog 示例，不能一律包成同一种结构。图表曲线等还会在列表项中嵌套 binding。
+
+读取不要求先创建一个命名采集点，运行器可走直接地址服务；若需要点位历史、上报或 ID 访问，应另有 points 定义。
+
+## 写入目标
+
+```json
+{"writeDevice":{"enabled":true,"useDiffAddress":true,"deviceId":"1001","segment":"4x","address":"2","type":"UINT16","length":1,"bitStart":-1}}
+```
+
+useDiffAddress=true 表示显式写不同地址；false 时相关控件可复用读地址，具体跟随控件契约。没有写功能的指示控件应禁用写目标。输出必须是可写的实际地址；常量、Lua 表达式、只读 3x/1x 不能当写入目的地。写入值可来自下面的 ValueSource，但目标和输入必须分开建模。
+
+注意同名字段的位置：部分控件目录（如listbox）还列出`props.useDiffAddress`，不能据这个顶层开关就假定`props.writeDevice.useDiffAddress`已经存在。实际通用写入助手会检查writeDevice内层标记，并在允许复用时考虑读地址。需要显式写不同地址时保存完整一致的writeDevice，按该控件的原生格式同步相关开关；读地址为空的个例可能仍能写入，不等于两个位置可任意互换。不要只因默认快照未列某个可选内层字段就删除已有合法地址信息。
+
+同地址的单选listbox可同时启用readDevice和writeDevice，两个地址载荷保持相同的deviceId/segment/address/type/length，并按其原生格式保存一致的useDiffAddress=false；不把“同地址”误配成关闭读取或禁止用户写入。另一控件/脚本真实写入后，由正常绑定读取刷新显示，不重复触发该列表的用户选择动作。最近控件写失败标志和读取质量分开判断，详见[选择控件的读写与回滚语义](../pages/property-selection-and-color.md)。本机LOCAL/UINT16证据不能推定所有协议、数据类型和异步乱序分支已通过。
+
+## 通用 ValueSource
+
+统一结构为 `sourceType` 与同名 payload，保留 JSON 数字、布尔值、对象和数组的真实类型。
+
+```json
+{"sourceType":"constant","constant":{"value":25}}
+```
+
+```json
+{"sourceType":"deviceVariable","deviceVariable":{"deviceId":"0","segment":"LW","address":"0","type":"UINT16","length":1,"bitStart":-1}}
+```
+
+```json
+{"sourceType":"controlProperty","controlProperty":{"controlId":"input_setpoint","property":"value"}}
+```
+
+```json
+{"sourceType":"function","function":{"language":"lua","code":"return 25"}}
+```
+
+常量 true 与字符串 "true" 不等价。controlProperty 引用当前页面有效控件 ID；特殊表格来源还带 widgetType/extType/extValue 等字段，应读取表格专题。function/expression 的执行依赖页面 Lua 环境，不是 JavaScript；不要把 React 表达式或 eval 字符串直接填入。
+
+运行器还处理 manual（prompt/defaultValue/inputType）、systemVariable（id）、expression、special；仅在目标功能的 catalog 或专题明确使用时生成，不能认为每个值来源编辑器均展示相同选项。special 保存 `{kind,key}`，具体 kind 如日期、时间等以对应 catalog 为准。
+
+## 本地地址和引用变化
+
+本地 deviceId 固定 `"0"`。LB 是位，LW/RW 是字；数值输入应配 UINT16/REAL32 等真实数据类型，不能把系统变量名称塞入 LW 数字地址。系统变量通过 LSYSVAR/专用 ValueSource，配方通过 RECIPE/配方契约。
+
+### 系统变量的直接读绑定
+
+从 `catalogs/config/system_register_catalog.json` 查到的只读系统变量，可使用 `deviceId:"0"`、`segment:"LSYSVAR"`、`address:<实际变量ID>`、`length:1`。目录中的 `dataType` 是系统值类型，写入控件地址载荷的 `type` 使用设计器对应类型：
+
+| 目录 dataType | readDevice.type / source.type |
+|---|---|
+| `bool` | `BOOL` |
+| `int32` | `INT32` |
+| `uint64` | `UINT64` |
+| `double` | `REAL64` |
+| `string`、`datetime` | `String` |
+| 其它类型 | `Raw`；先核实目标控件适用性，不推测数值宽度 |
+
+例如最近事件确认状态的完整绑定片段如下，放入支持该读绑定的控件属性中；该值的 `-1/0/1` 含义见 [报警](../logic/alarms.md#确认与状态读取)：
+
+```json
+{
+  "readDevice":{"enabled":true,"deviceId":"0","segment":"LSYSVAR","address":"system.alarm.last_event.state","type":"INT32","length":1,"bitStart":-1},
+  "source":{"type":"INT32","length":1,"bitStart":-1,"editableSegment":false},
+  "expressionEnabled":false,
+  "readExpression":""
+}
+```
+
+不需要为系统变量新建采集点，不将它的名称塞入 LW 地址，也不尝试写只读系统值。通用值来源需要系统变量时，使用 `{"sourceType":"systemVariable","systemVariable":{"id":"<实际变量ID>"}}`；这是 ValueSource 对象，不是 readDevice 的替代字段名。
+
+映射依据是 `WorkspacePanel.cpp` 的 `bindingTypeFor` 和系统变量地址载荷构造；实际绑定值由运行端 `binding_service.cpp` 消费。目录类型与控件类型不要直接照抄为小写；此片段本身不证明事件已触发或已确认。
+
+修改某个点的 address 不会自动迁移所有直接地址绑定：它们存的是独立地址载荷。离线修改必须同时检查直接绑定、点位 ID 引用、历史、事件、配方与 Lua；只改 points 数组可能让控件仍读旧地址。
+
+## 源码依据
+
+- `src/workspace/DataBindingPropertyPage.cpp`：`bindingState`。
+- `src/workspace/BitWriteBindingPropertyPage.cpp`：`bindingState` 的 enabled/useDiffAddress。
+- `src/workspace/ValueSourceEditorWidget.cpp`：`setValue`、`value`。
+- `../tn_ai_app/src/runtime/runtime_action_executor.cpp`：`resolveV2Value`，常量、设备地址、控件属性、Lua 表达式、手动输入解析。
+- `../tn_ai_app/src/database/project_db.cpp`：readDevice/source 地址载荷转换。
+- `../tn_ai_app/src/service/binding_service.cpp`：地址描述与绑定值消费。

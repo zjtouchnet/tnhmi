@@ -1,0 +1,696 @@
+#include "workspace/PageTranslationDialog.h"
+
+#include "assistant/service/AssistantModelGateway.h"
+#include "assistant/service/AssistantModelProfileStore.h"
+#include "common/ProjectLanguageCatalog.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/PageDocument.h"
+#include "document/LuaSubDocument.h"
+#include "document/PageTranslationHelper.h"
+#include "document/PageTranslationStorage.h"
+
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSet>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QUuid>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kCheckColumn = 0;
+constexpr int kSourceColumn = 1;
+constexpr int kTranslationColumn = 2;
+constexpr int kDescColumn = 3;
+
+QTableWidgetItem *ensureItem(QTableWidget *tableWidget, int row, int column)
+{
+    if (tableWidget == nullptr || row < 0 || column < 0) {
+        return nullptr;
+    }
+    QTableWidgetItem *item = tableWidget->item(row, column);
+    if (item == nullptr) {
+        item = new QTableWidgetItem();
+        tableWidget->setItem(row, column, item);
+    }
+    return item;
+}
+
+bool hasEntryContent(const PageTranslationEntry &entry)
+{
+    if (!entry.source.trimmed().isEmpty() || !entry.desc.trimmed().isEmpty()) {
+        return true;
+    }
+    for (auto it = entry.translations.constBegin(); it != entry.translations.constEnd(); ++it) {
+        if (!it.value().trimmed().isEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList fixedLanguageIds()
+{
+    QStringList languageIds;
+    for (const ProjectLanguageCatalogEntry &language : projectLanguageCatalog()) {
+        languageIds.push_back(language.id);
+    }
+    return languageIds;
+}
+
+QString languageDisplayText(const QString &languageId)
+{
+    return projectLanguageNativeDisplayName(languageId.trimmed());
+}
+
+QString languagePromptName(const QString &languageId)
+{
+    const QString normalizedId = languageId.trimmed().toLower();
+    for (const ProjectLanguageCatalogEntry &language : projectLanguageCatalog()) {
+        if (language.id == normalizedId) {
+            return language.displayName;
+        }
+    }
+    return languageDisplayText(languageId);
+}
+
+bool parseTranslationResponse(const QString &responseText,
+                              const QVector<int> &expectedRows,
+                              QMap<int, QString> *translations,
+                              QString *errorMessage)
+{
+    if (translations == nullptr) {
+        return false;
+    }
+    translations->clear();
+
+    QString jsonText = responseText.trimmed();
+    if (jsonText.startsWith(QStringLiteral("```"))) {
+        const int firstLineEnd = jsonText.indexOf(QLatin1Char('\n'));
+        if (firstLineEnd >= 0) {
+            jsonText = jsonText.mid(firstLineEnd + 1);
+        }
+        const int closingFence = jsonText.lastIndexOf(QStringLiteral("```"));
+        if (closingFence >= 0) {
+            jsonText = jsonText.left(closingFence);
+        }
+        jsonText = jsonText.trimmed();
+    }
+    const int objectStart = jsonText.indexOf(QLatin1Char('{'));
+    const int objectEnd = jsonText.lastIndexOf(QLatin1Char('}'));
+    if (objectStart < 0 || objectEnd < objectStart) {
+        if (errorMessage) *errorMessage = trs("The AI model did not return translation JSON.");
+        return false;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(
+        jsonText.mid(objectStart, objectEnd - objectStart + 1).toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (errorMessage) {
+            *errorMessage = trs("Failed to parse the AI translation result.")
+                + QStringLiteral("\n") + parseError.errorString();
+        }
+        return false;
+    }
+
+    const QJsonValue values = document.object().value(QStringLiteral("translations"));
+    if (!values.isArray()) {
+        if (errorMessage) *errorMessage = trs("The AI translation result has an invalid format.");
+        return false;
+    }
+    const QSet<int> expectedSet(expectedRows.constBegin(), expectedRows.constEnd());
+    const QJsonArray array = values.toArray();
+    for (const QJsonValue &value : array) {
+        const QJsonObject item = value.toObject();
+        const int row = item.value(QStringLiteral("row")).toInt(-1);
+        const QString translatedText = item.value(QStringLiteral("text")).toString();
+        if (!expectedSet.contains(row) || translations->contains(row)
+            || translatedText.trimmed().isEmpty()) {
+            if (errorMessage) *errorMessage = trs("The AI translation result has an invalid row.");
+            translations->clear();
+            return false;
+        }
+        translations->insert(row, translatedText);
+    }
+    if (translations->size() != expectedRows.size()) {
+        if (errorMessage) *errorMessage = trs("The AI model did not translate every table row.");
+        translations->clear();
+        return false;
+    }
+    return true;
+}
+
+PageTranslationTable reconcileDialogTable(const PageTranslationTable &savedTable,
+                                          const PageTranslationTable &extractedTable)
+{
+    const PageTranslationTable normalizedSaved = normalizePageTranslationTable(savedTable);
+    const PageTranslationTable normalizedExtracted = normalizePageTranslationTable(extractedTable);
+
+    QMap<QString, PageTranslationEntry> entries;
+    for (const PageTranslationEntry &item : normalizedExtracted.items) {
+        entries.insert(item.source, item);
+    }
+
+    for (const PageTranslationEntry &item : normalizedSaved.items) {
+        auto existingIt = entries.find(item.source);
+        if (existingIt != entries.end()) {
+            for (auto translationIt = item.translations.constBegin();
+                 translationIt != item.translations.constEnd();
+                 ++translationIt) {
+                existingIt->translations.insert(translationIt.key(), translationIt.value());
+            }
+            if (existingIt->desc.trimmed().isEmpty()) {
+                existingIt->desc = item.desc.trimmed();
+            }
+            continue;
+        }
+
+        if (item.desc.trimmed().isEmpty()) {
+            entries.insert(item.source, item);
+        }
+    }
+
+    PageTranslationTable result;
+    result.version = 1;
+    for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+        result.items.push_back(it.value());
+    }
+    return result;
+}
+
+PageTranslationTable appendNewEntriesOnly(const PageTranslationTable &currentTable,
+                                          const PageTranslationTable &extractedTable)
+{
+    const PageTranslationTable normalizedCurrent = normalizePageTranslationTable(currentTable);
+    const PageTranslationTable normalizedExtracted = normalizePageTranslationTable(extractedTable);
+
+    QMap<QString, PageTranslationEntry> entries;
+    for (const PageTranslationEntry &item : normalizedCurrent.items) {
+        entries.insert(item.source, item);
+    }
+    for (const PageTranslationEntry &item : normalizedExtracted.items) {
+        if (!entries.contains(item.source)) {
+            entries.insert(item.source, item);
+        }
+    }
+
+    PageTranslationTable result;
+    result.version = 1;
+    for (auto it = entries.constBegin(); it != entries.constEnd(); ++it) {
+        result.items.push_back(it.value());
+    }
+    return result;
+}
+
+PageTranslationScanInput buildScanInput(const PageDocument *document)
+{
+    PageTranslationScanInput input;
+    if (document == nullptr) {
+        return input;
+    }
+    input.windowTitleText = document->windowTitleText();
+    input.widgetRecords = document->widgetRecords();
+    const PageLifecycleConfig &lifecycleConfig = document->pageLifecycleConfig();
+    input.initScriptText = lifecycleConfig.initScript;
+    input.endScriptText = lifecycleConfig.endScript;
+    input.userTimerScriptText = lifecycleConfig.userTimerScript;
+    input.luaScriptText = document->luaDocument() != nullptr ? document->luaDocument()->scriptText() : QString();
+    return input;
+}
+
+} // namespace
+
+PageTranslationDialog::PageTranslationDialog(PageDocument *document, QWidget *parent)
+    : QDialog(parent)
+    , m_document(document)
+{
+    setWindowTitle(trs("Page Translation"));
+    setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+    resize(UiScale::size(920, 560, this));
+    buildUi();
+    loadFromDocument();
+}
+
+PageTranslationDialog::~PageTranslationDialog()
+{
+    m_aiRequestId.clear();
+    if (m_aiProvider) m_aiProvider->cancel();
+}
+
+bool PageTranslationDialog::editPageTranslations(PageDocument *document, QWidget *parent)
+{
+    if (document == nullptr) {
+        return false;
+    }
+
+    PageTranslationDialog dialog(document, parent);
+    return dialog.exec() == QDialog::Accepted;
+}
+
+void PageTranslationDialog::buildUi()
+{
+    auto *rootLayout = new QVBoxLayout(this);
+
+    auto *toolbarLayout = new QHBoxLayout();
+    m_saveButton = new QPushButton(trs("Save"), this);
+    m_reextractButton = new QPushButton(trs("Re-fetch Current Page"), this);
+    m_aiTranslateButton = new QPushButton(trs("AI Translate"), this);
+    m_addButton = new QPushButton(trs("Add"), this);
+    m_deleteButton = new QPushButton(trs("Delete"), this);
+    toolbarLayout->addWidget(m_reextractButton);
+    toolbarLayout->addWidget(m_aiTranslateButton);
+    toolbarLayout->addWidget(m_addButton);
+    toolbarLayout->addWidget(m_deleteButton);
+    toolbarLayout->addStretch(1);
+    rootLayout->addLayout(toolbarLayout);
+
+    auto *hintLabel = new QLabel(
+        trs("For Lua scripts, wrap translatable text with ui:trs(...). Re-fetch scans only ui:trs(...)."),
+        this);
+    hintLabel->setWordWrap(true);
+    rootLayout->addWidget(hintLabel);
+
+    auto *splitter = new QSplitter(Qt::Horizontal, this);
+    splitter->setChildrenCollapsible(false);
+    splitter->setHandleWidth(1);
+
+    m_languageList = new QListWidget(splitter);
+    m_languageList->setFixedWidth(90);
+
+    m_tableWidget = new QTableWidget(splitter);
+    m_tableWidget->setColumnCount(4);
+    m_tableWidget->setHorizontalHeaderLabels(QStringList()
+                                             << QString()
+                                             << trs("Source Text")
+                                             << trs("Translation")
+                                             << trs("Description"));
+    m_tableWidget->verticalHeader()->setVisible(false);
+    m_tableWidget->horizontalHeader()->setSectionResizeMode(kCheckColumn, QHeaderView::Fixed);
+    m_tableWidget->horizontalHeader()->setSectionResizeMode(kSourceColumn, QHeaderView::Stretch);
+    m_tableWidget->horizontalHeader()->setSectionResizeMode(kTranslationColumn, QHeaderView::Stretch);
+    m_tableWidget->horizontalHeader()->setSectionResizeMode(kDescColumn, QHeaderView::Stretch);
+    m_tableWidget->setColumnWidth(kCheckColumn, UiScale::px(36, this));
+    m_tableWidget->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_tableWidget->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_tableWidget->setEditTriggers(QAbstractItemView::CurrentChanged
+                                   | QAbstractItemView::SelectedClicked
+                                   | QAbstractItemView::EditKeyPressed
+                                   | QAbstractItemView::AnyKeyPressed);
+
+    splitter->addWidget(m_languageList);
+    splitter->addWidget(m_tableWidget);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    splitter->setSizes(QList<int>() << 90 << 1000);
+    rootLayout->addWidget(splitter, 1);
+
+    auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+    buttonBox->addButton(m_saveButton, QDialogButtonBox::AcceptRole);
+    connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    rootLayout->addWidget(buttonBox);
+
+    connect(m_saveButton, &QPushButton::clicked, this, &PageTranslationDialog::validateAndAccept);
+    connect(m_reextractButton, &QPushButton::clicked, this, &PageTranslationDialog::reextractCurrentPage);
+    connect(m_aiTranslateButton, &QPushButton::clicked, this, &PageTranslationDialog::translateCurrentLanguage);
+    connect(m_addButton, &QPushButton::clicked, this, &PageTranslationDialog::addEmptyRow);
+    connect(m_deleteButton, &QPushButton::clicked, this, &PageTranslationDialog::removeCheckedRows);
+    connect(m_languageList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *current) {
+        if (m_reloading || current == nullptr) {
+            return;
+        }
+        const QString language = current->data(Qt::UserRole).toString().trimmed();
+        if (language.isEmpty() || language == m_currentLanguage) {
+            return;
+        }
+        saveCurrentTableEdits();
+        m_currentLanguage = language;
+        reloadTable();
+        updateButtonStates();
+    });
+}
+
+void PageTranslationDialog::loadFromDocument()
+{
+    m_table = PageTranslationTable();
+    if (m_document != nullptr && !m_document->langTr().trimmed().isEmpty()) {
+        QString errorMessage;
+        if (!decodePageTranslationTable(m_document->langTr(), &m_table, &errorMessage)) {
+            QMessageBox::warning(this,
+                                 windowTitle(),
+                                 trs("Failed to load page translation data.") + QStringLiteral("\n") + errorMessage);
+            m_table = PageTranslationTable();
+        }
+    }
+
+    m_table = reconcileDialogTable(m_table, scanPageTranslationTable(buildScanInput(m_document)));
+    m_languages = fixedLanguageIds();
+    if (m_currentLanguage.isEmpty() || !m_languages.contains(m_currentLanguage)) {
+        m_currentLanguage = m_languages.value(0, QStringLiteral("cn"));
+    }
+    reloadLanguageList();
+    reloadTable();
+    updateButtonStates();
+}
+
+void PageTranslationDialog::saveCurrentTableEdits()
+{
+    if (m_reloading || m_tableWidget == nullptr) {
+        return;
+    }
+    if (m_currentLanguage.isEmpty()) {
+        return;
+    }
+
+    QVector<PageTranslationEntry> items;
+    items.reserve(m_tableWidget->rowCount());
+    for (int row = 0; row < m_tableWidget->rowCount(); ++row) {
+        PageTranslationEntry entry;
+        entry.source = m_tableWidget->item(row, kSourceColumn) != nullptr
+            ? m_tableWidget->item(row, kSourceColumn)->text().trimmed()
+            : QString();
+        entry.desc = m_tableWidget->item(row, kDescColumn) != nullptr
+            ? m_tableWidget->item(row, kDescColumn)->text().trimmed()
+            : QString();
+
+        if (row >= 0 && row < m_table.items.size()) {
+            entry.translations = m_table.items.at(row).translations;
+        }
+        const QString translationValue = m_tableWidget->item(row, kTranslationColumn) != nullptr
+            ? m_tableWidget->item(row, kTranslationColumn)->text()
+            : QString();
+        if (translationValue.trimmed().isEmpty()) {
+            entry.translations.remove(m_currentLanguage);
+        } else {
+            entry.translations.insert(m_currentLanguage, translationValue);
+        }
+
+        if (hasEntryContent(entry)) {
+            items.push_back(entry);
+        }
+    }
+    m_table.items = items;
+}
+
+void PageTranslationDialog::reloadLanguageList()
+{
+    m_reloading = true;
+    m_languageList->clear();
+    int contentWidth = 0;
+    for (const QString &language : m_languages) {
+        auto *item = new QListWidgetItem(languageDisplayText(language));
+        item->setData(Qt::UserRole, language);
+        item->setToolTip(item->text());
+        m_languageList->addItem(item);
+        contentWidth = qMax(
+            contentWidth,
+            m_languageList->fontMetrics().horizontalAdvance(item->text()));
+    }
+    m_languageList->setFixedWidth(qBound(
+        UiScale::px(110, m_languageList),
+        contentWidth + UiScale::px(30, m_languageList),
+        UiScale::px(180, m_languageList)));
+    for (int index = 0; index < m_languageList->count(); ++index) {
+        QListWidgetItem *item = m_languageList->item(index);
+        if (item != nullptr && item->data(Qt::UserRole).toString() == m_currentLanguage) {
+            m_languageList->setCurrentItem(item);
+            m_reloading = false;
+            return;
+        }
+    }
+    if (m_languageList->count() > 0) {
+        m_languageList->setCurrentRow(0);
+        QListWidgetItem *item = m_languageList->item(0);
+        m_currentLanguage = item != nullptr ? item->data(Qt::UserRole).toString() : QStringLiteral("cn");
+    }
+    m_reloading = false;
+}
+
+void PageTranslationDialog::reloadTable()
+{
+    m_reloading = true;
+    m_tableWidget->setRowCount(0);
+    for (int index = 0; index < m_table.items.size(); ++index) {
+        const PageTranslationEntry &entry = m_table.items.at(index);
+        const int row = m_tableWidget->rowCount();
+        m_tableWidget->insertRow(row);
+
+        QTableWidgetItem *checkItem = ensureItem(m_tableWidget, row, kCheckColumn);
+        checkItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable | Qt::ItemIsSelectable);
+        checkItem->setCheckState(Qt::Unchecked);
+
+        QTableWidgetItem *sourceItem = ensureItem(m_tableWidget, row, kSourceColumn);
+        sourceItem->setText(entry.source);
+        sourceItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+
+        QTableWidgetItem *translationItem = ensureItem(m_tableWidget, row, kTranslationColumn);
+        translationItem->setText(entry.translations.value(m_currentLanguage));
+
+        QTableWidgetItem *descItem = ensureItem(m_tableWidget, row, kDescColumn);
+        descItem->setText(entry.desc);
+        descItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    }
+
+    if (m_tableWidget->rowCount() > 0) {
+        m_tableWidget->setCurrentCell(0, kSourceColumn);
+    }
+    m_reloading = false;
+}
+
+void PageTranslationDialog::updateButtonStates()
+{
+    const bool hasRows = m_tableWidget != nullptr && m_tableWidget->rowCount() > 0;
+    m_deleteButton->setEnabled(hasRows);
+    m_aiTranslateButton->setEnabled(hasRows && m_aiRequestId.isEmpty());
+}
+
+bool PageTranslationDialog::validateTable(PageTranslationTable *normalizedTable)
+{
+    if (normalizedTable == nullptr) {
+        return false;
+    }
+
+    QSet<QString> seenSources;
+    PageTranslationTable workingTable;
+    for (const PageTranslationEntry &entry : m_table.items) {
+        const QString source = entry.source.trimmed();
+        if (source.isEmpty()) {
+            if (hasEntryContent(entry)) {
+                QMessageBox::warning(this, windowTitle(), trs("Page translation source text cannot be empty."));
+                return false;
+            }
+            continue;
+        }
+        if (seenSources.contains(source)) {
+            QMessageBox::warning(this,
+                                 windowTitle(),
+                                 trs("Duplicate page translation source: %1").arg(source));
+            return false;
+        }
+        seenSources.insert(source);
+        workingTable.items.push_back(entry);
+    }
+
+    *normalizedTable = normalizePageTranslationTable(workingTable);
+    return true;
+}
+
+void PageTranslationDialog::addEmptyRow()
+{
+    saveCurrentTableEdits();
+    m_table.items.push_back(PageTranslationEntry());
+    reloadTable();
+    const int newRow = m_tableWidget->rowCount() - 1;
+    if (newRow >= 0) {
+        m_tableWidget->setCurrentCell(newRow, kSourceColumn);
+        m_tableWidget->editItem(m_tableWidget->item(newRow, kSourceColumn));
+    }
+    updateButtonStates();
+}
+
+void PageTranslationDialog::removeCheckedRows()
+{
+    saveCurrentTableEdits();
+    QVector<PageTranslationEntry> remainingItems;
+    remainingItems.reserve(m_table.items.size());
+    for (int row = 0; row < m_table.items.size(); ++row) {
+        const QTableWidgetItem *checkItem = m_tableWidget->item(row, kCheckColumn);
+        if (checkItem != nullptr && checkItem->checkState() == Qt::Checked) {
+            continue;
+        }
+        remainingItems.push_back(m_table.items.at(row));
+    }
+    m_table.items = remainingItems;
+    reloadTable();
+    updateButtonStates();
+}
+
+void PageTranslationDialog::reextractCurrentPage()
+{
+    saveCurrentTableEdits();
+    m_table = appendNewEntriesOnly(m_table, scanPageTranslationTable(buildScanInput(m_document)));
+    m_languages = fixedLanguageIds();
+    if (!m_languages.contains(m_currentLanguage)) {
+        m_currentLanguage = m_languages.value(0, QStringLiteral("cn"));
+    }
+    reloadLanguageList();
+    reloadTable();
+    updateButtonStates();
+}
+
+void PageTranslationDialog::translateCurrentLanguage()
+{
+    if (!m_aiRequestId.isEmpty()) {
+        return;
+    }
+    saveCurrentTableEdits();
+
+    QJsonArray rows;
+    m_aiRows.clear();
+    for (int row = 0; row < m_table.items.size(); ++row) {
+        const PageTranslationEntry &entry = m_table.items.at(row);
+        if (entry.source.trimmed().isEmpty()) {
+            continue;
+        }
+        rows.append(QJsonObject{{QStringLiteral("row"), row},
+                                {QStringLiteral("source"), entry.source},
+                                {QStringLiteral("description"), entry.desc}});
+        m_aiRows.push_back(row);
+    }
+    if (m_aiRows.isEmpty()) {
+        QMessageBox::information(this, windowTitle(), trs("There is no source text to translate."));
+        return;
+    }
+
+    assistant::AssistantModelProfile profile;
+    QString profileError;
+    bool credentialUnavailable = false;
+    const QString dataRoot = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+                                 .filePath(QStringLiteral("assistant-v2"));
+    if (!assistant::AssistantModelProfileStore::load(dataRoot, &profile, &credentialUnavailable, &profileError)
+        || credentialUnavailable || !profile.isValid(&profileError)) {
+        QMessageBox::warning(this, windowTitle(), trs("Please configure an AI model first.")
+            + QStringLiteral("\n") + profileError);
+        return;
+    }
+    if (profile.usesRemoteEndpoint() && !profile.dataTransmissionConsent) {
+        if (QMessageBox::question(this, windowTitle(),
+                trs("Send the current page's translation text to the configured model endpoint?")
+                    + QStringLiteral("\n") + profile.baseUrl,
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        profile.dataTransmissionConsent = true;
+    }
+
+    m_aiTargetLanguage = m_currentLanguage;
+    m_aiResponseText.clear();
+    m_aiRequestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_aiProvider = std::make_unique<assistant::AssistantModelGateway>();
+    const QString systemText = QStringLiteral(
+        "You are a professional industrial HMI translator. Translate every input source into the requested "
+        "target language. Use the description only as context. Preserve placeholders such as ${name}, %1, "
+        "format tokens, numbers, units, identifiers, punctuation and line breaks. Return JSON only, exactly as "
+        "{\"translations\":[{\"row\":0,\"text\":\"...\"}]}. Return every row exactly once and do not add commentary.");
+
+    const QString userText = QString::fromUtf8(QJsonDocument(QJsonObject{
+        {QStringLiteral("targetLanguageId"), m_aiTargetLanguage},
+        {QStringLiteral("targetLanguage"), languagePromptName(m_aiTargetLanguage)},
+        {QStringLiteral("rows"), rows}
+    }).toJson(QJsonDocument::Compact));
+
+    const QJsonArray messages{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), systemText}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), userText}}};
+    const qint64 inputTokens = assistant::AssistantProtocolCodec::estimateJsonTokens(messages);
+    if (inputTokens + profile.maxOutputTokens + 1024 >= profile.contextWindowTokens) {
+        finishAiTranslation(trs("The translation table exceeds the configured model context. Reduce the table or select a larger context."));
+        return;
+    }
+    setAiTranslationBusy(true);
+    const QString requestId = m_aiRequestId;
+    m_aiProvider->sendChat(profile, messages, {},
+        [this, requestId](const QString &delta) {
+            if (m_aiRequestId == requestId) m_aiResponseText += delta;
+        },
+        [this, requestId](const assistant::AssistantModelResult &result) {
+            if (m_aiRequestId == requestId) handleAiModelResult(result);
+        });
+}
+
+void PageTranslationDialog::handleAiModelResult(const assistant::AssistantModelResult &result)
+{
+    if (m_aiRequestId.isEmpty()) return;
+    if (!result.success || result.truncated || !result.toolCalls.isEmpty()) {
+        finishAiTranslation(result.error.trimmed().isEmpty() ? trs("AI translation failed.") : result.error);
+        return;
+    }
+    if (m_aiResponseText.isEmpty()) {
+        m_aiResponseText = result.text;
+    }
+
+    QMap<int, QString> translations;
+    QString errorMessage;
+    if (!parseTranslationResponse(m_aiResponseText, m_aiRows, &translations, &errorMessage)) {
+        finishAiTranslation(errorMessage);
+        return;
+    }
+    for (auto it = translations.constBegin(); it != translations.constEnd(); ++it) {
+        if (it.key() >= 0 && it.key() < m_table.items.size()) {
+            m_table.items[it.key()].translations.insert(m_aiTargetLanguage, it.value());
+        }
+    }
+    reloadTable();
+    finishAiTranslation();
+}
+
+void PageTranslationDialog::finishAiTranslation(const QString &errorMessage)
+{
+    m_aiRequestId.clear();
+    m_aiTargetLanguage.clear();
+    m_aiRows.clear();
+    m_aiResponseText.clear();
+    setAiTranslationBusy(false);
+    if (!errorMessage.trimmed().isEmpty()) {
+        QMessageBox::warning(this, windowTitle(), errorMessage);
+    }
+}
+
+void PageTranslationDialog::setAiTranslationBusy(bool busy)
+{
+    m_aiTranslateButton->setText(busy ? trs("Translating...") : trs("AI Translate"));
+    m_aiTranslateButton->setEnabled(!busy && m_tableWidget->rowCount() > 0);
+    m_reextractButton->setEnabled(!busy);
+    m_addButton->setEnabled(!busy);
+    m_deleteButton->setEnabled(!busy && m_tableWidget->rowCount() > 0);
+    m_saveButton->setEnabled(!busy);
+    m_languageList->setEnabled(!busy);
+    m_tableWidget->setEnabled(!busy);
+}
+
+void PageTranslationDialog::validateAndAccept()
+{
+    saveCurrentTableEdits();
+    PageTranslationTable normalizedTable;
+    if (!validateTable(&normalizedTable)) {
+        return;
+    }
+
+    if (m_document != nullptr) {
+        m_document->setLangTr(normalizedTable.items.isEmpty()
+                                  ? QString()
+                                  : encodePageTranslationTable(normalizedTable));
+    }
+    accept();
+}

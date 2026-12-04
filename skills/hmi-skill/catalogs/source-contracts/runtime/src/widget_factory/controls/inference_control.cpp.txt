@@ -1,0 +1,1066 @@
+#include "widget_factory/controls/inference_control.h"
+
+#include "document/runtime_project.h"
+#include "document/runtime_widget.h"
+#include "runtime/runtime_page_host.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/widget_factory.h"
+
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLCDNumber>
+#include <QLabel>
+#include <QLibrary>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMetaObject>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QShowEvent>
+#include <QTimer>
+#include <QUrl>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <vector>
+
+#ifdef TN_VIDEO_GSTREAMER
+#include <gst/gst.h>
+#include <gst/video/video.h>
+#if defined(TN_INFERENCE_RGA)
+#include <cstddef>
+#include <rga/im2d.h>
+#include <rga/rga.h>
+#endif
+#if defined(Q_OS_LINUX)
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+#endif
+
+namespace {
+using AbiVersion = uint32_t (*)();
+using AiCreate = int (*)(void**);
+using AiDestroy = void (*)(void*);
+using AiLoadModel = int (*)(void*, const char*);
+using AiInfer = int (*)(void*, const void*, uint32_t, uint32_t);
+using AiOutputCount = int (*)(void*, uint32_t*);
+using AiCopyOutput = int (*)(void*, uint32_t, void*, uint32_t, uint32_t*);
+using AiOutputInfo = int (*)(void*, uint32_t, char*, uint32_t, uint32_t*);
+using AiLastError = const char* (*)(void*);
+
+QString deviceSoc()
+{
+#if defined(Q_OS_LINUX)
+    QFile compatible(QStringLiteral("/proc/device-tree/compatible"));
+    if (compatible.open(QIODevice::ReadOnly)) {
+        const QByteArray value = compatible.readAll().toLower();
+        for (const char *soc : {"rk3562", "rk3568", "rk3576"}) {
+            if (value.contains(soc)) return QString::fromLatin1(soc);
+        }
+    }
+#endif
+    return {};
+}
+
+QImage modelInput(const QImage &source, const TnInferenceModelSpec &spec)
+{
+    if (source.isNull()) return {};
+    QImage input(spec.inputWidth, spec.inputHeight, QImage::Format_RGB888);
+    input.fill(spec.letterbox ? QColor(114, 114, 114) : Qt::black);
+    QPainter painter(&input);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    if (spec.letterbox) {
+        const QSizeF scaled = QSizeF(source.size()).scaled(QSizeF(input.size()), Qt::KeepAspectRatio);
+        painter.drawImage(QRectF((input.width() - scaled.width()) / 2.0,
+                                 (input.height() - scaled.height()) / 2.0,
+                                 scaled.width(), scaled.height()), source);
+    } else {
+        painter.drawImage(QRectF(0, 0, input.width(), input.height()), source);
+    }
+    painter.end();
+    if (spec.channelOrder == QStringLiteral("BGR")) input = input.rgbSwapped();
+    return input;
+}
+
+QByteArray packedRgb(const QImage &image)
+{
+    QByteArray packed(image.width() * image.height() * 3, Qt::Uninitialized);
+    for (int row = 0; row < image.height(); ++row)
+        std::memcpy(packed.data() + row * image.width() * 3,
+                    image.constScanLine(row), size_t(image.width() * 3));
+    return packed;
+}
+
+#ifdef TN_VIDEO_GSTREAMER
+#if defined(TN_INFERENCE_RGA)
+struct InferenceRgaRuntime
+{
+    using Wrap = rga_buffer_t (*)(void *, int, int, int, int, int);
+    using Process = IM_STATUS (*)(rga_buffer_t, rga_buffer_t, rga_buffer_t,
+                                  im_rect, im_rect, im_rect, int);
+    QLibrary library{QStringLiteral("librga.so.2")};
+    Wrap wrap = nullptr;
+    Process process = nullptr;
+
+    bool load()
+    {
+        if (!library.load()) return false;
+        wrap = reinterpret_cast<Wrap>(library.resolve("wrapbuffer_virtualaddr_t"));
+        process = reinterpret_cast<Process>(library.resolve("improcess"));
+        return wrap && process;
+    }
+
+    bool convert(const GstVideoFrame &mapped, QImage *output) const
+    {
+        const int width = GST_VIDEO_FRAME_WIDTH(&mapped);
+        const int height = GST_VIDEO_FRAME_HEIGHT(&mapped);
+        const int yStride = GST_VIDEO_FRAME_PLANE_STRIDE(&mapped, 0);
+        const int uvStride = GST_VIDEO_FRAME_PLANE_STRIDE(&mapped, 1);
+        auto *y = static_cast<uchar *>(GST_VIDEO_FRAME_PLANE_DATA(&mapped, 0));
+        auto *uv = static_cast<uchar *>(GST_VIDEO_FRAME_PLANE_DATA(&mapped, 1));
+        if (!y || !uv || width <= 0 || height <= 0 || width > 4096 || height > 4096
+            || width % 4 != 0 || yStride < width || uvStride != yStride) return false;
+        const quintptr yAddress = reinterpret_cast<quintptr>(y);
+        const quintptr uvAddress = reinterpret_cast<quintptr>(uv);
+        if (uvAddress <= yAddress) return false;
+        const quintptr uvOffset = uvAddress - yAddress;
+        if (uvOffset <= 0 || uvOffset % yStride != 0) return false;
+        const int yHeightStride = int(uvOffset / yStride);
+        if (yHeightStride < height || yHeightStride > height + 128) return false;
+        QImage frame(width, height, QImage::Format_RGB888);
+        if (frame.isNull() || frame.bytesPerLine() != width * 3) return false;
+        const rga_buffer_t src = wrap(y, width, height, yStride, yHeightStride,
+                                      RK_FORMAT_YCbCr_420_SP);
+        const rga_buffer_t dst = wrap(frame.bits(), width, height, width, height,
+                                      RK_FORMAT_RGB_888);
+        const im_rect srcRect{0, 0, width, height};
+        const im_rect dstRect{0, 0, width, height};
+        if (process(src, dst, {}, srcRect, dstRect, {}, IM_SYNC) != IM_STATUS_SUCCESS)
+            return false;
+        *output = std::move(frame);
+        return true;
+    }
+};
+#endif
+
+GstPadProbeReturn countProfileBuffer(GstPad *, GstPadProbeInfo *, gpointer data)
+{
+    static_cast<std::atomic<quint64> *>(data)->fetch_add(1);
+    return GST_PAD_PROBE_OK;
+}
+
+gint selectHardwareDecoder(GstElement*, GstPad*, GstCaps*, GstElementFactory *factory, gpointer)
+{
+    const gchar *klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+    const QString category = QString::fromUtf8(klass ? klass : "").toLower();
+    if (category.contains(QStringLiteral("audio"))
+        && category.contains(QStringLiteral("decoder"))) return 1;
+    const bool videoDecoder = category.contains(QStringLiteral("video"))
+        && category.contains(QStringLiteral("decoder"));
+    const bool imageDecoder = category.contains(QStringLiteral("image"))
+        && category.contains(QStringLiteral("decoder"));
+    if (!videoDecoder && !imageDecoder) return 0;
+    const QString name = QString::fromUtf8(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)));
+    return name == QStringLiteral("mppvideodec") || name == QStringLiteral("mppjpegdec") ? 0 : 2;
+}
+
+void linkDecodedVideo(GstElement*, GstPad *pad, gpointer userData)
+{
+    GstElement *convert = GST_ELEMENT(userData);
+    GstCaps *caps = gst_pad_get_current_caps(pad);
+    if (!caps) caps = gst_pad_query_caps(pad, nullptr);
+    const GstStructure *structure = caps ? gst_caps_get_structure(caps, 0) : nullptr;
+    const gchar *name = structure ? gst_structure_get_name(structure) : nullptr;
+    if (name && g_str_has_prefix(name, "video/x-raw")) {
+        GstPad *sink = gst_element_get_static_pad(convert, "sink");
+        if (sink && !gst_pad_is_linked(sink)) gst_pad_link(pad, sink);
+        if (sink) gst_object_unref(sink);
+    } else if (name && g_str_has_prefix(name, "audio/")) {
+        GstObject *parent = gst_element_get_parent(convert);
+        GstElement *discard = gst_element_factory_make("fakesink", nullptr);
+        if (parent && discard) {
+            g_object_set(discard, "sync", FALSE, "async", FALSE, nullptr);
+            gst_bin_add(GST_BIN(parent), discard);
+            GstPad *sink = gst_element_get_static_pad(discard, "sink");
+            if (sink) {
+                gst_pad_link(pad, sink);
+                gst_object_unref(sink);
+            }
+            gst_element_sync_state_with_parent(discard);
+        } else if (discard) {
+            gst_object_unref(discard);
+        }
+        if (parent) gst_object_unref(parent);
+    }
+    if (caps) gst_caps_unref(caps);
+}
+
+QString v4l2Device(const QString &source)
+{
+#if defined(Q_OS_LINUX)
+    if (source.startsWith(QStringLiteral("/dev/video"))) return source;
+    bool valid = false;
+    const int ordinal = source.toInt(&valid);
+    if (!valid || ordinal < 1) return {};
+    int found = 0;
+    for (int number = 0; number < 64; ++number) {
+        const QString path = QStringLiteral("/dev/video%1").arg(number);
+        const QByteArray encoded = path.toLocal8Bit();
+        const int fd = ::open(encoded.constData(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        v4l2_capability capability{};
+        const bool capture = ::ioctl(fd, VIDIOC_QUERYCAP, &capability) == 0
+            && ((capability.capabilities & V4L2_CAP_DEVICE_CAPS
+                    ? capability.device_caps : capability.capabilities)
+                & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE));
+        ::close(fd);
+        if (capture && ++found == ordinal) return path;
+    }
+#else
+    Q_UNUSED(source);
+#endif
+    return {};
+}
+
+QString preferredCameraCaps(const QString &device)
+{
+#if defined(Q_OS_LINUX)
+    const QByteArray encoded = device.toLocal8Bit();
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return {};
+    QString best;
+    double bestRate = 0.0;
+    for (quint32 formatIndex = 0; formatIndex < 32; ++formatIndex) {
+        v4l2_fmtdesc format{};
+        format.index = formatIndex;
+        format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (::ioctl(fd, VIDIOC_ENUM_FMT, &format) != 0) break;
+        QString gstFormat;
+        switch (format.pixelformat) {
+        case V4L2_PIX_FMT_YUYV: gstFormat = QStringLiteral("YUY2"); break;
+        case V4L2_PIX_FMT_UYVY: gstFormat = QStringLiteral("UYVY"); break;
+        case V4L2_PIX_FMT_NV12: gstFormat = QStringLiteral("NV12"); break;
+        case V4L2_PIX_FMT_NV21: gstFormat = QStringLiteral("NV21"); break;
+        default: continue;
+        }
+        for (quint32 sizeIndex = 0; sizeIndex < 64; ++sizeIndex) {
+            v4l2_frmsizeenum size{};
+            size.index = sizeIndex;
+            size.pixel_format = format.pixelformat;
+            if (::ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) != 0) break;
+            if (size.type != V4L2_FRMSIZE_TYPE_DISCRETE) continue;
+            const quint32 width = size.discrete.width;
+            const quint32 height = size.discrete.height;
+            if (!width || !height || width > 640 || height > 480) continue;
+            for (quint32 intervalIndex = 0; intervalIndex < 32; ++intervalIndex) {
+                v4l2_frmivalenum interval{};
+                interval.index = intervalIndex;
+                interval.pixel_format = format.pixelformat;
+                interval.width = width;
+                interval.height = height;
+                if (::ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &interval) != 0) break;
+                if (interval.type != V4L2_FRMIVAL_TYPE_DISCRETE
+                    || interval.discrete.numerator == 0) continue;
+                const double fps = double(interval.discrete.denominator)
+                    / interval.discrete.numerator;
+                if (fps < 25.0) continue;
+                const double rate = double(width) * height * fps;
+                if (rate > bestRate) {
+                    bestRate = rate;
+                    best = QStringLiteral("video/x-raw,format=%1,width=%2,height=%3,framerate=%4/%5")
+                        .arg(gstFormat).arg(width).arg(height)
+                        .arg(interval.discrete.denominator).arg(interval.discrete.numerator);
+                }
+            }
+        }
+    }
+    ::close(fd);
+    return best;
+#else
+    Q_UNUSED(device);
+    return {};
+#endif
+}
+#endif
+}
+
+CInferenceControl::CInferenceControl(const CRuntimeWidget& widget, QWidget *parent)
+    : QWidget(parent)
+    , m_widgetId(QString::fromStdString(widget.widgetId()))
+    , m_sourceMode(widget.prop(QStringLiteral("sourceMode")).toString().trimmed().toLower())
+    , m_source(widget.prop(QStringLiteral("source")).toString().trimmed())
+    , m_modelDir(widget.prop(QStringLiteral("modelDir")).toString().trimmed())
+    , m_taskType(widget.prop(QStringLiteral("taskType")).toString().trimmed().toLower())
+    , m_fitMode(widget.prop(QStringLiteral("fitMode")).toString().trimmed().toLower())
+    , m_bindings(widget.prop(QStringLiteral("resultBindings")).toList())
+    , m_inferenceEnabled(widget.prop(QStringLiteral("inferenceEnabled")).toBool())
+    , m_profileEnabled(qEnvironmentVariableIsSet("TN_INFERENCE_PROFILE"))
+    , m_drawBoxes(widget.props().value(QStringLiteral("drawBoxes"), true).toBool())
+    , m_showLabels(widget.props().value(QStringLiteral("showLabels"), true).toBool())
+    , m_intervalMs(std::clamp(widget.props().value(QStringLiteral("intervalMs"), 33).toInt(), 16, 10000))
+    , m_confidence(std::clamp(widget.props().value(QStringLiteral("confidence"), 0.25).toDouble(), 0.0, 1.0))
+{
+    setObjectName(m_widgetId);
+    setMinimumSize(80, 60);
+    if (m_sourceMode.isEmpty()) m_sourceMode = QStringLiteral("image");
+    if (m_fitMode.isEmpty()) m_fitMode = QStringLiteral("contain");
+#ifdef TN_VIDEO_GSTREAMER
+    m_videoTimer = new QTimer(this);
+    m_videoTimer->setInterval(100);
+    connect(m_videoTimer, &QTimer::timeout, this, [this] { pollVideoBus(); });
+#endif
+}
+
+CInferenceControl::~CInferenceControl()
+{
+#ifdef TN_VIDEO_GSTREAMER
+    stopVideo();
+#endif
+    stopWorker();
+#if defined(TN_INFERENCE_RGA)
+    delete static_cast<InferenceRgaRuntime *>(m_rgaRuntime);
+#endif
+}
+
+QJsonObject CInferenceControl::resultSnapshot() const
+{
+    return m_result.toJson();
+}
+
+QString CInferenceControl::failureText() const
+{
+    return m_status;
+}
+
+QSize CInferenceControl::displayedFrameSize() const
+{
+    return m_frame.size();
+}
+
+quint64 CInferenceControl::displayedFrameCount() const
+{
+    return m_nextFrameId;
+}
+
+quint64 CInferenceControl::completedInferenceCount() const
+{
+    return m_completedResults;
+}
+
+bool CInferenceControl::startInference(QString *error)
+{
+    if (m_workerRunning.load() && m_inferenceEnabled) return true;
+    stopWorker();
+    ++m_workerGeneration;
+    m_inferenceEnabled = true;
+    m_status.clear();
+    m_lastSubmit.invalidate();
+    if (!startWorker()) {
+        m_inferenceEnabled = false;
+        if (error) *error = m_status;
+        return false;
+    }
+    if (!m_sourceStarted) startSource();
+    else if (!m_frame.isNull()) receiveFrame(m_frame);
+    if (!m_status.isEmpty()) {
+        const QString failure = m_status;
+        stopInference();
+        setFailure(failure);
+        if (error) *error = failure;
+        return false;
+    }
+    return true;
+}
+
+void CInferenceControl::stopInference()
+{
+    m_inferenceEnabled = false;
+    ++m_workerGeneration;
+    stopWorker();
+    m_result = TnInferenceResult();
+    m_lastResult.invalidate();
+    m_status.clear();
+    clearBindings();
+    update();
+}
+
+bool CInferenceControl::inferenceRunning() const
+{
+    return m_inferenceEnabled && m_workerRunning.load();
+}
+
+bool CInferenceControl::inferenceEnabled() const
+{
+    return m_inferenceEnabled;
+}
+
+QString CInferenceControl::projectFile(const QString &relative) const
+{
+    const CRuntimeProject *project = CWidgetFactory::sharedProject();
+    if (!project || project->projectPath().empty()) return {};
+    const QString root = QDir::fromNativeSeparators(
+        QFileInfo(QString::fromStdString(project->projectPath())).dir().canonicalPath());
+    QString normalized = relative.trimmed();
+    normalized.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const QString clean = QDir::cleanPath(normalized);
+    if (root.isEmpty() || clean.isEmpty() || clean == QStringLiteral(".")
+        || QDir::isAbsolutePath(clean) || clean.contains(QLatin1Char(':'))
+        || clean == QStringLiteral("..")
+        || clean.startsWith(QStringLiteral("../"))) return {};
+    const QString resolved = QDir::fromNativeSeparators(
+        QFileInfo(QDir(root).filePath(clean)).canonicalFilePath());
+#if defined(Q_OS_WIN)
+    constexpr Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+    return resolved.startsWith(root + QLatin1Char('/'), pathCase) ? resolved : QString();
+}
+
+void CInferenceControl::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    if (!m_sourceStarted) startSource();
+}
+
+void CInferenceControl::startSource()
+{
+    m_sourceStarted = true;
+    if (m_inferenceEnabled) startWorker();
+    if (m_sourceMode == QStringLiteral("image")) {
+        const QString path = projectFile(m_source);
+        if (path.isEmpty()) { setFailure(QStringLiteral("Image source is missing or outside the project")); return; }
+        QImage image(path);
+        if (image.isNull()) { setFailure(QStringLiteral("Unable to read inference image")); return; }
+        receiveFrame(image);
+        return;
+    }
+#ifdef TN_VIDEO_GSTREAMER
+    startVideo();
+#else
+    setFailure(QStringLiteral("This runtime was built without GStreamer video support"));
+#endif
+}
+
+void CInferenceControl::receiveFrame(const QImage &frame)
+{
+    if (frame.isNull()) return;
+    m_frame = frame;
+    ++m_nextFrameId;
+    update();
+    if (!m_inferenceEnabled || !m_workerRunning.load()) return;
+    if (m_lastSubmit.isValid() && m_lastSubmit.elapsed() < m_intervalMs) return;
+    m_lastSubmit.restart();
+    {
+        std::lock_guard<std::mutex> lock(m_workerMutex);
+        m_pendingFrame = frame;
+        m_pendingFrameId = m_nextFrameId;
+        m_hasPendingFrame = true; // Replace an older queued frame.
+    }
+    m_workerWake.notify_one();
+}
+
+QRectF CInferenceControl::imageTargetRect() const
+{
+    if (m_frame.isNull()) return {};
+    const QRectF canvas = rect();
+    if (m_fitMode == QStringLiteral("stretch")) return canvas;
+    const Qt::AspectRatioMode mode = m_fitMode == QStringLiteral("cover")
+        ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio;
+    const QSizeF scaled = QSizeF(m_frame.size()).scaled(canvas.size(), mode);
+    return QRectF(canvas.center().x() - scaled.width() / 2.0,
+                  canvas.center().y() - scaled.height() / 2.0,
+                  scaled.width(), scaled.height());
+}
+
+void CInferenceControl::paintEvent(QPaintEvent *event)
+{
+    Q_UNUSED(event);
+    QPainter painter(this);
+    painter.fillRect(rect(), QColor(17, 24, 39));
+    if (!m_frame.isNull()) {
+        painter.setClipRect(rect());
+        const QRectF imageRect = imageTargetRect();
+        painter.drawImage(imageRect, m_frame);
+        if (m_lastResult.isValid() && m_lastResult.elapsed() <= std::max(500, m_intervalMs * 3)) {
+            const qreal sx = imageRect.width() / m_frame.width();
+            const qreal sy = imageRect.height() / m_frame.height();
+            painter.setPen(QPen(QColor(56, 189, 248), 2.0));
+            for (const TnInferenceClass &item : m_result.classes) {
+                if (!item.hasBox || !m_drawBoxes) continue;
+                const QRectF box(imageRect.left() + item.box.x() * sx,
+                                 imageRect.top() + item.box.y() * sy,
+                                 item.box.width() * sx, item.box.height() * sy);
+                painter.drawRect(box);
+                if (m_showLabels) {
+                    painter.fillRect(QRectF(box.left(), box.top(),
+                                            std::min<qreal>(box.width(), 180), 22),
+                                     QColor(17, 24, 39, 210));
+                    painter.drawText(box.topLeft() + QPointF(3, 16),
+                                     QStringLiteral("%1 %2").arg(item.label)
+                                         .arg(item.confidence, 0, 'f', 2));
+                }
+            }
+            if (m_taskType == QStringLiteral("cls") && m_showLabels
+                && !m_result.classes.isEmpty()) {
+                const TnInferenceClass &top = m_result.classes.first();
+                painter.setPen(Qt::white);
+                painter.fillRect(QRectF(4, 4, std::min(width() - 8, 240), 26),
+                                 QColor(17, 24, 39, 210));
+                painter.drawText(QPointF(9, 22), QStringLiteral("%1 %2")
+                    .arg(top.label).arg(top.confidence, 0, 'f', 2));
+            }
+        }
+    }
+    if (!m_status.isEmpty()) {
+        painter.setPen(Qt::white);
+        painter.fillRect(QRectF(4, height() - 35, width() - 8, 31), QColor(17, 24, 39, 220));
+        painter.drawText(QRectF(8, height() - 33, width() - 16, 27),
+                         Qt::AlignVCenter | Qt::AlignLeft, m_status);
+    }
+}
+
+bool CInferenceControl::startWorker()
+{
+    if (!m_inferenceEnabled || m_worker.joinable()) return inferenceRunning();
+    const QString directory = projectFile(m_modelDir);
+    if (directory.isEmpty() || !QFileInfo(directory).isDir()) {
+        setFailure(QStringLiteral("Inference model directory is missing or outside the project"));
+        return false;
+    }
+    const QString soc = deviceSoc();
+    if (soc.isEmpty()) {
+        setFailure(QStringLiteral("This device is not a supported RK3562/RK3568/RK3576 target"));
+        return false;
+    }
+    QString error;
+    if (!loadInferenceModelSpec(directory, soc, m_taskType, &m_modelSpec, &error)) {
+        setFailure(error);
+        return false;
+    }
+    m_stopWorker = false;
+    m_workerRunning.store(true);
+    try {
+        const quint64 generation = m_workerGeneration;
+        m_worker = std::thread([this, generation] { runWorker(generation); });
+    } catch (const std::exception &exception) {
+        m_workerRunning.store(false);
+        setFailure(QStringLiteral("Inference worker could not start: %1")
+                       .arg(QString::fromUtf8(exception.what())));
+        return false;
+    }
+    return true;
+}
+
+void CInferenceControl::stopWorker()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_workerMutex);
+        m_stopWorker = true;
+        m_hasPendingFrame = false;
+        m_pendingFrame = QImage();
+    }
+    m_workerWake.notify_one();
+    if (m_worker.joinable()) m_worker.join();
+    m_workerRunning.store(false);
+}
+
+void CInferenceControl::runWorker(quint64 generation)
+{
+    auto failure = [this, generation](const QString &reason) {
+        m_workerRunning.store(false);
+        QMetaObject::invokeMethod(this, [this, reason, generation] {
+            if (m_workerGeneration == generation && m_inferenceEnabled) setFailure(reason);
+        }, Qt::QueuedConnection);
+    };
+    try {
+    QLibrary library(QDir(QCoreApplication::applicationDirPath())
+                         .filePath(QStringLiteral("libtn_rk_ai.so")));
+    if (!library.load()) {
+        failure(QStringLiteral("Inference library unavailable: %1").arg(library.errorString()));
+        return;
+    }
+    auto version = reinterpret_cast<AbiVersion>(library.resolve("tn_rk_ai_get_abi_version"));
+    auto create = reinterpret_cast<AiCreate>(library.resolve("tn_rk_ai_create"));
+    auto destroy = reinterpret_cast<AiDestroy>(library.resolve("tn_rk_ai_destroy"));
+    auto load = reinterpret_cast<AiLoadModel>(library.resolve("tn_rk_ai_load_model"));
+    auto infer = reinterpret_cast<AiInfer>(library.resolve("tn_rk_ai_infer"));
+    auto outputCount = reinterpret_cast<AiOutputCount>(library.resolve("tn_rk_ai_output_count"));
+    auto copyOutput = reinterpret_cast<AiCopyOutput>(library.resolve("tn_rk_ai_copy_output"));
+    auto outputInfo = reinterpret_cast<AiOutputInfo>(library.resolve("tn_rk_ai_output_info_json"));
+    auto lastError = reinterpret_cast<AiLastError>(library.resolve("tn_rk_ai_last_error"));
+    if (!version || version() != 0x00010000U || !create || !destroy || !load || !infer
+        || !outputCount || !copyOutput || !outputInfo || !lastError) {
+        failure(QStringLiteral("Inference library ABI is incompatible"));
+        return;
+    }
+    void *handle = nullptr;
+    if (create(&handle) != 0 || !handle) {
+        failure(QStringLiteral("RKNN runtime is unavailable"));
+        return;
+    }
+    std::unique_ptr<void, AiDestroy> owned(handle, destroy);
+    const QByteArray modelPath = QFile::encodeName(m_modelSpec.modelPath);
+    if (load(handle, modelPath.constData()) != 0) {
+        const QString reason = QString::fromUtf8(lastError(handle));
+        failure(QStringLiteral("Model load failed: %1").arg(reason));
+        return;
+    }
+    for (;;) {
+        QImage frame;
+        quint64 frameId = 0;
+        {
+            std::unique_lock<std::mutex> lock(m_workerMutex);
+            m_workerWake.wait(lock, [this] { return m_stopWorker || m_hasPendingFrame; });
+            if (m_stopWorker) break;
+            frame = m_pendingFrame;
+            frameId = m_pendingFrameId;
+            m_pendingFrame = QImage();
+            m_hasPendingFrame = false;
+        }
+        QElapsedTimer stageTimer;
+        if (m_profileEnabled) stageTimer.start();
+        const QImage prepared = modelInput(frame, m_modelSpec);
+        if (m_profileEnabled) {
+            m_profilePreprocessNs.fetch_add(quint64(stageTimer.nsecsElapsed()));
+            stageTimer.restart();
+        }
+        const QByteArray packed = packedRgb(prepared);
+        if (m_profileEnabled) {
+            m_profilePackNs.fetch_add(quint64(stageTimer.nsecsElapsed()));
+            stageTimer.restart();
+        }
+        const int inferStatus = packed.isEmpty() ? -1
+            : infer(handle, packed.constData(), uint32_t(packed.size()), 1);
+        if (m_profileEnabled) {
+            m_profileInferNs.fetch_add(quint64(stageTimer.nsecsElapsed()));
+            m_profileWorkerFrames.fetch_add(1);
+        }
+        if (inferStatus != 0) {
+            failure(QStringLiteral("Inference failed: %1").arg(QString::fromUtf8(lastError(handle))));
+            break;
+        }
+        uint32_t outputs = 0;
+        const uint32_t expectedOutputs = m_modelSpec.decoder == QStringLiteral("yolov5_rknpu2_v1_5") ? 3U : 1U;
+        if (outputCount(handle, &outputs) != 0 || outputs != expectedOutputs) {
+            failure(QStringLiteral("Model output count does not match the configured decoder"));
+            break;
+        }
+        QVector<QByteArray> tensors;
+        QVector<QJsonObject> tensorInfos;
+        QString outputError;
+        for (uint32_t index = 0; index < outputs; ++index) {
+            uint32_t infoSize = 0;
+            outputInfo(handle, index, nullptr, 0, &infoSize);
+            if (infoSize == 0 || infoSize > 4096) {
+                outputError = QStringLiteral("Invalid inference output metadata");
+                break;
+            }
+            std::vector<char> infoBuffer(infoSize);
+            if (outputInfo(handle, index, infoBuffer.data(), infoSize, &infoSize) != 0) {
+                outputError = QStringLiteral("Cannot read inference output metadata");
+                break;
+            }
+            const QJsonDocument infoDocument = QJsonDocument::fromJson(QByteArray(infoBuffer.data()));
+            if (!infoDocument.isObject()) {
+                outputError = QStringLiteral("Inference output metadata is invalid");
+                break;
+            }
+            uint32_t bytes = 0;
+            copyOutput(handle, index, nullptr, 0, &bytes);
+            if (bytes == 0 || bytes > 64U * 1024U * 1024U) {
+                outputError = QStringLiteral("Inference output size is invalid");
+                break;
+            }
+            QByteArray tensor(int(bytes), Qt::Uninitialized);
+            if (copyOutput(handle, index, tensor.data(), bytes, &bytes) != 0) {
+                outputError = QStringLiteral("Cannot read inference output");
+                break;
+            }
+            tensorInfos.append(infoDocument.object());
+            tensors.append(std::move(tensor));
+        }
+        if (!outputError.isEmpty()) {
+            failure(outputError);
+            break;
+        }
+        TnInferenceResult result;
+        QString decodeError;
+        if (!decodeInferenceOutputs(m_modelSpec, tensors, tensorInfos, frame.size(),
+                                    m_confidence, frameId, &result, &decodeError)) {
+            failure(decodeError);
+            break;
+        }
+        QMetaObject::invokeMethod(this, [this, result, generation] {
+            if (m_workerGeneration == generation && m_inferenceEnabled) acceptResult(result);
+        }, Qt::QueuedConnection);
+    }
+    m_workerRunning.store(false);
+    } catch (const std::exception &exception) {
+        failure(QStringLiteral("Inference worker failed: %1")
+                    .arg(QString::fromUtf8(exception.what())));
+    } catch (...) {
+        failure(QStringLiteral("Inference worker failed unexpectedly"));
+    }
+}
+
+void CInferenceControl::acceptResult(const TnInferenceResult &result)
+{
+    m_result = result;
+    ++m_completedResults;
+    m_lastResult.restart();
+    m_status.clear();
+    applyBindings(result);
+    update();
+}
+
+void CInferenceControl::setFailure(const QString &message)
+{
+    m_status = message;
+    m_result = TnInferenceResult();
+    m_lastResult.invalidate();
+    clearBindings();
+    update();
+}
+
+void CInferenceControl::clearBindings()
+{
+    TnInferenceResult empty;
+    empty.taskType = m_taskType;
+    applyBindings(empty);
+}
+
+void CInferenceControl::applyBindings(const TnInferenceResult &result)
+{
+    CRuntimePageHost *host = control_runtime_utils::runtimePageHostFromObject(this);
+    if (!host) return;
+    const TnInferenceClass *first = result.classes.isEmpty() ? nullptr : &result.classes.first();
+    for (const QVariant &entryValue : m_bindings) {
+        const QVariantMap entry = entryValue.toMap();
+        const QString field = entry.value(QStringLiteral("field")).toString();
+        const QString targetId = entry.value(QStringLiteral("targetWidgetId")).toString();
+        if (targetId.isEmpty() || targetId == m_widgetId) continue;
+        QWidget *target = host->getWidget(targetId.toStdString());
+        if (!target) continue;
+        QVariant value;
+        if (field == QStringLiteral("count")) value = result.classes.size();
+        else if (field == QStringLiteral("classes")) value = QString::fromUtf8(
+            QJsonDocument(result.toJson().value(QStringLiteral("classes")).toArray()).toJson(QJsonDocument::Compact));
+        else if (first) {
+            if (field == QStringLiteral("id")) value = first->id;
+            else if (field == QStringLiteral("label")) value = first->label;
+            else if (field == QStringLiteral("confidence")) value = first->confidence;
+            else if (first->hasBox && field == QStringLiteral("x")) value = first->box.x();
+            else if (first->hasBox && field == QStringLiteral("y")) value = first->box.y();
+            else if (first->hasBox && field == QStringLiteral("width")) value = first->box.width();
+            else if (first->hasBox && field == QStringLiteral("height")) value = first->box.height();
+        }
+        if (auto *combo = qobject_cast<QComboBox *>(target)) {
+            int index = -1;
+            if (field == QStringLiteral("id") && value.isValid()) {
+                for (int row = 0; row < combo->count(); ++row) {
+                    const QVariant itemId = combo->itemData(row, Qt::UserRole);
+                    if (itemId.isValid() && itemId.toString() == value.toString()) {
+                        index = row;
+                        break;
+                    }
+                }
+            }
+            combo->setCurrentIndex(index);
+        } else if (auto *list = qobject_cast<QListWidget *>(target)) {
+            list->clearSelection();
+            if (field == QStringLiteral("id") && value.isValid()) {
+                for (int row = 0; row < list->count(); ++row) {
+                    QListWidgetItem *item = list->item(row);
+                    if (item && item->data(Qt::UserRole).isValid()
+                        && item->data(Qt::UserRole).toString() == value.toString()) {
+                        list->setCurrentItem(item);
+                        break;
+                    }
+                }
+            }
+        } else if (auto *label = qobject_cast<QLabel *>(target)) {
+            label->setText(value.toString());
+        } else if (auto *edit = qobject_cast<QLineEdit *>(target)) {
+            edit->setText(value.toString());
+        } else if (auto *lcd = qobject_cast<QLCDNumber *>(target)) {
+            lcd->display(value.isValid() ? value.toDouble() : 0.0);
+        }
+        target->setProperty("value", value);
+    }
+}
+
+#ifdef TN_VIDEO_GSTREAMER
+GstFlowReturn CInferenceControl::onNewSample(GstElement *sink, gpointer userData)
+{
+    auto *self = static_cast<CInferenceControl *>(userData);
+    QElapsedTimer copyTimer;
+    if (self->m_profileEnabled) {
+        self->m_profileCallbacks.fetch_add(1);
+        copyTimer.start();
+    }
+    if (self->m_frameDeliveryPending.exchange(true)) {
+        if (self->m_profileEnabled) self->m_profileSkippedCallbacks.fetch_add(1);
+        return GST_FLOW_OK;
+    }
+    GstSample *sample = nullptr;
+    g_signal_emit_by_name(sink, "pull-sample", &sample);
+    if (!sample) {
+        self->m_frameDeliveryPending.store(false);
+        return GST_FLOW_OK;
+    }
+    GstVideoInfo info;
+    GstCaps *caps = gst_sample_get_caps(sample);
+    GstBuffer *buffer = gst_sample_get_buffer(sample);
+    QImage frame;
+    if (caps && buffer && gst_video_info_from_caps(&info, caps)
+        && (GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_RGB
+            || (self->m_rgaFast && GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_NV12))) {
+        GstVideoFrame mapped;
+        if (gst_video_frame_map(&mapped, &info, buffer, GST_MAP_READ)) {
+#if defined(TN_INFERENCE_RGA)
+            if (self->m_rgaFast) {
+                const auto *rga = static_cast<InferenceRgaRuntime *>(self->m_rgaRuntime);
+                if (!rga || !rga->convert(mapped, &frame)) {
+                    if (!self->m_rgaFallbackPending.exchange(true)) {
+                        QMetaObject::invokeMethod(self, [self] {
+                            self->stopVideo();
+                            self->m_rgaFast = false;
+                            self->m_rgaFallbackPending.store(false);
+                            self->startVideo();
+                        }, Qt::QueuedConnection);
+                    }
+                }
+            } else
+#endif
+            {
+            const int width = GST_VIDEO_INFO_WIDTH(&info);
+            const int height = GST_VIDEO_INFO_HEIGHT(&info);
+            const auto *plane = static_cast<const uchar *>(GST_VIDEO_FRAME_PLANE_DATA(&mapped, 0));
+            const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&mapped, 0);
+            if (width > 0 && height > 0 && width <= 4096 && height <= 4096
+                && plane && stride >= width * 3) {
+                frame = QImage(width, height, QImage::Format_RGB888);
+                if (!frame.isNull()) {
+                    for (int row = 0; row < height; ++row)
+                        std::memcpy(frame.scanLine(row), plane + row * stride, size_t(width * 3));
+                }
+            }
+            }
+            gst_video_frame_unmap(&mapped);
+        }
+    }
+    gst_sample_unref(sample);
+    if (frame.isNull()) {
+        self->m_frameDeliveryPending.store(false);
+        return GST_FLOW_OK;
+    }
+    if (self->m_profileEnabled) {
+        self->m_profileCopiedFrames.fetch_add(1);
+        self->m_profileCopyNs.fetch_add(quint64(copyTimer.nsecsElapsed()));
+    }
+    QMetaObject::invokeMethod(self, [self, frame] {
+        self->m_frameDeliveryPending.store(false);
+        self->receiveFrame(frame);
+    }, Qt::QueuedConnection);
+    return GST_FLOW_OK;
+}
+
+bool CInferenceControl::startVideo()
+{
+    GError *initError = nullptr;
+    if (!gst_init_check(nullptr, nullptr, &initError)) {
+        const QString message = initError ? QString::fromUtf8(initError->message)
+                                          : QStringLiteral("unknown error");
+        if (initError) g_error_free(initError);
+        setFailure(QStringLiteral("GStreamer initialization failed: %1").arg(message));
+        return false;
+    }
+    const bool camera = m_sourceMode == QStringLiteral("v4l2");
+#if defined(TN_INFERENCE_RGA)
+    if (!camera && m_inferenceEnabled && !m_rgaRuntime
+        && !qEnvironmentVariableIsSet("TN_INFERENCE_RGA_DISABLE")) {
+        auto rga = std::make_unique<InferenceRgaRuntime>();
+        if (rga->load()) {
+            m_rgaRuntime = rga.release();
+            m_rgaFast = true;
+        }
+    }
+#endif
+    QString location;
+    if (camera) location = v4l2Device(m_source);
+    else if (m_sourceMode == QStringLiteral("file")) location = projectFile(m_source);
+    else if (m_sourceMode == QStringLiteral("stream")
+             && QUrl(m_source).scheme().compare(QStringLiteral("rtsp"), Qt::CaseInsensitive) == 0)
+        location = m_source;
+    if (location.isEmpty()) {
+        setFailure(QStringLiteral("Inference video source is invalid or missing"));
+        return false;
+    }
+    if (!camera) {
+        GstElementFactory *mpp = gst_element_factory_find("mppvideodec");
+        if (mpp) {
+            gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE(mpp), GST_RANK_PRIMARY + 100);
+            gst_object_unref(mpp);
+        } else {
+            setFailure(QStringLiteral("Rockchip MPP decoder mppvideodec is missing"));
+            return false;
+        }
+    }
+    GstElement *pipeline = gst_pipeline_new("tn-inference-source");
+    GstElement *source = gst_element_factory_make(camera ? "v4l2src" : "uridecodebin", "source");
+    GstElement *decode = camera ? gst_element_factory_make("decodebin", "decode") : nullptr;
+    GstElement *systemMemory = camera ? nullptr
+        : gst_element_factory_make("capsfilter", "system-memory-caps");
+    const QString cameraCapsText = camera ? preferredCameraCaps(location) : QString();
+    GstElement *cameraCaps = !cameraCapsText.isEmpty()
+        ? gst_element_factory_make("capsfilter", "camera-caps") : nullptr;
+    GstElement *convert = m_rgaFast ? nullptr
+        : gst_element_factory_make("videoconvert", "rgb-convert");
+    GstElement *filter = gst_element_factory_make("capsfilter", "rgb-caps");
+    GstElement *sink = gst_element_factory_make("appsink", "inference-frames");
+    if (!pipeline || !source || (camera && !decode) || (!camera && !systemMemory)
+        || (!cameraCapsText.isEmpty() && !cameraCaps)
+        || (!m_rgaFast && !convert) || !filter || !sink) {
+        if (pipeline) gst_object_unref(pipeline);
+        if (source) gst_object_unref(source);
+        if (decode) gst_object_unref(decode);
+        if (systemMemory) gst_object_unref(systemMemory);
+        if (cameraCaps) gst_object_unref(cameraCaps);
+        if (convert) gst_object_unref(convert);
+        if (filter) gst_object_unref(filter);
+        if (sink) gst_object_unref(sink);
+        setFailure(QStringLiteral("GStreamer inference source components are unavailable"));
+        return false;
+    }
+    if (camera) g_object_set(source, "device", location.toUtf8().constData(), nullptr);
+    else {
+        const QString uri = m_sourceMode == QStringLiteral("file")
+            ? QUrl::fromLocalFile(location).toString() : location;
+        g_object_set(source, "uri", uri.toUtf8().constData(), nullptr);
+    }
+    GstCaps *rgbCaps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING,
+                                           m_rgaFast ? "NV12" : "RGB", nullptr);
+    g_object_set(filter, "caps", rgbCaps, nullptr);
+    gst_caps_unref(rgbCaps);
+    if (systemMemory) {
+        GstCaps *rawCaps = gst_caps_from_string("video/x-raw");
+        g_object_set(systemMemory, "caps", rawCaps, nullptr);
+        gst_caps_unref(rawCaps);
+    }
+    g_object_set(sink, "emit-signals", TRUE, "max-buffers", 2,
+                 "drop", TRUE, "sync", m_sourceMode == QStringLiteral("file"), nullptr);
+    if (cameraCaps) {
+        GstCaps *caps = gst_caps_from_string(cameraCapsText.toUtf8().constData());
+        g_object_set(cameraCaps, "caps", caps, nullptr);
+        gst_caps_unref(caps);
+    }
+    if (camera && cameraCaps)
+        gst_bin_add_many(GST_BIN(pipeline), source, cameraCaps, decode, convert, filter, sink, nullptr);
+    else if (camera) gst_bin_add_many(GST_BIN(pipeline), source, decode, convert, filter, sink, nullptr);
+    else if (m_rgaFast) gst_bin_add_many(GST_BIN(pipeline), source, systemMemory,
+                                        filter, sink, nullptr);
+    else gst_bin_add_many(GST_BIN(pipeline), source, systemMemory,
+                          convert, filter, sink, nullptr);
+    const bool linked = (m_rgaFast ? gst_element_link(filter, sink)
+                                   && gst_element_link(systemMemory, filter)
+                                  : gst_element_link_many(convert, filter, sink, nullptr))
+        && (camera ? (cameraCaps ? gst_element_link_many(source, cameraCaps, decode, nullptr)
+                                  : gst_element_link(source, decode))
+                   : (m_rgaFast || gst_element_link(systemMemory, convert)));
+    g_signal_connect(camera ? decode : source, "pad-added", G_CALLBACK(linkDecodedVideo),
+                     camera ? convert : systemMemory);
+    if (!camera)
+        g_signal_connect(source, "autoplug-select", G_CALLBACK(selectHardwareDecoder), nullptr);
+    g_signal_connect(sink, "new-sample", G_CALLBACK(CInferenceControl::onNewSample), this);
+    if (m_profileEnabled && convert) {
+        GstPad *inputPad = gst_element_get_static_pad(convert, "sink");
+        GstPad *outputPad = gst_element_get_static_pad(convert, "src");
+        if (inputPad) {
+            gst_pad_add_probe(inputPad, GST_PAD_PROBE_TYPE_BUFFER, countProfileBuffer,
+                              &m_profileConvertInput, nullptr);
+            gst_object_unref(inputPad);
+        }
+        if (outputPad) {
+            gst_pad_add_probe(outputPad, GST_PAD_PROBE_TYPE_BUFFER, countProfileBuffer,
+                              &m_profileConvertOutput, nullptr);
+            gst_object_unref(outputPad);
+        }
+    }
+    if (!linked || gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+        gst_element_set_state(pipeline, GST_STATE_NULL);
+        gst_object_unref(pipeline);
+        if (m_rgaFast) {
+            m_rgaFast = false;
+            return startVideo();
+        }
+        setFailure(QStringLiteral("Inference video pipeline could not start"));
+        return false;
+    }
+    m_pipeline = pipeline;
+    m_videoTimer->start();
+    return true;
+}
+
+void CInferenceControl::stopVideo()
+{
+    if (m_videoTimer) m_videoTimer->stop();
+    if (!m_pipeline) return;
+    GstElement *pipeline = static_cast<GstElement *>(m_pipeline);
+    m_pipeline = nullptr;
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(pipeline);
+}
+
+void CInferenceControl::pollVideoBus()
+{
+    if (!m_pipeline) return;
+    GstBus *bus = gst_element_get_bus(static_cast<GstElement *>(m_pipeline));
+    bool stopped = false;
+    GstMessage *message = nullptr;
+    while ((message = gst_bus_pop_filtered(bus,
+            GstMessageType(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) != nullptr) {
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+            GError *error = nullptr;
+            gchar *debug = nullptr;
+            gst_message_parse_error(message, &error, &debug);
+            const QString text = error ? QString::fromUtf8(error->message)
+                                       : QStringLiteral("unknown video error");
+            if (error) g_error_free(error);
+            if (debug) g_free(debug);
+            setFailure(QStringLiteral("Inference video error: %1").arg(text));
+            stopped = true;
+        } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) {
+            setFailure(QStringLiteral("Inference video ended"));
+            stopped = true;
+        }
+        gst_message_unref(message);
+        if (stopped) break;
+    }
+    gst_object_unref(bus);
+    if (stopped) stopVideo();
+    if (m_lastResult.isValid() && m_lastResult.elapsed() > std::max(500, m_intervalMs * 3)) {
+        m_result = TnInferenceResult();
+        m_lastResult.invalidate();
+        clearBindings();
+        update();
+    }
+}
+#endif
+
+QWidget *createInferenceControl(const CRuntimeWidget& widget, QWidget *parent)
+{
+    return new CInferenceControl(widget, parent);
+}

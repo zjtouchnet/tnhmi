@@ -1,0 +1,3847 @@
+#include <QtGlobal>
+
+#ifdef Q_OS_WIN
+#include <winsock2.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#pragma comment(lib, "iphlpapi.lib")
+#endif
+
+#include "workspace/DeviceDiscoveryDialog.h"
+#include "workspace/DiscoveryIdentity.h"
+
+#include "common/TranslationManager.h"
+#include "document/DeviceDefinition.h"
+#include "workspace/CUtilPingBridge.h"
+#include "../../../dc_serv/dc_tn_v2/tndas_interface.h"
+#include "../../../dc_serv/dc_tn_v2/plugin/melsec_cpu_discovery.h"
+
+#include <QAbstractItemView>
+#include <QBrush>
+#include <QByteArray>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHostAddress>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPointer>
+#include <QMessageBox>
+#include <QMetaObject>
+#include <QNetworkInterface>
+#include <QNetworkDatagram>
+#include <QNetworkProxy>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QSpinBox>
+#include <QStyle>
+#include <QTableWidget>
+#include <QTcpSocket>
+#include <QThread>
+#include <QTimer>
+#include <QUdpSocket>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <future>
+#include <mutex>
+#include <QSignalBlocker>
+#include <QApplication>
+#include <QCryptographicHash>
+#include <QLibrary>
+#include <QStyledItemDelegate>
+#include <thread>
+#include <vector>
+
+// One address pass precedes the protocol workers. A shared future coalesces
+// concurrent probes of the same endpoint without holding a lock during I/O.
+struct DiscoveryNetworkScanCache
+{
+    bool addressesReady = false;
+    QVector<quint32> addresses;
+    std::mutex mutex;
+    QMap<quint64, std::shared_future<bool>> tcpReachable;
+    QMap<QString, std::shared_future<QVariantMap>> identities;
+    QVariantMap queryIdentity(const QString &key, const std::function<QVariantMap()> &query)
+    {
+        std::shared_ptr<std::promise<QVariantMap>> promise;
+        std::shared_future<QVariantMap> future;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (identities.contains(key)) future = identities.value(key);
+            else {
+                promise = std::make_shared<std::promise<QVariantMap>>();
+                future = promise->get_future().share();
+                identities.insert(key, future);
+            }
+        }
+        if (promise) {
+            try { promise->set_value(query()); }
+            catch (...) { promise->set_value(DiscoveryIdentity::failure(QStringLiteral("Identity query failed"))); }
+        }
+        return future.get();
+    }
+    bool probeTcp(quint64 key, const std::function<bool()> &probe, bool *cached)
+    {
+        std::shared_ptr<std::promise<bool>> promise;
+        std::shared_future<bool> future;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            *cached = tcpReachable.contains(key);
+            if (*cached) future = tcpReachable.value(key);
+            else {
+                promise = std::make_shared<std::promise<bool>>();
+                future = promise->get_future().share();
+                tcpReachable.insert(key, future);
+            }
+        }
+        if (promise) promise->set_value(probe());
+        return future.get();
+    }
+};
+
+namespace {
+
+constexpr int kResultIndexRole = Qt::UserRole + 401;
+constexpr int kDetailKeyRole = Qt::UserRole + 402;
+constexpr int kNetworkPrefixRole = Qt::UserRole + 403;
+constexpr int kAddressDiscoveryConcurrency = 90;
+constexpr int kProtocolDiscoveryConcurrency = 20;
+constexpr int kProtocolBatchConcurrency = 3;
+constexpr int kMaximumProbeTimeoutMs = 2000;
+constexpr int kProtocolConfirmationTimeoutMs = 1300;
+constexpr int kCollectionReadProbeTimeoutMs = 500;
+constexpr qint64 kMaximumComDiscoveryProbeAttempts = 2048;
+constexpr int kMaximumMitsubishiPortRangeSize = 64;
+constexpr int kMaximumMitsubishiAddressPortProbes = 32768;
+constexpr quint16 kEtherNetIpDiscoveryPort = 44818;
+constexpr quint16 kBacnetIpDiscoveryPort = 47808;
+
+struct DiscoveryBatch
+{
+    QVector<DevicePluginCatalogEntry> entries;
+    int tcpPort = 0;
+    QVector<int> tcpPorts;
+    QVector<int> builtInQCpuTcpPorts;
+    QMap<QString, int> customPorts;
+    bool mitsubishi = false;
+    bool etherNetIp = false;
+    bool bacnet = false;
+    bool stations = false;
+};
+
+QString discoveryPortGroup(const DevicePluginCatalogEntry &entry)
+{
+    const QByteArray identity = (entry.driverName.toCaseFolded() + QLatin1Char('|')
+        + entry.driverFile.toCaseFolded()).toUtf8();
+    return QStringLiteral("DeviceDiscovery/CustomPorts/")
+        + QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
+}
+
+class DiscoveryParameterDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
+                          const QModelIndex &index) const override
+    {
+        if (index.column() == 1 && index.siblingAtColumn(0).data(kDetailKeyRole).toString()
+            == QStringLiteral("tcpPort")) {
+            auto *editor = new QSpinBox(parent);
+            editor->setRange(0, 65535);
+            return editor;
+        }
+        return QStyledItemDelegate::createEditor(parent, option, index);
+    }
+    void setEditorData(QWidget *editor, const QModelIndex &index) const override
+    {
+        if (auto *port = qobject_cast<QSpinBox *>(editor)) port->setValue(index.data().toInt());
+        else QStyledItemDelegate::setEditorData(editor, index);
+    }
+    void setModelData(QWidget *editor, QAbstractItemModel *model, const QModelIndex &index) const override
+    {
+        if (auto *port = qobject_cast<QSpinBox *>(editor)) {
+            port->interpretText();
+            model->setData(index, port->value());
+        } else QStyledItemDelegate::setModelData(editor, model, index);
+    }
+};
+
+struct DiscoveryEndpoint
+{
+    quint32 addressOrComPort = 0;
+    int tcpPort = 0;
+};
+
+quint16 readLittleEndian16(const QByteArray &data, int offset)
+{
+    return quint16(quint8(data.at(offset)))
+        | (quint16(quint8(data.at(offset + 1))) << 8);
+}
+
+quint32 readLittleEndian32(const QByteArray &data, int offset)
+{
+    return quint32(quint8(data.at(offset)))
+        | (quint32(quint8(data.at(offset + 1))) << 8)
+        | (quint32(quint8(data.at(offset + 2))) << 16)
+        | (quint32(quint8(data.at(offset + 3))) << 24);
+}
+
+quint16 readBigEndian16(const QByteArray &data, int offset)
+{
+    return (quint16(quint8(data.at(offset))) << 8)
+        | quint16(quint8(data.at(offset + 1)));
+}
+
+QVector<int> enumerateSerialPortNumbers()
+{
+    QVector<int> ports;
+#ifdef Q_OS_WIN
+    // Windows keeps the currently assigned COM names in this registry map.
+    // Reading it avoids probing arbitrary/non-existent COM numbers and also
+    // includes virtual and USB serial ports exposed by their drivers.
+    const QSettings serialMap(
+        QStringLiteral("HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\SERIALCOMM"),
+        QSettings::NativeFormat);
+    const QRegularExpression portExpression(
+        QStringLiteral("^COM([0-9]+)$"), QRegularExpression::CaseInsensitiveOption);
+    for (const QString &key : serialMap.allKeys()) {
+        const QString portName = serialMap.value(key).toString().trimmed();
+        const QRegularExpressionMatch match = portExpression.match(portName);
+        if (!match.hasMatch()) continue;
+        bool ok = false;
+        const int portNumber = match.captured(1).toInt(&ok);
+        if (ok && portNumber > 0 && !ports.contains(portNumber)) ports.push_back(portNumber);
+    }
+#endif
+    std::sort(ports.begin(), ports.end());
+    return ports;
+}
+
+struct ExistingDeviceSnapshot
+{
+    QString driverName;
+    QString ipAddress;
+    int port = 0;
+    int baudRate = 0;
+    int dataBits = 0;
+    int stopBits = 0;
+    QString parity;
+    QVariantMap extProperties;
+};
+
+template<typename Function>
+void runParallel(int itemCount,
+                 int concurrency,
+                 const std::shared_ptr<std::atomic_bool> &cancelToken,
+                 Function function)
+{
+    if (itemCount <= 0 || cancelToken->load()) return;
+    std::atomic_int nextIndex{0};
+    const int workerCount = (std::min)(concurrency, itemCount);
+    std::vector<std::thread> workers;
+    workers.reserve(size_t(workerCount));
+    for (int worker = 0; worker < workerCount; ++worker) {
+        workers.emplace_back([&]() {
+            while (!cancelToken->load()) {
+                const int index = nextIndex.fetch_add(1);
+                if (index >= itemCount) break;
+                function(index);
+            }
+        });
+    }
+    for (std::thread &worker : workers) worker.join();
+}
+
+QString normalized(const QString &text)
+{
+    return text.trimmed().toLower();
+}
+
+QString normalizedDiscoveryName(const QString &text)
+{
+    QString result;
+    for (const QChar character : text.toCaseFolded()) {
+        if (character.isLetterOrNumber()) result.append(character);
+    }
+    return result;
+}
+
+bool isModbusEntry(const DevicePluginCatalogEntry &entry)
+{
+    return QStringLiteral("%1 %2 %3")
+        .arg(entry.driverName, entry.implementationName, entry.driverFile)
+        .contains(QStringLiteral("modbus"), Qt::CaseInsensitive);
+}
+
+bool isStandardModbusEntry(const DevicePluginCatalogEntry &entry)
+{
+    const QString driver = entry.driverName.trimmed().toLower();
+    return driver == QStringLiteral("modbus_tcp")
+        || driver == QStringLiteral("modbus_rtu")
+        || driver == QStringLiteral("modbus_ascii")
+        || driver == QStringLiteral("modbus_rtu_over_tcp")
+        || driver == QStringLiteral("modbus_ascii_over_tcp");
+}
+
+bool isModelOptionalProtocolEntry(const DevicePluginCatalogEntry &entry)
+{
+    if (isStandardModbusEntry(entry)) return true;
+    const QString driver = entry.driverName.trimmed().toLower();
+    return driver == QStringLiteral("opc_ua_client")
+        || driver == QStringLiteral("opc_da_client")
+        || driver == QStringLiteral("bacnet_tcp")
+        || driver == QStringLiteral("open_dnp3")
+        || driver == QStringLiteral("mtconnect_agent")
+        || driver == QStringLiteral("cjt_188")
+        || driver == QStringLiteral("dlt_645");
+}
+
+bool usesModbusStations(const QVector<DevicePluginCatalogEntry> &entries)
+{
+    return std::any_of(entries.cbegin(), entries.cend(), isModbusEntry);
+}
+
+bool isMitsubishiVariableTcpPortEntry(const DevicePluginCatalogEntry &entry)
+{
+    if (entry.companyCode.compare(QStringLiteral("mitsubishi"), Qt::CaseInsensitive) != 0
+        || !entry.protocols.contains(QStringLiteral("tcp"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    const QString driver = entry.driverName.trimmed().toLower();
+    return driver == QStringLiteral("melsec_q_tcp_bin")
+        || driver == QStringLiteral("melsec_q_tcp_ascii");
+}
+
+bool isEtherNetIpDiscoveryEntry(const DevicePluginCatalogEntry &entry)
+{
+    const QString driver = entry.driverName.trimmed().toLower();
+    return driver == QStringLiteral("ethernet_ip")
+        || driver == QStringLiteral("omron_nj_nx_ethernetip")
+        || driver == QStringLiteral("plctag_eip")
+        || driver == QStringLiteral("rockwell_eip_tag");
+}
+
+bool isBacnetIpDiscoveryEntry(const DevicePluginCatalogEntry &entry)
+{
+    return entry.driverName.trimmed().compare(
+               QStringLiteral("bacnet_tcp"), Qt::CaseInsensitive) == 0;
+}
+
+bool isAllowedMitsubishiBusinessPort(int port, bool builtInQCpu)
+{
+    if (port < (builtInQCpu ? 1025 : 1) || port > 65534) return false;
+    if (port >= 5000 && port <= 5009) return false;
+    // iQ-F reserves 5549..5569. Keep those out of the mixed-family plan;
+    // once MELSOFT identifies a built-in QCPU, its manual permits that range.
+    return builtInQCpu || !(port >= 5549 && port <= 5569);
+}
+
+void appendMitsubishiPort(QVector<int> *ports, int port, bool builtInQCpu)
+{
+    if (ports == nullptr || !isAllowedMitsubishiBusinessPort(port, builtInQCpu)
+        || ports->contains(port)) {
+        return;
+    }
+    ports->push_back(port);
+}
+
+bool isAllowedBuiltInQCpuMcTcpPort(int port)
+{
+    // SH-080811ENG, Built-in Ethernet QCPU MC open settings: 1025..4999
+    // or 5010..65534; 5000..5009 belong to MELSOFT/system services.
+    return isAllowedMitsubishiBusinessPort(port, true);
+}
+
+QString recentMitsubishiPortSettingsKey(const DevicePluginCatalogEntry &entry)
+{
+    return QStringLiteral("DeviceDiscovery/MitsubishiRecentPorts/%1")
+        .arg(entry.driverName.trimmed().toLower());
+}
+
+bool isUsablePhysicalNetworkInterface(const QNetworkInterface &networkInterface)
+{
+    const QNetworkInterface::InterfaceFlags flags = networkInterface.flags();
+    if (!flags.testFlag(QNetworkInterface::IsUp)
+        || !flags.testFlag(QNetworkInterface::IsRunning)
+        || flags.testFlag(QNetworkInterface::IsLoopBack)
+        || networkInterface.type() == QNetworkInterface::Loopback
+        || networkInterface.type() == QNetworkInterface::Virtual) {
+        return false;
+    }
+
+    const QString identity = QStringLiteral("%1 %2")
+                                 .arg(networkInterface.name(),
+                                      networkInterface.humanReadableName())
+                                 .toLower();
+    const QStringList virtualMarkers = {
+        QStringLiteral("vmware"), QStringLiteral("virtualbox"),
+        QStringLiteral("hyper-v"), QStringLiteral("vethernet"),
+        QStringLiteral("loopback"), QStringLiteral(" tap"),
+        QStringLiteral("tun"), QStringLiteral("vpn")
+    };
+    for (const QString &marker : virtualMarkers) {
+        if (identity.contains(marker)) return false;
+    }
+    return true;
+}
+
+bool isTcpPortReachable(const QString &ipAddress,
+                        int port,
+                        int timeoutMs,
+                        quint32 interfaceAddress)
+{
+    QTcpSocket socket;
+    socket.setProxy(QNetworkProxy::NoProxy);
+    if (interfaceAddress != 0
+        && !socket.bind(QHostAddress(interfaceAddress), 0)) {
+        return false;
+    }
+    socket.connectToHost(ipAddress, quint16(port));
+    const bool connected = socket.waitForConnected(timeoutMs);
+    if (qEnvironmentVariableIsSet("TN_HMI_DISCOVERY_DIAGNOSTICS")) {
+        std::fprintf(stderr, "discovery tcp %s:%d connected=%d error=%d %s\n",
+                     ipAddress.toLocal8Bit().constData(), port, connected ? 1 : 0,
+                     int(socket.error()), socket.errorString().toLocal8Bit().constData());
+    }
+    return connected;
+}
+
+QString queryLegacyMelsecQCpuInfo(const QString &ipAddress,
+                                  int timeoutMs,
+                                  quint32 interfaceAddress)
+{
+    // Publicly documented Q-series MELSOFT CPU information request. It is
+    // deliberately limited to UDP/5006 and must not be treated as the newer
+    // MELSOFT CPU Module Search used by L/iQ-F/iQ-R devices.
+    static const QByteArray request = QByteArray::fromHex(
+        "57000000001111070000ffff030000fe03000014001c080a080000000000000004"
+        "0101010000000001");
+    QUdpSocket socket;
+    socket.setProxy(QNetworkProxy::NoProxy);
+    if (interfaceAddress != 0
+        && !socket.bind(QHostAddress(interfaceAddress), 0)) {
+        return {};
+    }
+    if (socket.writeDatagram(request, QHostAddress(ipAddress), 5006) != request.size()
+        || !socket.waitForReadyRead(timeoutMs)) {
+        return {};
+    }
+    while (socket.hasPendingDatagrams()) {
+        const QNetworkDatagram datagram = socket.receiveDatagram();
+        const QString cpuInfo = parseLegacyMelsecQCpuInfoResponse(datagram.data());
+        if (!cpuInfo.isEmpty()) return cpuInfo;
+    }
+    return {};
+}
+
+QVector<DiscoveryEndpoint> queryUdpBroadcastDiscovery(
+    quint32 interfaceAddress,
+    int prefixLength,
+    quint32 ipStart,
+    quint32 ipEnd,
+    quint16 discoveryPort,
+    const QByteArray &request,
+    bool (*responseParser)(const QByteArray &),
+    int timeoutMs)
+{
+    QVector<DiscoveryEndpoint> result;
+    QUdpSocket socket;
+    socket.setProxy(QNetworkProxy::NoProxy);
+    const auto bindMode = QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint;
+    const QHostAddress bindAddress(interfaceAddress);
+    if (!socket.bind(bindAddress, discoveryPort, bindMode)) {
+        if (!socket.bind(bindAddress, 0, bindMode)) return result;
+    }
+
+    QSet<quint32> targets;
+    if (prefixLength >= 0 && prefixLength <= 32) {
+        const quint32 mask = prefixLength == 0
+            ? 0U : (0xffffffffU << (32 - prefixLength));
+        targets.insert((interfaceAddress & mask) | ~mask);
+    }
+    targets.insert(QHostAddress(QHostAddress::Broadcast).toIPv4Address());
+    if (ipStart == ipEnd) targets.insert(ipStart);
+    for (const quint32 target : targets) {
+        socket.writeDatagram(request, QHostAddress(target), discoveryPort);
+    }
+
+    QSet<quint64> seen;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        const int remainingMs = timeoutMs - int(timer.elapsed());
+        if (!socket.waitForReadyRead(remainingMs)) break;
+        while (socket.hasPendingDatagrams()) {
+            const QNetworkDatagram datagram = socket.receiveDatagram();
+            bool addressOk = false;
+            const quint32 address = datagram.senderAddress().toIPv4Address(&addressOk);
+            if (!addressOk || address < ipStart || address > ipEnd
+                || !responseParser(datagram.data())) {
+                continue;
+            }
+            const int port = datagram.senderPort() > 0
+                ? int(datagram.senderPort()) : int(discoveryPort);
+            const quint64 key = (quint64(address) << 16) | quint16(port);
+            if (seen.contains(key)) continue;
+            seen.insert(key);
+            result.push_back({address, port});
+        }
+    }
+    return result;
+}
+
+QVector<quint32> cachedIpv4Neighbors(quint32 ipStart, quint32 ipEnd,
+                                     unsigned long interfaceIndex)
+{
+    QVector<quint32> result;
+#ifdef Q_OS_WIN
+    ULONG bytes = 0;
+    if (GetIpNetTable(nullptr, &bytes, FALSE) != ERROR_INSUFFICIENT_BUFFER || bytes == 0) return result;
+    QByteArray buffer(int(bytes), Qt::Uninitialized);
+    auto *table = reinterpret_cast<PMIB_IPNETTABLE>(buffer.data());
+    if (GetIpNetTable(table, &bytes, FALSE) != NO_ERROR) return result;
+    QSet<quint32> seen;
+    for (DWORD index = 0; index < table->dwNumEntries; ++index) {
+        const MIB_IPNETROW &row = table->table[index];
+        if (interfaceIndex != 0 && row.dwIndex != interfaceIndex) continue;
+        if (row.dwType == MIB_IPNET_TYPE_INVALID) continue;
+        const quint32 address = ntohl(row.dwAddr);
+        if (address >= ipStart && address <= ipEnd && !seen.contains(address)) {
+            seen.insert(address);
+            result.push_back(address);
+        }
+    }
+#else
+    Q_UNUSED(ipStart);
+    Q_UNUSED(ipEnd);
+    Q_UNUSED(interfaceIndex);
+#endif
+    return result;
+}
+
+QString modelCodeBase(const DevicePluginCatalogEntry &entry)
+{
+    QString result;
+    const QString source = entry.modelName.isEmpty() ? entry.driverName : entry.modelName;
+    for (const QChar ch : source.toUpper()) {
+        if (ch.isLetterOrNumber()) result.append(ch);
+    }
+    return result;
+}
+
+QString stationProperty(const DevicePluginCatalogEntry &entry)
+{
+    const QStringList candidates = {
+        QStringLiteral("dev_addr"), QStringLiteral("station_no"), QStringLiteral("station"),
+        QStringLiteral("unit_id"), QStringLiteral("node_no"), QStringLiteral("plc_no"),
+        QStringLiteral("mpi_address")
+    };
+    for (const QString &candidate : candidates) {
+        if (entry.defaultComm.contains(candidate)) return candidate;
+        for (const DevicePluginParamDefinition &parameter : entry.parameters) {
+            if (parameter.name.compare(candidate, Qt::CaseInsensitive) == 0) return parameter.name;
+        }
+    }
+    return {};
+}
+
+int parityValue(const QString &value)
+{
+    const QString key = normalized(value);
+    if (key == QStringLiteral("o") || key == QStringLiteral("odd")) return 1;
+    if (key == QStringLiteral("e") || key == QStringLiteral("even")) return 2;
+    return 0;
+}
+
+int probeDataType(const QString &valueType)
+{
+    const QString key = normalized(valueType);
+    if (key == QStringLiteral("bit")) return TNDAS_DT_BOOL;
+    if (key == QStringLiteral("byte")) return TNDAS_DT_UINT8;
+    if (key == QStringLiteral("dword")) return TNDAS_DT_UINT32;
+    if (key == QStringLiteral("qword")) return TNDAS_DT_UINT64;
+    if (key == QStringLiteral("float")) return TNDAS_DT_REAL32;
+    if (key == QStringLiteral("string")) return TNDAS_DT_STRING;
+    return TNDAS_DT_UINT16;
+}
+
+bool applyPluginDefaults(CDCPluginClient *client,
+                         const DevicePluginCatalogEntry &entry,
+                         const QString &stationKey,
+                         int station,
+                         int timeoutMs)
+{
+    if (client == nullptr) return false;
+    if (client->setProperty("model", entry.modelName.toUtf8().constData()) != TNDAS_OK) return false;
+    for (auto it = entry.defaultComm.constBegin(); it != entry.defaultComm.constEnd(); ++it) {
+        const QString key = normalized(it.key());
+        if (key == QStringLiteral("tcp_ip") || key == QStringLiteral("tcp_port")
+            || key == QStringLiteral("com_port") || key == QStringLiteral("baud_rate")
+            || key == QStringLiteral("data_bits") || key == QStringLiteral("stop_bits")
+            || key == QStringLiteral("parity") || key == QStringLiteral("model")) {
+            continue;
+        }
+        const QByteArray name = it.key().toUtf8();
+        QByteArray value = it.value().toString().toUtf8();
+        if (!stationKey.isEmpty() && it.key().compare(stationKey, Qt::CaseInsensitive) == 0) {
+            value = QByteArray::number(station);
+        }
+        client->setProperty(name.constData(), value.constData());
+    }
+    if (!stationKey.isEmpty()) {
+        client->setProperty(stationKey.toUtf8().constData(), QByteArray::number(station).constData());
+    }
+    const QByteArray timeout = QByteArray::number(qBound(1, timeoutMs, kMaximumProbeTimeoutMs));
+    client->setProperty("connect_timeout", timeout.constData());
+    client->setProperty("timeout", timeout.constData());
+    client->setTimeout(timeout.toInt());
+    return true;
+}
+
+struct DiscoveryReadProof
+{
+    bool confirmed = false;
+    QString segment;
+    QString address;
+};
+
+DiscoveryReadProof probeOpenedDevice(CDCPluginClient *client,
+                                     const DevicePluginCatalogEntry &entry,
+                                     const QElapsedTimer &probeTimer,
+                                     int timeoutMs)
+{
+    DiscoveryReadProof proof;
+    if (client == nullptr) return proof;
+    // This legacy driver's normal serial read reports success but zero-fills
+    // the returned value, so it cannot prove that collection values are valid.
+    if (entry.driverName.compare(QStringLiteral("vigor_plc"), Qt::CaseInsensitive) == 0)
+        return proof;
+    const auto trySegment = [&](const DevicePluginSegmentDefinition &segment) {
+        const int remainingMs = timeoutMs - int(probeTimer.elapsed());
+        if (remainingMs <= 0 || !segment.rwMode.contains(QLatin1Char('r'), Qt::CaseInsensitive))
+            return false;
+        QString address = segment.startAddress.trimmed();
+        if (entry.driverName.contains(QStringLiteral("modbus"), Qt::CaseInsensitive)
+            && entry.defaultComm.value(QStringLiteral("address_base")).toString() == QStringLiteral("0")) {
+            address = QStringLiteral("0");
+        }
+        if (address.isEmpty()) return false;
+        CDCValue value;
+        const int type = probeDataType(segment.valueType);
+        const int hintSize = type == TNDAS_DT_STRING || type == TNDAS_DT_RAW ? 16 : 0;
+        if (value.prepareForRead(type, hintSize) != TNDAS_OK) return false;
+        client->setTimeout(remainingMs);
+        if (client->read(segment.name.toUtf8().constData(), address.toUtf8().constData(), value,
+                         remainingMs) == TNDAS_OK && value.size() > 0) {
+            proof.confirmed = true;
+            proof.segment = segment.name;
+            proof.address = address;
+            return true;
+        }
+        return false;
+    };
+    // A Q CPU's D0 word is an internal data register; try it before X/Y
+    // inputs, which may not be mapped on every installation.
+    const DevicePluginSegmentDefinition *preferred = nullptr;
+    if (isMitsubishiVariableTcpPortEntry(entry)) {
+        for (const auto &segment : entry.segments) {
+            if (segment.name.compare(QStringLiteral("D"), Qt::CaseInsensitive) == 0
+                && normalized(segment.valueType) == QStringLiteral("word")) {
+                preferred = &segment;
+                if (trySegment(segment)) return proof;
+                break;
+            }
+        }
+    }
+    for (const auto &segment : entry.segments) {
+        if (&segment != preferred && trySegment(segment)) return proof;
+        if (probeTimer.elapsed() >= timeoutMs) break;
+    }
+    return proof;
+}
+
+QVariantMap queryPluginDiscoveryInfo(CDCPluginClient *client,
+                                    const QElapsedTimer &probeTimer,
+                                    int timeoutMs)
+{
+    if (client == nullptr) return {};
+    constexpr int initialBufferSize = 4096;
+    constexpr int maximumBufferSize = 32768;
+    int bufferSize = initialBufferSize;
+    for (;;) {
+        const int remainingMs = timeoutMs - int(probeTimer.elapsed());
+        if (remainingMs <= 0) {
+            return DiscoveryIdentity::failure(QStringLiteral("Plugin identity query timed out"));
+        }
+        client->setTimeout(remainingMs);
+        QByteArray buffer(bufferSize, '\0');
+        const int rc = client->getProperty(
+            "$device_discovery", buffer.data(), int(buffer.size()));
+        if (rc == TNDAS_ERR_BUFFER_TOO_SMALL && bufferSize < maximumBufferSize) {
+            // Retry only when the plugin explicitly reports truncation. Keep
+            // every retry inside this probe's remaining protocol time budget.
+            bufferSize = qMin(bufferSize * 2, maximumBufferSize);
+            continue;
+        }
+        if (rc != TNDAS_OK) {
+            return DiscoveryIdentity::failure(QStringLiteral("Plugin identity query failed (%1): %2")
+                .arg(rc).arg(QString::fromLocal8Bit(client->getLastErrorText())));
+        }
+        QVariantMap result;
+        const QStringList lines = QString::fromUtf8(buffer.constData())
+            .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            const int separator = line.indexOf(QLatin1Char('='));
+            if (separator <= 0) continue;
+            const QString key = line.left(separator).trimmed();
+            if (!key.isEmpty()) result.insert(key, line.mid(separator + 1).trimmed());
+        }
+        return result;
+    }
+}
+
+QVariant discoveryValue(const QVariantMap &values, const QString &name)
+{
+    for (auto it = values.constBegin(); it != values.constEnd(); ++it) {
+        if (it.key().compare(name, Qt::CaseInsensitive) == 0) return it.value();
+    }
+    return {};
+}
+
+bool discoveryFlag(const QVariantMap &values, const QString &name)
+{
+    const QString value = discoveryValue(values, name).toString().trimmed().toLower();
+    return value == QStringLiteral("1") || value == QStringLiteral("true")
+        || value == QStringLiteral("yes");
+}
+
+bool canUseModelOptionalProtocolProfile(const DiscoveredDeviceDefinition &result)
+{
+    if (!result.observedInScan || !result.connectionConfirmed || result.modelConfirmed
+        || result.identityConflict || !isModelOptionalProtocolEntry(result.entry)) return false;
+    const QString driver = result.entry.driverName.trimmed().toLower();
+    const bool standardModbus = isStandardModbusEntry(result.entry);
+    if (!discoveryFlag(result.discoveryInfo, QStringLiteral("protocol_confirmed"))
+        && !(standardModbus && discoveryFlag(result.discoveryInfo,
+                                             QStringLiteral("standard_modbus_read_confirmed")))) return false;
+    if (standardModbus || driver == QStringLiteral("opc_ua_client")) return true;
+    if (driver == QStringLiteral("bacnet_tcp"))
+        return !discoveryValue(result.discoveryInfo, QStringLiteral("device_instance"))
+                    .toString().trimmed().isEmpty();
+    if (driver == QStringLiteral("open_dnp3"))
+        return !result.state.parameterValues.value(QStringLiteral("master_address")).trimmed().isEmpty()
+            && !result.state.parameterValues.value(QStringLiteral("outstation_address")).trimmed().isEmpty();
+    if (driver == QStringLiteral("mtconnect_agent"))
+        return !discoveryValue(result.discoveryInfo, QStringLiteral("device"))
+                    .toString().trimmed().isEmpty()
+            && !result.state.parameterValues.value(QStringLiteral("device")).trimmed().isEmpty();
+    if (driver == QStringLiteral("cjt_188"))
+        return !result.state.parameterValues.value(QStringLiteral("meter_address")).trimmed().isEmpty()
+            && !result.state.parameterValues.value(QStringLiteral("meter_type")).trimmed().isEmpty();
+    if (driver == QStringLiteral("dlt_645"))
+        return !result.state.parameterValues.value(QStringLiteral("meter_address")).trimmed().isEmpty();
+    if (driver == QStringLiteral("opc_da_client"))
+        return !result.state.parameterValues.value(QStringLiteral("server_progid")).trimmed().isEmpty();
+    return false;
+}
+
+QString deviceParameterName(const DevicePluginCatalogEntry &entry, const QString &name)
+{
+    for (auto it = entry.defaultComm.constBegin(); it != entry.defaultComm.constEnd(); ++it) {
+        if (it.key().compare(name, Qt::CaseInsensitive) == 0) return it.key();
+    }
+    for (const DevicePluginParamDefinition &parameter : entry.parameters) {
+        if (parameter.name.compare(name, Qt::CaseInsensitive) == 0) return parameter.name;
+    }
+    return {};
+}
+
+bool isDeviceParameter(const DevicePluginCatalogEntry &entry, const QString &name)
+{
+    return !deviceParameterName(entry, name).isEmpty();
+}
+
+bool discoveryModelMatches(const DevicePluginCatalogEntry &entry, const QString &model)
+{
+    const QString discovered = normalizedDiscoveryName(model);
+    if (discovered.isEmpty()) return false;
+    return discovered == normalizedDiscoveryName(entry.modelName)
+        || discovered == normalizedDiscoveryName(entry.modelDisplayName);
+}
+
+bool reportedVendorMatches(const DevicePluginCatalogEntry &entry, const QVariantMap &info)
+{
+    const QString vendor = normalizedDiscoveryName(
+        discoveryValue(info, QStringLiteral("vendor_name")).toString());
+    const QString companyCode = normalizedDiscoveryName(entry.companyCode);
+    const int vendorId = discoveryValue(info, QStringLiteral("vendor_id")).toInt();
+    if (vendorId == 1) {
+        return (vendor.isEmpty() || vendor.startsWith(QStringLiteral("rockwell"))
+                || vendor.startsWith(QStringLiteral("allenbradley")))
+            && (companyCode == QStringLiteral("rockwell")
+                || companyCode == QStringLiteral("allenbradley")
+                || companyCode == QStringLiteral("abomron"));
+    }
+    if (vendorId == 47) {
+        return (vendor.isEmpty() || vendor.startsWith(QStringLiteral("omron")))
+            && (companyCode == QStringLiteral("omron")
+                || companyCode == QStringLiteral("abomron"));
+    }
+    if (vendorId == 243) {
+        return (vendor.isEmpty() || vendor.startsWith(QStringLiteral("schneider")))
+            && companyCode == QStringLiteral("schneider");
+    }
+    if (!vendor.isEmpty()
+        && (vendor == companyCode || vendor == normalizedDiscoveryName(entry.companyName)))
+        return true;
+    if (companyCode == QStringLiteral("schneider")
+        && (vendor == QStringLiteral("schneiderelectric")
+            || vendor == QStringLiteral("schneiderautomation"))) return true;
+    if (companyCode == QStringLiteral("fuji")
+        && vendor == QStringLiteral("fujielectric")) return true;
+    if (companyCode == QStringLiteral("inovance")
+        && vendor == QStringLiteral("shenzheninovancetechnologycoltd")) return true;
+    if (companyCode == QStringLiteral("mazak")
+        && vendor == QStringLiteral("yamazakimazakcorporation")) return true;
+    if (companyCode == QStringLiteral("rockwell")
+        && vendor == QStringLiteral("rockwellautomation")) return true;
+    if (companyCode == QStringLiteral("abb")
+        && (vendor == QStringLiteral("abbautomation")
+            || vendor == QStringLiteral("abbltd"))) return true;
+    if (companyCode == QStringLiteral("ls")
+        && (vendor == QStringLiteral("lselectric")
+            || vendor == QStringLiteral("lsis"))) return true;
+    if (companyCode == QStringLiteral("phoenix")
+        && vendor == QStringLiteral("phoenixcontact")) return true;
+    return companyCode == QStringLiteral("mitsubishi")
+        && vendor == QStringLiteral("mitsubishielectric");
+}
+
+bool supportsConfirmedCatalogModel(const DevicePluginCatalogEntry &entry,
+                                   const QVariantMap &info)
+{
+    if (normalizedDiscoveryName(entry.companyCode) != QStringLiteral("schneider"))
+        return true;
+    const QString model = normalizedDiscoveryName(entry.modelName);
+    if (model != QStringLiteral("m340") && model != QStringLiteral("m580"))
+        return true;
+    const QString product = normalizedDiscoveryName(
+        discoveryValue(info, QStringLiteral("product_code")).toString());
+    const bool cpuOrder = model == QStringLiteral("m340")
+        ? product.startsWith(QStringLiteral("bmxp34"))
+        : product.startsWith(QStringLiteral("bmep58"))
+            || product.startsWith(QStringLiteral("bmeh58"));
+    if (!cpuOrder) return false;
+    const QString source = discoveryValue(
+        info, QStringLiteral("identity_source")).toString();
+    return source != QStringLiteral("schneider_m580_fc03_unit100_2001")
+        || discoveryValue(info, QStringLiteral("identification_basis")).toString()
+            == QStringLiteral("Modbus Read Device Identification 43/14");
+}
+
+QString resultIdentity(const DevicePluginCatalogEntry &entry,
+                       const DeviceDialogState &state,
+                       const QString &stationKey)
+{
+    const QString endpoint = state.useTcp
+        ? QStringLiteral("%1:%2").arg(state.tcpIp).arg(state.tcpPort)
+        : QStringLiteral("COM%1:%2:%3%4%5")
+              .arg(state.comPort).arg(state.baudRate, state.dataBits, state.parity, state.stopBits);
+    return QStringLiteral("%1|%2|%3|%4")
+        .arg(normalized(entry.driverName), normalized(state.modelName), endpoint.toLower(),
+             state.parameterValues.value(stationKey));
+}
+
+QString resultModelText(const DiscoveredDeviceDefinition &result)
+{
+    QStringList models;
+    const auto appendModel = [&models](const DevicePluginCatalogEntry &entry) {
+        const QString model = entry.modelDisplayName.trimmed().isEmpty()
+            ? entry.modelName.trimmed() : entry.modelDisplayName.trimmed();
+        if (!model.isEmpty() && !models.contains(model, Qt::CaseInsensitive)) {
+            models.push_back(model);
+        }
+    };
+    if (result.modelConfirmed || result.modelSelectedByUser) {
+        appendModel(result.entry);
+    } else if (!result.candidateEntries.isEmpty()) {
+        for (const DevicePluginCatalogEntry &entry : result.candidateEntries) {
+            appendModel(entry);
+        }
+    } else {
+        appendModel(result.entry);
+    }
+    return models.join(QStringLiteral(" / "));
+}
+
+bool hasResolvedModel(const DiscoveredDeviceDefinition &result)
+{
+    return result.modelSelectedByUser || (result.modelConfirmed && result.observedInScan && !result.identityConflict);
+}
+
+bool hasUniqueReadableCollectionProfile(const DiscoveredDeviceDefinition &result)
+{
+    if (!result.observedInScan || !result.connectionConfirmed || result.identityConflict
+        || !discoveryFlag(result.discoveryInfo, QStringLiteral("collection_read_confirmed"))
+        || result.entry.modelName.trimmed().isEmpty()
+        || normalizedDiscoveryName(result.state.modelName)
+            != normalizedDiscoveryName(result.entry.modelName)) return false;
+    const auto candidates = result.candidateEntries.isEmpty()
+        ? QVector<DevicePluginCatalogEntry>{result.entry} : result.candidateEntries;
+    return candidates.size() == 1
+        && candidates.first().driverName.compare(result.entry.driverName, Qt::CaseInsensitive) == 0
+        && normalizedDiscoveryName(candidates.first().modelName)
+            == normalizedDiscoveryName(result.entry.modelName);
+}
+
+QString discoveryProtocolFamily(const DevicePluginCatalogEntry &entry)
+{
+    if (isModbusEntry(entry)) return QStringLiteral("Modbus");
+    if (isEtherNetIpDiscoveryEntry(entry)) return QStringLiteral("EtherNet/IP");
+    if (isBacnetIpDiscoveryEntry(entry)) return QStringLiteral("BACnet/IP");
+    if (isMitsubishiVariableTcpPortEntry(entry)) return QStringLiteral("MELSEC Q");
+    return entry.driverName;
+}
+
+QString discoveryEndpointKey(const DiscoveredDeviceDefinition &result)
+{
+    if (!result.state.useTcp) return result.identity;
+    const QString family = discoveryProtocolFamily(result.entry);
+    // ListIdentity describes the physical EtherNet/IP endpoint. Driver-specific
+    // route_path/slot defaults select how to collect from it; they must not turn
+    // one controller into duplicate discovery rows.
+    if (family == QStringLiteral("EtherNet/IP")) {
+        return QStringLiteral("%1|%2|%3")
+            .arg(family, result.state.tcpIp).arg(result.state.tcpPort);
+    }
+    QString station;
+    if (isModbusEntry(result.entry)) {
+        station = result.state.parameterValues.value(stationProperty(
+            discoveryCatalogEntryForProtocol(result.entry, QStringLiteral("tcp"))));
+    }
+    const bool legacyCpu = !result.connectionConfirmed
+        && discoveryValue(result.discoveryInfo, QStringLiteral("discovery_protocol")).toString()
+            == QStringLiteral("legacy_melsoft_udp_5006");
+    QString key = QStringLiteral("%1|%2|%3|%4|%5|%6")
+        .arg(family, result.state.tcpIp).arg(legacyCpu ? 0 : result.state.tcpPort)
+        .arg(station, result.state.parameterValues.value(QStringLiteral("path")),
+            result.state.parameterValues.value(QStringLiteral("route_path")));
+    if (!isModbusEntry(result.entry)) {
+        for (const QString &field : {QStringLiteral("rack"), QStringLiteral("slot"),
+                QStringLiteral("remote_tsap"), QStringLiteral("local_tsap")})
+            key += QLatin1Char('|') + result.state.parameterValues.value(field);
+    }
+    // Keep explicitly edited driver configurations separate; do not silently
+    // migrate their parameters into a different vendor's compatible driver.
+    if (result.userEdited) key += QStringLiteral("|edited|") + result.entry.driverName;
+    return key;
+}
+
+QString discoveryIdentificationStatus(const DiscoveredDeviceDefinition &result)
+{
+    if (!result.observedInScan) return trs("Previously found; not detected in this scan");
+    if (!result.connectionConfirmed
+        && discoveryValue(result.discoveryInfo, QStringLiteral("discovery_protocol")).toString()
+            == QStringLiteral("legacy_melsoft_udp_5006")
+        && discoveryFlag(result.discoveryInfo, QStringLiteral("hardware_model_confirmed")))
+        return trs("Mitsubishi CPU found; TCP port not confirmed");
+    if (discoveryValue(result.discoveryInfo, QStringLiteral("vendor_name")).toString().trimmed().isEmpty())
+        return trs("Communication confirmed; manufacturer not identified");
+    if (result.modelSelectedByUser) return trs("Model selected");
+    if (result.identityConflict) return trs("Conflicting device identities; manual confirmation required");
+    if (result.modelConfirmed) return trs("Model confirmed");
+    if (!discoveryValue(result.discoveryInfo, QStringLiteral("model_name")).toString().isEmpty())
+        return trs("Device identity read; acquisition driver not matched");
+    return trs("Communication confirmed; manufacturer/model not identified");
+}
+
+void normalizeDiscoveryIdentity(DiscoveredDeviceDefinition &result)
+{
+    auto &info = result.discoveryInfo;
+    const auto alias = [&](const QString &target, const QStringList &sources) {
+        if (!discoveryValue(info, target).toString().isEmpty()) return;
+        for (const auto &source : sources) {
+            const auto value = discoveryValue(info, source);
+            if (!value.toString().trimmed().isEmpty()) { info.insert(target, value); return; }
+        }
+    };
+    alias(QStringLiteral("model_name"), {QStringLiteral("controller_model"), QStringLiteral("cpu_model_name")});
+    alias(QStringLiteral("firmware_version"), {QStringLiteral("controller_version"), QStringLiteral("revision")});
+    if (!discoveryFlag(info, QStringLiteral("protocol_confirmed"))) return;
+    const QString protocol = discoveryValue(info, QStringLiteral("protocol")).toString().toLower();
+    // These fields are populated by a controller-data response, not by the
+    // configured catalog model. FINS TCP is a driver, not the CPU designation.
+    if ((protocol == QStringLiteral("fins_tcp")
+         || protocol == QStringLiteral("hostlink_fins"))
+        && !discoveryValue(info, QStringLiteral("controller_model")).toString().trimmed().isEmpty()) {
+        info.insert(QStringLiteral("vendor_name"), QStringLiteral("Omron"));
+        info.insert(QStringLiteral("identification_basis"), QStringLiteral("FINS controller data 0501"));
+        if (result.entry.driverName == protocol) result.modelConfirmed = true;
+    }
+    if (isEtherNetIpDiscoveryEntry(result.entry)) {
+        const int vendor = discoveryValue(info, QStringLiteral("vendor_id")).toInt();
+        const QString priorVendor = normalizedDiscoveryName(
+            discoveryValue(info, QStringLiteral("vendor_name")).toString());
+        if ((vendor == 1 && !priorVendor.isEmpty()
+             && !priorVendor.startsWith(QStringLiteral("rockwell"))
+             && !priorVendor.startsWith(QStringLiteral("allenbradley")))
+            || (vendor == 47 && !priorVendor.isEmpty()
+                && !priorVendor.startsWith(QStringLiteral("omron")))) {
+            result.identityConflict = true;
+            info.insert(QStringLiteral("identity_conflicts"),
+                QStringLiteral("vendor_id and vendor_name disagree"));
+        }
+        if (vendor == 1) info.insert(QStringLiteral("vendor_name"), QStringLiteral("Rockwell Automation / Allen-Bradley"));
+        else if (vendor == 47) info.insert(QStringLiteral("vendor_name"), QStringLiteral("Omron"));
+        alias(QStringLiteral("model_name"), {QStringLiteral("product_name")});
+        // The product name is presentation data. Only a plugin that validates
+        // the complete CIP vendor/type/code/revision/name tuple may confirm a
+        // catalog model; an adapter can have the same family in its name.
+    }
+    const QString driver = result.entry.driverName.toLower();
+    const QString orderCode = discoveryValue(info, QStringLiteral("order_code")).toString().trimmed();
+    const QString moduleType = discoveryValue(info, QStringLiteral("module_type")).toString().trimmed();
+    if (driver.startsWith(QStringLiteral("siemens_s7"))
+        && (!orderCode.isEmpty() || !moduleType.isEmpty())) {
+        info.insert(QStringLiteral("vendor_name"), QStringLiteral("Siemens"));
+        if (discoveryValue(info, QStringLiteral("identification_basis")).toString().isEmpty())
+            info.insert(QStringLiteral("identification_basis"), QStringLiteral("Siemens CPU order/module information"));
+    }
+    if ((driver.startsWith(QStringLiteral("melsec_")) || driver.startsWith(QStringLiteral("mitsubishi_")))
+        && (!discoveryValue(info, QStringLiteral("cpu_model_name")).toString().trimmed().isEmpty()
+            || !discoveryValue(info, QStringLiteral("model_name")).toString().trimmed().isEmpty())) {
+        info.insert(QStringLiteral("vendor_name"), QStringLiteral("Mitsubishi Electric"));
+    }
+    if (discoveryValue(info, QStringLiteral("model_name")).toString().isEmpty()
+        && discoveryFlag(info, QStringLiteral("model_confirmed"))) {
+        alias(QStringLiteral("model_name"), {QStringLiteral("model")});
+        if (!discoveryValue(info, QStringLiteral("model_name")).toString().isEmpty())
+            info.insert(QStringLiteral("model_name_source"), QStringLiteral("catalog_fallback"));
+    }
+}
+
+bool matchesExisting(const DevicePluginCatalogEntry &entry,
+                     const DeviceDialogState &state,
+                     const QString &stationKey,
+                     const QVector<ExistingDeviceSnapshot> &devices)
+{
+    for (const ExistingDeviceSnapshot &device : devices) {
+        if (normalized(device.driverName) != normalized(entry.driverName)) continue;
+        const bool tcpMatch = state.useTcp
+            && normalized(device.ipAddress) == normalized(state.tcpIp)
+            && device.port == state.tcpPort;
+        const bool comMatch = !state.useTcp && device.ipAddress.trimmed().isEmpty()
+            && device.port == state.comPort && device.baudRate == state.baudRate.toInt()
+            && device.dataBits == state.dataBits.toInt() && device.stopBits == state.stopBits.toInt()
+            && normalized(device.parity) == normalized(state.parity);
+        if (!tcpMatch && !comMatch) continue;
+        if (stationKey.isEmpty()
+            || device.extProperties.value(stationKey).toString()
+                   == state.parameterValues.value(stationKey)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QVector<ExistingDeviceSnapshot> snapshotExistingDevices(
+    const QVector<DeviceDefinition *> &devices)
+{
+    QVector<ExistingDeviceSnapshot> snapshots;
+    snapshots.reserve(devices.size());
+    for (const DeviceDefinition *device : devices) {
+        if (device == nullptr) continue;
+        ExistingDeviceSnapshot snapshot;
+        snapshot.driverName = device->driverName();
+        snapshot.ipAddress = device->ipAddress();
+        snapshot.port = device->port();
+        snapshot.baudRate = device->baudRate();
+        snapshot.dataBits = device->dataBits();
+        snapshot.stopBits = device->stopBits();
+        snapshot.parity = device->parity();
+        snapshot.extProperties = device->extProperties();
+        snapshots.push_back(snapshot);
+    }
+    return snapshots;
+}
+
+QString resultSummary(const DiscoveredDeviceDefinition &result)
+{
+    const QString protocol = result.state.useTcp ? QStringLiteral("tcp") : QStringLiteral("com");
+    const QString stationKey = stationProperty(
+        discoveryCatalogEntryForProtocol(result.entry, protocol));
+    const QString endpointText = result.state.useTcp
+        ? (result.state.tcpPort > 0
+               ? QStringLiteral("%1:%2").arg(result.state.tcpIp).arg(result.state.tcpPort)
+               : result.state.tcpIp)
+        : QStringLiteral("COM%1").arg(result.state.comPort);
+    const QString reportedModel = discoveryValue(result.discoveryInfo, QStringLiteral("model_name")).toString();
+    const QString modelText = !reportedModel.isEmpty() ? reportedModel : (hasResolvedModel(result)
+        ? resultModelText(result) : trs("Unknown manufacturer/model"));
+    const QString reportedVendor = discoveryValue(result.discoveryInfo, QStringLiteral("vendor_name")).toString();
+    const QString manufacturer = reportedVendor.isEmpty()
+        ? trs("Unknown manufacturer/model") : reportedVendor;
+    const QString deviceText = manufacturer.isEmpty()
+        ? (modelText.isEmpty() ? result.entry.driverName : modelText)
+        : (modelText.isEmpty()
+               ? manufacturer
+               : QStringLiteral("%1 / %2").arg(manufacturer, modelText));
+    const QString driverHint = canUseModelOptionalProtocolProfile(result)
+        ? QStringLiteral(" [%1]").arg(result.entry.driverName) : QString();
+    if (!result.connectionConfirmed) {
+        const QString cpuInfo = discoveryValue(
+            result.discoveryInfo, QStringLiteral("cpu_model_name")).toString().trimmed();
+        const QString observedFamily = discoveryValue(
+            result.discoveryInfo, QStringLiteral("model")).toString().trimmed();
+        const bool legacyQCpu = discoveryValue(result.discoveryInfo,
+            QStringLiteral("discovery_protocol")).toString()
+                == QStringLiteral("legacy_melsoft_udp_5006")
+            && discoveryFlag(result.discoveryInfo, QStringLiteral("hardware_model_confirmed"));
+        const QString identifiedText = discoveryFlag(result.discoveryInfo,
+            QStringLiteral("hardware_model_confirmed"))
+            ? QStringLiteral("%1 / %2 / %3").arg(manufacturer, observedFamily, cpuInfo)
+            : (cpuInfo.isEmpty() ? deviceText : cpuInfo);
+        return QStringLiteral("%1 | %2 | %3")
+            .arg(identifiedText, endpointText,
+                 legacyQCpu
+                     ? trs("Mitsubishi CPU found; TCP port not confirmed")
+                     : trs("Device found; connection not confirmed"));
+    }
+    const QString readSegment = discoveryValue(result.discoveryInfo,
+        QStringLiteral("collection_probe_segment")).toString().trimmed();
+    const QString readAddress = discoveryValue(result.discoveryInfo,
+        QStringLiteral("collection_probe_address")).toString().trimmed();
+    const QString readProof = discoveryFlag(result.discoveryInfo,
+        QStringLiteral("collection_read_confirmed"))
+        && !readSegment.isEmpty() && !readAddress.isEmpty()
+            ? QStringLiteral(" | %1 %2%3").arg(trs("Read"), readSegment, readAddress)
+            : QString();
+    return QStringLiteral("%1%2 | %3%4 | %5%6")
+        .arg(deviceText, driverHint, endpointText,
+             stationKey.isEmpty()
+                 ? QString()
+                 : QStringLiteral(" | %1 %2")
+                       .arg(trs("Station"), result.state.parameterValues.value(stationKey)),
+             discoveryIdentificationStatus(result), readProof);
+}
+
+void setDetailRow(QTableWidget *table, int row, const QString &key,
+                  const QString &label, const QString &value, bool editable = true)
+{
+    table->insertRow(row);
+    auto *nameItem = new QTableWidgetItem(label);
+    nameItem->setData(kDetailKeyRole, key);
+    nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
+    auto *valueItem = new QTableWidgetItem(value);
+    if (!editable) valueItem->setFlags(valueItem->flags() & ~Qt::ItemIsEditable);
+    table->setItem(row, 0, nameItem);
+    table->setItem(row, 1, valueItem);
+}
+
+bool hasDirectMitsubishiCpuRoute(const DiscoveredDeviceDefinition &result)
+{
+    const auto &params = result.state.parameterValues;
+    return params.value(QStringLiteral("network_no")).trimmed() == QStringLiteral("0")
+        && params.value(QStringLiteral("pc_no")).trimmed() == QStringLiteral("255")
+        && params.value(QStringLiteral("module_io_no")).trimmed() == QStringLiteral("1023")
+        && params.value(QStringLiteral("module_station_no")).trimmed() == QStringLiteral("0");
+}
+
+void combineMitsubishiCpuIdentityWithRead(DiscoveredDeviceDefinition *result,
+                                           const QVector<DiscoveredDeviceDefinition> &observations)
+{
+    if (result == nullptr || !isMitsubishiVariableTcpPortEntry(result->entry)
+        || !hasUniqueReadableCollectionProfile(*result)
+        || !hasDirectMitsubishiCpuRoute(*result)
+        || !isAllowedBuiltInQCpuMcTcpPort(result->state.tcpPort)
+        || result->modelConfirmed) return;
+    for (const auto &observation : observations) {
+        if (observation.state.tcpIp != result->state.tcpIp
+            || discoveryValue(observation.discoveryInfo,
+                QStringLiteral("discovery_protocol")).toString()
+                != QStringLiteral("legacy_melsoft_udp_5006")
+            || !discoveryFlag(observation.discoveryInfo,
+                              QStringLiteral("hardware_model_confirmed"))) continue;
+        const QString cpuName = discoveryValue(observation.discoveryInfo,
+            QStringLiteral("cpu_model_name")).toString().trimmed();
+        const QString family = QString::fromStdString(
+            tndas_melsec_builtin_ethernet_cpu_family(cpuName.toLatin1().constData()));
+        if (cpuName.isEmpty() || family.isEmpty()) continue;
+        const QString existingCpu = discoveryValue(result->discoveryInfo,
+            QStringLiteral("cpu_model_name")).toString().trimmed();
+        const QString existingVendor = discoveryValue(result->discoveryInfo,
+            QStringLiteral("vendor_name")).toString().trimmed();
+        if (normalizedDiscoveryName(family) != normalizedDiscoveryName(result->entry.modelName)
+            || (!existingCpu.isEmpty()
+                && normalizedDiscoveryName(existingCpu) != normalizedDiscoveryName(cpuName))
+            || (!existingVendor.isEmpty()
+                && !reportedVendorMatches(result->entry, result->discoveryInfo))) {
+            result->identityConflict = true;
+            result->discoveryInfo.insert(QStringLiteral("identity_conflicts"),
+                QStringLiteral("MELSOFT CPU identity differs from the readable MC profile"));
+            return;
+        }
+        result->discoveryInfo.insert(QStringLiteral("vendor_name"),
+                                     QStringLiteral("Mitsubishi Electric"));
+        result->discoveryInfo.insert(QStringLiteral("cpu_model_name"), cpuName);
+        result->discoveryInfo.insert(QStringLiteral("model_name"), cpuName);
+        result->discoveryInfo.insert(QStringLiteral("model"), family);
+        result->discoveryInfo.insert(QStringLiteral("hardware_model_confirmed"), QStringLiteral("1"));
+        result->discoveryInfo.insert(QStringLiteral("protocol_confirmed"), QStringLiteral("1"));
+        result->discoveryInfo.insert(QStringLiteral("model_confirmed"), QStringLiteral("1"));
+        result->discoveryInfo.insert(QStringLiteral("identification_basis"),
+            QStringLiteral("MELSOFT UDP CPU name plus successful MC read at the same IP and direct CPU route"));
+        result->modelConfirmed = true;
+        return;
+    }
+}
+
+} // namespace
+
+QVector<DiscoveredDeviceDefinition> reconcileDiscoveryResults(
+    const QVector<DiscoveredDeviceDefinition> &results)
+{
+    QVector<QVector<DiscoveredDeviceDefinition>> groups;
+    QMap<QString, int> indices;
+    for (auto result : results) {
+        combineMitsubishiCpuIdentityWithRead(&result, results);
+        normalizeDiscoveryIdentity(result);
+        // These catalog names select protocol collectors, not physical models.
+        if (isModelOptionalProtocolEntry(result.entry)) result.modelConfirmed = false;
+        const QString reportedVendor = discoveryValue(
+            result.discoveryInfo, QStringLiteral("vendor_name")).toString().trimmed();
+        if (result.modelConfirmed
+            && ((!reportedVendor.isEmpty()
+                 && !reportedVendorMatches(result.entry, result.discoveryInfo))
+                || !supportsConfirmedCatalogModel(result.entry, result.discoveryInfo))) {
+            result.modelConfirmed = false;
+        }
+        // Application names are user-controlled. Some plugins include them in
+        // model matching; do not accept such a match without hardware evidence.
+        const QString model = normalizedDiscoveryName(result.entry.modelName);
+        const QString application = normalizedDiscoveryName(
+            discoveryValue(result.discoveryInfo, QStringLiteral("user_application_name")).toString());
+        if (result.modelConfirmed && !model.isEmpty() && application.contains(model)) {
+            bool hardwareMatch = false;
+            for (const QString &field : {QStringLiteral("product_code"), QStringLiteral("product_name"),
+                    QStringLiteral("model_name"), QStringLiteral("cpu_model_name"), QStringLiteral("order_code")}) {
+                if (normalizedDiscoveryName(discoveryValue(result.discoveryInfo, field).toString()).contains(model)) {
+                    hardwareMatch = true;
+                    break;
+                }
+            }
+            if (!hardwareMatch) result.modelConfirmed = false;
+        }
+        const QString key = discoveryEndpointKey(result);
+        if (!indices.contains(key)) {
+            indices.insert(key, groups.size());
+            groups.push_back(QVector<DiscoveredDeviceDefinition>{});
+        }
+        groups[indices.value(key)].push_back(result);
+    }
+    QVector<DiscoveredDeviceDefinition> merged;
+    for (auto group : groups) {
+        const auto rank = [](const DiscoveredDeviceDefinition &r) {
+            return (r.observedInScan ? 5000 : 0) + (r.modelSelectedByUser ? 2000 : 0) + (r.connectionConfirmed ? 1000 : 0)
+                + (discoveryFlag(r.discoveryInfo, QStringLiteral("collection_read_confirmed")) ? 900 : 0)
+                + (r.modelConfirmed ? 500 : 0)
+                + (discoveryFlag(r.discoveryInfo, QStringLiteral("protocol_confirmed")) ? 100 : 0)
+                + (r.entry.driverName == QStringLiteral("modbus_tcp") ? 10 : 0);
+        };
+        std::stable_sort(group.begin(), group.end(), [&](const auto &a, const auto &b) {
+            if (rank(a) != rank(b)) return rank(a) > rank(b);
+            return a.entry.driverName < b.entry.driverName;
+        });
+        auto result = group.first();
+        const bool hasConfirmedModel = std::any_of(group.cbegin(), group.cend(),
+            [](const DiscoveredDeviceDefinition &candidate) {
+                return candidate.connectionConfirmed && candidate.modelConfirmed
+                    && discoveryFlag(candidate.discoveryInfo, QStringLiteral("protocol_confirmed"));
+            });
+        if (!hasConfirmedModel) {
+            for (const auto &candidate : group) {
+                if (isStandardModbusEntry(candidate.entry)
+                    && canUseModelOptionalProtocolProfile(candidate)) {
+                    result = candidate;
+                    break;
+                }
+            }
+        }
+        result.candidateEntries.clear();
+        const bool hasReadPlugin = std::any_of(group.cbegin(), group.cend(),
+            [&result](const DiscoveredDeviceDefinition &candidate) {
+                return (!result.observedInScan || candidate.observedInScan)
+                    && candidate.connectionConfirmed
+                    && discoveryFlag(candidate.discoveryInfo, QStringLiteral("collection_read_confirmed"));
+            });
+        const bool hasVerifiedPlugin = std::any_of(group.cbegin(), group.cend(),
+            [&result, hasReadPlugin](const DiscoveredDeviceDefinition &candidate) {
+                return (!result.observedInScan || candidate.observedInScan)
+                    && candidate.connectionConfirmed && candidate.modelConfirmed
+                    && discoveryFlag(candidate.discoveryInfo, QStringLiteral("protocol_confirmed"))
+                    && (!hasReadPlugin || discoveryFlag(candidate.discoveryInfo,
+                                                        QStringLiteral("collection_read_confirmed")));
+            });
+        QSet<QString> candidateKeys;
+        QSet<QString> confirmedModels;
+        QStringList conflictingEvidence;
+        for (const auto &match : group) {
+            if (result.observedInScan && !match.observedInScan) continue;
+            if (match.modelConfirmed) confirmedModels.insert(normalizedDiscoveryName(match.entry.modelName));
+            const auto candidates = match.candidateEntries.isEmpty()
+                ? QVector<DevicePluginCatalogEntry>{match.entry} : match.candidateEntries;
+            const bool readConfirmed = discoveryFlag(match.discoveryInfo,
+                QStringLiteral("collection_read_confirmed"));
+            if ((hasVerifiedPlugin && match.connectionConfirmed && match.modelConfirmed
+                    && discoveryFlag(match.discoveryInfo, QStringLiteral("protocol_confirmed"))
+                    && (!hasReadPlugin || readConfirmed))
+                || (!hasVerifiedPlugin && (!hasReadPlugin || readConfirmed))) {
+                for (const auto &candidate : candidates) {
+                    const QString key = candidate.driverName + QLatin1Char('|') + candidate.modelName;
+                    if (!candidateKeys.contains(key)) {
+                        candidateKeys.insert(key);
+                        result.candidateEntries.push_back(candidate);
+                    }
+                }
+            }
+            // Retain reported identity evidence, never invent it from defaults.
+            for (const QString &key : {QStringLiteral("vendor_name"), QStringLiteral("vendor_id"),
+                                       QStringLiteral("product_code"), QStringLiteral("product_name"),
+                                       QStringLiteral("model_name"), QStringLiteral("serial_number"),
+                                       QStringLiteral("firmware_version"), QStringLiteral("cpu_model_name"),
+                                       QStringLiteral("controller_model"), QStringLiteral("module_type"),
+                                       QStringLiteral("order_code"), QStringLiteral("model_code")}) {
+                const QString value = discoveryValue(match.discoveryInfo, key).toString().trimmed();
+                const QString prior = discoveryValue(result.discoveryInfo, key).toString().trimmed();
+                if (prior.isEmpty() && !value.isEmpty()) result.discoveryInfo.insert(key, value);
+                else if (!value.isEmpty() && normalizedDiscoveryName(prior) != normalizedDiscoveryName(value)) {
+                    // product_name and firmware_version are display details;
+                    // conflicting hardware identity fields must block auto-add.
+                    if (key == QStringLiteral("model_name") || key == QStringLiteral("serial_number")
+                        || key == QStringLiteral("vendor_name") || key == QStringLiteral("vendor_id")
+                        || key == QStringLiteral("product_code")
+                        || key == QStringLiteral("cpu_model_name")
+                        || key == QStringLiteral("controller_model")
+                        || key == QStringLiteral("module_type")
+                        || key == QStringLiteral("order_code")
+                        || key == QStringLiteral("model_code")) {
+                        result.identityConflict = true;
+                        conflictingEvidence.push_back(QStringLiteral("%1: %2 <> %3").arg(key, prior, value));
+                    }
+                }
+            }
+        }
+        result.identityConflict = result.identityConflict || confirmedModels.size() > 1;
+        if (confirmedModels.size() > 1) {
+            QStringList models = confirmedModels.values();
+            models.sort();
+            conflictingEvidence.push_back(QStringLiteral("models: ") + models.join(QStringLiteral(" <> ")));
+        }
+        if (!conflictingEvidence.isEmpty())
+            result.discoveryInfo.insert(QStringLiteral("identity_conflicts"), conflictingEvidence.join(QStringLiteral("; ")));
+        if (!result.modelConfirmed && !result.identityConflict && !result.userEdited
+            && discoveryFlag(result.discoveryInfo, QStringLiteral("protocol_confirmed"))
+            && !discoveryFlag(result.discoveryInfo, QStringLiteral("hmi_identity_fallback"))) {
+            QVector<DevicePluginCatalogEntry> exactMatches;
+            for (const auto &candidate : result.candidateEntries) {
+                if (isEtherNetIpDiscoveryEntry(candidate)
+                    || isModelOptionalProtocolEntry(candidate)) continue;
+                if (!reportedVendorMatches(candidate, result.discoveryInfo)
+                    || !supportsConfirmedCatalogModel(candidate, result.discoveryInfo)) continue;
+                for (const QString &key : {QStringLiteral("model_name"), QStringLiteral("product_code")}) {
+                    if (discoveryModelMatches(candidate, discoveryValue(result.discoveryInfo, key).toString())) {
+                        exactMatches.push_back(candidate);
+                        break;
+                    }
+                }
+            }
+            if (exactMatches.size() == 1) {
+                const auto previous = result.state;
+                result.entry = exactMatches.first();
+                const auto protocolEntry = discoveryCatalogEntryForProtocol(result.entry, QStringLiteral("tcp"));
+                result.state = buildAddDeviceDialogState(protocolEntry);
+                result.state.useTcp = previous.useTcp;
+                result.state.tcpIp = previous.tcpIp;
+                result.state.tcpPort = previous.tcpPort;
+                result.state.deviceCode = previous.deviceCode;
+                result.state.deviceName = previous.deviceName;
+                for (auto it = previous.parameterValues.cbegin(); it != previous.parameterValues.cend(); ++it) {
+                    if (isDeviceParameter(protocolEntry, it.key())) result.state.parameterValues.insert(it.key(), it.value());
+                }
+                result.state.modelName = result.entry.modelName;
+                result.modelConfirmed = true;
+                result.discoveryInfo.insert(QStringLiteral("identification_basis"), QStringLiteral("vendor + exact model/product code"));
+            }
+        }
+        if (result.identityConflict) result.modelConfirmed = false;
+        result.summary = resultSummary(result);
+        merged.push_back(result);
+    }
+    QSet<QString> confirmedMelsecCpuEndpoints;
+    for (const auto &result : merged) {
+        if (!result.connectionConfirmed || !isMitsubishiVariableTcpPortEntry(result.entry)
+            || !discoveryFlag(result.discoveryInfo, QStringLiteral("protocol_confirmed"))) continue;
+        const QString cpu = normalizedDiscoveryName(discoveryValue(
+            result.discoveryInfo, QStringLiteral("cpu_model_name")).toString());
+        if (!cpu.isEmpty()) confirmedMelsecCpuEndpoints.insert(result.state.tcpIp + QLatin1Char('|') + cpu);
+    }
+    merged.erase(std::remove_if(merged.begin(), merged.end(), [&](const auto &result) {
+        if (discoveryValue(result.discoveryInfo, QStringLiteral("discovery_protocol")).toString()
+            != QStringLiteral("legacy_melsoft_udp_5006")) return false;
+        const QString cpu = normalizedDiscoveryName(discoveryValue(
+            result.discoveryInfo, QStringLiteral("cpu_model_name")).toString());
+        return confirmedMelsecCpuEndpoints.contains(result.state.tcpIp + QLatin1Char('|') + cpu);
+    }), merged.end());
+    return merged;
+}
+
+QVector<DiscoveredDeviceDefinition> preferredDiscoveryMatches(
+    const QVector<DiscoveredDeviceDefinition> &matches)
+{
+    QVector<DiscoveredDeviceDefinition> readAndIdentified;
+    QVector<DiscoveredDeviceDefinition> readConfirmed;
+    for (const DiscoveredDeviceDefinition &match : matches) {
+        if (!discoveryFlag(match.discoveryInfo, QStringLiteral("collection_read_confirmed"))) continue;
+        readConfirmed.push_back(match);
+        if (match.modelConfirmed) readAndIdentified.push_back(match);
+    }
+    if (!readAndIdentified.isEmpty()) return readAndIdentified;
+    if (!readConfirmed.isEmpty()) return readConfirmed;
+    QVector<DiscoveredDeviceDefinition> confirmed;
+    for (const DiscoveredDeviceDefinition &match : matches) {
+        if (match.modelConfirmed) confirmed.push_back(match);
+    }
+    if (!confirmed.isEmpty()) return confirmed;
+
+    QVector<DiscoveredDeviceDefinition> protocolConfirmed;
+    for (const DiscoveredDeviceDefinition &match : matches) {
+        if (discoveryFlag(match.discoveryInfo, QStringLiteral("protocol_confirmed"))) {
+            protocolConfirmed.push_back(match);
+        }
+    }
+    return protocolConfirmed.isEmpty() ? matches : protocolConfirmed;
+}
+
+bool deviceDiscoveryIpv4HostRange(quint32 address,
+                                  int prefixLength,
+                                  quint32 *startAddress,
+                                  quint32 *endAddress)
+{
+    if (prefixLength < 0 || prefixLength > 32
+        || startAddress == nullptr || endAddress == nullptr) {
+        return false;
+    }
+
+    const quint32 mask = prefixLength == 0
+        ? 0U : (0xffffffffU << (32 - prefixLength));
+    const quint32 network = address & mask;
+    const quint32 broadcast = network | ~mask;
+    *startAddress = prefixLength <= 30 ? network + 1U : network;
+    *endAddress = prefixLength <= 30 ? broadcast - 1U : broadcast;
+    return *startAddress <= *endAddress;
+}
+
+DevicePluginCatalogEntry discoveryCatalogEntryForProtocol(
+    const DevicePluginCatalogEntry &entry,
+    const QString &protocol)
+{
+    DevicePluginCatalogEntry result = entry;
+    const QString key = normalizePluginProtocolToken(protocol);
+    if (result.defaultCommByProtocol.contains(key)) {
+        result.defaultComm = result.defaultCommByProtocol.value(key);
+    }
+    if (result.segmentsByProtocol.contains(key)) {
+        result.segments = result.segmentsByProtocol.value(key);
+    }
+    if (result.transferLimitsByProtocol.contains(key)) {
+        const DevicePluginTransferLimits limits = result.transferLimitsByProtocol.value(key);
+        result.maxReadBytes = limits.maxReadBytes;
+        result.maxWriteBytes = limits.maxWriteBytes;
+    }
+    return result;
+}
+
+bool usesMitsubishiVariableTcpPortDiscovery(
+    const QVector<DevicePluginCatalogEntry> &entries)
+{
+    return !entries.isEmpty()
+        && std::all_of(entries.cbegin(), entries.cend(),
+                       isMitsubishiVariableTcpPortEntry);
+}
+
+bool usesEtherNetIpBroadcastDiscovery(
+    const QVector<DevicePluginCatalogEntry> &entries)
+{
+    return !entries.isEmpty()
+        && std::all_of(entries.cbegin(), entries.cend(),
+                       isEtherNetIpDiscoveryEntry);
+}
+
+bool usesBacnetIpBroadcastDiscovery(
+    const QVector<DevicePluginCatalogEntry> &entries)
+{
+    return !entries.isEmpty()
+        && std::all_of(entries.cbegin(), entries.cend(),
+                       isBacnetIpDiscoveryEntry);
+}
+
+static QVector<int> buildMitsubishiTcpDiscoveryPorts(
+    const QVector<DevicePluginCatalogEntry> &entries,
+    int preferredPort,
+    const QVector<int> &projectPorts,
+    int rangeStart,
+    int rangeEnd,
+    bool builtInQCpu)
+{
+    QVector<int> ports;
+    if (!usesMitsubishiVariableTcpPortDiscovery(entries)) return ports;
+
+    appendMitsubishiPort(&ports, preferredPort, builtInQCpu);
+    for (const int port : projectPorts) appendMitsubishiPort(&ports, port, builtInQCpu);
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        const DevicePluginCatalogEntry tcpEntry = discoveryCatalogEntryForProtocol(
+            entry, QStringLiteral("tcp"));
+        appendMitsubishiPort(
+            &ports, tcpEntry.defaultComm.value(QStringLiteral("tcp_port")).toInt(),
+            builtInQCpu);
+    }
+    for (const int port : {4999, 5010, 1025, 8192}) {
+        appendMitsubishiPort(&ports, port, builtInQCpu);
+    }
+
+    if (rangeStart > 0 && rangeEnd >= rangeStart
+        && rangeEnd - rangeStart + 1 <= kMaximumMitsubishiPortRangeSize) {
+        for (int port = rangeStart; port <= rangeEnd; ++port) {
+            appendMitsubishiPort(&ports, port, builtInQCpu);
+        }
+    }
+    return ports;
+}
+
+QVector<int> mitsubishiTcpDiscoveryPorts(
+    const QVector<DevicePluginCatalogEntry> &entries,
+    int preferredPort,
+    const QVector<int> &projectPorts,
+    int rangeStart,
+    int rangeEnd)
+{
+    return buildMitsubishiTcpDiscoveryPorts(
+        entries, preferredPort, projectPorts, rangeStart, rangeEnd, false);
+}
+
+QVector<int> mitsubishiBuiltInQCpuTcpDiscoveryPorts(
+    const QVector<DevicePluginCatalogEntry> &entries,
+    int preferredPort,
+    const QVector<int> &projectPorts,
+    int rangeStart,
+    int rangeEnd)
+{
+    return buildMitsubishiTcpDiscoveryPorts(
+        entries, preferredPort, projectPorts, rangeStart, rangeEnd, true);
+}
+
+QString parseLegacyMelsecQCpuInfoResponse(const QByteArray &response)
+{
+    constexpr int kCpuInfoOffset = 41;
+    constexpr int kCpuInfoLength = 16;
+    if (response.size() < kCpuInfoOffset + 1
+        || static_cast<unsigned char>(response.at(0)) != 0xd7) {
+        return {};
+    }
+    QByteArray cpuInfo = response.mid(kCpuInfoOffset, kCpuInfoLength);
+    const int terminator = cpuInfo.indexOf('\0');
+    if (terminator >= 0) cpuInfo.truncate(terminator);
+    cpuInfo = cpuInfo.trimmed();
+    if (cpuInfo.isEmpty()) return {};
+    for (const char value : cpuInfo) {
+        const unsigned char ch = static_cast<unsigned char>(value);
+        if (ch < 0x20 || ch > 0x7e) return {};
+    }
+    return QString::fromLatin1(cpuInfo);
+}
+
+bool parseEtherNetIpListIdentityResponse(const QByteArray &response)
+{
+    constexpr int kEncapsulationHeaderSize = 24;
+    if (response.size() < kEncapsulationHeaderSize + 6
+        || readLittleEndian16(response, 0) != 0x0063
+        || readLittleEndian32(response, 8) != 0) {
+        return false;
+    }
+    const int payloadLength = readLittleEndian16(response, 2);
+    if (payloadLength < 6 || payloadLength > response.size() - kEncapsulationHeaderSize) {
+        return false;
+    }
+
+    const int payloadEnd = kEncapsulationHeaderSize + payloadLength;
+    const int itemCount = readLittleEndian16(response, kEncapsulationHeaderSize);
+    int offset = kEncapsulationHeaderSize + 2;
+    for (int item = 0; item < itemCount; ++item) {
+        if (offset + 4 > payloadEnd) return false;
+        const quint16 itemType = readLittleEndian16(response, offset);
+        const int itemLength = readLittleEndian16(response, offset + 2);
+        offset += 4;
+        if (itemLength < 0 || offset + itemLength > payloadEnd) return false;
+        if (itemType == 0x000c && itemLength >= 34) return true;
+        offset += itemLength;
+    }
+    return false;
+}
+
+bool parseBacnetIAmResponse(const QByteArray &response)
+{
+    if (response.size() < 8 || quint8(response.at(0)) != 0x81) return false;
+    const quint8 bvlcFunction = quint8(response.at(1));
+    int offset = 4;
+    // Local-subnet discovery accepts original NPDUs only. A forwarded NPDU's
+    // UDP sender is the BBMD rather than the device and cannot be used as the
+    // endpoint without decoding the embedded source address.
+    if (bvlcFunction != 0x0a && bvlcFunction != 0x0b) {
+        return false;
+    }
+    const int bvlcLength = readBigEndian16(response, 2);
+    if (bvlcLength < offset + 4 || bvlcLength > response.size()
+        || quint8(response.at(offset)) != 0x01) {
+        return false;
+    }
+
+    const quint8 control = quint8(response.at(offset + 1));
+    if ((control & 0x80) != 0) return false;
+    offset += 2;
+    if ((control & 0x20) != 0) {
+        if (offset + 3 > bvlcLength) return false;
+        const int destinationLength = quint8(response.at(offset + 2));
+        offset += 3 + destinationLength + 1;
+    }
+    if ((control & 0x08) != 0) {
+        if (offset + 3 > bvlcLength) return false;
+        const int sourceLength = quint8(response.at(offset + 2));
+        offset += 3 + sourceLength;
+    }
+    return offset + 2 <= bvlcLength
+        && (quint8(response.at(offset)) & 0xf0) == 0x10
+        && quint8(response.at(offset + 1)) == 0x00;
+}
+
+bool prepareDiscoveryPluginLibrary(const DevicePluginCatalogEntry &entry)
+{
+    if (entry.driverName.compare(QStringLiteral("plctag_eip"), Qt::CaseInsensitive) != 0)
+        return true;
+    // libplctag registers shutdown at DLL unload and joins its worker threads.
+    // FreeLibrary then waits under the Windows loader lock: keep this module
+    // resident for the application lifetime, while still releasing each client.
+    QLibrary library(entry.pluginPath);
+    library.setLoadHints(QLibrary::PreventUnloadHint);
+    return library.load();
+}
+
+QVector<QVector<DevicePluginCatalogEntry>> networkDiscoveryBatches(
+    const QVector<DevicePluginCatalogEntry> &entries)
+{
+    QVector<QVector<DevicePluginCatalogEntry>> batches;
+    QMap<QString, int> indices;
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        const QString driver = entry.driverName.trimmed().toLower();
+        const QString binary = QFileInfo(entry.pluginPath.isEmpty()
+            ? entry.driverFile : entry.pluginPath).completeBaseName().toLower();
+        if (!entry.protocols.contains(QStringLiteral("tcp"))
+            || driver == QStringLiteral("dummy_cpp")
+            || binary == QStringLiteral("dummy_cpp_plugin")
+            || driver == QStringLiteral("opc_da_client")) continue;
+        const DevicePluginCatalogEntry tcpEntry = discoveryCatalogEntryForProtocol(
+            entry, QStringLiteral("tcp"));
+        const int port = tcpEntry.defaultComm.value(QStringLiteral("tcp_port")).toInt();
+        if (port < 1 || port > 65535) continue;
+        const QString key = driver + QLatin1Char('|') + binary
+            + QLatin1Char('|') + QString::number(port);
+        if (!indices.contains(key)) {
+            indices.insert(key, batches.size());
+            batches.push_back(QVector<DevicePluginCatalogEntry>{});
+        }
+        DevicePluginCatalogEntry networkEntry = entry;
+        networkEntry.protocols = {QStringLiteral("tcp")};
+        batches[indices.value(key)].push_back(networkEntry);
+    }
+    return batches;
+}
+
+QVector<QVector<DevicePluginCatalogEntry>> comDiscoveryBatches(
+    const QVector<DevicePluginCatalogEntry> &entries)
+{
+    QVector<QVector<DevicePluginCatalogEntry>> batches;
+    QMap<QString, int> indices;
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        const QString driver = entry.driverName.trimmed().toLower();
+        const QString binary = QFileInfo(entry.pluginPath.isEmpty()
+            ? entry.driverFile : entry.pluginPath).completeBaseName().toLower();
+        const bool supportsCom = std::any_of(
+            entry.protocols.cbegin(), entry.protocols.cend(), [](const QString &protocol) {
+                return protocol.compare(QStringLiteral("com"), Qt::CaseInsensitive) == 0;
+            });
+        if (!supportsCom || driver == QStringLiteral("dummy_cpp")
+            || binary == QStringLiteral("dummy_cpp_plugin")
+            || driver == QStringLiteral("opc_da_client")) {
+            continue;
+        }
+
+        DevicePluginCatalogEntry comEntry = discoveryCatalogEntryForProtocol(
+            entry, QStringLiteral("com"));
+        const QVariantMap defaults = comEntry.defaultComm;
+        const QString batchKey = driver + QLatin1Char('|') + binary
+            + QLatin1Char('|') + defaults.value(QStringLiteral("baud_rate"), 9600).toString().trimmed()
+            + QLatin1Char('|') + defaults.value(QStringLiteral("data_bits"), 8).toString().trimmed()
+            + QLatin1Char('|') + defaults.value(QStringLiteral("stop_bits"), 1).toString().trimmed()
+            + QLatin1Char('|') + defaults.value(QStringLiteral("parity"), QStringLiteral("N"))
+                  .toString().trimmed().toUpper()
+            + QLatin1Char('|') + (isModbusEntry(entry)
+                ? QStringLiteral("modbus") : QStringLiteral("fixed-station"));
+        if (!indices.contains(batchKey)) {
+            indices.insert(batchKey, batches.size());
+            batches.push_back(QVector<DevicePluginCatalogEntry>{});
+        }
+        comEntry.protocols = {QStringLiteral("com")};
+        batches[indices.value(batchKey)].push_back(comEntry);
+    }
+    return batches;
+}
+
+bool comDiscoveryProbePlan(
+    const QVector<QVector<DevicePluginCatalogEntry>> &batches,
+    const QVector<int> &comPorts,
+    int stationStart,
+    int stationEnd,
+    qint64 maximumProbeCount,
+    QVector<SerialDiscoveryProbeStep> *plan,
+    qint64 *plannedProbeCount)
+{
+    if (plan == nullptr) return false;
+    plan->clear();
+    if (plannedProbeCount != nullptr) *plannedProbeCount = 0;
+    if (maximumProbeCount <= 0) return false;
+
+    QVector<int> orderedPorts;
+    orderedPorts.reserve(comPorts.size());
+    for (const int port : comPorts) {
+        if (port > 0 && !orderedPorts.contains(port)) orderedPorts.push_back(port);
+    }
+    std::sort(orderedPorts.begin(), orderedPorts.end());
+    if (orderedPorts.isEmpty()) return true;
+
+    qint64 probesPerPort = 0;
+    qint64 stepsPerPort = 0;
+    for (const auto &batch : batches) {
+        if (batch.isEmpty()) continue;
+        const bool scansStations = usesModbusStations(batch);
+        if (scansStations && (stationStart < 1 || stationEnd > 247
+                              || stationEnd < stationStart)) {
+            return false;
+        }
+        const qint64 stationCount = scansStations
+            ? qint64(stationEnd) - stationStart + 1 : 1;
+        const qint64 batchProbeCount = qint64(batch.size()) * stationCount;
+        if (batchProbeCount > maximumProbeCount - probesPerPort) {
+            if (plannedProbeCount != nullptr) *plannedProbeCount = maximumProbeCount + 1;
+            return false;
+        }
+        probesPerPort += batchProbeCount;
+        stepsPerPort += stationCount;
+    }
+    if (probesPerPort == 0) return true;
+    if (qint64(orderedPorts.size()) > maximumProbeCount / probesPerPort) {
+        if (plannedProbeCount != nullptr) *plannedProbeCount = maximumProbeCount + 1;
+        return false;
+    }
+
+    const qint64 totalProbeCount = probesPerPort * orderedPorts.size();
+    const qint64 totalStepCount = stepsPerPort * orderedPorts.size();
+    if (plannedProbeCount != nullptr) *plannedProbeCount = totalProbeCount;
+    plan->reserve(int(totalStepCount));
+    for (const int port : orderedPorts) {
+        for (int batchIndex = 0; batchIndex < batches.size(); ++batchIndex) {
+            const auto &batch = batches.at(batchIndex);
+            if (batch.isEmpty()) continue;
+            if (usesModbusStations(batch)) {
+                for (int station = stationStart; station <= stationEnd; ++station) {
+                    plan->push_back({port, batchIndex, station});
+                }
+            } else {
+                plan->push_back({port, batchIndex, -1});
+            }
+        }
+    }
+    return true;
+}
+
+DeviceDiscoveryDialog::DeviceDiscoveryDialog(const QVector<DevicePluginCatalogEntry> &entries,
+                                             const QVector<DeviceDefinition *> &existingDevices,
+                                             const QSet<QString> &existingDeviceCodes,
+                                             QWidget *parent,
+                                             const QString &selectedType,
+                                             bool discoverAll)
+    : QDialog(parent)
+    , m_entries(entries)
+    , m_existingDevices(existingDevices)
+    , m_existingDeviceCodes(existingDeviceCodes)
+{
+    m_discoverAll = discoverAll;
+    if (m_discoverAll) {
+        m_networkBatches = networkDiscoveryBatches(entries);
+        m_comBatches = comDiscoveryBatches(entries);
+        m_entries.clear();
+        for (const auto &batch : m_networkBatches) m_entries += batch;
+        for (const auto &batch : m_comBatches) m_comEntries += batch;
+    }
+    setWindowTitle(selectedType.trimmed().isEmpty()
+                       ? trs("Discover Devices")
+                       : trs("Discover Devices - %1").arg(selectedType.trimmed()));
+    resize(980, 650);
+    buildUi();
+    if (m_discoverAll) setWindowTitle(trs("Discover All"));
+}
+
+DeviceDiscoveryDialog::~DeviceDiscoveryDialog()
+{
+    if (m_cancelToken) m_cancelToken->store(true);
+    QThread *workerThread = m_workerThread;
+    m_workerThread = nullptr;
+    if (workerThread != nullptr) {
+        disconnect(workerThread, nullptr, this, nullptr);
+        workerThread->wait();
+        delete workerThread;
+    }
+}
+
+void DeviceDiscoveryDialog::buildUi()
+{
+    auto *root = new QVBoxLayout(this);
+    auto *rangeGroup = new QGroupBox(trs("Scan Range"), this);
+    auto *range = new QGridLayout(rangeGroup);
+    m_transportCombo = new QComboBox(rangeGroup);
+    m_transportCombo->setObjectName(QStringLiteral("deviceDiscoveryTransport"));
+    m_transportCombo->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    bool hasTcp = false;
+    bool hasCom = false;
+    for (const DevicePluginCatalogEntry &entry : m_entries) {
+        hasTcp = hasTcp || entry.protocols.contains(QStringLiteral("tcp"));
+        hasCom = hasCom || entry.protocols.contains(QStringLiteral("com"));
+    }
+    for (const DevicePluginCatalogEntry &entry : m_comEntries) {
+        hasCom = hasCom || entry.protocols.contains(QStringLiteral("com"));
+    }
+    if (hasTcp) m_transportCombo->addItem(QStringLiteral("TCP"));
+    if (hasCom) m_transportCombo->addItem(QStringLiteral("COM"));
+    if (m_transportCombo->count() > 0) m_transportCombo->setCurrentIndex(0);
+    m_transportCombo->setFixedWidth(qMax(80, m_transportCombo->sizeHint().width()));
+    m_networkInterfaceCombo = new QComboBox(rangeGroup);
+    m_networkInterfaceCombo->setObjectName(QStringLiteral("deviceDiscoveryNetworkInterface"));
+    QSet<quint32> listedAddresses;
+    for (const QNetworkInterface &networkInterface : QNetworkInterface::allInterfaces()) {
+        if (!isUsablePhysicalNetworkInterface(networkInterface)) continue;
+        for (const QNetworkAddressEntry &addressEntry : networkInterface.addressEntries()) {
+            bool addressOk = false;
+            const quint32 address = addressEntry.ip().toIPv4Address(&addressOk);
+            if (!addressOk || (address & 0xff000000U) == 0x7f000000U
+                || listedAddresses.contains(address)) {
+                continue;
+            }
+            listedAddresses.insert(address);
+            const QString interfaceName = networkInterface.humanReadableName().trimmed().isEmpty()
+                ? networkInterface.name()
+                : networkInterface.humanReadableName();
+            m_networkInterfaceCombo->addItem(
+                QStringLiteral("%1 (%2)").arg(interfaceName, QHostAddress(address).toString()),
+                QVariant::fromValue(address));
+            m_networkInterfaceCombo->setItemData(
+                m_networkInterfaceCombo->count() - 1,
+                QVariant::fromValue(networkInterface.index()), Qt::UserRole + 1);
+            m_networkInterfaceCombo->setItemData(
+                m_networkInterfaceCombo->count() - 1,
+                addressEntry.prefixLength(), kNetworkPrefixRole);
+        }
+    }
+    m_ipStartEdit = new QLineEdit(rangeGroup);
+    m_ipStartEdit->setObjectName(QStringLiteral("deviceDiscoveryIpStart"));
+    m_ipEndEdit = new QLineEdit(rangeGroup);
+    m_ipEndEdit->setObjectName(QStringLiteral("deviceDiscoveryIpEnd"));
+    m_tcpPortSpin = new QSpinBox(rangeGroup);
+    m_tcpPortSpin->setObjectName(QStringLiteral("deviceDiscoveryTcpPort"));
+    m_tcpPortSpin->setRange(1, 65535);
+    m_mitsubishiPortModeLabel = new QLabel(trs("Port Search"), rangeGroup);
+    m_mitsubishiPortModeCombo = new QComboBox(rangeGroup);
+    m_mitsubishiPortModeCombo->setObjectName(
+        QStringLiteral("deviceDiscoveryMitsubishiPortMode"));
+    m_mitsubishiPortModeCombo->addItem(trs("Quick candidates"), QStringLiteral("quick"));
+    m_mitsubishiPortModeCombo->addItem(trs("Bounded range"), QStringLiteral("range"));
+    m_mitsubishiPortRangeLabel = new QLabel(trs("Port Range"), rangeGroup);
+    m_mitsubishiPortStartSpin = new QSpinBox(rangeGroup);
+    m_mitsubishiPortStartSpin->setObjectName(
+        QStringLiteral("deviceDiscoveryMitsubishiPortStart"));
+    m_mitsubishiPortStartSpin->setRange(1, 65534);
+    m_mitsubishiPortStartSpin->setValue(1025);
+    m_mitsubishiPortRangeSeparator = new QLabel(QStringLiteral("-"), rangeGroup);
+    m_mitsubishiPortEndSpin = new QSpinBox(rangeGroup);
+    m_mitsubishiPortEndSpin->setObjectName(
+        QStringLiteral("deviceDiscoveryMitsubishiPortEnd"));
+    m_mitsubishiPortEndSpin->setRange(1, 65534);
+    m_mitsubishiPortEndSpin->setValue(1088);
+    m_comStartCombo = new QComboBox(rangeGroup);
+    m_comStartCombo->setObjectName(QStringLiteral("deviceDiscoveryComStart"));
+    m_comEndCombo = new QComboBox(rangeGroup);
+    m_comEndCombo->setObjectName(QStringLiteral("deviceDiscoveryComEnd"));
+    const QVector<int> serialPorts = enumerateSerialPortNumbers();
+    for (const int port : serialPorts) {
+        const QString label = QStringLiteral("COM%1").arg(port);
+        m_comStartCombo->addItem(label, port);
+        m_comEndCombo->addItem(label, port);
+    }
+    if (serialPorts.isEmpty()) {
+        const QString unavailable = trs("No serial ports found");
+        m_comStartCombo->addItem(unavailable);
+        m_comEndCombo->addItem(unavailable);
+        m_comStartCombo->setEnabled(false);
+        m_comEndCombo->setEnabled(false);
+    }
+    m_stationStartSpin = new QSpinBox(rangeGroup);
+    m_stationStartSpin->setObjectName(QStringLiteral("deviceDiscoveryStationStart"));
+    m_stationEndSpin = new QSpinBox(rangeGroup);
+    m_stationEndSpin->setObjectName(QStringLiteral("deviceDiscoveryStationEnd"));
+    m_stationStartSpin->setRange(0, 247);
+    m_stationEndSpin->setRange(0, 247);
+    m_stationStartSpin->setValue(1);
+    m_stationEndSpin->setValue(1);
+    m_timeoutSpin = new QSpinBox(rangeGroup);
+    m_timeoutSpin->setObjectName(QStringLiteral("deviceDiscoveryTimeout"));
+    m_timeoutSpin->setRange(50, kMaximumProbeTimeoutMs);
+    // Keep the address ping/pre-filter timeout long enough for slower PLCs
+    // and busy networks; this is the discovery equivalent of pingMult's
+    // timeout argument.
+    m_timeoutSpin->setValue(1000);
+    m_timeoutSpin->setSuffix(QStringLiteral(" ms"));
+    if (!m_entries.isEmpty()) {
+        const DevicePluginCatalogEntry tcpEntry = discoveryCatalogEntryForProtocol(
+            m_entries.first(), QStringLiteral("tcp"));
+        m_tcpPortSpin->setValue(tcpEntry.defaultComm.value(QStringLiteral("tcp_port"), 502).toInt());
+    }
+    const QVector<DevicePluginCatalogEntry> &serialDefaults = m_discoverAll
+        ? m_comEntries : m_entries;
+    if (!serialDefaults.isEmpty()) {
+        const DevicePluginCatalogEntry comEntry = discoveryCatalogEntryForProtocol(
+            serialDefaults.first(), QStringLiteral("com"));
+        const int com = comEntry.defaultComm.value(QStringLiteral("com_port"), 0).toInt();
+        if (m_discoverAll && !serialPorts.isEmpty()) {
+            m_comStartCombo->setCurrentIndex(0);
+            m_comEndCombo->setCurrentIndex(serialPorts.size() - 1);
+        } else {
+            const int defaultIndex = serialPorts.indexOf(com);
+            if (defaultIndex >= 0) {
+                m_comStartCombo->setCurrentIndex(defaultIndex);
+                m_comEndCombo->setCurrentIndex(defaultIndex);
+            }
+        }
+    }
+    range->addWidget(new QLabel(trs("Transport"), rangeGroup), 0, 0);
+    range->addWidget(m_transportCombo, 0, 1, Qt::AlignLeft | Qt::AlignVCenter);
+    range->addWidget(new QLabel(trs("Network Interface"), rangeGroup), 1, 0);
+    range->addWidget(m_networkInterfaceCombo, 1, 1, 1, 7);
+    range->addWidget(new QLabel(trs("IP Start"), rangeGroup), 2, 0);
+    range->addWidget(m_ipStartEdit, 2, 1);
+    range->addWidget(new QLabel(trs("IP End"), rangeGroup), 2, 2);
+    range->addWidget(m_ipEndEdit, 2, 3);
+    range->addWidget(new QLabel(trs("TCP Port"), rangeGroup), 2, 4);
+    range->addWidget(m_tcpPortSpin, 2, 5);
+    range->addWidget(new QLabel(trs("Probe Timeout"), rangeGroup), 2, 6);
+    range->addWidget(m_timeoutSpin, 2, 7);
+    range->addWidget(new QLabel(trs("COM Start"), rangeGroup), 3, 0);
+    range->addWidget(m_comStartCombo, 3, 1);
+    range->addWidget(new QLabel(trs("COM End"), rangeGroup), 3, 2);
+    range->addWidget(m_comEndCombo, 3, 3);
+    m_stationStartLabel = new QLabel(trs("Station Start"), rangeGroup);
+    m_stationEndLabel = new QLabel(trs("Station End"), rangeGroup);
+    range->addWidget(m_stationStartLabel, 3, 4);
+    range->addWidget(m_stationStartSpin, 3, 5);
+    range->addWidget(m_stationEndLabel, 3, 6);
+    range->addWidget(m_stationEndSpin, 3, 7);
+    range->addWidget(m_mitsubishiPortModeLabel, 4, 0);
+    range->addWidget(m_mitsubishiPortModeCombo, 4, 1);
+    range->addWidget(m_mitsubishiPortRangeLabel, 4, 2);
+    range->addWidget(m_mitsubishiPortStartSpin, 4, 3);
+    range->addWidget(m_mitsubishiPortRangeSeparator, 4, 4, Qt::AlignCenter);
+    range->addWidget(m_mitsubishiPortEndSpin, 4, 5);
+    root->addWidget(rangeGroup);
+
+    auto *body = new QHBoxLayout();
+    auto *left = new QGroupBox(trs("Discovered Devices"), this);
+    auto *leftLayout = new QVBoxLayout(left);
+    m_resultList = new QListWidget(left);
+    m_resultList->setObjectName(QStringLiteral("deviceDiscoveryResults"));
+    m_resultList->setSelectionMode(QAbstractItemView::SingleSelection);
+    leftLayout->addWidget(m_resultList);
+    if (m_discoverAll) {
+        auto *selectAll = new QPushButton(trs("Select All"), left);
+        selectAll->setObjectName(QStringLiteral("deviceDiscoverySelectAll"));
+        leftLayout->addWidget(selectAll, 0, Qt::AlignLeft);
+        connect(selectAll, &QPushButton::clicked, this, [this]() {
+            if (m_scanning || m_workerThread != nullptr) return;
+            for (int row = 0; row < m_resultList->count(); ++row) {
+                auto *item = m_resultList->item(row);
+                item->setCheckState(canAddResult(item->data(kResultIndexRole).toInt())
+                    ? Qt::Checked : Qt::Unchecked);
+            }
+        });
+    }
+    body->addWidget(left, 2);
+    auto *right = new QGroupBox(trs("Device Parameters"), this);
+    auto *rightLayout = new QVBoxLayout(right);
+    m_detailTable = new QTableWidget(right);
+    m_detailTable->setObjectName(QStringLiteral("deviceDiscoveryDetails"));
+    m_detailTable->setItemDelegate(new DiscoveryParameterDelegate(m_detailTable));
+    m_detailTable->setColumnCount(2);
+    m_detailTable->setHorizontalHeaderLabels({trs("Parameter"), trs("Value")});
+    m_detailTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_detailTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_detailTable->verticalHeader()->setVisible(false);
+    rightLayout->addWidget(m_detailTable);
+    body->addWidget(right, 1);
+    root->addLayout(body, 1);
+
+    auto *commands = new QHBoxLayout();
+    m_statusLabel = new QLabel(trs("Set a bounded address range, then start discovery."), this);
+    m_statusLabel->setObjectName(QStringLiteral("deviceDiscoveryStatus"));
+    if (m_discoverAll) {
+        m_statusLabel->setToolTip(trs("Scan installed network drivers at their default ports. OPC DA requires separate discovery."));
+    }
+    m_scanButton = new QPushButton(trs("Discover"), this);
+    m_scanButton->setObjectName(QStringLiteral("deviceDiscoveryScanButton"));
+    m_scanButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+    m_addCurrentButton = new QPushButton(trs("Add Current"), this);
+    m_addSelectedButton = new QPushButton(trs("Add Selected"), this);
+    m_addSelectedButton->setObjectName(QStringLiteral("deviceDiscoveryAddSelected"));
+    m_autoAddVerifiedButton = new QPushButton(trs("Add Identified"), this);
+    m_autoAddVerifiedButton->setObjectName(QStringLiteral("deviceDiscoveryAddIdentified"));
+    m_autoAddVerifiedButton->setEnabled(false);
+    m_selectModelButton = new QPushButton(trs("Select Model"), this);
+    m_selectModelButton->setObjectName(QStringLiteral("deviceDiscoverySelectModel"));
+    m_selectModelButton->setEnabled(false);
+    m_cancelButton = new QPushButton(trs("Cancel"), this);
+    m_cancelButton->setObjectName(QStringLiteral("deviceDiscoveryCancel"));
+    m_addCurrentButton->setEnabled(false);
+    m_addSelectedButton->setEnabled(false);
+    commands->addWidget(m_statusLabel, 1);
+    commands->addWidget(m_scanButton);
+    commands->addWidget(m_selectModelButton);
+    commands->addWidget(m_addCurrentButton);
+    commands->addWidget(m_addSelectedButton);
+    if (m_autoAddVerifiedButton != nullptr) commands->addWidget(m_autoAddVerifiedButton);
+    commands->addWidget(m_cancelButton);
+    root->addLayout(commands);
+
+    connect(m_transportCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this]() { updateTransportUi(); });
+    connect(m_networkInterfaceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this]() { updateNetworkRange(); });
+    connect(m_mitsubishiPortModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this]() { updateTransportUi(); });
+    connect(m_scanButton, &QPushButton::clicked, this, [this]() {
+        if (m_scanning) stopScan();
+        else {
+            m_automaticDiscovery = false;
+            startScan();
+        }
+    });
+    connect(m_resultList, &QListWidget::currentRowChanged, this,
+            [this](int row) { showResultDetails(row); });
+    connect(m_resultList, &QListWidget::itemSelectionChanged, this,
+            [this]() { updateAddButtons(); });
+    connect(m_resultList, &QListWidget::itemChanged, this,
+            [this]() { updateAddButtons(); });
+    connect(m_detailTable, &QTableWidget::itemChanged, this,
+            [this]() { saveCurrentDetails(); });
+    connect(m_selectModelButton, &QPushButton::clicked, this, [this]() {
+        if (m_scanning || m_workerThread != nullptr) return;
+        saveCurrentDetails();
+        const int row = m_resultList->currentRow();
+        if (row < 0 || row >= m_results.size() || !m_results.at(row).connectionConfirmed) return;
+        if (selectModelForResult(row)) {
+            m_currentRow = -1;
+            showResultDetails(row);
+            updateResultItem(row);
+        }
+    });
+    connect(m_addCurrentButton, &QPushButton::clicked, this, [this]() {
+        // The worker pointer is cleared only from QThread::finished, after
+        // runParallel() has joined every probe thread.
+        if (m_scanning || m_workerThread != nullptr) return;
+        saveCurrentDetails();
+        if (QListWidgetItem *item = m_resultList->currentItem()) {
+            const int index = item->data(kResultIndexRole).toInt();
+            if (!canAddResult(index)) return;
+            if (!selectModelForResult(index)) return;
+            if (!canAddResult(index)) return;
+            for (int row = 0; row < m_resultList->count(); ++row)
+                m_resultList->item(row)->setCheckState(row == index ? Qt::Checked : Qt::Unchecked);
+            accept();
+        }
+    });
+    connect(m_addSelectedButton, &QPushButton::clicked, this, [this]() {
+        // Never copy results into the project while any discovery worker is alive.
+        if (m_scanning || m_workerThread != nullptr) return;
+        saveCurrentDetails();
+        for (int row = 0; row < m_resultList->count(); ++row) {
+            auto *item = m_resultList->item(row);
+            if (item->checkState() != Qt::Checked) continue;
+            const int index = item->data(kResultIndexRole).toInt();
+            if (!canAddResult(index)) continue;
+            if (!selectModelForResult(index)) return;
+        }
+        if (selectedDevices().isEmpty()) return;
+        accept();
+    });
+    if (m_autoAddVerifiedButton != nullptr) {
+        connect(m_autoAddVerifiedButton, &QPushButton::clicked, this, [this]() {
+            if (m_scanning || m_workerThread != nullptr) return;
+            saveCurrentDetails();
+            bool selected = false;
+            for (int row = 0; row < m_resultList->count(); ++row) {
+                auto *item = m_resultList->item(row);
+                const bool eligible = item->checkState() == Qt::Checked
+                    && canAutoAddResult(item->data(kResultIndexRole).toInt());
+                if (item->checkState() == Qt::Checked && !eligible)
+                    item->setCheckState(Qt::Unchecked);
+                selected = selected || eligible;
+            }
+            if (selected) accept();
+        });
+    }
+    connect(m_cancelButton, &QPushButton::clicked,
+            this, &DeviceDiscoveryDialog::reject);
+    updateNetworkRange();
+    updateTransportUi();
+}
+
+QString DeviceDiscoveryDialog::selectedProtocol() const
+{
+    return m_transportCombo == nullptr
+        ? QString()
+        : m_transportCombo->currentText().trimmed().toLower();
+}
+
+void DeviceDiscoveryDialog::updateTransportUi()
+{
+    const bool tcp = selectedProtocol() == QStringLiteral("tcp");
+    m_stationStartSpin->setMinimum(tcp ? 0 : 1);
+    m_stationEndSpin->setMinimum(tcp ? 0 : 1);
+    const QVector<DevicePluginCatalogEntry> &protocolEntries =
+        m_discoverAll && !tcp ? m_comEntries : m_entries;
+    const bool showStations = usesModbusStations(protocolEntries);
+    const bool mitsubishiVariablePorts = tcp
+        && usesMitsubishiVariableTcpPortDiscovery(protocolEntries);
+    const bool showMitsubishiRange = mitsubishiVariablePorts
+        && m_mitsubishiPortModeCombo->currentData().toString() == QStringLiteral("range");
+    const bool hasSerialPorts = m_comStartCombo->currentData().isValid()
+        && m_comEndCombo->currentData().isValid();
+    m_networkInterfaceCombo->setEnabled(tcp && m_networkInterfaceCombo->count() > 0);
+    m_ipStartEdit->setEnabled(tcp);
+    m_ipEndEdit->setEnabled(tcp);
+    m_tcpPortSpin->setEnabled(tcp && !m_discoverAll);
+    m_comStartCombo->setEnabled(!tcp && hasSerialPorts);
+    m_comEndCombo->setEnabled(!tcp && hasSerialPorts);
+    m_stationStartLabel->setVisible(showStations);
+    m_stationEndLabel->setVisible(showStations);
+    m_stationStartSpin->setVisible(showStations);
+    m_stationEndSpin->setVisible(showStations);
+    m_mitsubishiPortModeLabel->setVisible(mitsubishiVariablePorts);
+    m_mitsubishiPortModeCombo->setVisible(mitsubishiVariablePorts);
+    m_mitsubishiPortRangeLabel->setVisible(showMitsubishiRange);
+    m_mitsubishiPortStartSpin->setVisible(showMitsubishiRange);
+    m_mitsubishiPortRangeSeparator->setVisible(showMitsubishiRange);
+    m_mitsubishiPortEndSpin->setVisible(showMitsubishiRange);
+    if (m_discoverAll && m_statusLabel != nullptr) {
+        m_statusLabel->setToolTip(tcp
+            ? trs("Scan installed network drivers at their default ports. OPC DA requires separate discovery.")
+            : QString());
+    }
+}
+
+void DeviceDiscoveryDialog::updateNetworkRange()
+{
+    if (m_networkInterfaceCombo == nullptr || m_networkInterfaceCombo->currentIndex() < 0) {
+        m_ipStartEdit->clear();
+        m_ipEndEdit->clear();
+        return;
+    }
+    bool addressOk = false;
+    const quint32 address = m_networkInterfaceCombo->currentData().toUInt(&addressOk);
+    if (!addressOk) {
+        m_ipStartEdit->clear();
+        m_ipEndEdit->clear();
+        return;
+    }
+    bool prefixOk = false;
+    int prefixLength = m_networkInterfaceCombo->currentData(kNetworkPrefixRole)
+                           .toInt(&prefixOk);
+    if (!prefixOk || prefixLength < 0 || prefixLength > 32) prefixLength = 24;
+
+    quint32 startAddress = 0;
+    quint32 endAddress = 0;
+    if (!deviceDiscoveryIpv4HostRange(
+            address, prefixLength, &startAddress, &endAddress)) {
+        m_ipStartEdit->clear();
+        m_ipEndEdit->clear();
+        return;
+    }
+    m_ipStartEdit->setText(QHostAddress(startAddress).toString());
+    m_ipEndEdit->setText(QHostAddress(endAddress).toString());
+}
+
+void DeviceDiscoveryDialog::setScanControlsEnabled(bool enabled)
+{
+    m_detailTable->setEnabled(enabled);
+    m_transportCombo->setEnabled(enabled);
+    m_networkInterfaceCombo->setEnabled(enabled);
+    m_ipStartEdit->setEnabled(enabled);
+    m_ipEndEdit->setEnabled(enabled);
+    m_tcpPortSpin->setEnabled(enabled);
+    m_mitsubishiPortModeCombo->setEnabled(enabled);
+    m_mitsubishiPortStartSpin->setEnabled(enabled);
+    m_mitsubishiPortEndSpin->setEnabled(enabled);
+    const bool hasSerialPorts = m_comStartCombo->currentData().isValid()
+        && m_comEndCombo->currentData().isValid();
+    m_comStartCombo->setEnabled(enabled && hasSerialPorts);
+    m_comEndCombo->setEnabled(enabled && hasSerialPorts);
+    m_stationStartSpin->setEnabled(enabled);
+    m_stationEndSpin->setEnabled(enabled);
+    m_timeoutSpin->setEnabled(enabled);
+    if (enabled) updateTransportUi();
+}
+
+void DeviceDiscoveryDialog::startAutomaticDiscovery()
+{
+    if (!m_discoverAll || m_scanning || m_workerThread != nullptr) return;
+    m_automaticDiscovery = true;
+    m_automaticTransportIndex = 0;
+    m_automaticComFirstIndex = -1;
+    m_automaticComLastIndex = -1;
+    m_automaticComNextIndex = -1;
+    m_automaticSkipped.clear();
+    continueAutomaticDiscovery();
+}
+
+void DeviceDiscoveryDialog::continueAutomaticDiscovery()
+{
+    if (!m_automaticDiscovery || m_closeWhenStopped || m_workerThread != nullptr) return;
+    while (m_automaticTransportIndex < m_transportCombo->count()) {
+        m_transportCombo->setCurrentIndex(m_automaticTransportIndex);
+        const bool tcp = selectedProtocol() == QStringLiteral("tcp");
+        if (tcp) {
+            ++m_automaticTransportIndex;
+            if (m_networkInterfaceCombo->currentIndex() < 0) {
+                m_automaticSkipped.push_back(trs("TCP: no usable network interface"));
+                continue;
+            }
+        } else {
+            if (m_automaticComNextIndex < 0) {
+                m_automaticComFirstIndex = m_comStartCombo->currentIndex();
+                m_automaticComLastIndex = m_comEndCombo->currentIndex();
+                m_automaticComNextIndex = m_automaticComFirstIndex;
+            }
+            if (m_automaticComNextIndex < 0
+                || m_automaticComNextIndex > m_automaticComLastIndex
+                || !m_comStartCombo->currentData().isValid()) {
+                ++m_automaticTransportIndex;
+                m_automaticSkipped.push_back(trs("COM: no usable serial ports"));
+                continue;
+            }
+            const int first = m_automaticComNextIndex;
+            int lastWithinBudget = first - 1;
+            QVector<int> ports;
+            for (int index = first; index <= m_automaticComLastIndex; ++index) {
+                bool valid = false;
+                const int port = m_comStartCombo->itemData(index).toInt(&valid);
+                if (!valid || port <= 0) break;
+                ports.push_back(port);
+                QVector<SerialDiscoveryProbeStep> plan;
+                qint64 count = 0;
+                if (!comDiscoveryProbePlan(m_comBatches, ports,
+                        m_stationStartSpin->value(), m_stationEndSpin->value(),
+                        kMaximumComDiscoveryProbeAttempts, &plan, &count)) break;
+                lastWithinBudget = index;
+            }
+            if (lastWithinBudget < first) {
+                m_automaticSkipped.push_back(trs("COM%1: probe limit exceeded")
+                    .arg(m_comStartCombo->itemData(first).toInt()));
+                m_automaticComNextIndex = first + 1;
+                if (m_automaticComNextIndex > m_automaticComLastIndex)
+                    ++m_automaticTransportIndex;
+                continue;
+            }
+            m_comStartCombo->setCurrentIndex(first);
+            m_comEndCombo->setCurrentIndex(lastWithinBudget);
+            m_automaticComNextIndex = lastWithinBudget + 1;
+            if (m_automaticComNextIndex > m_automaticComLastIndex)
+                ++m_automaticTransportIndex;
+        }
+        m_statusLabel->setText(trs("Discovering %1 devices...")
+                                   .arg(m_transportCombo->currentText()));
+        startScan();
+        if (m_workerThread != nullptr) return;
+        m_automaticSkipped.push_back(trs("%1: scan could not start")
+            .arg(m_transportCombo->currentText()));
+    }
+    m_automaticDiscovery = false;
+    if (m_automaticComFirstIndex >= 0) {
+        m_comStartCombo->setCurrentIndex(m_automaticComFirstIndex);
+        m_comEndCombo->setCurrentIndex(m_automaticComLastIndex);
+    }
+    const QString status = trs("Discovery complete: %1 device(s) found. Select devices to add.")
+        .arg(m_results.size());
+    m_statusLabel->setText(m_automaticSkipped.isEmpty() ? status
+        : status + QLatin1Char(' ') + trs("Not scanned: %1").arg(m_automaticSkipped.join(QStringLiteral(", "))));
+    updateAddButtons();
+}
+
+void DeviceDiscoveryDialog::startScan()
+{
+    const bool tcp = selectedProtocol() == QStringLiteral("tcp");
+    const QVector<DevicePluginCatalogEntry> &scanEntries = m_discoverAll
+        ? (tcp ? m_entries : m_comEntries) : m_entries;
+    if (m_workerThread != nullptr || scanEntries.isEmpty() || selectedProtocol().isEmpty()) return;
+    saveCurrentDetails();
+    m_networkScanCache = m_discoverAll && tcp
+        ? std::make_shared<DiscoveryNetworkScanCache>() : nullptr;
+    m_reservedDeviceCodes = m_existingDeviceCodes;
+    QSet<int> selectedComPorts;
+    if (!tcp && m_comStartCombo != nullptr && m_comEndCombo != nullptr)
+        for (int index = m_comStartCombo->currentIndex();
+             index >= 0 && index <= m_comEndCombo->currentIndex(); ++index)
+            selectedComPorts.insert(m_comStartCombo->itemData(index).toInt());
+    for (int row = 0; row < m_results.size(); ++row) {
+        // A Discover All pass runs TCP and COM separately. A later pass must
+        // not invalidate a confirmed device found on the other transport.
+        if (m_results[row].state.useTcp == tcp
+            && (tcp || selectedComPorts.contains(m_results[row].state.comPort))) {
+            m_results[row].connectionConfirmed = false;
+            m_results[row].observedInScan = false;
+        }
+        m_reservedDeviceCodes.insert(m_results[row].state.deviceCode);
+        updateResultItem(row);
+    }
+    quint32 ipStart = 0;
+    quint32 ipEnd = 0;
+    quint32 interfaceAddress = 0;
+    int interfacePrefixLength = 24;
+    unsigned long interfaceIndex = 0;
+    if (tcp) {
+        if (m_networkInterfaceCombo == nullptr
+            || m_networkInterfaceCombo->currentIndex() < 0) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("Select a usable physical network interface."));
+            return;
+        }
+        bool interfaceAddressOk = false;
+        interfaceAddress = m_networkInterfaceCombo->currentData().toUInt(&interfaceAddressOk);
+        if (!interfaceAddressOk) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("The selected network interface has no usable IPv4 address."));
+            return;
+        }
+        interfaceIndex = static_cast<unsigned long>(
+            m_networkInterfaceCombo->currentData(Qt::UserRole + 1).toULongLong());
+        bool prefixOk = false;
+        const int selectedPrefixLength = m_networkInterfaceCombo
+            ->currentData(kNetworkPrefixRole).toInt(&prefixOk);
+        if (prefixOk && selectedPrefixLength >= 0 && selectedPrefixLength <= 32) {
+            interfacePrefixLength = selectedPrefixLength;
+        }
+        QHostAddress startAddress(m_ipStartEdit->text().trimmed());
+        QHostAddress endAddress(m_ipEndEdit->text().trimmed());
+        bool startOk = false;
+        bool endOk = false;
+        ipStart = startAddress.toIPv4Address(&startOk);
+        ipEnd = endAddress.toIPv4Address(&endOk);
+        if (!startOk || !endOk || ipEnd < ipStart || ipEnd - ipStart > 4095) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("Enter a valid IPv4 range containing no more than 4096 addresses."));
+            return;
+        }
+    }
+    QVector<int> selectedSerialPorts;
+    if (!tcp) {
+        const int startIndex = m_comStartCombo->currentIndex();
+        const int endIndex = m_comEndCombo->currentIndex();
+        if (startIndex < 0 || endIndex < 0
+            || !m_comStartCombo->currentData().isValid()
+            || !m_comEndCombo->currentData().isValid()) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("No usable serial ports were found."));
+            return;
+        }
+        if (endIndex < startIndex) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("The end of a serial port range must not be before its start."));
+            return;
+        }
+        for (int index = startIndex; index <= endIndex; ++index) {
+            bool portOk = false;
+            const int port = m_comStartCombo->itemData(index).toInt(&portOk);
+            if (portOk && port > 0) selectedSerialPorts.push_back(port);
+        }
+        if (selectedSerialPorts.isEmpty()) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("No usable serial ports were selected."));
+            return;
+        }
+    }
+    const bool scanStations = usesModbusStations(scanEntries);
+    const int stationStart = m_stationStartSpin->value();
+    const int stationEnd = m_stationEndSpin->value();
+    if (scanStations && stationEnd < stationStart) {
+        QMessageBox::warning(this, trs("Discover Devices"), trs("The end of a range must not be less than its start."));
+        return;
+    }
+
+    const QVector<ExistingDeviceSnapshot> existing = snapshotExistingDevices(m_existingDevices);
+    const auto catalogBatches = m_discoverAll
+        ? (tcp ? m_networkBatches : m_comBatches)
+        : QVector<QVector<DevicePluginCatalogEntry>>{m_entries};
+    QVector<SerialDiscoveryProbeStep> serialPlan;
+    if (m_discoverAll && !tcp) {
+        qint64 plannedProbeCount = 0;
+        const bool withinBudget = comDiscoveryProbePlan(
+            m_comBatches, selectedSerialPorts, stationStart, stationEnd,
+            kMaximumComDiscoveryProbeAttempts, &serialPlan, &plannedProbeCount);
+        if (!withinBudget) {
+            QMessageBox::warning(
+                this, trs("Discover Devices"),
+                trs("The COM scan needs at least %1 plugin probes; the per-scan limit is %2. "
+                    "Reduce the selected COM or Modbus station range and try again.")
+                    .arg(plannedProbeCount).arg(kMaximumComDiscoveryProbeAttempts));
+            return;
+        }
+        if (serialPlan.isEmpty()) {
+            QMessageBox::warning(this, trs("Discover Devices"),
+                                 trs("No usable serial discovery plugins were found."));
+            return;
+        }
+    }
+    QVector<DiscoveryBatch> batches;
+    for (const auto &entries : catalogBatches) {
+    const bool mitsubishiVariablePorts = tcp && usesMitsubishiVariableTcpPortDiscovery(entries);
+    const int tcpPort = m_discoverAll
+        ? discoveryCatalogEntryForProtocol(entries.first(), QStringLiteral("tcp"))
+            .defaultComm.value(QStringLiteral("tcp_port")).toInt()
+        : m_tcpPortSpin->value();
+    QVector<int> tcpPorts{tcpPort};
+    QVector<int> builtInQCpuTcpPorts;
+    if (mitsubishiVariablePorts) {
+        QVector<int> projectPorts;
+        for (const ExistingDeviceSnapshot &device : existing) {
+            const bool sameDriver = std::any_of(
+                entries.cbegin(), entries.cend(), [&device](const DevicePluginCatalogEntry &entry) {
+                    return normalized(device.driverName) == normalized(entry.driverName);
+                });
+            if (sameDriver && device.port > 0 && !projectPorts.contains(device.port)) {
+                projectPorts.push_back(device.port);
+            }
+        }
+        QSettings settings;
+        for (const DevicePluginCatalogEntry &entry : entries) {
+            const QStringList recentPorts = settings.value(
+                recentMitsubishiPortSettingsKey(entry)).toStringList();
+            for (const QString &recentPort : recentPorts) {
+                bool ok = false;
+                const int port = recentPort.toInt(&ok);
+                if (ok && port > 0 && !projectPorts.contains(port)) {
+                    projectPorts.push_back(port);
+                }
+            }
+        }
+        const bool scanRange = m_mitsubishiPortModeCombo->currentData().toString()
+            == QStringLiteral("range");
+        const int rangeStart = scanRange ? m_mitsubishiPortStartSpin->value() : 0;
+        const int rangeEnd = scanRange ? m_mitsubishiPortEndSpin->value() : 0;
+        if (scanRange && (rangeEnd < rangeStart
+                          || rangeEnd - rangeStart + 1 > kMaximumMitsubishiPortRangeSize)) {
+            QMessageBox::warning(
+                this, trs("Discover Devices"),
+                trs("The Mitsubishi port range must contain no more than %1 ports.")
+                    .arg(kMaximumMitsubishiPortRangeSize));
+            return;
+        }
+        tcpPorts = mitsubishiTcpDiscoveryPorts(
+            entries, tcpPort, projectPorts, rangeStart, rangeEnd);
+        builtInQCpuTcpPorts = mitsubishiBuiltInQCpuTcpDiscoveryPorts(
+            entries, tcpPort, projectPorts, rangeStart, rangeEnd);
+        if (tcpPorts.isEmpty()) {
+            QMessageBox::warning(
+                this, trs("Discover Devices"),
+                trs("No valid Mitsubishi TCP ports were selected."));
+            return;
+        }
+        const quint64 addressCount = quint64(ipEnd) - quint64(ipStart) + 1;
+        const int maxPortCount = qMax(tcpPorts.size(), builtInQCpuTcpPorts.size());
+        if (addressCount * quint64(maxPortCount)
+            > quint64(kMaximumMitsubishiAddressPortProbes)) {
+            QMessageBox::warning(
+                this, trs("Discover Devices"),
+                trs("Reduce the IP or port range; Mitsubishi discovery is limited to %1 address-port checks per scan.")
+                    .arg(kMaximumMitsubishiAddressPortProbes));
+            return;
+        }
+    }
+    DiscoveryBatch batch;
+    batch.entries = entries;
+    batch.tcpPort = tcpPort;
+    batch.tcpPorts = tcpPorts;
+    batch.builtInQCpuTcpPorts = builtInQCpuTcpPorts;
+    batch.mitsubishi = mitsubishiVariablePorts;
+    batch.etherNetIp = tcp && usesEtherNetIpBroadcastDiscovery(entries);
+    batch.bacnet = tcp && usesBacnetIpBroadcastDiscovery(entries);
+    batch.stations = usesModbusStations(entries);
+    QSettings settings;
+    settings.beginGroup(discoveryPortGroup(entries.first()));
+    for (const auto &key : settings.childKeys()) {
+        const int port = settings.value(key).toInt();
+        if (port > 0 && port <= 65535) batch.customPorts.insert(key, port);
+    }
+    batches.push_back(batch);
+    }
+    const int addressTimeoutMs = qBound(1, m_timeoutSpin->value(), kMaximumProbeTimeoutMs);
+    const auto cancelToken = std::make_shared<std::atomic_bool>(false);
+    m_cancelToken = cancelToken;
+    m_scanning = true;
+    m_scanButton->setEnabled(true);
+    m_scanButton->setText(trs("Stop"));
+    m_scanButton->setIcon(style()->standardIcon(QStyle::SP_MediaStop));
+    setScanControlsEnabled(false);
+    m_addCurrentButton->setEnabled(false);
+    m_addSelectedButton->setEnabled(false);
+    m_statusLabel->setText(trs("Discovering..."));
+
+    const QPointer<DeviceDiscoveryDialog> guard(this);
+    const auto networkCache = m_networkScanCache;
+    const bool serialDiscoverAll = m_discoverAll && !tcp;
+    QThread *workerThread = QThread::create([guard, cancelToken, networkCache, batches, existing, tcp, ipStart, ipEnd,
+        interfaceAddress, interfacePrefixLength, interfaceIndex, selectedSerialPorts, serialPlan,
+        serialDiscoverAll,
+        stationStart, stationEnd, addressTimeoutMs]() {
+            if (networkCache && !networkCache->addressesReady) {
+                const int count = int(quint64(ipEnd) - ipStart + 1);
+                std::vector<unsigned char> live(size_t(count), 0);
+                std::atomic_int completed{0};
+                runParallel(count, kAddressDiscoveryConcurrency, cancelToken, [&](int index) {
+                    const quint32 address = ipStart + quint32(index);
+                    const bool pingReply = pingWithCutil(
+                        QHostAddress(address).toString().toStdString(), addressTimeoutMs);
+                    live[size_t(index)] = pingReply;
+                    const int done = completed.fetch_add(1) + 1;
+                    if (guard && (done == count || done % 16 == 0)) {
+                        QMetaObject::invokeMethod(guard, [guard, cancelToken, address, done, count]() {
+                            if (guard && guard->m_cancelToken == cancelToken && !cancelToken->load()) {
+                                guard->m_statusLabel->setText(
+                                    trs("Checking address %1 (%2/%3)...")
+                                        .arg(QHostAddress(address).toString()).arg(done).arg(count));
+                            }
+                        }, Qt::QueuedConnection);
+                    }
+                });
+                // Ping can populate ARP even when ICMP echo replies are blocked.
+                // Read the selected adapter's neighbor table once after probing.
+                const auto neighbors = cachedIpv4Neighbors(ipStart, ipEnd, interfaceIndex);
+                const QSet<quint32> knownNeighbors(neighbors.cbegin(), neighbors.cend());
+                for (int index = 0; index < count; ++index) {
+                    const quint32 address = ipStart + quint32(index);
+                    if (live[size_t(index)] || knownNeighbors.contains(address))
+                        networkCache->addresses.push_back(address);
+                }
+                networkCache->addressesReady = !cancelToken->load();
+            }
+
+        const auto scanBatch = [&](int batchIndex,
+                                   const SerialDiscoveryProbeStep *serialStep,
+                                   int serialStepNumber,
+                                   int serialStepCount) {
+        const auto &batch = batches.at(batchIndex);
+        const auto &entries = batch.entries;
+        const int tcpPort = batch.tcpPort;
+        const auto &tcpPorts = batch.tcpPorts;
+        const auto &builtInQCpuTcpPorts = batch.builtInQCpuTcpPorts;
+        const bool mitsubishiVariablePorts = batch.mitsubishi;
+        const bool etherNetIpBroadcast = batch.etherNetIp;
+        const bool bacnetIpBroadcast = batch.bacnet;
+        const bool scanStations = batch.stations;
+        const int batchConcurrency = qMin(int(batches.size()), kProtocolBatchConcurrency);
+        const int addressConcurrency = qMax(1, kAddressDiscoveryConcurrency / batchConcurrency);
+        const int protocolConcurrency = qMax(1, kProtocolDiscoveryConcurrency / batchConcurrency);
+        QVector<DiscoveryEndpoint> endpoints;
+        QSet<quint64> protocolDiscoveredEndpoints;
+        QVector<QPair<quint32, QString>> legacyQDevices;
+        QSet<quint32> serialMitsubishiAddresses;
+        if (tcp) {
+            if (etherNetIpBroadcast || bacnetIpBroadcast) {
+                if (guard) {
+                    QMetaObject::invokeMethod(
+                        guard,
+                        [guard, cancelToken, etherNetIpBroadcast]() {
+                            if (guard && guard->m_cancelToken == cancelToken
+                                && guard->m_scanning && !cancelToken->load()) {
+                                guard->m_statusLabel->setText(
+                                    etherNetIpBroadcast
+                                        ? trs("Broadcasting EtherNet/IP ListIdentity...")
+                                        : trs("Broadcasting BACnet Who-Is..."));
+                            }
+                        },
+                        Qt::QueuedConnection);
+                }
+                const QByteArray request = etherNetIpBroadcast
+                    ? QByteArray::fromHex("630000000000000000000000000000000000000000000000")
+                    : QByteArray::fromHex("810b000c0120ffff00ff1008");
+                endpoints = queryUdpBroadcastDiscovery(
+                    interfaceAddress, interfacePrefixLength, ipStart, ipEnd,
+                    etherNetIpBroadcast ? kEtherNetIpDiscoveryPort : kBacnetIpDiscoveryPort,
+                    request,
+                    etherNetIpBroadcast ? parseEtherNetIpListIdentityResponse
+                                         : parseBacnetIAmResponse,
+                    addressTimeoutMs);
+                for (const DiscoveryEndpoint &endpoint : endpoints) {
+                    protocolDiscoveredEndpoints.insert(
+                        (quint64(endpoint.addressOrComPort) << 16)
+                        | quint16(endpoint.tcpPort));
+                }
+            }
+            // EtherNet/IP ListIdentity is only a discovery accelerator: some
+            // valid devices accept TCP/44818 and plugin reads but do not answer
+            // the broadcast. Keep the broadcast results and probe the remaining
+            // requested addresses. Otherwise one responding PLC can make a
+            // larger range incorrectly skip every non-broadcast responder.
+            if (endpoints.isEmpty() || etherNetIpBroadcast) {
+            QVector<quint32> addresses;
+            if (networkCache && !etherNetIpBroadcast) {
+                addresses = networkCache->addresses;
+            } else {
+                addresses = cachedIpv4Neighbors(ipStart, ipEnd, interfaceIndex);
+                QSet<quint32> cachedAddresses;
+                for (quint32 address : addresses) cachedAddresses.insert(address);
+                for (quint64 address = ipStart; address <= quint64(ipEnd); ++address) {
+                    const quint32 ipv4 = quint32(address);
+                    if (!cachedAddresses.contains(ipv4)) addresses.push_back(ipv4);
+                }
+            }
+            const int addressCount = addresses.size();
+            const bool probeLegacyQ = mitsubishiVariablePorts
+                && std::any_of(entries.cbegin(), entries.cend(),
+                               [](const DevicePluginCatalogEntry &entry) {
+                    return normalizedDiscoveryName(entry.modelName)
+                        == QStringLiteral("qseries");
+                });
+            if (probeLegacyQ) {
+                std::vector<QString> cpuInfo(static_cast<size_t>(addressCount));
+                std::atomic_int cpuCompleted{0};
+                runParallel(addressCount, addressConcurrency, cancelToken,
+                            [&](int index) {
+                    const quint32 address = addresses.at(index);
+                    const QString ip = QHostAddress(address).toString();
+                    cpuInfo[size_t(index)] = queryLegacyMelsecQCpuInfo(
+                        ip, addressTimeoutMs, interfaceAddress);
+                    const int completed = cpuCompleted.fetch_add(1) + 1;
+                    if (guard) {
+                        QMetaObject::invokeMethod(
+                            guard,
+                            [guard, cancelToken, ip, completed, addressCount]() {
+                                if (guard && guard->m_cancelToken == cancelToken
+                                    && guard->m_scanning && !cancelToken->load()) {
+                                    guard->m_statusLabel->setText(
+                                        trs("Searching Mitsubishi Q CPU %1 (%2/%3)...")
+                                            .arg(ip).arg(completed).arg(addressCount));
+                                }
+                            },
+                            Qt::QueuedConnection);
+                    }
+                });
+                for (int index = 0; index < addressCount; ++index) {
+                    if (!cpuInfo[size_t(index)].isEmpty()) {
+                        legacyQDevices.push_back(
+                            {addresses.at(index), cpuInfo[size_t(index)]});
+                        serialMitsubishiAddresses.insert(addresses.at(index));
+                    }
+                }
+            }
+            const int portCount = mitsubishiVariablePorts ? tcpPorts.size() : 1;
+            // A PLC already identified by CPU discovery does not need a TCP
+            // reachability pre-pass. Queue its candidate ports in priority
+            // order; the selected plugin will open and confirm them serially.
+            for (const auto &device : legacyQDevices) {
+                const bool builtInQCpu = !tndas_melsec_builtin_ethernet_cpu_family(
+                    device.second.toStdString().c_str()).empty();
+                QVector<int> candidatePorts = builtInQCpu
+                    ? builtInQCpuTcpPorts : tcpPorts;
+                const int customPort = batch.customPorts.value(QHostAddress(device.first).toString());
+                if (customPort > 0 && !candidatePorts.contains(customPort)) candidatePorts.prepend(customPort);
+                for (const int candidatePort : candidatePorts) {
+                    if (builtInQCpu && !isAllowedBuiltInQCpuMcTcpPort(candidatePort)) continue;
+                    endpoints.push_back({device.first, candidatePort});
+                }
+            }
+
+            QVector<quint32> parallelAddresses;
+            parallelAddresses.reserve(addresses.size());
+            for (const quint32 address : addresses) {
+                const bool alreadyDiscovered = protocolDiscoveredEndpoints.contains(
+                    (quint64(address) << 16) | quint16(tcpPort));
+                if (!serialMitsubishiAddresses.contains(address)
+                    && !alreadyDiscovered) {
+                    parallelAddresses.push_back(address);
+                }
+            }
+            const int parallelAddressCount = parallelAddresses.size();
+            const int reachabilityCount = parallelAddressCount * portCount;
+            std::vector<unsigned char> reachable(size_t(reachabilityCount), 0);
+            std::atomic_int addressCompleted{0};
+            runParallel(reachabilityCount, addressConcurrency, cancelToken, [&](int index) {
+                const int addressIndex = index / portCount;
+                const int portIndex = index % portCount;
+                const quint32 address = parallelAddresses.at(addressIndex);
+                const int candidatePort = portIndex == 0 && batch.customPorts.contains(QHostAddress(address).toString())
+                    ? batch.customPorts.value(QHostAddress(address).toString())
+                    : (mitsubishiVariablePorts ? tcpPorts.at(portIndex) : tcpPort);
+                const QString ip = QHostAddress(address).toString();
+                const int reachabilityTimeoutMs = mitsubishiVariablePorts
+                    ? qMin(addressTimeoutMs, 250) : addressTimeoutMs;
+                const quint64 key = (quint64(address) << 16) | quint16(candidatePort);
+                bool cached = false;
+                const auto probe = [&]() {
+                    return isTcpPortReachable(ip, candidatePort, reachabilityTimeoutMs, interfaceAddress);
+                };
+                reachable[size_t(index)] = networkCache
+                    ? networkCache->probeTcp(key, probe, &cached) : probe();
+                const int completed = addressCompleted.fetch_add(1) + 1;
+                if (guard && !cached) {
+                    QMetaObject::invokeMethod(guard,
+                        [guard, cancelToken, ip, candidatePort, completed, reachabilityCount,
+                         mitsubishiVariablePorts, networkCache]() {
+                        if (guard && guard->m_cancelToken == cancelToken && guard->m_scanning
+                            && !cancelToken->load()) {
+                            guard->m_statusLabel->setText(
+                                (mitsubishiVariablePorts || networkCache)
+                                    ? trs("Checking address %1, port %2 (%3/%4)...")
+                                          .arg(ip).arg(candidatePort).arg(completed)
+                                          .arg(reachabilityCount)
+                                    : trs("Checking address %1 (%2/%3)...")
+                                          .arg(ip).arg(completed).arg(reachabilityCount));
+                        }
+                    }, Qt::QueuedConnection);
+                }
+            });
+            for (int addressIndex = 0; addressIndex < parallelAddressCount; ++addressIndex) {
+                for (int portIndex = 0; portIndex < portCount; ++portIndex) {
+                    const int index = addressIndex * portCount + portIndex;
+                    if (reachable[size_t(index)] == 0) continue;
+                    endpoints.push_back({parallelAddresses.at(addressIndex),
+                                         portIndex == 0 && batch.customPorts.contains(QHostAddress(parallelAddresses.at(addressIndex)).toString())
+                                             ? batch.customPorts.value(QHostAddress(parallelAddresses.at(addressIndex)).toString())
+                                             : (mitsubishiVariablePorts ? tcpPorts.at(portIndex) : tcpPort)});
+                }
+            }
+            }
+        } else {
+            if (serialStep != nullptr) {
+                endpoints.push_back({quint32(serialStep->comPort), 0});
+            } else {
+                for (const int port : selectedSerialPorts) {
+                    endpoints.push_back({quint32(port), 0});
+                }
+            }
+        }
+
+        const int batchStationStart = serialStep != nullptr && serialStep->station >= 0
+            ? serialStep->station : stationStart;
+        const int batchStationEnd = serialStep != nullptr && serialStep->station >= 0
+            ? serialStep->station : stationEnd;
+        const int stationCount = scanStations
+            ? batchStationEnd - batchStationStart + 1 : 1;
+        const int endpointCandidateCount = endpoints.size() * stationCount;
+        const int entryCount = entries.size();
+        const int probeCount = endpointCandidateCount * entryCount;
+        std::vector<DiscoveredDeviceDefinition> probeResults(static_cast<size_t>(probeCount));
+        std::vector<unsigned char> probeMatched(static_cast<size_t>(probeCount), 0);
+        std::atomic_int candidateCompleted{0};
+        // Models for one endpoint are always probed serially. For a Mitsubishi
+        // PLC already identified by CPU discovery, candidate ports are also
+        // confirmed serially and stop after the first protocol-confirmed port.
+        // All other PLCs retain the existing concurrent endpoint behavior.
+        const auto probeCandidate = [&](int candidateIndex) {
+            const DiscoveryEndpoint endpoint = endpoints.at(candidateIndex / stationCount);
+            const int station = scanStations
+                ? batchStationStart + candidateIndex % stationCount : 0;
+            const QString ip = tcp ? QHostAddress(endpoint.addressOrComPort).toString() : QString();
+            const int endpointTcpPort = tcp ? endpoint.tcpPort : 0;
+            const bool protocolDiscovered = tcp
+                && protocolDiscoveredEndpoints.contains(
+                    (quint64(endpoint.addressOrComPort) << 16)
+                    | quint16(endpointTcpPort));
+            const QString protocol = tcp ? QStringLiteral("tcp") : QStringLiteral("com");
+            const QString endpointText = tcp
+                ? QStringLiteral("%1:%2").arg(ip).arg(endpointTcpPort)
+                : QStringLiteral("COM%1").arg(endpoint.addressOrComPort);
+            const int completed = serialStep != nullptr
+                ? serialStepNumber : candidateCompleted.fetch_add(1) + 1;
+            const int candidateTotal = serialStep != nullptr
+                ? serialStepCount : endpointCandidateCount;
+            if (guard) {
+                QMetaObject::invokeMethod(guard,
+                    [guard, cancelToken, endpointText, scanStations, station, completed,
+                     candidateTotal]() {
+                        if (guard && guard->m_cancelToken == cancelToken && guard->m_scanning
+                            && !cancelToken->load()) {
+                            guard->m_statusLabel->setText(scanStations
+                                ? trs("Checking address %1, station %2 (%3/%4)...")
+                                      .arg(endpointText).arg(station).arg(completed)
+                                      .arg(candidateTotal)
+                                : trs("Checking address %1 (%2/%3)...")
+                                      .arg(endpointText).arg(completed)
+                                      .arg(candidateTotal));
+                        }
+                    }, Qt::QueuedConnection);
+            }
+            if (cancelToken->load()) return;
+            for (int entryIndex = 0; entryIndex < entryCount; ++entryIndex) {
+                if (cancelToken->load()) break;
+                const DevicePluginCatalogEntry &entry = entries.at(entryIndex);
+                if ((tcp && !entry.protocols.contains(QStringLiteral("tcp")))
+                    || (!tcp && !entry.protocols.contains(QStringLiteral("com")))) continue;
+                const DevicePluginCatalogEntry probeEntry =
+                    discoveryCatalogEntryForProtocol(entry, protocol);
+
+                const int protocolTimeoutMs = kProtocolConfirmationTimeoutMs;
+                QElapsedTimer probeTimer;
+                probeTimer.start();
+                if (!prepareDiscoveryPluginLibrary(entry)) continue;
+                CDCPluginClient client;
+                const int loadResult = client.load(entry.pluginPath.toLocal8Bit().constData());
+                if (loadResult != TNDAS_OK) {
+                    if (qEnvironmentVariableIsSet("TN_HMI_DISCOVERY_DIAGNOSTICS")) {
+                        std::fprintf(stderr, "discovery plugin load %s model=%s result=%d\n",
+                                     entry.pluginPath.toLocal8Bit().constData(),
+                                     entry.modelName.toLocal8Bit().constData(), loadResult);
+                    }
+                    continue;
+                }
+                int remainingMs = protocolTimeoutMs - int(probeTimer.elapsed());
+                if (remainingMs <= 0) continue;
+                const QString stationKey = scanStations ? stationProperty(probeEntry) : QString();
+                if (!applyPluginDefaults(&client, probeEntry, stationKey, station, remainingMs)) {
+                    if (qEnvironmentVariableIsSet("TN_HMI_DISCOVERY_DIAGNOSTICS")) {
+                        std::fprintf(stderr, "discovery defaults %s model=%s failed\n",
+                                     ip.toLocal8Bit().constData(), entry.modelName.toLocal8Bit().constData());
+                    }
+                    continue;
+                }
+                int configured = TNDAS_OK;
+                if (tcp) {
+                    configured = client.setTcp(ip.toLatin1().constData(), endpointTcpPort);
+                } else {
+                    const QVariantMap defaults = probeEntry.defaultComm;
+                    configured = client.setCom(int(endpoint.addressOrComPort),
+                                               defaults.value(QStringLiteral("baud_rate"), 9600).toInt(),
+                                               defaults.value(QStringLiteral("data_bits"), 8).toInt(),
+                                               defaults.value(QStringLiteral("stop_bits"), 1).toInt(),
+                                               parityValue(defaults.value(QStringLiteral("parity"), QStringLiteral("N")).toString()));
+                }
+                const int openResult = configured == TNDAS_OK ? client.open() : configured;
+                if (qEnvironmentVariableIsSet("TN_HMI_DISCOVERY_DIAGNOSTICS")) {
+                    std::fprintf(stderr, "discovery open %s model=%s configured=%d open=%d elapsed=%lld\n",
+                                 ip.toLocal8Bit().constData(), entry.modelName.toLocal8Bit().constData(),
+                                 configured, openResult, static_cast<long long>(probeTimer.elapsed()));
+                }
+                if (configured != TNDAS_OK || openResult != TNDAS_OK) continue;
+                remainingMs = protocolTimeoutMs - int(probeTimer.elapsed());
+                if (remainingMs <= 0) {
+                    client.close();
+                    continue;
+                }
+                const QByteArray discoveryTimeout = QByteArray::number(remainingMs);
+                client.setProperty("timeout", discoveryTimeout.constData());
+                client.setTimeout(remainingMs);
+                QVariantMap discoveryInfo = queryPluginDiscoveryInfo(
+                    &client, probeTimer, protocolTimeoutMs);
+                const bool pluginProtocolConfirmed = discoveryFlag(
+                    discoveryInfo, QStringLiteral("protocol_confirmed"));
+                const bool pluginModelConfirmed = discoveryFlag(
+                    discoveryInfo, QStringLiteral("model_confirmed"));
+                // Identity reads do not prove that this driver can collect a
+                // point. Give the plugin's ordinary read() its own bounded
+                // budget even when identity succeeded or timed out.
+                QElapsedTimer readProbeTimer;
+                readProbeTimer.start();
+                const DiscoveryReadProof readProof = probeOpenedDevice(
+                    &client, probeEntry, readProbeTimer,
+                    qMin(addressTimeoutMs, kCollectionReadProbeTimeoutMs));
+                const bool readProbeConfirmed = readProof.confirmed;
+                const bool communicationConfirmed = protocolDiscovered
+                    || pluginProtocolConfirmed || readProbeConfirmed;
+                if (readProbeConfirmed) {
+                    discoveryInfo.insert(QStringLiteral("collection_read_confirmed"), QStringLiteral("1"));
+                    discoveryInfo.insert(QStringLiteral("collection_probe_segment"), readProof.segment);
+                    discoveryInfo.insert(QStringLiteral("collection_probe_address"), readProof.address);
+                    if (isStandardModbusEntry(entry))
+                        discoveryInfo.insert(QStringLiteral("standard_modbus_read_confirmed"),
+                                             QStringLiteral("1"));
+                }
+                client.close();
+                if (tcp && (isModbusEntry(entry) || isEtherNetIpDiscoveryEntry(entry))
+                    && (!discoveryFlag(discoveryInfo, QStringLiteral("model_confirmed"))
+                        || !reportedVendorMatches(entry, discoveryInfo))) {
+                    const bool modbus = isModbusEntry(entry);
+                    const QString identityKey = QStringLiteral("%1|%2|%3|%4")
+                        .arg(modbus ? QStringLiteral("modbus") : QStringLiteral("eip"), ip)
+                        .arg(endpointTcpPort).arg(modbus ? station : 0);
+                    const auto query = [&]() {
+                        return DiscoveryIdentity::query(ip, endpointTcpPort, station, modbus,
+                            protocolTimeoutMs,
+                            interfaceAddress ? QHostAddress(interfaceAddress).toString() : QString(), cancelToken.get());
+                    };
+                    const QVariantMap identity = networkCache ? networkCache->queryIdentity(identityKey, query) : query();
+                    for (auto it = identity.cbegin(); it != identity.cend(); ++it) {
+                        if (it.key().compare(QStringLiteral("model_confirmed"), Qt::CaseInsensitive) == 0
+                            || (pluginModelConfirmed
+                                && it.key().compare(QStringLiteral("model"), Qt::CaseInsensitive) == 0))
+                            continue;
+                        if (it.key().compare(QStringLiteral("vendor_name"), Qt::CaseInsensitive) == 0) {
+                            const QString pluginVendor = discoveryValue(
+                                discoveryInfo, QStringLiteral("vendor_name")).toString().trimmed();
+                            if (!pluginVendor.isEmpty()
+                                && normalizedDiscoveryName(pluginVendor)
+                                    != normalizedDiscoveryName(it.value().toString())) {
+                                discoveryInfo.insert(QStringLiteral("identity_conflicts"),
+                                    QStringLiteral("plugin vendor differs from protocol fallback"));
+                                continue;
+                            }
+                        }
+                        discoveryInfo.insert(it.key(), it.value());
+                    }
+                    // Direct protocol queries help display an unknown endpoint,
+                    // but only this plugin may certify its acquisition model.
+                    discoveryInfo.insert(QStringLiteral("hmi_identity_fallback"), QStringLiteral("1"));
+                    discoveryInfo.insert(QStringLiteral("model_confirmed"),
+                        pluginModelConfirmed ? QStringLiteral("1") : QStringLiteral("0"));
+                    if (discoveryFlag(identity, QStringLiteral("protocol_confirmed")))
+                        discoveryInfo.remove(QStringLiteral("identity_query_error"));
+                }
+                if (!discoveryFlag(discoveryInfo, QStringLiteral("protocol_confirmed"))
+                    && !discoveryInfo.contains(QStringLiteral("identity_query_error")))
+                    discoveryInfo.insert(QStringLiteral("identity_query_error"),
+                        QStringLiteral("The loaded plugin did not return protocol-level device identity"));
+                const bool protocolConfirmed = discoveryFlag(discoveryInfo, QStringLiteral("protocol_confirmed"));
+                const bool confirmed = communicationConfirmed || protocolConfirmed;
+                if (qEnvironmentVariableIsSet("TN_HMI_DISCOVERY_DIAGNOSTICS")) {
+                    std::fprintf(stderr,
+                                 "discovery query %s model=%s fields=%d protocol=%d confirmed=%d elapsed=%lld\n",
+                                 ip.toLocal8Bit().constData(), entry.modelName.toLocal8Bit().constData(),
+                                 int(discoveryInfo.size()), protocolConfirmed ? 1 : 0, confirmed ? 1 : 0,
+                                 static_cast<long long>(probeTimer.elapsed()));
+                }
+                // Opening a TCP socket or COM port alone does not prove that a
+                // device exists at this station. Require one real plugin read.
+                if (!confirmed) continue;
+                const QString discoveredModel =
+                    discoveryValue(discoveryInfo, QStringLiteral("model")).toString().trimmed();
+                const bool discoveredModelMatches = discoveryModelMatches(entry, discoveredModel);
+                if (pluginModelConfirmed && !discoveredModelMatches) continue;
+                // Metadata can provide a configured or sole catalog model, but
+                // only a protocol-level identity response can confirm that the
+                // live endpoint is actually that model.
+                const bool modelConfirmed = pluginProtocolConfirmed
+                    && pluginModelConfirmed && discoveredModelMatches;
+
+                DiscoveredDeviceDefinition result;
+                result.entry = entry;
+                result.candidateEntries = {entry};
+                result.state = buildAddDeviceDialogState(probeEntry);
+                result.state.useTcp = tcp;
+                // Always persist the catalog's canonical model name. Plugins may
+                // return a display spelling (for example "S7 1200") that should
+                // only be used to select the matching catalog entry.
+                result.state.modelName = entry.modelName;
+                result.state.tcpIp = ip;
+                result.state.tcpPort = endpointTcpPort;
+                result.state.comPort = int(endpoint.addressOrComPort);
+                result.state.deviceCode.clear();
+                if (!stationKey.isEmpty()) {
+                    result.state.parameterValues.insert(stationKey, QString::number(station));
+                }
+                for (auto it = discoveryInfo.constBegin(); it != discoveryInfo.constEnd(); ++it) {
+                    const QString parameterName = deviceParameterName(probeEntry, it.key());
+                    if (!parameterName.isEmpty())
+                        result.state.parameterValues.insert(parameterName, it.value().toString());
+                }
+                result.discoveryInfo = discoveryInfo;
+                result.modelConfirmed = modelConfirmed;
+                result.identityConflict = !discoveryValue(discoveryInfo,
+                    QStringLiteral("identity_conflicts")).toString().trimmed().isEmpty();
+                normalizeDiscoveryIdentity(result);
+                const QString reportedVendor = discoveryValue(
+                    result.discoveryInfo, QStringLiteral("vendor_name")).toString().trimmed();
+                if (result.modelConfirmed
+                    && ((!reportedVendor.isEmpty()
+                         && !reportedVendorMatches(result.entry, result.discoveryInfo))
+                        || !supportsConfirmedCatalogModel(result.entry, result.discoveryInfo)))
+                    result.modelConfirmed = false;
+                result.alreadyAdded = matchesExisting(entry, result.state, stationKey, existing);
+                result.identity = resultIdentity(entry, result.state, stationKey);
+                const int probeIndex = candidateIndex * entryCount + entryIndex;
+                probeResults[size_t(probeIndex)] = result;
+                probeMatched[size_t(probeIndex)] = 1;
+                if (pluginModelConfirmed && discoveredModelMatches) break;
+            }
+        };
+        QVector<int> parallelCandidateIndices;
+        parallelCandidateIndices.reserve(endpointCandidateCount);
+        QSet<quint32> serialConfirmedAddresses;
+        for (int candidateIndex = 0; candidateIndex < endpointCandidateCount;
+             ++candidateIndex) {
+            const DiscoveryEndpoint endpoint = endpoints.at(candidateIndex / stationCount);
+            if (!tcp || !serialMitsubishiAddresses.contains(endpoint.addressOrComPort)) {
+                parallelCandidateIndices.push_back(candidateIndex);
+                continue;
+            }
+            if (serialConfirmedAddresses.contains(endpoint.addressOrComPort)) continue;
+            probeCandidate(candidateIndex);
+            for (int entryIndex = 0; entryIndex < entryCount; ++entryIndex) {
+                const int probeIndex = candidateIndex * entryCount + entryIndex;
+                if (probeMatched[size_t(probeIndex)] != 0
+                    && discoveryFlag(probeResults[size_t(probeIndex)].discoveryInfo,
+                                     QStringLiteral("collection_read_confirmed"))) {
+                    serialConfirmedAddresses.insert(endpoint.addressOrComPort);
+                    break;
+                }
+            }
+        }
+        if (serialStep != nullptr) {
+            for (const int candidateIndex : parallelCandidateIndices) {
+                if (cancelToken->load()) break;
+                probeCandidate(candidateIndex);
+            }
+        } else {
+            runParallel(parallelCandidateIndices.size(), protocolConcurrency,
+                        cancelToken, [&](int index) {
+                probeCandidate(parallelCandidateIndices.at(index));
+            });
+        }
+        QSet<QString> confirmedTcpAddresses;
+        for (int candidateIndex = 0; candidateIndex < endpointCandidateCount; ++candidateIndex) {
+            QVector<DiscoveredDeviceDefinition> matches;
+            for (int entryIndex = 0; entryIndex < entryCount; ++entryIndex) {
+                const int probeIndex = candidateIndex * entryCount + entryIndex;
+                if (probeMatched[size_t(probeIndex)] != 0) {
+                    matches.push_back(probeResults[size_t(probeIndex)]);
+                }
+            }
+            matches = preferredDiscoveryMatches(matches);
+            const int matchCount = matches.size();
+            if (matchCount > 0 && matches.first().state.useTcp
+                && (!mitsubishiVariablePorts
+                    || (matchCount == 1 && matches.first().modelConfirmed))) {
+                confirmedTcpAddresses.insert(matches.first().state.tcpIp);
+            }
+            if (matchCount > 1) {
+                DiscoveredDeviceDefinition result = matches.first();
+                result.candidateEntries.clear();
+                for (const DiscoveredDeviceDefinition &match : matches) {
+                    result.candidateEntries.push_back(match.entry);
+                }
+                if (!guard || cancelToken->load()) continue;
+                result.modelConfirmed = false;
+                result.state.modelName.clear();
+                const QString resultProtocol = result.state.useTcp
+                    ? QStringLiteral("tcp") : QStringLiteral("com");
+                const QString resultStationKey = stationProperty(
+                    discoveryCatalogEntryForProtocol(result.entry, resultProtocol));
+                result.identity = resultIdentity(result.entry, result.state, resultStationKey);
+                QMetaObject::invokeMethod(guard, [guard, cancelToken, result]() {
+                    if (guard && guard->m_cancelToken == cancelToken && !cancelToken->load())
+                        guard->appendResult(result);
+                }, Qt::QueuedConnection);
+                continue;
+            }
+            for (const DiscoveredDeviceDefinition &result : matches) {
+                if (!guard || cancelToken->load()) return;
+                QMetaObject::invokeMethod(guard, [guard, cancelToken, result]() {
+                    if (guard && guard->m_cancelToken == cancelToken && !cancelToken->load()) {
+                        guard->appendResult(result);
+                    }
+                }, Qt::QueuedConnection);
+            }
+        }
+        if (!legacyQDevices.isEmpty()) {
+            auto qEntry = std::find_if(
+                entries.cbegin(), entries.cend(), [](const DevicePluginCatalogEntry &entry) {
+                    return normalizedDiscoveryName(entry.modelName)
+                        == QStringLiteral("qseries");
+                });
+            if (qEntry != entries.cend()) {
+                const DevicePluginCatalogEntry protocolEntry =
+                    discoveryCatalogEntryForProtocol(*qEntry, QStringLiteral("tcp"));
+                for (const auto &device : legacyQDevices) {
+                    const QString ip = QHostAddress(device.first).toString();
+                    if (confirmedTcpAddresses.contains(ip) || !guard || cancelToken->load()) {
+                        continue;
+                    }
+                    DiscoveredDeviceDefinition result;
+                    result.entry = *qEntry;
+                    result.candidateEntries = entries;
+                    result.state = buildAddDeviceDialogState(protocolEntry);
+                    result.state.useTcp = true;
+                    result.state.modelName = qEntry->modelName;
+                    result.state.tcpIp = ip;
+                    result.state.tcpPort = batch.customPorts.value(ip, 0);
+                    result.state.deviceCode.clear();
+                    const QString cpuFamily = QString::fromStdString(
+                        tndas_melsec_builtin_ethernet_cpu_family(device.second.toStdString().c_str()));
+                    if (!cpuFamily.isEmpty()
+                        && !isAllowedBuiltInQCpuMcTcpPort(result.state.tcpPort))
+                        result.state.tcpPort = 0;
+                    // MELSOFT UDP identifies the CPU, but does not establish
+                    // which MC ASCII/binary port can actually collect data.
+                    result.modelConfirmed = false;
+                    result.connectionConfirmed = false;
+                    result.discoveryInfo.insert(
+                        QStringLiteral("cpu_model_name"), device.second);
+                    result.discoveryInfo.insert(QStringLiteral("model_name"), device.second);
+                    if (!cpuFamily.isEmpty()) {
+                        result.discoveryInfo.insert(QStringLiteral("vendor_name"),
+                                                    QStringLiteral("Mitsubishi Electric"));
+                        result.discoveryInfo.insert(QStringLiteral("model"), cpuFamily);
+                        result.discoveryInfo.insert(QStringLiteral("hardware_model_confirmed"),
+                                                    QStringLiteral("1"));
+                        result.discoveryInfo.insert(QStringLiteral("identification_basis"),
+                                                    QStringLiteral("MELSOFT UDP CPU name; Mitsubishi SH-080811ENG model list"));
+                        result.candidateEntries.clear();
+                        for (const auto &candidate : entries)
+                            if (normalizedDiscoveryName(candidate.modelName)
+                                == normalizedDiscoveryName(cpuFamily))
+                                result.candidateEntries.push_back(candidate);
+                    }
+                    result.discoveryInfo.insert(
+                        QStringLiteral("discovery_protocol"),
+                        QStringLiteral("legacy_melsoft_udp_5006"));
+                    result.identity = QStringLiteral("%1|legacy-q|%2|unconfirmed")
+                        .arg(normalized(qEntry->driverName), ip);
+                    QMetaObject::invokeMethod(
+                        guard,
+                        [guard, cancelToken, result]() {
+                            if (guard && guard->m_cancelToken == cancelToken
+                                && !cancelToken->load()) {
+                                guard->appendResult(result);
+                            }
+                        },
+                        Qt::QueuedConnection);
+                }
+            }
+        }
+        };
+        if (serialDiscoverAll) {
+            for (int stepIndex = 0; stepIndex < serialPlan.size(); ++stepIndex) {
+                if (cancelToken->load()) break;
+                const SerialDiscoveryProbeStep &step = serialPlan.at(stepIndex);
+                scanBatch(step.batchIndex, &step, stepIndex + 1, serialPlan.size());
+            }
+        } else {
+            runParallel(batches.size(), kProtocolBatchConcurrency, cancelToken,
+                        [&](int batchIndex) {
+                scanBatch(batchIndex, nullptr, 0, 0);
+            });
+        }
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard, [guard, cancelToken]() {
+            if (guard && guard->m_cancelToken == cancelToken && !cancelToken->load()) {
+                guard->finishScan(QString());
+            }
+        }, Qt::QueuedConnection);
+    });
+    m_workerThread = workerThread;
+    connect(workerThread, &QThread::finished, this, [this, workerThread, cancelToken]() {
+        if (m_workerThread != workerThread) {
+            workerThread->deleteLater();
+            return;
+        }
+        m_workerThread = nullptr;
+        m_cancelToken.reset();
+        reconcileResults();
+        setScanControlsEnabled(true);
+        m_scanButton->setEnabled(true);
+        m_scanButton->setText(trs("Discover"));
+        m_scanButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+        if (cancelToken->load()) {
+            m_statusLabel->setText(trs("Discovery stopped."));
+        }
+        updateAddButtons();
+        workerThread->deleteLater();
+        if (m_closeWhenStopped) {
+            m_closeWhenStopped = false;
+            QDialog::reject();
+        } else if (m_automaticDiscovery && !cancelToken->load()) {
+            QTimer::singleShot(0, this, [this]() { continueAutomaticDiscovery(); });
+        }
+    });
+    workerThread->start();
+}
+
+void DeviceDiscoveryDialog::stopScan()
+{
+    m_automaticDiscovery = false;
+    if (m_cancelToken) m_cancelToken->store(true);
+    if (m_scanning) {
+        finishScan(trs("Stopping discovery..."));
+        if (m_workerThread != nullptr) {
+            m_scanButton->setEnabled(false);
+            m_scanButton->setText(trs("Stopping..."));
+        }
+    }
+}
+
+void DeviceDiscoveryDialog::reject()
+{
+    m_automaticDiscovery = false;
+    saveCurrentDetails();
+    // Closing the modal dialog destroys it immediately at the call site. Keep
+    // it alive until QThread::finished confirms that runParallel() has joined
+    // every probe thread; otherwise the destructor blocks the GUI thread.
+    if (m_workerThread != nullptr) {
+        m_closeWhenStopped = true;
+        stopScan();
+        if (m_cancelButton != nullptr) {
+            m_cancelButton->setEnabled(false);
+            m_cancelButton->setText(trs("Stopping..."));
+        }
+        return;
+    }
+    QDialog::reject();
+}
+
+void DeviceDiscoveryDialog::appendResult(const DiscoveredDeviceDefinition &source)
+{
+    DiscoveredDeviceDefinition result = source;
+    for (int index = 0; index < m_results.size(); ++index) {
+        const auto &existing = m_results.at(index);
+        const bool sameEndpoint = existing.entry.driverName == result.entry.driverName
+            && existing.state.useTcp && result.state.useTcp
+            && existing.state.tcpIp == result.state.tcpIp
+            && existing.state.modelName == result.state.modelName
+            && existing.state.parameterValues == result.state.parameterValues
+            && (existing.state.tcpPort == result.state.tcpPort || !result.connectionConfirmed);
+        if (existing.identity != result.identity && !sameEndpoint) continue;
+        // A later incomplete response must not downgrade a confirmed result.
+        if (existing.connectionConfirmed && !result.connectionConfirmed) return;
+        result.state.deviceCode = existing.state.deviceCode;
+        result.state.deviceName = existing.state.deviceName;
+        result.automaticDeviceCode = existing.automaticDeviceCode;
+        result.userEdited = existing.userEdited;
+        if (existing.modelSelectedByUser && result.entry.driverName == existing.entry.driverName
+            && result.state.modelName == existing.state.modelName) result.modelSelectedByUser = true;
+        if (existing.userEdited) {
+            const bool sameConfiguration = result.state.tcpIp == existing.state.tcpIp
+                && result.state.tcpPort == existing.state.tcpPort
+                && result.state.parameterValues == existing.state.parameterValues;
+            result.connectionConfirmed = result.connectionConfirmed && sameConfiguration;
+            result.state = existing.state;
+        } else if (!result.connectionConfirmed) result.state = existing.state;
+        const QString protocol = result.state.useTcp ? QStringLiteral("tcp") : QStringLiteral("com");
+        result.alreadyAdded = matchesExisting(result.entry, result.state,
+            stationProperty(discoveryCatalogEntryForProtocol(result.entry, protocol)),
+            snapshotExistingDevices(m_existingDevices));
+        m_results[index] = result;
+        updateResultItem(index);
+        if (index == m_currentRow) {
+            m_currentRow = -1;
+            showResultDetails(index);
+        }
+        return;
+    }
+    result.state.deviceCode = suggestUniqueDeviceCode(result.modelConfirmed
+        ? modelCodeBase(result.entry) : QStringLiteral("DEVICE"), m_reservedDeviceCodes);
+    result.automaticDeviceCode = result.state.deviceCode;
+    m_reservedDeviceCodes.insert(result.state.deviceCode);
+    result.summary = resultSummary(result);
+    if (result.connectionConfirmed && result.state.useTcp
+        && usesMitsubishiVariableTcpPortDiscovery({result.entry})) {
+        QSettings settings;
+        const QString key = recentMitsubishiPortSettingsKey(result.entry);
+        QStringList recentPorts = settings.value(key).toStringList();
+        const QString port = QString::number(result.state.tcpPort);
+        recentPorts.removeAll(port);
+        recentPorts.prepend(port);
+        while (recentPorts.size() > 8) recentPorts.removeLast();
+        settings.setValue(key, recentPorts);
+    }
+    const int index = m_results.size();
+    m_results.push_back(result);
+    auto *item = new QListWidgetItem(result.summary, m_resultList);
+    item->setData(kResultIndexRole, index);
+    updateResultItem(index);
+    if (m_resultList->currentRow() < 0) m_resultList->setCurrentRow(0);
+    m_statusLabel->setText(trs("Found %1 device(s).").arg(m_results.size()));
+}
+
+void DeviceDiscoveryDialog::reconcileResults()
+{
+    saveCurrentDetails();
+    const QString currentKey = m_currentRow >= 0 && m_currentRow < m_results.size()
+        ? discoveryEndpointKey(m_results.at(m_currentRow)) : QString();
+    const QSignalBlocker listBlocker(m_resultList);
+    const QSignalBlocker tableBlocker(m_detailTable);
+    m_currentRow = -1;
+    m_results = reconcileDiscoveryResults(m_results);
+    m_resultList->clear();
+    m_detailTable->setRowCount(0);
+    int selectedRow = m_results.isEmpty() ? -1 : 0;
+    for (int row = 0; row < m_results.size(); ++row) {
+        auto &result = m_results[row];
+        const QString protocol = result.state.useTcp ? QStringLiteral("tcp") : QStringLiteral("com");
+        result.alreadyAdded = matchesExisting(result.entry, result.state,
+            stationProperty(discoveryCatalogEntryForProtocol(result.entry, protocol)),
+            snapshotExistingDevices(m_existingDevices));
+        auto *item = new QListWidgetItem(m_resultList);
+        item->setData(kResultIndexRole, row);
+        updateResultItem(row);
+        if (discoveryEndpointKey(result) == currentKey) selectedRow = row;
+    }
+    m_resultList->setCurrentRow(selectedRow);
+    showResultDetails(selectedRow);
+    m_statusLabel->setText(trs("Found %1 device(s).").arg(m_results.size()));
+}
+
+void DeviceDiscoveryDialog::showResultDetails(int row)
+{
+    if (row != m_currentRow) {
+        QWidget *editor = QApplication::focusWidget();
+        if (editor && m_detailTable->isAncestorOf(editor)) editor->clearFocus();
+    }
+    saveCurrentDetails();
+    const QSignalBlocker blocker(m_detailTable);
+    m_currentRow = row;
+    m_detailTable->setRowCount(0);
+    if (row < 0 || row >= m_results.size()) {
+        updateAddButtons();
+        return;
+    }
+    const DiscoveredDeviceDefinition &result = m_results.at(row);
+    int detailRow = 0;
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("deviceCode"), trs("Device Code"), result.state.deviceCode);
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("deviceName"), trs("Device Name"), result.state.deviceName);
+    const QString reportedVendor = discoveryValue(result.discoveryInfo, QStringLiteral("vendor_name")).toString();
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("identification"), trs("Identification Status"), discoveryIdentificationStatus(result), false);
+    if (result.alreadyAdded) {
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("additionStatus"),
+                     trs("Status"),
+                     trs("This device already exists in the current project."), false);
+    }
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("manufacturer"), trs("Manufacturer"),
+        reportedVendor.isEmpty() ? trs("Unknown manufacturer/model") : reportedVendor, false);
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("model"), trs("Model"),
+        !discoveryValue(result.discoveryInfo, QStringLiteral("model_name")).toString().isEmpty()
+            ? discoveryValue(result.discoveryInfo, QStringLiteral("model_name")).toString()
+            : (hasResolvedModel(result) ? resultModelText(result) : trs("Unknown manufacturer/model")), false);
+    if (hasResolvedModel(result)) {
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("acquisitionModel"),
+            trs("Acquisition Model"), resultModelText(result), false);
+    }
+    if (!hasResolvedModel(result)) {
+        const QVector<DevicePluginCatalogEntry> candidates =
+            modelCandidatesForResult(result);
+        if (!candidates.isEmpty()) {
+            const int candidateRow = detailRow++;
+            setDetailRow(m_detailTable, candidateRow, QStringLiteral("candidates"),
+                         trs("Compatible driver candidates"), QString(), false);
+            auto *selector = new QComboBox(m_detailTable);
+            selector->setObjectName(QStringLiteral("deviceDiscoveryCandidateSelector"));
+            selector->addItem(trs("Select Model"));
+            for (const DevicePluginCatalogEntry &candidate : candidates) {
+                selector->addItem(QStringLiteral("%1 / %2 [%3]")
+                    .arg(candidate.companyName,
+                         candidate.modelDisplayName.trimmed().isEmpty()
+                             ? candidate.modelName : candidate.modelDisplayName,
+                         candidate.driverName));
+            }
+            m_detailTable->setCellWidget(candidateRow, 1, selector);
+            connect(selector, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                    [this, row, candidates](int selectedIndex) {
+                if (selectedIndex <= 0 || selectedIndex > candidates.size()
+                    || row != m_currentRow || m_scanning || m_workerThread != nullptr) {
+                    return;
+                }
+                saveCurrentDetails();
+                if (!applyModelSelection(row, candidates.at(selectedIndex - 1))) return;
+                m_currentRow = -1;
+                showResultDetails(row);
+                updateResultItem(row);
+            });
+        }
+    }
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("driver"), trs("Driver"), result.entry.driverName, false);
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("interface"), trs("Interface"),
+        result.state.useTcp ? QStringLiteral("Ethernet") : QStringLiteral("COM"), false);
+    const QString reportedProtocol = discoveryValue(
+        result.discoveryInfo, QStringLiteral("protocol")).toString().trimmed();
+    setDetailRow(m_detailTable, detailRow++, QStringLiteral("deviceProtocol"), trs("Protocol"),
+        (discoveryFlag(result.discoveryInfo, QStringLiteral("protocol_confirmed"))
+         || discoveryFlag(result.discoveryInfo, QStringLiteral("standard_modbus_read_confirmed")))
+            ? (reportedProtocol.isEmpty() ? discoveryProtocolFamily(result.entry)
+                                          : reportedProtocol)
+            : trs("Unconfirmed"), false);
+    if (result.state.useTcp) {
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("tcpIp"), trs("IP Address"), result.state.tcpIp);
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("tcpPort"), trs("TCP Port"),
+            result.state.tcpPort > 0 ? QString::number(result.state.tcpPort) : QString());
+    } else {
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("comPort"), trs("COM Port"), QString::number(result.state.comPort));
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("baudRate"), trs("Baud Rate"), result.state.baudRate);
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("dataBits"), trs("Data Bits"), result.state.dataBits);
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("stopBits"), trs("Stop Bits"), result.state.stopBits);
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("parity"), trs("Parity"), result.state.parity);
+    }
+    for (auto it = result.state.parameterValues.constBegin(); it != result.state.parameterValues.constEnd(); ++it) {
+        if (it.key().compare(QStringLiteral("model"), Qt::CaseInsensitive) == 0) continue;
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("param:") + it.key(), it.key(), it.value());
+    }
+    const QSet<QString> internalDiscoveryKeys = {
+        QStringLiteral("version"), QStringLiteral("protocol_confirmed"),
+        QStringLiteral("standard_modbus_read_confirmed"),
+        QStringLiteral("model_confirmed"), QStringLiteral("model")
+    };
+    const QMap<QString, QString> identityLabels = {
+        {QStringLiteral("identity_query_error"), trs("Identity query result")},
+        {QStringLiteral("vendor_id"), trs("Manufacturer ID")},
+        {QStringLiteral("vendor_name"), trs("Reported Manufacturer")},
+        {QStringLiteral("model_name"), trs("Reported Model")},
+        {QStringLiteral("cpu_model_name"), trs("Reported Model")},
+        {QStringLiteral("product_code"), trs("Product Code")},
+        {QStringLiteral("product_name"), trs("Product Name")},
+        {QStringLiteral("model_code"), trs("CPU Model Code")},
+        {QStringLiteral("order_code"), trs("CPU Order Code")},
+        {QStringLiteral("serial_number"), trs("Serial Number")},
+        {QStringLiteral("firmware_version"), trs("Firmware Version")},
+        {QStringLiteral("identity_conflicts"), trs("Identification Evidence")},
+        {QStringLiteral("identification_basis"), trs("Identification Evidence")}
+    };
+    for (auto it = result.discoveryInfo.constBegin(); it != result.discoveryInfo.constEnd(); ++it) {
+        if (internalDiscoveryKeys.contains(normalized(it.key()))
+            || isDeviceParameter(result.entry, it.key())) continue;
+        setDetailRow(m_detailTable, detailRow++, QStringLiteral("info:") + it.key(),
+                     identityLabels.value(it.key(), it.key()), it.value().toString(), false);
+    }
+    if (!m_scanning && m_workerThread == nullptr) {
+        m_statusLabel->setText(result.alreadyAdded
+            ? trs("This device already exists in the current project.")
+            : trs("Found %1 device(s).").arg(m_results.size()));
+    }
+    updateAddButtons();
+}
+
+bool DeviceDiscoveryDialog::requiresResolvedModel(
+    const DiscoveredDeviceDefinition &result) const
+{
+    if (isModelOptionalProtocolEntry(result.entry)) return false;
+    const QVector<DevicePluginCatalogEntry> &protocolEntries =
+        m_discoverAll && !result.state.useTcp ? m_comEntries : m_entries;
+    QSet<QString> publishedModels;
+    for (const DevicePluginCatalogEntry &entry : protocolEntries) {
+        if (entry.driverName.compare(result.entry.driverName, Qt::CaseInsensitive) != 0)
+            continue;
+        const QString model = entry.modelName.trimmed().toLower();
+        if (!model.isEmpty()) publishedModels.insert(model);
+    }
+    return publishedModels.size() > 1;
+}
+
+bool DeviceDiscoveryDialog::canAddResult(int index) const
+{
+    if (index < 0 || index >= m_results.size()) return false;
+    const auto &result = m_results.at(index);
+    const bool identityReady = hasResolvedModel(result)
+        || hasUniqueReadableCollectionProfile(result)
+        || (!requiresResolvedModel(result)
+            && result.observedInScan
+            && !result.identityConflict);
+    if (result.alreadyAdded || !result.connectionConfirmed
+        || !identityReady
+        || result.state.deviceCode.trimmed().isEmpty()) return false;
+    if (!result.state.useTcp) return result.state.comPort > 0;
+    return QHostAddress(result.state.tcpIp).protocol() == QAbstractSocket::IPv4Protocol
+        && result.state.tcpPort > 0 && result.state.tcpPort <= 65535;
+}
+
+bool DeviceDiscoveryDialog::canAutoAddResult(int index) const
+{
+    if (!canAddResult(index)) return false;
+    const auto &result = m_results.at(index);
+    if (isModelOptionalProtocolEntry(result.entry)
+        || !result.modelConfirmed || result.modelSelectedByUser || result.userEdited
+        || discoveryFlag(result.discoveryInfo, QStringLiteral("hmi_identity_fallback"))
+        || !discoveryFlag(result.discoveryInfo, QStringLiteral("protocol_confirmed"))
+        || !reportedVendorMatches(result.entry, result.discoveryInfo)
+        || !supportsConfirmedCatalogModel(result.entry, result.discoveryInfo)) return false;
+
+    bool hasHardwareModelEvidence = false;
+    for (const QString &field : {QStringLiteral("product_code"), QStringLiteral("product_name"),
+                                QStringLiteral("model_name"), QStringLiteral("cpu_model_name"),
+                                QStringLiteral("model_code"), QStringLiteral("controller_model"),
+                                QStringLiteral("module_type"), QStringLiteral("order_code"),
+                                QStringLiteral("cpu_info"),
+                                QStringLiteral("device_data")}) {
+        if (field == QStringLiteral("model_name")
+            && discoveryValue(result.discoveryInfo, QStringLiteral("model_name_source"))
+                .toString() == QStringLiteral("catalog_fallback")) continue;
+        if (!discoveryValue(result.discoveryInfo, field).toString().trimmed().isEmpty()) {
+            hasHardwareModelEvidence = true;
+            break;
+        }
+    }
+    if (!hasHardwareModelEvidence) return false;
+
+    const auto candidates = result.candidateEntries.isEmpty()
+        ? QVector<DevicePluginCatalogEntry>{result.entry} : result.candidateEntries;
+    QSet<QString> compatiblePlugins;
+    for (const auto &candidate : candidates) {
+        if (!reportedVendorMatches(candidate, result.discoveryInfo)
+            || normalizedDiscoveryName(candidate.modelName)
+                != normalizedDiscoveryName(result.entry.modelName)) continue;
+        compatiblePlugins.insert(candidate.driverFile.toLower() + QLatin1Char('|')
+                                 + candidate.driverName.toLower());
+    }
+    if (compatiblePlugins.size() != 1) return false;
+
+    for (const DeviceDefinition *existing : m_existingDevices) {
+        if (existing == nullptr) continue;
+        const bool sameConnection = result.state.useTcp
+            ? existing->ipAddress().trimmed() == result.state.tcpIp.trimmed()
+                && existing->port() == result.state.tcpPort
+            : existing->ipAddress().trimmed().isEmpty()
+                && existing->port() == result.state.comPort
+                && existing->baudRate() == result.state.baudRate.toInt()
+                && existing->dataBits() == result.state.dataBits.toInt()
+                && existing->stopBits() == result.state.stopBits.toInt()
+                && normalized(existing->parity()) == normalized(result.state.parity);
+        if (!sameConnection) continue;
+        if (!isModbusEntry(result.entry)) return false;
+        const QString stationKey = stationProperty(result.entry);
+        const QString newStation = result.state.parameterValues.value(stationKey).trimmed();
+        QString oldStation;
+        for (const QString &key : {QStringLiteral("dev_addr"), QStringLiteral("station_no"),
+                                   QStringLiteral("station"), QStringLiteral("unit_id"),
+                                   QStringLiteral("node_no"), QStringLiteral("plc_no")}) {
+            oldStation = existing->extProperties().value(key).toString().trimmed();
+            if (!oldStation.isEmpty()) break;
+        }
+        bool newNumberOk = false;
+        bool oldNumberOk = false;
+        const int newNumber = newStation.toInt(&newNumberOk);
+        const int oldNumber = oldStation.toInt(&oldNumberOk);
+        if (newStation.isEmpty() || oldStation.isEmpty()
+            || (newNumberOk && oldNumberOk ? newNumber == oldNumber
+                                            : newStation == oldStation))
+            return false;
+    }
+    return true;
+}
+
+void DeviceDiscoveryDialog::updateAddButtons()
+{
+    // finishScan() may be delivered before QThread::finished; keep the add
+    // actions disabled until the worker has joined all probe threads.
+    const bool ready = !m_scanning && m_workerThread == nullptr;
+    for (int row = 0; row < m_results.size(); ++row) updateResultItem(row);
+    bool currentIsNew = false;
+    if (QListWidgetItem *item = m_resultList->currentItem()) {
+        const int index = item->data(kResultIndexRole).toInt();
+        currentIsNew = canAddResult(index);
+    }
+    m_addCurrentButton->setEnabled(ready && currentIsNew);
+    const int currentRow = m_resultList->currentRow();
+    m_selectModelButton->setEnabled(ready && currentRow >= 0 && currentRow < m_results.size()
+        && m_results.at(currentRow).connectionConfirmed
+        && requiresResolvedModel(m_results.at(currentRow))
+        && !hasResolvedModel(m_results.at(currentRow)));
+
+    bool hasSelectedNew = false;
+    for (int row = 0; row < m_resultList->count(); ++row) {
+        auto *item = m_resultList->item(row);
+        const int index = item->data(kResultIndexRole).toInt();
+        if (item->checkState() == Qt::Checked && canAddResult(index)) {
+            hasSelectedNew = true;
+            break;
+        }
+    }
+    m_addSelectedButton->setEnabled(ready && hasSelectedNew);
+    if (m_autoAddVerifiedButton != nullptr) {
+        bool hasVerifiedNew = false;
+        for (int row = 0; row < m_resultList->count(); ++row) {
+            auto *item = m_resultList->item(row);
+            if (item->checkState() == Qt::Checked
+                && canAutoAddResult(item->data(kResultIndexRole).toInt())) {
+                hasVerifiedNew = true;
+                break;
+            }
+        }
+        m_autoAddVerifiedButton->setEnabled(ready && hasVerifiedNew);
+    }
+}
+
+void DeviceDiscoveryDialog::saveCurrentDetails()
+{
+    if (m_currentRow < 0 || m_currentRow >= m_results.size()) return;
+    DeviceDialogState &state = m_results[m_currentRow].state;
+    const int previousPort = state.tcpPort;
+    const QString previousIp = state.tcpIp;
+    const auto previousParameters = state.parameterValues;
+    const QString previousCode = state.deviceCode;
+    const QString previousName = state.deviceName;
+    const QString previousSerial = QStringLiteral("%1|%2|%3|%4|%5")
+        .arg(state.comPort).arg(state.baudRate, state.dataBits, state.stopBits, state.parity);
+    for (int row = 0; row < m_detailTable->rowCount(); ++row) {
+        const QTableWidgetItem *name = m_detailTable->item(row, 0);
+        const QTableWidgetItem *value = m_detailTable->item(row, 1);
+        if (name == nullptr || value == nullptr) continue;
+        const QString key = name->data(kDetailKeyRole).toString();
+        const QString text = value->text().trimmed();
+        if (key == QStringLiteral("deviceCode")) state.deviceCode = text;
+        else if (key == QStringLiteral("deviceName")) state.deviceName = text;
+        else if (key == QStringLiteral("tcpIp")) state.tcpIp = text;
+        else if (key == QStringLiteral("tcpPort")) {
+            bool valid = false;
+            const int port = text.toInt(&valid);
+            if (valid && port >= 0 && port <= 65535) state.tcpPort = port;
+        }
+        else if (key == QStringLiteral("comPort")) state.comPort = text.toInt();
+        else if (key == QStringLiteral("baudRate")) state.baudRate = text;
+        else if (key == QStringLiteral("dataBits")) state.dataBits = text;
+        else if (key == QStringLiteral("stopBits")) state.stopBits = text;
+        else if (key == QStringLiteral("parity")) state.parity = text;
+        else if (key.startsWith(QStringLiteral("param:"))) state.parameterValues.insert(key.mid(6), text);
+    }
+    if (state.tcpPort != previousPort || state.tcpIp != previousIp
+        || state.parameterValues != previousParameters
+        || previousSerial != QStringLiteral("%1|%2|%3|%4|%5")
+            .arg(state.comPort).arg(state.baudRate, state.dataBits, state.stopBits, state.parity)) {
+        m_results[m_currentRow].userEdited = true;
+        m_results[m_currentRow].connectionConfirmed = false;
+        if (state.useTcp) {
+            QSettings settings;
+            const QString key = discoveryPortGroup(m_results[m_currentRow].entry)
+                + QLatin1Char('/') + state.tcpIp;
+            if (state.tcpPort > 0) settings.setValue(key, state.tcpPort);
+            else settings.remove(key);
+            settings.sync();
+        }
+    }
+    if (state.deviceCode != previousCode || state.deviceName != previousName)
+        m_results[m_currentRow].userEdited = true;
+    updateResultItem(m_currentRow);
+    updateAddButtons();
+}
+
+void DeviceDiscoveryDialog::updateResultItem(int index)
+{
+    if (index < 0 || index >= m_results.size() || index >= m_resultList->count()) return;
+    auto &result = m_results[index];
+    const QSignalBlocker blocker(m_resultList);
+    result.summary = resultSummary(result);
+    auto *item = m_resultList->item(index);
+    const bool checkable = !m_scanning && m_workerThread == nullptr && canAddResult(index);
+    auto flags = item->flags();
+    flags.setFlag(Qt::ItemIsUserCheckable, checkable);
+    item->setFlags(flags);
+    if (!checkable || !item->data(Qt::CheckStateRole).isValid()) item->setCheckState(Qt::Unchecked);
+    item->setText(result.summary);
+    item->setForeground(QBrush(canAddResult(index)
+        ? QColor(0, 128, 64) : QColor(210, 115, 0)));
+    item->setToolTip(result.alreadyAdded
+        ? trs("This device already exists in the current project.") : result.summary);
+}
+
+QVector<DevicePluginCatalogEntry> DeviceDiscoveryDialog::modelCandidatesForResult(
+    const DiscoveredDeviceDefinition &result) const
+{
+    QVector<DevicePluginCatalogEntry> candidates = result.candidateEntries;
+    if (!candidates.isEmpty()) return candidates;
+
+    const QString protocol = result.state.useTcp
+        ? QStringLiteral("tcp") : QStringLiteral("com");
+    const QVector<DevicePluginCatalogEntry> &protocolEntries =
+        m_discoverAll && !result.state.useTcp ? m_comEntries : m_entries;
+    for (const DevicePluginCatalogEntry &entry : protocolEntries) {
+        if (entry.driverName.compare(result.entry.driverName, Qt::CaseInsensitive) == 0
+            && entry.protocols.contains(protocol, Qt::CaseInsensitive)) {
+            candidates.push_back(entry);
+        }
+    }
+    return candidates;
+}
+
+bool DeviceDiscoveryDialog::applyModelSelection(
+    int resultIndex, const DevicePluginCatalogEntry &selectedEntry)
+{
+    if (resultIndex < 0 || resultIndex >= m_results.size()) return false;
+    DiscoveredDeviceDefinition &result = m_results[resultIndex];
+    const QString protocol = result.state.useTcp
+        ? QStringLiteral("tcp") : QStringLiteral("com");
+    const DevicePluginCatalogEntry protocolEntry =
+        discoveryCatalogEntryForProtocol(selectedEntry, protocol);
+    DeviceDialogState selectedState = buildAddDeviceDialogState(protocolEntry);
+    selectedState.useTcp = result.state.useTcp;
+    selectedState.tcpIp = result.state.tcpIp;
+    selectedState.tcpPort = result.state.tcpPort;
+    selectedState.comPort = result.state.comPort;
+    selectedState.baudRate = result.state.baudRate;
+    selectedState.dataBits = result.state.dataBits;
+    selectedState.stopBits = result.state.stopBits;
+    selectedState.parity = result.state.parity;
+    selectedState.deviceName = result.state.deviceName;
+    selectedState.deviceCode = result.state.deviceCode;
+    selectedState.modelName = selectedEntry.modelName;
+    for (auto it = result.state.parameterValues.constBegin();
+         it != result.state.parameterValues.constEnd(); ++it) {
+        const QString parameterName = deviceParameterName(protocolEntry, it.key());
+        if (!parameterName.isEmpty())
+            selectedState.parameterValues.insert(parameterName, it.value());
+    }
+
+    if (!result.automaticDeviceCode.isEmpty()
+        && selectedState.deviceCode == result.automaticDeviceCode) {
+        m_reservedDeviceCodes.remove(result.automaticDeviceCode);
+        selectedState.deviceCode = suggestUniqueDeviceCode(
+            modelCodeBase(selectedEntry), m_reservedDeviceCodes);
+        m_reservedDeviceCodes.insert(selectedState.deviceCode);
+        result.automaticDeviceCode = selectedState.deviceCode;
+    }
+    result.entry = selectedEntry;
+    result.state = selectedState;
+    result.modelSelectedByUser = true;
+    const QString stationKey = stationProperty(protocolEntry);
+    result.identity = resultIdentity(result.entry, result.state, stationKey);
+    result.alreadyAdded = matchesExisting(
+        result.entry, result.state, stationKey, snapshotExistingDevices(m_existingDevices));
+    result.summary = resultSummary(result);
+    for (int row = 0; row < m_resultList->count(); ++row) {
+        QListWidgetItem *item = m_resultList->item(row);
+        if (item != nullptr && item->data(kResultIndexRole).toInt() == resultIndex) {
+            item->setText(result.summary);
+            break;
+        }
+    }
+    return true;
+}
+
+bool DeviceDiscoveryDialog::selectModelForResult(int resultIndex)
+{
+    if (resultIndex < 0 || resultIndex >= m_results.size()) return false;
+    const DiscoveredDeviceDefinition &result = m_results.at(resultIndex);
+    if (hasResolvedModel(result)) return true;
+    if (hasUniqueReadableCollectionProfile(result) && canAddResult(resultIndex)) return true;
+    // A protocol-only collector profile does not require a hardware model.
+    // Keep it unknown when a real protocol response established its route.
+    if (canUseModelOptionalProtocolProfile(result) && canAddResult(resultIndex)) return true;
+
+    const QVector<DevicePluginCatalogEntry> candidates =
+        modelCandidatesForResult(result);
+    if (candidates.isEmpty()) return false;
+
+    QStringList labels;
+    for (const DevicePluginCatalogEntry &entry : candidates) {
+        labels.push_back(QStringLiteral("%1 / %2 [%3]").arg(entry.companyName,
+            entry.modelDisplayName.trimmed().isEmpty() ? entry.modelName : entry.modelDisplayName,
+            entry.driverName));
+    }
+    bool accepted = false;
+    const QString selectedLabel = QInputDialog::getItem(
+        this, trs("Select Model"),
+        trs("The device model could not be determined. Select the model to add:"),
+        labels, 0, false, &accepted);
+    if (!accepted) return false;
+    const int selectedIndex = labels.indexOf(selectedLabel);
+    if (selectedIndex < 0 || selectedIndex >= candidates.size()) return false;
+    return applyModelSelection(resultIndex, candidates.at(selectedIndex));
+}
+
+void DeviceDiscoveryDialog::finishScan(const QString &errorText)
+{
+    m_scanning = false;
+    m_scanButton->setText(trs("Discover"));
+    m_scanButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+    m_scanButton->setEnabled(m_workerThread == nullptr);
+    if (!errorText.isEmpty()) m_statusLabel->setText(errorText);
+    else if (m_results.isEmpty()) m_statusLabel->setText(trs("No devices were found in the specified range."));
+    else m_statusLabel->setText(trs("Found %1 device(s).").arg(m_results.size()));
+    showResultDetails(m_resultList->currentRow());
+    updateAddButtons();
+}
+
+QVector<DiscoveredDeviceDefinition> DeviceDiscoveryDialog::selectedDevices() const
+{
+    QVector<DiscoveredDeviceDefinition> selected;
+    if (m_scanning || m_workerThread != nullptr) return selected;
+    for (int row = 0; row < m_resultList->count(); ++row) {
+        auto *item = m_resultList->item(row);
+        const int index = item->data(kResultIndexRole).toInt();
+        if (item->checkState() == Qt::Checked && canAddResult(index)) {
+            selected.push_back(m_results.at(index));
+        }
+    }
+    return selected;
+}
+
+void applyDiscoveredDeviceDefinition(const DiscoveredDeviceDefinition &source,
+                                     DeviceDefinition *device)
+{
+    if (device == nullptr) return;
+    const DeviceDialogState &state = source.state;
+    const DevicePluginCatalogEntry &entry = source.entry;
+    QString observedModel = discoveryValue(source.discoveryInfo,
+        QStringLiteral("model_name")).toString().trimmed();
+    if (discoveryValue(source.discoveryInfo, QStringLiteral("model_name_source"))
+            .toString() == QStringLiteral("catalog_fallback")) observedModel.clear();
+    if (observedModel.isEmpty()) observedModel = discoveryValue(source.discoveryInfo,
+        QStringLiteral("cpu_model_name")).toString().trimmed();
+    if (observedModel.isEmpty()) observedModel = discoveryValue(source.discoveryInfo,
+        QStringLiteral("product_name")).toString().trimmed();
+    if (observedModel.isEmpty()) observedModel = discoveryValue(source.discoveryInfo,
+        QStringLiteral("order_code")).toString().trimmed();
+    const QString vendor = discoveryValue(source.discoveryInfo,
+        QStringLiteral("vendor_name")).toString().trimmed();
+    const QString detectedName = observedModel.isEmpty() ? state.deviceCode.trimmed()
+        : (vendor.isEmpty() ? observedModel : QStringLiteral("%1 / %2").arg(vendor, observedModel));
+    device->setDisplayName(state.deviceName.trimmed().isEmpty()
+                               ? detectedName : state.deviceName.trimmed());
+    device->setDeviceCode(state.deviceCode.trimmed());
+    device->setDriverName(entry.driverName);
+    device->setDriverCode(entry.driverName);
+    device->setDriverFile(entry.driverFile);
+    device->setInterfaceId(entry.driverName);
+    device->setCompanyName(entry.companyName);
+    device->setCompanyAlias(entry.companyName);
+    if (state.useTcp) {
+        device->setIpAddress(state.tcpIp.trimmed());
+        device->setPort(state.tcpPort);
+        device->setInterfaceMode(2);
+        device->setInterfaceCode(3);
+    } else {
+        device->setIpAddress(QString());
+        device->setPort(state.comPort);
+        device->setBaudRate(state.baudRate.toInt());
+        device->setDataBits(state.dataBits.toInt());
+        device->setStopBits(state.stopBits.toInt());
+        device->setParity(state.parity.trimmed());
+        device->setInterfaceMode(1);
+        device->setInterfaceCode(1);
+    }
+    device->setExtProperties(buildDeviceExtProperties(entry, state));
+}

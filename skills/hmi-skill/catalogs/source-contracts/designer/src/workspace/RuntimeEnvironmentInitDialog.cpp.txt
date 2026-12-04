@@ -1,0 +1,456 @@
+#include "workspace/RuntimeEnvironmentInitDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "workspace/InitializeTerminalDeviceDialog.h"
+#include "workspace/ModifyDeviceIpDialog.h"
+#include "workspace/TerminalDeviceDiscoveryService.h"
+#include "workspace/TerminalDeviceDiscoveryUtils.h"
+
+#include <QDialogButtonBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QThread>
+#include <QVBoxLayout>
+
+namespace {
+
+QString detailsJson(const TerminalDeviceRecord &device)
+{
+    QJsonObject object;
+    for (auto it = device.discoveryFields.cbegin(); it != device.discoveryFields.cend(); ++it) {
+        const QString key = it.key();
+        if (key == QStringLiteral("dc_sn")
+            || key == QStringLiteral("dc_time")
+            || key == QStringLiteral("cpu_model")
+            || key == QStringLiteral("iface1_ipv4")
+            || key == QStringLiteral("iface2_ipv4")
+            || key == QStringLiteral("wifi_ipv4")) {
+            continue;
+        }
+        object.insert(it.key(), it.value());
+    }
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+QString deviceKey(const TerminalDeviceRecord &device)
+{
+    if (!device.deviceId.trimmed().isEmpty()) {
+        return device.deviceId.trimmed();
+    }
+    if (!device.sourceIp.trimmed().isEmpty()) {
+        return device.sourceIp.trimmed();
+    }
+    return device.deviceName.trimmed();
+}
+
+} // namespace
+
+RuntimeEnvironmentInitDialog::RuntimeEnvironmentInitDialog(QWidget *parent)
+    : RuntimeEnvironmentInitDialog({}, {}, parent)
+{
+}
+
+RuntimeEnvironmentInitDialog::RuntimeEnvironmentInitDialog(ScanDevicesFn scanDevicesFn,
+                                                           ApplyNetworkConfigFn applyNetworkConfigFn,
+                                                           QWidget *parent)
+    : QDialog(parent)
+    , m_scanDevicesFn(std::move(scanDevicesFn))
+    , m_applyNetworkConfigFn(std::move(applyNetworkConfigFn))
+{
+    setWindowTitle(trs("Initialize Runtime Environment"));
+    resize(UiScale::dialogSize(960, 720, this));
+    buildUi();
+    updateActionState();
+}
+
+void RuntimeEnvironmentInitDialog::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(12, this),
+                               UiScale::px(12, this),
+                               UiScale::px(12, this),
+                               UiScale::px(12, this));
+    layout->setSpacing(UiScale::px(8, this));
+
+    buildDeviceDiscoveryPage(layout);
+    buildButtons(layout);
+}
+
+void RuntimeEnvironmentInitDialog::buildDeviceDiscoveryPage(QVBoxLayout *layout)
+{
+    auto *page = new QWidget(this);
+    page->setObjectName(QStringLiteral("runtimeInitDiscoveryTab"));
+    auto *pageLayout = new QVBoxLayout(page);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    pageLayout->setSpacing(UiScale::px(8, this));
+
+    auto *toolbarLayout = new QHBoxLayout();
+    toolbarLayout->setContentsMargins(0, 0, 0, 0);
+    toolbarLayout->setSpacing(UiScale::px(6, this));
+
+    m_scanDevicesButton = new QPushButton(trs("Scan Devices"), page);
+    m_scanDevicesButton->setObjectName(QStringLiteral("runtimeInitScanDevicesButton"));
+    toolbarLayout->addWidget(m_scanDevicesButton);
+
+    m_modifyIpButton = new QPushButton(trs("Modify IP"), page);
+    m_modifyIpButton->setObjectName(QStringLiteral("runtimeInitModifyIpButton"));
+    toolbarLayout->addWidget(m_modifyIpButton);
+
+    m_discoveryInitializeButton = new QPushButton(trs("Initialize"), page);
+    m_discoveryInitializeButton->setObjectName(QStringLiteral("runtimeInitDiscoveryInitializeButton"));
+    toolbarLayout->addWidget(m_discoveryInitializeButton);
+    toolbarLayout->addStretch(1);
+    pageLayout->addLayout(toolbarLayout);
+
+    m_discoveryTable = new QTableWidget(page);
+    m_discoveryTable->setObjectName(QStringLiteral("runtimeInitDiscoveryTable"));
+    m_discoveryTable->setColumnCount(7);
+    m_discoveryTable->setHorizontalHeaderLabels({trs("Device Name"),
+                                                 trs("Discovery Time"),
+                                                 trs("CPU Model"),
+                                                 trs("LAN 1 IP"),
+                                                 trs("LAN 2 IP"),
+                                                 trs("WiFi IP"),
+                                                 QStringLiteral("__details__")});
+    m_discoveryTable->verticalHeader()->setVisible(false);
+    m_discoveryTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_discoveryTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_discoveryTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_discoveryTable->horizontalHeader()->setStretchLastSection(false);
+    m_discoveryTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    m_discoveryTable->setColumnWidth(0, 130);
+    m_discoveryTable->setColumnWidth(1, 180);
+    m_discoveryTable->setColumnWidth(3, 100);
+    m_discoveryTable->setColumnWidth(4, 100);
+    m_discoveryTable->setColumnWidth(5, 100);
+    m_discoveryTable->horizontalHeader()->setStyleSheet(
+        QStringLiteral("QHeaderView::section { border-right: 1px solid palette(mid); }"));
+    m_discoveryTable->setColumnHidden(6, true);
+    pageLayout->addWidget(m_discoveryTable, 1);
+    layout->addWidget(page, 1);
+}
+
+void RuntimeEnvironmentInitDialog::buildButtons(QVBoxLayout *layout)
+{
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    m_buttonBox->setObjectName(QStringLiteral("runtimeInitButtonBox"));
+    if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+        closeButton->setText(trs("Close"));
+    }
+
+    layout->addWidget(m_buttonBox);
+
+    connect(m_discoveryTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        updateActionState();
+    });
+    connect(m_discoveryTable, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (row < 0 || row >= m_discoveredDevices.size()) {
+            return;
+        }
+        openModifyDeviceDialog(row);
+    });
+    connect(m_scanDevicesButton, &QPushButton::clicked, this, [this]() {
+        startScan();
+    });
+    connect(m_modifyIpButton, &QPushButton::clicked, this, [this]() {
+        const int row = m_discoveryTable == nullptr ? -1 : m_discoveryTable->currentRow();
+        if (row < 0 || row >= m_discoveredDevices.size()) {
+            return;
+        }
+        openModifyDeviceDialog(row);
+    });
+    connect(m_discoveryInitializeButton, &QPushButton::clicked, this, [this]() {
+        const int row = m_discoveryTable == nullptr ? -1 : m_discoveryTable->currentRow();
+        TerminalDeviceRecord selectedDevice;
+        if (row >= 0 && row < m_discoveredDevices.size()) {
+            selectedDevice = m_discoveredDevices.at(row);
+        }
+        InitializeTerminalDeviceDialog dialog(selectedDevice, this);
+        dialog.exec();
+    });
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_buttonBox->button(QDialogButtonBox::Close), &QPushButton::clicked, this, &QDialog::reject);
+}
+
+void RuntimeEnvironmentInitDialog::openModifyDeviceDialog(int row)
+{
+    if (m_scanInProgress || m_applyNetworkConfigInProgress || row < 0 || row >= m_discoveredDevices.size()) {
+        return;
+    }
+
+    ModifyDeviceIpDialog dialog(
+        m_discoveredDevices.at(row),
+        m_applyNetworkConfigFn,
+        [this, row](const TerminalDeviceNetworkConfig &config, const QMap<QString, QString> &responseFields) {
+            if (row < 0 || row >= m_discoveredDevices.size()) {
+                return;
+            }
+            mergeNetworkResponseIntoRow(row, config, responseFields);
+        },
+        this);
+    dialog.exec();
+}
+
+void RuntimeEnvironmentInitDialog::applyNetworkConfig(int row, const TerminalDeviceNetworkConfig &config)
+{
+    if (m_applyNetworkConfigInProgress) {
+        return;
+    }
+
+    if (!m_applyNetworkConfigFn) {
+        QMessageBox::warning(this,
+                             trs("Modify IP"),
+                             trs("UDP network configuration sender is not configured."));
+        return;
+    }
+
+    m_applyNetworkConfigInProgress = true;
+    updateActionState();
+
+    const ApplyNetworkConfigFn applyNetworkConfigFn = m_applyNetworkConfigFn;
+    QPointer<RuntimeEnvironmentInitDialog> guard(this);
+    m_applyNetworkConfigThread = QThread::create([guard, applyNetworkConfigFn, row, config]() {
+        QString errorMessage;
+        QMap<QString, QString> responseFields;
+        const bool success = applyNetworkConfigFn(config, &responseFields, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, row, config, success, responseFields, errorMessage]() {
+                if (!guard.isNull()) {
+                    guard->finishApplyNetworkConfig(row, config, success, responseFields, errorMessage);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(m_applyNetworkConfigThread, &QThread::finished, this, [this]() {
+        m_applyNetworkConfigThread = nullptr;
+    });
+    connect(m_applyNetworkConfigThread, &QThread::finished, m_applyNetworkConfigThread, &QObject::deleteLater);
+    m_applyNetworkConfigThread->start();
+}
+
+void RuntimeEnvironmentInitDialog::finishApplyNetworkConfig(int row,
+                                                            const TerminalDeviceNetworkConfig &config,
+                                                            bool success,
+                                                            const QMap<QString, QString> &responseFields,
+                                                            const QString &errorMessage)
+{
+    m_applyNetworkConfigInProgress = false;
+    updateActionState();
+
+    if (!success) {
+        const QString responseError = responseFields.value(QStringLiteral("error")).trimmed();
+        const QString messageDetail = !errorMessage.trimmed().isEmpty()
+            ? errorMessage.trimmed()
+            : (!responseError.isEmpty() ? responseError : trs("Unknown error"));
+        QMessageBox::warning(
+            this,
+            trs("Modify IP"),
+            trs("Set failed: %1").arg(messageDetail));
+        return;
+    }
+
+    if (row < 0 || row >= m_discoveredDevices.size()) {
+        QMessageBox::information(this,
+                                 trs("Modify IP"),
+                                 trs("Set succeeded"));
+        return;
+    }
+
+    mergeNetworkResponseIntoRow(row, config, responseFields);
+    QMessageBox::information(this,
+                             trs("Modify IP"),
+                             trs("Set succeeded"));
+}
+
+void RuntimeEnvironmentInitDialog::mergeNetworkResponseIntoRow(
+    int row, const TerminalDeviceNetworkConfig &config, const QMap<QString, QString> &responseFields)
+{
+    if (row < 0 || row >= m_discoveredDevices.size()) {
+        return;
+    }
+
+    TerminalDeviceRecord device = m_discoveredDevices.at(row);
+    QMap<QString, QString> mappedFields = responseFields;
+    mappedFields.insert(QStringLiteral("cmd"), QStringLiteral("respone"));
+    if (!mappedFields.contains(QStringLiteral("device_id")) && !device.deviceId.trimmed().isEmpty()) {
+        mappedFields.insert(QStringLiteral("device_id"), device.deviceId);
+    }
+    if (!mappedFields.contains(QStringLiteral("dc_sn")) && !device.deviceName.trimmed().isEmpty()) {
+        mappedFields.insert(QStringLiteral("dc_sn"), device.deviceName);
+    }
+    if (!mappedFields.contains(QStringLiteral("dc_time")) && !device.dcTime.trimmed().isEmpty()) {
+        mappedFields.insert(QStringLiteral("dc_time"), device.dcTime);
+    }
+    if (!mappedFields.contains(QStringLiteral("path")) && !device.path.trimmed().isEmpty()) {
+        mappedFields.insert(QStringLiteral("path"), device.path);
+    }
+
+    TerminalDeviceDiscoveryService::DiscoveryEntry entry;
+    if (TerminalDeviceDiscoveryUtils::buildEntryFromFields(mappedFields, config.targetIp, &entry)) {
+        if (!entry.device.ip1.trimmed().isEmpty()) {
+            device.ip1 = entry.device.ip1;
+        }
+        if (!entry.device.ip2.trimmed().isEmpty()) {
+            device.ip2 = entry.device.ip2;
+        }
+        if (!entry.device.wifiIp.trimmed().isEmpty()) {
+            device.wifiIp = entry.device.wifiIp;
+        }
+        if (!entry.device.dcTime.trimmed().isEmpty()) {
+            device.dcTime = entry.device.dcTime;
+        }
+        if (!entry.device.cpuModel.trimmed().isEmpty()) {
+            device.cpuModel = entry.device.cpuModel;
+        }
+        if (!entry.device.mac.trimmed().isEmpty()) {
+            device.mac = entry.device.mac;
+        }
+        if (!entry.device.path.trimmed().isEmpty()) {
+            device.path = entry.device.path;
+        }
+        device.online = device.online || entry.device.online;
+    }
+    for (auto it = mappedFields.cbegin(); it != mappedFields.cend(); ++it) {
+        device.discoveryFields.insert(it.key(), it.value());
+    }
+    m_discoveredDevices[row] = device;
+    updateDiscoveryRow(row, device);
+}
+
+void RuntimeEnvironmentInitDialog::startScan()
+{
+    if (m_scanInProgress || !m_scanDevicesFn) {
+        return;
+    }
+
+    populateDiscoveryTable({});
+    m_scanInProgress = true;
+    updateActionState();
+
+    const ScanDevicesFn scanDevicesFn = m_scanDevicesFn;
+    QPointer<RuntimeEnvironmentInitDialog> guard(this);
+    m_scanThread = QThread::create([guard, scanDevicesFn]() {
+        QString errorMessage;
+        scanDevicesFn(
+            [guard](const TerminalDeviceRecord &device) {
+                if (guard.isNull()) {
+                    return;
+                }
+                QMetaObject::invokeMethod(
+                    guard.data(),
+                    [guard, device]() {
+                        if (!guard.isNull()) {
+                            guard->appendOrUpdateDiscoveredDevice(device);
+                        }
+                    },
+                    Qt::QueuedConnection);
+            },
+            &errorMessage);
+
+        if (!errorMessage.trimmed().isEmpty() && !guard.isNull()) {
+            QMetaObject::invokeMethod(
+                guard.data(),
+                [guard, errorMessage]() {
+                    if (!guard.isNull()) {
+                        QMessageBox::warning(guard.data(),
+                                             trs("Device Discovery"),
+                                             trs("Scan devices failed: %1").arg(errorMessage));
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    });
+
+    connect(m_scanThread, &QThread::finished, this, [this]() {
+        m_scanInProgress = false;
+        m_scanThread = nullptr;
+        updateActionState();
+    });
+    connect(m_scanThread, &QThread::finished, m_scanThread, &QObject::deleteLater);
+    m_scanThread->start();
+}
+
+void RuntimeEnvironmentInitDialog::appendOrUpdateDiscoveredDevice(const TerminalDeviceRecord &device)
+{
+    const QString key = deviceKey(device);
+    for (int row = 0; row < m_discoveredDevices.size(); ++row) {
+        if (deviceKey(m_discoveredDevices.at(row)).compare(key, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        m_discoveredDevices[row] = device;
+        updateDiscoveryRow(row, device);
+        return;
+    }
+
+    const int row = m_discoveredDevices.size();
+    m_discoveredDevices.append(device);
+    if (m_discoveryTable != nullptr) {
+        m_discoveryTable->insertRow(row);
+    }
+    updateDiscoveryRow(row, device);
+}
+
+void RuntimeEnvironmentInitDialog::updateDiscoveryRow(int row, const TerminalDeviceRecord &device)
+{
+    if (m_discoveryTable == nullptr || row < 0 || row >= m_discoveryTable->rowCount()) {
+        return;
+    }
+
+    m_discoveryTable->setItem(row, 0, new QTableWidgetItem(device.deviceName));
+    m_discoveryTable->setItem(row, 1, new QTableWidgetItem(device.dcTime));
+    m_discoveryTable->setItem(row, 2, new QTableWidgetItem(device.cpuModel));
+    m_discoveryTable->setItem(row, 3, new QTableWidgetItem(device.ip1));
+    m_discoveryTable->setItem(row, 4, new QTableWidgetItem(device.ip2));
+    m_discoveryTable->setItem(row, 5, new QTableWidgetItem(device.wifiIp));
+    m_discoveryTable->setItem(row, 6, new QTableWidgetItem(detailsJson(device)));
+    updateActionState();
+}
+
+void RuntimeEnvironmentInitDialog::populateDiscoveryTable(const QList<TerminalDeviceRecord> &devices)
+{
+    if (m_discoveryTable == nullptr) {
+        return;
+    }
+
+    m_discoveredDevices = devices;
+    m_discoveryTable->setRowCount(0);
+    for (int row = 0; row < devices.size(); ++row) {
+        m_discoveryTable->insertRow(row);
+        updateDiscoveryRow(row, devices.at(row));
+    }
+    updateActionState();
+}
+
+void RuntimeEnvironmentInitDialog::updateActionState()
+{
+    const bool hasDiscoverySelection = m_discoveryTable != nullptr && m_discoveryTable->currentRow() >= 0;
+    const bool busy = m_scanInProgress || m_applyNetworkConfigInProgress;
+
+    if (m_scanDevicesButton != nullptr) {
+        m_scanDevicesButton->setEnabled(!busy && static_cast<bool>(m_scanDevicesFn));
+    }
+    if (m_modifyIpButton != nullptr) {
+        m_modifyIpButton->setEnabled(hasDiscoverySelection && !busy);
+    }
+    if (m_discoveryInitializeButton != nullptr) {
+        m_discoveryInitializeButton->setEnabled(true);
+    }
+    if (m_buttonBox != nullptr) {
+        if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+            closeButton->setEnabled(!busy);
+        }
+    }
+}

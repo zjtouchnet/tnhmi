@@ -1,0 +1,2899 @@
+#include "workspace/InitializeTerminalDeviceDialog.h"
+
+#include "common/LinuxHostProbe.h"
+#include "common/LinuxPresetCatalog.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "common/LinuxRemoteService.h"
+#include "common/LinuxHmiRuntimeLayout.h"
+#include "common/SshClient.h"
+
+#include <QCoreApplication>
+#include <QComboBox>
+#include <QCryptographicHash>
+#include <QDialogButtonBox>
+#include <QFile>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPalette>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSet>
+#include <QStandardItemModel>
+#include <QTableWidget>
+#include <QTabWidget>
+#include <QThread>
+#include <QTimer>
+#include <QUuid>
+#include <QVBoxLayout>
+
+namespace {
+
+using LogCallback = std::function<void(const QString &)>;
+using StageCallback = std::function<void(int, int, const QString &, int)>;
+
+enum InitializationStage {
+    ConnectionStage = 0,
+    UploadStage,
+    ExtractStage,
+    InstallStage,
+    StartStage
+};
+
+enum InitializationStageState {
+    WaitingState = 0,
+    RunningState,
+    SucceededState,
+    FailedState,
+    SkippedState
+};
+
+const char kSshUser[] = "root";
+const char kSshPassword[] = "touchnet";
+const char kRemoteDeployDirectory[] = "/home/fog";
+const char kRemoteExecutablePath[] = "/home/fog/fogthing_agent";
+const char kServiceName[] = "fogthing_agent";
+const char kRuntimeDeployDirectory[] = "/home/tn";
+const char kRuntimeExecutablePath[] = "/home/tn/tn_app";
+const char kRuntimeServiceName[] = "tn_app";
+const char kRemoteTempDirectory[] = "/tmp";
+const char kRemotePrintDirectory[] = "/tmp/tn-print-install";
+const char kRemoteVncDirectory[] = "/tmp/tn-vnc-install";
+const char kVncServiceName[] = "tn-vnc";
+const int kServiceStatusQueryDelayMs = 1000;
+const int kInitializationUploadMaxAttempts = 3;
+const char kNoPrintProfileId[] = "none";
+
+struct RemoteServiceDetectionResult
+{
+    bool installed = false;
+    bool running = false;
+};
+
+struct PrintProfileSpec
+{
+    QString id;
+    QString archiveFileName;
+    QString displayName;
+    QString description;
+    QStringList requiredPackages;
+};
+
+QVector<PrintProfileSpec> printProfileSpecs()
+{
+    const QStringList basePackages{
+        QStringLiteral("cups"),
+        QStringLiteral("cups-filters"),
+        QStringLiteral("ipp-usb"),
+        QStringLiteral("avahi-daemon")
+    };
+    QStringList commonPackages = basePackages;
+    commonPackages.append({QStringLiteral("printer-driver-hpcups"),
+                           QStringLiteral("printer-driver-postscript-hp"),
+                           QStringLiteral("printer-driver-escpr"),
+                           QStringLiteral("printer-driver-brlaser"),
+                           QStringLiteral("printer-driver-ptouch"),
+                           QStringLiteral("printer-driver-gutenprint")});
+    QStringList enhancedPackages = basePackages;
+    enhancedPackages.append(QStringLiteral("printer-driver-all"));
+    QStringList allPackages = enhancedPackages;
+    allPackages.append(QStringLiteral("hplip"));
+
+    return {
+        {QStringLiteral("base"), QStringLiteral("print-base-debian11-arm64.zip"),
+         trs("Basic"), trs("CUPS and automatic USB/IPP discovery"), basePackages},
+        {QStringLiteral("common"), QStringLiteral("print-common-debian11-arm64.zip"),
+         trs("Common"), trs("Basic plus HP, Epson, Brother and Gutenprint"), commonPackages},
+        {QStringLiteral("enhanced"), QStringLiteral("print-enhanced-debian11-arm64.zip"),
+         trs("Enhanced"), trs("Common plus the Debian traditional driver set"), enhancedPackages},
+        {QStringLiteral("all"), QStringLiteral("print-all-debian11-arm64.zip"),
+         trs("All"), trs("Enhanced plus complete HPLIP tools"), allPackages}
+    };
+}
+
+const PrintProfileSpec *findPrintProfile(const QString &profileId,
+                                         const QVector<PrintProfileSpec> &profiles)
+{
+    for (const PrintProfileSpec &profile : profiles) {
+        if (profile.id == profileId) {
+            return &profile;
+        }
+    }
+    return nullptr;
+}
+
+QString printSupportDescription(const QString &profileId)
+{
+    if (profileId == QStringLiteral("base")) {
+        return QStringList{
+            trs("Coverage: CUPS printing, network IPP, USB IPP-over-USB and driverless IPP Everywhere."),
+            trs("A printer declaring AirPrint, Mopria or IPP Everywhere can normally use this level without a model driver."),
+            QString(),
+            trs("Common domestic printers (standard-protocol support only):"),
+            QStringLiteral("  Pantum: P2200/P2500/P2518/P3010/P3300; M6200/M6500/M6550/M6600/M6700/M7100/M7300"),
+            QStringLiteral("  Lenovo: LJ2200/LJ2400/LJ2605D/LJ2655DN; M7205/M7250/M7400/M7450F/M7605D/M7615DNA/M7650DF"),
+            QStringLiteral("  HPRT: N41/N51, HT300/HT330, TP801/TP806"),
+            QStringLiteral("  Xprinter: XP-58/80 series, XP-Q200/Q260, XP-365B/420B/470B"),
+            QStringLiteral("  Gprinter: GP-58/80 series, GP-2120TF/3120TU/1324D"),
+            QStringLiteral("  Dascom: DS-1100II/1870/2600II/300; Aisino: TY-820II/SK-820II"),
+            QStringLiteral("  SNBC: BTP-R580/R880, BTP-L42/L520"),
+            QString(),
+            trs("Important: the domestic models above are not built-in model drivers. They work only when the printer exposes IPP/PCL/PostScript/ESC-POS/TSPL/ZPL or another compatible standard. Vendor-specific functions require the manufacturer's Debian 11 ARM64 driver.")
+        }.join(QChar('\n'));
+    }
+    if (profileId == QStringLiteral("common")) {
+        return QStringList{
+            trs("Includes Basic, plus HP HPCUPS/PostScript, Epson ESC/P-R, Brother brlaser/P-touch and Gutenprint."),
+            QString(),
+            trs("HP examples:"),
+            QStringLiteral("  LaserJet 1018/1020/1022; P1005/P1006/P1007/P1008/P1102/P1106/P1108"),
+            QStringLiteral("  LaserJet M1005/M1136; M126a/nw; M128fn/fp/fw; M132; M203-M206; M227-M231"),
+            QStringLiteral("  LaserJet M402-M405; M426-M429; common DeskJet/OfficeJet/Photosmart series"),
+            QStringLiteral("  ") + trs("HP 1020, P1007/P1008, P1106/P1108, M1005 and M1136 may require proprietary firmware/plugin not included in these ZIP files."),
+            QString(),
+            trs("Epson examples:"),
+            QStringLiteral("  L100/L110/L200/L210/L300/L310/L350/L355/L360/L365/L380/L385"),
+            QStringLiteral("  L405/L455/L485/L550/L565/L605/L655/L805/L810/L850"),
+            QStringLiteral("  L3100/L3150/L4150/L4160/L6160/L6170/L6190 series; common WorkForce models"),
+            QString(),
+            trs("Brother examples:"),
+            QStringLiteral("  HL-1110/1200/2030/2140/2220/2270DW; HL-L2300D/L2320D/L2340D/L2360D"),
+            QStringLiteral("  DCP-1510/1600/7030/7040/7055/7060D/7065DN/7080/7080D"),
+            QStringLiteral("  DCP-L2500D/L2520D/L2540DW; MFC-1910W/7240/7360N/7365DN/L2710DW"),
+            QStringLiteral("  P-touch label printers supported by the ptouch driver"),
+            QString(),
+            trs("Canon examples through Gutenprint:"),
+            QStringLiteral("  PIXMA G1000/G2000/G3000/G4000 series; G1800/G2800/G3800"),
+            QStringLiteral("  PIXMA iP110/iP2700/iP2800/iP3600/iP4200/iP4700/iP7200; common MG/MX series"),
+            QStringLiteral("  ") + trs("Recent Canon CAPT/UFRII laser printers such as LBP2900/6018 are not covered by Gutenprint and normally need a Canon ARM64 driver.")
+        }.join(QChar('\n'));
+    }
+    if (profileId == QStringLiteral("enhanced")) {
+        return QStringList{
+            trs("Includes Common, plus the Debian traditional-driver collection."),
+            QString(),
+            trs("Samsung examples through SPLIX:"),
+            QStringLiteral("  ML-1510/1610/1640/1660/1710/1910/2010/2160/2240/2510/2525/3050/3310"),
+            QStringLiteral("  SCX-3200/4100/4200/4300/4500/4521F/4600/4623F/5330N/5530FN"),
+            QStringLiteral("  CLP-200/300/310/315/500/510/550/600; CLX-216X/2170/3160"),
+            QString(),
+            trs("Xerox, OKI and label-printer examples:"),
+            QStringLiteral("  Xerox Phaser 3115/3116/3117/3120/3121/3122/3124/3130/3140/3150/3160/3420/6110"),
+            QStringLiteral("  Xerox WorkCentre 3119/PE16/PE114e"),
+            QStringLiteral("  OKI B2200/B4000/B6250/B6300/B6500/B710/B720/B730/B930"),
+            QStringLiteral("  OKI C330/C3600/C530/C610/C710/C711/C830/C910/C9600/C9650; MC361/MC561/MC860"),
+            QStringLiteral("  DYMO LabelWriter 300/310/320/330/400/450/450 Turbo/450 Twin Turbo/4XL/SE450"),
+            QString(),
+            trs("Other families: Kodak ESP (c2esp), Minolta PagePro 2300W family, legacy Lexmark/HP PPA, Fuji Xerox, Index Braille and older PCL/PS printers."),
+            trs("Some host-based HP/Minolta/legacy laser models still require device firmware. Installing Enhanced does not supply proprietary firmware.")
+        }.join(QChar('\n'));
+    }
+    return QStringList{
+        trs("Includes Enhanced, plus the complete Debian HPLIP data, HP device management, fax and scanning components."),
+        QString(),
+        trs("Typical additional coverage:"),
+        QStringLiteral("  A broader HP LaserJet, DeskJet, OfficeJet, Photosmart and DesignJet model database"),
+        QStringLiteral("  HP multifunction scanning/fax support through HPLIP and SANE where the device is supported"),
+        QStringLiteral("  HP setup, status and maintenance command-line tools"),
+        QString(),
+        trs("All is the largest level, but it does not include HP's proprietary plugin or third-party vendor packages."),
+        trs("Pantum, Lenovo, HPRT, Xprinter, Gprinter, Dascom, Aisino and SNBC proprietary functions still require a matching Debian 11 ARM64 vendor driver when standard IPP/PCL/PS/ESC-POS/TSPL/ZPL is insufficient."),
+        trs("The listed models are common China-market examples, not the compatibility limit. Exact support also depends on firmware, connection mode and printer command language.")
+    }.join(QChar('\n'));
+}
+
+void showPrintSupportDescriptionDialog(QWidget *parent)
+{
+    QDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("printSupportDescriptionDialog"));
+    dialog.setWindowTitle(trs("Printing Support Details"));
+    dialog.resize(UiScale::size(760, 560, &dialog));
+
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(UiScale::px(10, &dialog), UiScale::px(10, &dialog),
+                               UiScale::px(10, &dialog), UiScale::px(10, &dialog));
+    layout->setSpacing(UiScale::px(6, &dialog));
+    auto *notice = new QLabel(
+        trs("Each higher level includes all previous levels. The models below are common China-market examples; protocol-compatible models may also work."),
+        &dialog);
+    notice->setWordWrap(true);
+    layout->addWidget(notice);
+
+    auto *tabs = new QTabWidget(&dialog);
+    tabs->setObjectName(QStringLiteral("printSupportDescriptionTabs"));
+    for (const PrintProfileSpec &profile : printProfileSpecs()) {
+        auto *details = new QPlainTextEdit(tabs);
+        details->setObjectName(QStringLiteral("printSupportDescription_%1").arg(profile.id));
+        details->setReadOnly(true);
+        details->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        details->setPlainText(printSupportDescription(profile.id));
+        tabs->addTab(details, profile.displayName);
+    }
+    layout->addWidget(tabs, 1);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    if (QPushButton *closeButton = buttons->button(QDialogButtonBox::Close); closeButton != nullptr) {
+        closeButton->setText(trs("Close"));
+    }
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.exec();
+}
+
+void reportStage(const StageCallback &stageCallback,
+                 InitializationStage stage,
+                 InitializationStageState state,
+                 const QString &information,
+                 int progress = -1)
+{
+    if (stageCallback) {
+        stageCallback(static_cast<int>(stage), static_cast<int>(state), information, progress);
+    }
+}
+
+SshConnectionConfig buildDefaultSshConfig()
+{
+    SshConnectionConfig config;
+    config.port = 22;
+    config.user = QString::fromLatin1(kSshUser);
+    config.password = QString::fromLatin1(kSshPassword);
+    config.authType = SshAuthType::Password;
+    config.connectTimeoutMs = 5000;
+    return config;
+}
+
+QString localAgentPackagePath()
+{
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/pkg/fogthing_agent");
+}
+
+QString localRuntimePackagePath(LinuxRemoteChipType chipType)
+{
+    const QString fileName = linuxRuntimePackageFileName(chipType);
+    if (fileName.trimmed().isEmpty()) {
+        return QString();
+    }
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/pkg/") + fileName;
+}
+
+QString localPrintPackagePath(const PrintProfileSpec &profile)
+{
+    return QCoreApplication::applicationDirPath()
+        + QStringLiteral("/pkg/print/") + profile.archiveFileName;
+}
+
+QString localVncPackagePath(const QString &osVersion)
+{
+    return QCoreApplication::applicationDirPath()
+        + QStringLiteral("/pkg/vnc/vnc-debian%1-arm64.zip").arg(osVersion);
+}
+
+QString buildPrintPackageStatusCommand()
+{
+    QSet<QString> packageNames;
+    for (const PrintProfileSpec &profile : printProfileSpecs()) {
+        for (const QString &packageName : profile.requiredPackages) {
+            packageNames.insert(packageName);
+        }
+    }
+
+    QStringList sortedPackages = packageNames.values();
+    sortedPackages.sort();
+    QString command;
+    for (const QString &packageName : sortedPackages) {
+        const QString quotedPackage = LinuxRemoteDeployHelpers::quoteShellArgument(packageName);
+        command += QStringLiteral("if dpkg-query -W -f='${db:Status-Abbrev}' %1 2>/dev/null | grep -q '^ii '; "
+                                  "then printf '%2=1\\n'; else printf '%2=0\\n'; fi; ")
+                       .arg(quotedPackage, packageName);
+    }
+    return command;
+}
+
+bool queryInstalledPrintProfiles(SshClient &client,
+                                 QStringList *installedProfileIds,
+                                 QString *errorMessage)
+{
+    const SshExecResult queryResult = client.exec(buildPrintPackageStatusCommand());
+    if (!queryResult.success || queryResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !queryResult.errorMessage.trimmed().isEmpty()
+                ? queryResult.errorMessage.trimmed()
+                : (!queryResult.stdErr.trimmed().isEmpty()
+                       ? queryResult.stdErr.trimmed()
+                       : QStringLiteral("Failed to query installed printing packages."));
+        }
+        return false;
+    }
+
+    QSet<QString> installedPackages;
+    const QStringList lines = queryResult.stdOut.split(QChar('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const int separator = line.indexOf(QChar('='));
+        if (separator > 0 && line.mid(separator + 1).trimmed() == QStringLiteral("1")) {
+            installedPackages.insert(line.left(separator).trimmed());
+        }
+    }
+
+    QStringList detectedProfiles;
+    for (const PrintProfileSpec &profile : printProfileSpecs()) {
+        bool complete = true;
+        for (const QString &packageName : profile.requiredPackages) {
+            if (!installedPackages.contains(packageName)) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete) {
+            detectedProfiles.append(profile.id);
+        }
+    }
+    if (installedProfileIds != nullptr) {
+        *installedProfileIds = detectedProfiles;
+    }
+    return true;
+}
+
+bool detectInstalledPrintProfiles(const QString &targetIp,
+                                  QStringList *installedProfileIds,
+                                  QString *errorMessage)
+{
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+    SshClient client;
+    if (!client.connectToHost(connectionConfig, errorMessage)) {
+        return false;
+    }
+    const bool success = queryInstalledPrintProfiles(client, installedProfileIds, errorMessage);
+    client.disconnectFromHost();
+    return success;
+}
+
+bool detectRemoteService(const QString &targetIp,
+                         const QString &serviceName,
+                         RemoteServiceDetectionResult *detectionResult,
+                         QString *errorMessage)
+{
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+    LinuxRemoteService remoteService;
+    const LinuxRemoteServiceStatus status = remoteService.queryServiceStatus(
+        connectionConfig, serviceName, errorMessage);
+    if (!status.success) {
+        return false;
+    }
+    if (detectionResult != nullptr) {
+        detectionResult->installed = status.exists;
+        detectionResult->running = status.exists && status.running;
+    }
+    return true;
+}
+
+bool controlRemoteService(const QString &targetIp,
+                          const QString &serviceName,
+                          bool start,
+                          RemoteServiceDetectionResult *detectionResult,
+                          QString *errorMessage)
+{
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+    LinuxRemoteService remoteService;
+    const LinuxRemoteServiceControlStatusResult result = start
+        ? remoteService.startServiceAndQueryStatus(connectionConfig, serviceName,
+                                                   kServiceStatusQueryDelayMs, errorMessage)
+        : remoteService.stopServiceAndQueryStatus(connectionConfig, serviceName,
+                                                  kServiceStatusQueryDelayMs, errorMessage);
+    if (detectionResult != nullptr && result.statusQueried) {
+        detectionResult->installed = result.serviceStatus.exists;
+        detectionResult->running = result.serviceStatus.exists && result.serviceStatus.running;
+    }
+    if (!result.success) {
+        return false;
+    }
+    if (!result.statusQueried || result.serviceStatus.running != start) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Service state did not change as requested.");
+        }
+        return false;
+    }
+    return true;
+}
+
+QString buildRebootCommand()
+{
+    return QStringLiteral("nohup sh -c 'sleep 1; systemctl reboot || reboot' >/dev/null 2>&1 &");
+}
+
+QString formatByteCount(qint64 bytes)
+{
+    if (bytes < 1024) {
+        return QStringLiteral("%1 B").arg(bytes);
+    }
+    if (bytes < 1024 * 1024) {
+        return QStringLiteral("%1 KB").arg(QString::number(static_cast<double>(bytes) / 1024.0, 'f', 1));
+    }
+    return QStringLiteral("%1 MB").arg(QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0), 'f', 1));
+}
+
+QString buildUploadProgressLine(qint64 bytesTransferred, qint64 totalBytes)
+{
+    if (totalBytes <= 0) {
+        return QStringLiteral("Uploading ... %1").arg(formatByteCount(bytesTransferred));
+    }
+
+    const qint64 safeTransferred = bytesTransferred < 0 ? 0 : bytesTransferred;
+    const int percent = static_cast<int>((safeTransferred * 100) / totalBytes);
+    return QStringLiteral("Uploading ... %1%% (%2 / %3)")
+        .arg(percent)
+        .arg(formatByteCount(safeTransferred))
+        .arg(formatByteCount(totalBytes));
+}
+
+void appendLog(const LogCallback &logCallback, const QString &message)
+{
+    const QString trimmedMessage = message.trimmed();
+    if (!trimmedMessage.isEmpty() && logCallback) {
+        logCallback(trimmedMessage);
+    }
+}
+
+void appendExecOutput(const LogCallback &logCallback, const QString &prefix, const SshExecResult &result)
+{
+    if (!prefix.trimmed().isEmpty()) {
+        appendLog(logCallback, prefix);
+    }
+    if (!result.stdOut.trimmed().isEmpty()) {
+        appendLog(logCallback, result.stdOut.trimmed());
+    }
+    if (!result.stdErr.trimmed().isEmpty()) {
+        appendLog(logCallback, result.stdErr.trimmed());
+    }
+}
+
+bool isBackslashPathSeparatorWarningOnly(const SshExecResult &result)
+{
+    if (result.exitCode != 1) {
+        return false;
+    }
+
+    const QStringList outputLines = (result.stdOut + QStringLiteral("\n") + result.stdErr)
+                                        .split(QRegularExpression(QStringLiteral("[\r\n]+")),
+                                               Qt::SkipEmptyParts);
+    if (outputLines.isEmpty()) {
+        return false;
+    }
+    for (const QString &line : outputLines) {
+        if (!line.contains(QStringLiteral("appears to use backslashes as path separators"),
+                           Qt::CaseInsensitive)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool calculateLocalSha256(const QString &localPath, QString *hashText, QString *errorMessage)
+{
+    QFile file(localPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to open local file for SHA-256 calculation: %1")
+                                .arg(file.errorString());
+        }
+        return false;
+    }
+
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (!file.atEnd()) {
+        const QByteArray chunk = file.read(1024 * 1024);
+        if (chunk.isEmpty() && !file.atEnd()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Failed to read local file for SHA-256 calculation: %1")
+                                    .arg(file.errorString());
+            }
+            return false;
+        }
+        hash.addData(chunk);
+    }
+
+    if (hashText != nullptr) {
+        *hashText = QString::fromLatin1(hash.result().toHex());
+    }
+    return true;
+}
+
+bool verifyUploadedFileIntegrity(SshClient &client,
+                                 const QString &localPath,
+                                 const QString &localSha256,
+                                 const QString &remotePath,
+                                 const LogCallback &logCallback,
+                                 QString *errorMessage)
+{
+    const QFileInfo localFileInfo(localPath);
+    const qint64 localSize = localFileInfo.size();
+    if (localSize < 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to determine local file size: %1").arg(localPath);
+        }
+        return false;
+    }
+
+    appendLog(logCallback, QStringLiteral("Verifying remote file size and SHA-256 ..."));
+
+    const SshExecResult verifyResult = client.exec(
+        LinuxRemoteDeployHelpers::buildRemoteFileSizeCommand(remotePath));
+    const QString verifyOutput = verifyResult.stdOut + QStringLiteral("\n") + verifyResult.stdErr;
+    qint64 remoteSize = -1;
+    if (!LinuxRemoteDeployHelpers::parseRemoteFileSizeText(verifyOutput, &remoteSize)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to query remote file size for %1. Output: %2")
+                                .arg(remotePath, verifyOutput.trimmed());
+        }
+        return false;
+    }
+
+    appendLog(logCallback,
+              QStringLiteral("Remote file size verified: local=%1, remote=%2").arg(localSize).arg(remoteSize));
+
+    if (remoteSize != localSize) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Uploaded file size mismatch: local=%1, remote=%2")
+                                .arg(localSize)
+                                .arg(remoteSize);
+        }
+        return false;
+    }
+
+    const SshExecResult hashResult = client.exec(
+        QStringLiteral("sha256sum %1 2>&1")
+            .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remotePath)));
+    const QString hashOutput = hashResult.stdOut + QStringLiteral("\n") + hashResult.stdErr;
+    const QRegularExpression hashPattern(QStringLiteral("(^|\\n)\\s*([0-9a-fA-F]{64})\\s+"));
+    const QRegularExpressionMatch hashMatch = hashPattern.match(hashOutput);
+    if (!hashResult.success || hashResult.exitCode != 0 || !hashMatch.hasMatch()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to calculate remote SHA-256 for %1. Output: %2")
+                                .arg(remotePath, hashOutput.trimmed());
+        }
+        return false;
+    }
+
+    const QString remoteSha256 = hashMatch.captured(2).toLower();
+    if (remoteSha256 != localSha256.toLower()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Uploaded file SHA-256 mismatch: local=%1, remote=%2")
+                                .arg(localSha256, remoteSha256);
+        }
+        return false;
+    }
+
+    appendLog(logCallback, QStringLiteral("Uploaded file SHA-256 verified: %1").arg(remoteSha256));
+    return true;
+}
+
+bool uploadFileWithVerification(SshClient &client,
+                                const QString &localPath,
+                                const QString &remotePath,
+                                const QString &uploadStatusText,
+                                const LogCallback &logCallback,
+                                const StageCallback &stageCallback,
+                                QString *errorMessage)
+{
+    QString localSha256;
+    if (!calculateLocalSha256(localPath, &localSha256, errorMessage)) {
+        return false;
+    }
+    appendLog(logCallback, QStringLiteral("Local SHA-256 calculated: %1").arg(localSha256));
+
+    const QString temporaryPath = remotePath + QStringLiteral(".uploading");
+    const QString backupPath = remotePath + QStringLiteral(".previous");
+    QString lastError;
+
+    for (int attempt = 1; attempt <= kInitializationUploadMaxAttempts; ++attempt) {
+        client.exec(QStringLiteral("rm -f %1 2>&1")
+                        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(temporaryPath)));
+        appendLog(logCallback,
+                  QStringLiteral("Uploading to temporary path (attempt %1/%2) ...")
+                      .arg(attempt)
+                      .arg(kInitializationUploadMaxAttempts));
+
+        const QString attemptStatus = QStringLiteral("%1 (%2/%3)")
+                                          .arg(uploadStatusText)
+                                          .arg(attempt)
+                                          .arg(kInitializationUploadMaxAttempts);
+        reportStage(stageCallback, UploadStage, RunningState, attemptStatus, 0);
+        qint64 lastReportedPercent = -1;
+        const SshTransferResult uploadResult = client.uploadFile(
+            localPath,
+            temporaryPath,
+            [logCallback, stageCallback, attemptStatus, &lastReportedPercent](qint64 bytesTransferred,
+                                                                              qint64 totalBytes) {
+                if (totalBytes <= 0) {
+                    return;
+                }
+                const qint64 bounded = qBound<qint64>(0, bytesTransferred, totalBytes);
+                const int percent = static_cast<int>((bounded * 100) / totalBytes);
+                if (percent == lastReportedPercent && bounded != totalBytes) {
+                    return;
+                }
+                lastReportedPercent = percent;
+                appendLog(logCallback, buildUploadProgressLine(bounded, totalBytes));
+                reportStage(stageCallback, UploadStage, RunningState, attemptStatus, percent);
+            });
+
+        if (!uploadResult.success) {
+            lastError = uploadResult.errorMessage.trimmed();
+        } else if (!verifyUploadedFileIntegrity(client,
+                                                localPath,
+                                                localSha256,
+                                                temporaryPath,
+                                                logCallback,
+                                                &lastError)) {
+            // Retry below. The unverified temporary file is never published.
+        } else {
+            const SshExecResult backupResult = client.exec(
+                QStringLiteral("rm -f %1 2>&1; if [ -f %2 ]; then mv -f %2 %1; fi")
+                    .arg(LinuxRemoteDeployHelpers::quoteShellArgument(backupPath),
+                         LinuxRemoteDeployHelpers::quoteShellArgument(remotePath)));
+            if (!backupResult.success || backupResult.exitCode != 0) {
+                lastError = !backupResult.errorMessage.trimmed().isEmpty()
+                    ? backupResult.errorMessage.trimmed()
+                    : (!backupResult.stdErr.trimmed().isEmpty()
+                           ? backupResult.stdErr.trimmed()
+                           : QStringLiteral("Failed to back up the existing remote file."));
+            } else {
+                const SshExecResult publishResult = client.exec(
+                    QStringLiteral("mv -f %1 %2 2>&1")
+                        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(temporaryPath),
+                             LinuxRemoteDeployHelpers::quoteShellArgument(remotePath)));
+                if (publishResult.success && publishResult.exitCode == 0
+                    && verifyUploadedFileIntegrity(client,
+                                                   localPath,
+                                                   localSha256,
+                                                   remotePath,
+                                                   logCallback,
+                                                   &lastError)) {
+                    client.exec(QStringLiteral("rm -f %1 2>&1")
+                                    .arg(LinuxRemoteDeployHelpers::quoteShellArgument(backupPath)));
+                    return true;
+                }
+
+                if (!publishResult.success || publishResult.exitCode != 0) {
+                    lastError = !publishResult.errorMessage.trimmed().isEmpty()
+                        ? publishResult.errorMessage.trimmed()
+                        : (!publishResult.stdErr.trimmed().isEmpty()
+                               ? publishResult.stdErr.trimmed()
+                               : QStringLiteral("Failed to publish the verified remote file."));
+                }
+                client.exec(
+                    QStringLiteral("rm -f %1 2>&1; if [ -f %2 ]; then mv -f %2 %1; fi")
+                        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remotePath),
+                             LinuxRemoteDeployHelpers::quoteShellArgument(backupPath)));
+            }
+        }
+
+        client.exec(QStringLiteral("rm -f %1 2>&1")
+                        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(temporaryPath)));
+        if (attempt < kInitializationUploadMaxAttempts) {
+            appendLog(logCallback, QStringLiteral("Upload or checksum verification failed; retrying ..."));
+        }
+    }
+
+    if (errorMessage != nullptr) {
+        *errorMessage = lastError.isEmpty()
+            ? QStringLiteral("Upload verification failed after %1 attempts.")
+                  .arg(kInitializationUploadMaxAttempts)
+            : lastError;
+    }
+    return false;
+}
+
+bool isAuthenticationError(const QString &errorText)
+{
+    const QString normalized = errorText.trimmed().toLower();
+    return normalized.contains(QStringLiteral("access denied"))
+        || normalized.contains(QStringLiteral("permission denied"))
+        || normalized.contains(QStringLiteral("authentication failed"))
+        || normalized.contains(QStringLiteral("auth fail"))
+        || normalized.contains(QStringLiteral("wrong password"))
+        || normalized.contains(QStringLiteral("password"));
+}
+
+QString normalizeInitializationError(const QString &errorText)
+{
+    return isAuthenticationError(errorText)
+        ? QString::fromUtf8(QByteArray::fromHex("E5AF86E7A081E99499"))
+        : errorText.trimmed();
+}
+
+bool ensureRemotePackageManagerIdle(SshClient &client, QString *errorMessage)
+{
+    const QString command = QStringLiteral(
+        "if { command -v fuser >/dev/null 2>&1 && "
+        "fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock "
+        "/var/cache/apt/archives/lock >/dev/null 2>&1; } || "
+        "pgrep -x apt >/dev/null 2>&1 || pgrep -x apt-get >/dev/null 2>&1 || "
+        "pgrep -x dpkg >/dev/null 2>&1 || pgrep -x unattended-upgr >/dev/null 2>&1; "
+        "then exit 75; else exit 0; fi");
+    const SshExecResult result = client.exec(command);
+    if (result.success && result.exitCode == 0) {
+        return true;
+    }
+    if (errorMessage != nullptr) {
+        *errorMessage = result.exitCode == 75
+            ? trs("Another package installation is currently running. Please wait for it to finish and try again.")
+            : (!result.errorMessage.trimmed().isEmpty()
+                   ? result.errorMessage.trimmed()
+                   : trs("Failed to check the remote package manager state."));
+    }
+    return false;
+}
+
+QString chipTypeDisplayName(LinuxRemoteChipType chipType)
+{
+    switch (chipType) {
+    case LinuxRemoteChipType::RK3562:
+        return QStringLiteral("RK3562");
+    case LinuxRemoteChipType::RK3568:
+        return QStringLiteral("RK3568");
+    case LinuxRemoteChipType::RK3506:
+        return QStringLiteral("RK3506");
+    case LinuxRemoteChipType::RK3288:
+        return QStringLiteral("RK3288");
+    default:
+        return QStringLiteral("Unknown");
+    }
+}
+
+bool readProbeValue(SshClient &client,
+                    const QString &command,
+                    QString *value,
+                    QString *errorMessage)
+{
+    const SshExecResult result = client.exec(command);
+    if (!result.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !result.errorMessage.trimmed().isEmpty()
+                ? result.errorMessage.trimmed()
+                : (!result.stdErr.trimmed().isEmpty() ? result.stdErr.trimmed()
+                                                      : QStringLiteral("Failed to execute remote probe command."));
+        }
+        return false;
+    }
+
+    if (value != nullptr) {
+        *value = result.stdOut.trimmed();
+    }
+    return true;
+}
+
+bool readCommandAvailability(SshClient &client,
+                             const QString &commandName,
+                             bool *available,
+                             QString *errorMessage)
+{
+    QString output;
+    if (!readProbeValue(client, LinuxHostProbe::hasCommandProbeCommand(commandName), &output, errorMessage)) {
+        return false;
+    }
+    if (available != nullptr) {
+        *available = output.trimmed() == QStringLiteral("1");
+    }
+    return true;
+}
+
+bool collectTargetProbe(SshClient &client,
+                        LinuxHostProbeResult *probe,
+                        bool *hasUnzip,
+                        bool *hasBusyBoxUnzip,
+                        QString *errorMessage)
+{
+    if (probe == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Probe result output is not configured.");
+        }
+        return false;
+    }
+
+    if (!readProbeValue(client, LinuxHostProbe::compatibleProbeCommand(), &probe->compatibleText, errorMessage)
+        || !readProbeValue(client, LinuxHostProbe::modelProbeCommand(), &probe->modelText, errorMessage)
+        || !readProbeValue(client, LinuxHostProbe::machineArchProbeCommand(), &probe->machineArch, errorMessage)
+        || !readProbeValue(client, LinuxHostProbe::osReleaseProbeCommand(), &probe->osReleaseText, errorMessage)
+        || !readProbeValue(client, LinuxHostProbe::initProcessProbeCommand(), &probe->initProcessName, errorMessage)) {
+        return false;
+    }
+
+    bool commandAvailable = false;
+    if (!readCommandAvailability(client, QStringLiteral("systemctl"), &commandAvailable, errorMessage)) {
+        return false;
+    }
+    probe->commandAvailability.insert(QStringLiteral("systemctl"), commandAvailable);
+    if (!readCommandAvailability(client, QStringLiteral("dpkg"), &commandAvailable, errorMessage)) {
+        return false;
+    }
+    probe->commandAvailability.insert(QStringLiteral("dpkg"), commandAvailable);
+    if (!readCommandAvailability(client, QStringLiteral("busybox"), &commandAvailable, errorMessage)) {
+        return false;
+    }
+    probe->commandAvailability.insert(QStringLiteral("busybox"), commandAvailable);
+    if (!readCommandAvailability(client, QStringLiteral("unzip"), hasUnzip, errorMessage)) {
+        return false;
+    }
+
+    QString busyBoxUnzipOutput;
+    if (!readProbeValue(client,
+                        LinuxRemoteDeployHelpers::buildBusyBoxUnzipProbeCommand(),
+                        &busyBoxUnzipOutput,
+                        errorMessage)) {
+        return false;
+    }
+    if (hasBusyBoxUnzip != nullptr) {
+        *hasBusyBoxUnzip = busyBoxUnzipOutput.trimmed() == QStringLiteral("1");
+    }
+
+    return true;
+}
+
+LinuxRemoteServiceManagerType detectRemoteServiceManager(SshClient &client, QString *errorMessage)
+{
+    LinuxHostProbeResult probe;
+    if (!readProbeValue(client, LinuxHostProbe::initProcessProbeCommand(), &probe.initProcessName, errorMessage)) {
+        return LinuxRemoteServiceManagerType::Unknown;
+    }
+
+    bool commandAvailable = false;
+    if (!readCommandAvailability(client, QStringLiteral("systemctl"), &commandAvailable, errorMessage)) {
+        return LinuxRemoteServiceManagerType::Unknown;
+    }
+    probe.commandAvailability.insert(QStringLiteral("systemctl"), commandAvailable);
+    if (!readCommandAvailability(client, QStringLiteral("busybox"), &commandAvailable, errorMessage)) {
+        return LinuxRemoteServiceManagerType::Unknown;
+    }
+    probe.commandAvailability.insert(QStringLiteral("busybox"), commandAvailable);
+
+    return analyzeLinuxHostProbe(probe).serviceManagerType;
+}
+
+bool stopRemoteServiceIfPresent(SshClient &client,
+                                const QString &serviceName,
+                                const LogCallback &logCallback,
+                                QString *errorMessage)
+{
+    const LinuxRemoteServiceManagerType managerType = detectRemoteServiceManager(client, errorMessage);
+    const QString stopCommand =
+        LinuxRemoteServiceControlHelpers::buildServiceStopIfExistsCommand(managerType, serviceName);
+    if (stopCommand.trimmed().isEmpty()) {
+        appendLog(logCallback, QStringLiteral("Skipping existing service stop: unsupported service manager."));
+        return true;
+    }
+
+    appendLog(logCallback, QStringLiteral("Stopping existing service if present ..."));
+    const SshExecResult stopResult = client.exec(stopCommand);
+    const QString stdOut = stopResult.stdOut.trimmed();
+    if (stdOut == QStringLiteral("service-not-installed")) {
+        appendLog(logCallback, QStringLiteral("Existing service is not installed."));
+    } else {
+        appendExecOutput(logCallback, QString(), stopResult);
+    }
+    if (!stopResult.success || stopResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !stopResult.errorMessage.trimmed().isEmpty()
+                ? stopResult.errorMessage.trimmed()
+                : (!stopResult.stdErr.trimmed().isEmpty()
+                       ? stopResult.stdErr.trimmed()
+                       : QStringLiteral("Failed to stop existing service before upload."));
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool stopRemoteProcessIfPresent(SshClient &client,
+                                const QString &processName,
+                                const LogCallback &logCallback,
+                                QString *errorMessage)
+{
+    const QString trimmedProcessName = processName.trimmed();
+    if (trimmedProcessName.isEmpty()) {
+        return true;
+    }
+
+    const QString quotedProcessName =
+        LinuxRemoteDeployHelpers::quoteShellArgument(trimmedProcessName);
+    const QString stopCommand = QStringLiteral(
+        "pids=$(pidof %1 2>/dev/null || true); "
+        "if [ -n \"$pids\" ]; then "
+        "kill $pids 2>/dev/null || true; "
+        "i=0; while [ $i -lt 20 ] && pidof %1 >/dev/null 2>&1; do "
+        "sleep 0.1; i=$((i + 1)); done; "
+        "pids=$(pidof %1 2>/dev/null || true); "
+        "if [ -n \"$pids\" ]; then kill -KILL $pids 2>/dev/null || true; fi; "
+        "fi; "
+        "if pidof %1 >/dev/null 2>&1; then "
+        "echo process-still-running; exit 1; "
+        "else echo process-stopped; fi")
+                                    .arg(quotedProcessName);
+
+    appendLog(logCallback,
+              QStringLiteral("Stopping remaining %1 process if present ...")
+                  .arg(trimmedProcessName));
+    const SshExecResult stopResult = client.exec(stopCommand);
+    appendExecOutput(logCallback, QString(), stopResult);
+    if (!stopResult.success || stopResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !stopResult.errorMessage.trimmed().isEmpty()
+                ? stopResult.errorMessage.trimmed()
+                : (!stopResult.stdErr.trimmed().isEmpty()
+                       ? stopResult.stdErr.trimmed()
+                       : QStringLiteral("Failed to stop remaining %1 process before deployment.")
+                             .arg(trimmedProcessName));
+        }
+        return false;
+    }
+    return true;
+}
+
+bool startInstalledServiceAndVerify(const SshConnectionConfig &connectionConfig,
+                                    const QString &serviceName,
+                                    const LogCallback &logCallback,
+                                    const StageCallback &stageCallback,
+                                    QString *errorMessage)
+{
+    reportStage(stageCallback, StartStage, RunningState, trs("Starting service..."));
+    appendLog(logCallback, QStringLiteral("Starting service %1 ...").arg(serviceName.trimmed()));
+
+    LinuxRemoteService remoteService;
+    QString serviceError;
+    const LinuxRemoteServiceControlStatusResult startResult =
+        remoteService.startServiceAndQueryStatus(connectionConfig,
+                                                serviceName,
+                                                kServiceStatusQueryDelayMs,
+                                                &serviceError);
+    appendLog(logCallback, startResult.controlResult.statusText.trimmed());
+    if (startResult.statusQueried) {
+        appendLog(logCallback, startResult.serviceStatus.statusText.trimmed());
+    }
+
+    if (!startResult.controlResult.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !serviceError.trimmed().isEmpty() ? serviceError.trimmed()
+                                                              : startResult.controlResult.errorMessage.trimmed();
+        }
+        reportStage(stageCallback, StartStage, FailedState, errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    if (!startResult.statusQueried) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to query service status after start.");
+        }
+        reportStage(stageCallback, StartStage, FailedState, errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    if (!startResult.serviceStatus.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !startResult.serviceStatus.errorMessage.trimmed().isEmpty()
+                ? startResult.serviceStatus.errorMessage.trimmed()
+                : QStringLiteral("Failed to query service status after start.");
+        }
+        reportStage(stageCallback, StartStage, FailedState, errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    if (!startResult.serviceStatus.exists) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Service %1 was not found after installation.")
+                                .arg(serviceName.trimmed());
+        }
+        reportStage(stageCallback, StartStage, FailedState, errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    if (!startResult.serviceStatus.running) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !startResult.serviceStatus.statusText.trimmed().isEmpty()
+                ? startResult.serviceStatus.statusText.trimmed()
+                : QStringLiteral("Service %1 is not running after start.").arg(serviceName.trimmed());
+        }
+        reportStage(stageCallback, StartStage, FailedState, errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+
+    appendLog(logCallback, QStringLiteral("Service %1 is running.").arg(serviceName.trimmed()));
+    reportStage(stageCallback, StartStage, SucceededState, trs("Service is running."));
+    return true;
+}
+
+bool rebootHost(const QString &targetIp,
+                const LogCallback &logCallback,
+                const StageCallback &stageCallback,
+                QString *errorMessage)
+{
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+
+    appendLog(logCallback, QStringLiteral("Connecting to %1 ...").arg(connectionConfig.host));
+    reportStage(stageCallback, ConnectionStage, RunningState, trs("Connecting..."));
+
+    SshClient client;
+    if (!client.connectToHost(connectionConfig, errorMessage)) {
+        reportStage(stageCallback, ConnectionStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, ConnectionStage, SucceededState, trs("Connected"));
+
+    const SshExecResult rebootResult = client.exec(buildRebootCommand());
+    appendExecOutput(logCallback, QStringLiteral("Issuing reboot command ..."), rebootResult);
+    client.disconnectFromHost();
+    if (!rebootResult.success || rebootResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !rebootResult.errorMessage.trimmed().isEmpty()
+                ? rebootResult.errorMessage.trimmed()
+                : (!rebootResult.stdErr.trimmed().isEmpty()
+                       ? rebootResult.stdErr.trimmed()
+                       : QStringLiteral("Failed to reboot target machine."));
+        }
+        reportStage(stageCallback, StartStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+
+    return true;
+}
+
+bool deployAgentToHost(const QString &targetIp,
+                       const LogCallback &logCallback,
+                       const StageCallback &stageCallback,
+                       QString *errorMessage)
+{
+    const QString localPackage = localAgentPackagePath();
+    const QFileInfo packageInfo(localPackage);
+    if (!packageInfo.exists() || !packageInfo.isFile()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Local package not found: %1").arg(localPackage);
+        }
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+
+    appendLog(logCallback, QStringLiteral("Connecting to %1 ...").arg(connectionConfig.host));
+    reportStage(stageCallback, ConnectionStage, RunningState, trs("Connecting..."));
+
+    SshClient client;
+    if (!client.connectToHost(connectionConfig, errorMessage)) {
+        reportStage(stageCallback, ConnectionStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, ConnectionStage, SucceededState, trs("Connected"));
+    reportStage(stageCallback, ExtractStage, SkippedState, trs("Not required"));
+
+    if (!stopRemoteServiceIfPresent(client, QString::fromLatin1(kServiceName), logCallback, errorMessage)) {
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const SshExecResult mkdirResult = client.exec(QStringLiteral("mkdir -p %1").arg(kRemoteDeployDirectory));
+    appendExecOutput(logCallback, QStringLiteral("Creating remote directory ..."), mkdirResult);
+    if (!mkdirResult.success || mkdirResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !mkdirResult.errorMessage.trimmed().isEmpty()
+                ? mkdirResult.errorMessage.trimmed()
+                : (!mkdirResult.stdErr.trimmed().isEmpty() ? mkdirResult.stdErr.trimmed()
+                                                           : QStringLiteral("Failed to create remote directory."));
+        }
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    appendLog(logCallback, QStringLiteral("Uploading %1 ...").arg(localPackage));
+    if (!uploadFileWithVerification(client,
+                                    localPackage,
+                                    QString::fromLatin1(kRemoteExecutablePath),
+                                    trs("Uploading..."),
+                                    logCallback,
+                                    stageCallback,
+                                    errorMessage)) {
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const SshExecResult chmodResult =
+        client.exec(QStringLiteral("chmod +x %1").arg(QString::fromLatin1(kRemoteExecutablePath)));
+    appendExecOutput(logCallback, QStringLiteral("Marking executable ..."), chmodResult);
+    if (!chmodResult.success || chmodResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !chmodResult.errorMessage.trimmed().isEmpty()
+                ? chmodResult.errorMessage.trimmed()
+                : (!chmodResult.stdErr.trimmed().isEmpty() ? chmodResult.stdErr.trimmed()
+                                                           : QStringLiteral("Failed to chmod uploaded agent."));
+        }
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    client.disconnectFromHost();
+    reportStage(stageCallback, UploadStage, SucceededState, trs("Upload completed"), 100);
+
+    appendLog(logCallback, QStringLiteral("Installing systemd service ..."));
+    reportStage(stageCallback, InstallStage, RunningState, trs("Installing service..."));
+    LinuxRemoteGeneratedServiceRequest serviceRequest;
+    serviceRequest.serviceName = QString::fromLatin1(kServiceName);
+    serviceRequest.serviceDescription = QStringLiteral("FogThing Agent Service");
+    serviceRequest.remoteTempDir = QString::fromLatin1(kRemoteTempDirectory);
+    serviceRequest.targetExecutablePath = QString::fromLatin1(kRemoteExecutablePath);
+    serviceRequest.workingDirectory = QString::fromLatin1(kRemoteDeployDirectory);
+    serviceRequest.environmentVariables = QStringList{
+        QStringLiteral("LD_LIBRARY_PATH=/usr/tnlib:/home/tn")};
+    serviceRequest.enableOnBoot = true;
+    serviceRequest.startAfterInstall = false;
+
+    LinuxRemoteService remoteService;
+    QString serviceError;
+    const LinuxRemoteServiceInstallResult installResult =
+        remoteService.installGeneratedService(connectionConfig, serviceRequest, &serviceError);
+    appendLog(logCallback, installResult.statusText.trimmed());
+    if (!installResult.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !serviceError.trimmed().isEmpty() ? serviceError.trimmed()
+                                                              : installResult.errorMessage.trimmed();
+        }
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, InstallStage, SucceededState, trs("Service installed"));
+
+    return startInstalledServiceAndVerify(connectionConfig,
+                                          QString::fromLatin1(kServiceName),
+                                          logCallback,
+                                          stageCallback,
+                                          errorMessage);
+}
+
+bool deployRuntimeLibraryToHost(const QString &targetIp,
+                                const LogCallback &logCallback,
+                                const StageCallback &stageCallback,
+                                QString *errorMessage)
+{
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+
+    appendLog(logCallback, QStringLiteral("Connecting to %1 ...").arg(connectionConfig.host));
+    reportStage(stageCallback, ConnectionStage, RunningState, trs("Connecting..."));
+
+    SshClient client;
+    if (!client.connectToHost(connectionConfig, errorMessage)) {
+        reportStage(stageCallback, ConnectionStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, ConnectionStage, SucceededState, trs("Connected"));
+
+    LinuxHostProbeResult probe;
+    bool hasUnzip = false;
+    bool hasBusyBoxUnzip = false;
+    if (!collectTargetProbe(client, &probe, &hasUnzip, &hasBusyBoxUnzip, errorMessage)) {
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const LinuxRemoteTargetProfile profile = analyzeLinuxHostProbe(probe);
+    const QString localPackage = localRuntimePackagePath(profile.chipType);
+    const QString runtimePackageFileName = linuxRuntimePackageFileName(profile.chipType);
+    if (runtimePackageFileName.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Unsupported target chip: %1").arg(chipTypeDisplayName(profile.chipType));
+        }
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const QFileInfo packageInfo(localPackage);
+    if (!packageInfo.exists() || !packageInfo.isFile()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Local package not found: %1").arg(localPackage);
+        }
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    if (!hasUnzip && !hasBusyBoxUnzip) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Target host does not support unzip.");
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    appendLog(logCallback, QStringLiteral("Detected target chip: %1").arg(chipTypeDisplayName(profile.chipType)));
+    appendLog(logCallback, QStringLiteral("Selected runtime package: %1").arg(runtimePackageFileName));
+
+    const QString remoteZipPath =
+        LinuxRemoteDeployHelpers::buildRemoteZipFilePath(localPackage, QString::fromLatin1(kRemoteTempDirectory));
+
+    appendLog(logCallback, QStringLiteral("Uploading %1 ...").arg(localPackage));
+    if (!uploadFileWithVerification(client,
+                                    localPackage,
+                                    remoteZipPath,
+                                    trs("Uploading..."),
+                                    logCallback,
+                                    stageCallback,
+                                    errorMessage)) {
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, UploadStage, SucceededState, trs("Upload completed"), 100);
+
+    // Stage and validate the package before stopping the live service.  The
+    // runtime directory also contains project data and must never be removed.
+    const QString upgradeId = QUuid::createUuid().toString(QUuid::Id128);
+    const QString stageDirectory = QStringLiteral("/tmp/tn-runtime-upgrade-%1").arg(upgradeId);
+    const QString backupDirectory = QStringLiteral("/home/tn/.tn-runtime-backup-%1").arg(upgradeId);
+    const auto quote = [](const QString &path) {
+        return LinuxRemoteDeployHelpers::quoteShellArgument(path);
+    };
+    reportStage(stageCallback, ExtractStage, RunningState, trs("Preparing runtime files..."));
+    const QString prepareTargetCommand = QStringLiteral("mkdir -m 700 %1 2>&1")
+                                             .arg(quote(stageDirectory));
+    const SshExecResult prepareTargetResult = client.exec(prepareTargetCommand);
+    appendExecOutput(logCallback, QStringLiteral("Preparing runtime directory ..."), prepareTargetResult);
+    if (!prepareTargetResult.success || prepareTargetResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !prepareTargetResult.errorMessage.trimmed().isEmpty()
+                ? prepareTargetResult.errorMessage.trimmed()
+                : (!prepareTargetResult.stdErr.trimmed().isEmpty()
+                       ? prepareTargetResult.stdErr.trimmed()
+                       : QStringLiteral("Failed to prepare runtime directory."));
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const QString unzipCommand = LinuxRemoteDeployHelpers::buildUnzipCommand(
+        hasUnzip, hasBusyBoxUnzip, remoteZipPath, stageDirectory);
+    const SshExecResult unzipResult = client.exec(unzipCommand);
+    appendExecOutput(logCallback, QStringLiteral("Extracting runtime package ..."), unzipResult);
+    const bool backslashPathWarningOnly = isBackslashPathSeparatorWarningOnly(unzipResult);
+    if (!backslashPathWarningOnly && (!unzipResult.success || unzipResult.exitCode != 0)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !unzipResult.errorMessage.trimmed().isEmpty()
+                ? unzipResult.errorMessage.trimmed()
+                : (!unzipResult.stdErr.trimmed().isEmpty()
+                       ? unzipResult.stdErr.trimmed()
+                       : (!unzipResult.stdOut.trimmed().isEmpty()
+                              ? unzipResult.stdOut.trimmed()
+                              : QStringLiteral("Failed to extract runtime package.")));
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    if (backslashPathWarningOnly) {
+        appendLog(logCallback,
+                  QStringLiteral("Runtime package extracted successfully; ignored the ZIP path-separator warning."));
+    }
+
+    const QString stagedExecutable = stageDirectory + QStringLiteral("/tn_app");
+    const QString stagedInferenceLibrary = stageDirectory + QStringLiteral("/libtn_rk_ai.so");
+    QString validateCommand = QStringLiteral("test -f %1 && test -s %1")
+                                  .arg(quote(stagedExecutable));
+    // The inference module is optional. Required ELF dependencies are checked
+    // by the target loader below, not inferred merely from the chip model.
+    validateCommand += QStringLiteral(" && { if test -e %1; then test -f %1 && test -s %1; else true; fi; }")
+        .arg(quote(stagedInferenceLibrary));
+    const SshExecResult validateResult = client.exec(validateCommand + QStringLiteral(" 2>&1"));
+    if (!validateResult.success || validateResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Runtime package has no tn_app or contains an invalid inference library.");
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const bool fixedLayout = LinuxHmiRuntimeLayout::usesFixedLibraries(profile.chipType);
+    if (fixedLayout) {
+        const QStringList checks{
+            LinuxHmiRuntimeLayout::dependencyPreflightCommand(profile.chipType),
+            LinuxHmiRuntimeLayout::ownedServicePreflightCommand(profile.chipType, profile.serviceManagerType),
+            LinuxHmiRuntimeLayout::stagedExecutablePreflightCommand(profile.chipType, stagedExecutable)};
+        for (const QString &command : checks) {
+            const SshExecResult check = client.exec(command);
+            if (!check.success || check.exitCode != 0 || check.stdOut.contains(QStringLiteral("not found"))) {
+                if (errorMessage) *errorMessage = QStringLiteral("TN fixed dependencies are not ready. "
+                    "Install the matching one-key package before upgrading the app: %1")
+                    .arg((check.stdOut + QLatin1Char('\n') + check.stdErr).trimmed());
+                reportStage(stageCallback, ExtractStage, FailedState,
+                            errorMessage ? *errorMessage : QString());
+                client.disconnectFromHost();
+                return false;
+            }
+        }
+    }
+    reportStage(stageCallback, ExtractStage, SucceededState, trs("Extraction completed"));
+
+    reportStage(stageCallback, InstallStage, RunningState, trs("Backing up current runtime..."));
+    const QString liveInferenceLibrary = QStringLiteral("/home/tn/libtn_rk_ai.so");
+    const QString libraryDropIn = QStringLiteral("/etc/systemd/system/tn_app.service.d/30-tn-fixed-libraries.conf");
+    const bool systemdFixedLayout = fixedLayout && profile.serviceManagerType == LinuxRemoteServiceManagerType::Systemd;
+    QString backupCommand = QStringLiteral(
+        "mkdir -p %1 && mkdir -m 700 %2 && "
+        "if test -f %3; then cp -p %3 %2/tn_app; fi && "
+        "if test -f %4; then cp -p %4 %2/libtn_rk_ai.so; fi 2>&1")
+        .arg(quote(QString::fromLatin1(kRuntimeDeployDirectory)), quote(backupDirectory),
+             quote(QString::fromLatin1(kRuntimeExecutablePath)), quote(liveInferenceLibrary));
+    if (systemdFixedLayout) {
+        backupCommand += QStringLiteral(" && { if test -f %1; then cp -p %1 %2/runtime-library-paths.conf; fi; }")
+            .arg(quote(libraryDropIn), quote(backupDirectory));
+    }
+    const SshExecResult backupResult = client.exec(backupCommand);
+    if (!backupResult.success || backupResult.exitCode != 0) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Failed to back up current runtime: %1")
+            .arg(backupResult.stdErr.trimmed());
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    appendLog(logCallback, QStringLiteral("Previous runtime backed up to %1").arg(backupDirectory));
+    auto rollbackRuntime = [&]() {
+        if (systemdFixedLayout) {
+            const QString restorePaths = QStringLiteral(
+                "if test -f %1/runtime-library-paths.conf; then install -m 644 %1/runtime-library-paths.conf %2; "
+                "else rm -f %2; fi; systemctl daemon-reload")
+                .arg(quote(backupDirectory), quote(libraryDropIn));
+            appendExecOutput(logCallback, QStringLiteral("Restoring runtime library paths ..."), client.exec(restorePaths));
+        }
+        const QString rollbackCommand = QStringLiteral(
+            "set -e; if test -f %1/tn_app; then install -m 755 %1/tn_app %2; fi; "
+            "if test -f %1/libtn_rk_ai.so; then install -m 755 %1/libtn_rk_ai.so %3; "
+            "else rm -f %3; fi; %4")
+            .arg(quote(backupDirectory), quote(QString::fromLatin1(kRuntimeExecutablePath)),
+                 quote(liveInferenceLibrary),
+                 LinuxRemoteServiceControlHelpers::buildServiceControlCommand(
+                     profile.serviceManagerType, QString::fromLatin1(kRuntimeServiceName), QStringLiteral("start")));
+        const SshExecResult result = client.exec(rollbackCommand);
+        appendExecOutput(logCallback, QStringLiteral("Restoring previous runtime ..."), result);
+        if ((!result.success || result.exitCode != 0) && errorMessage != nullptr) {
+            *errorMessage += QStringLiteral("; rollback failed: %1").arg(result.stdErr.trimmed());
+        }
+    };
+    if (!stopRemoteServiceIfPresent(client, QString::fromLatin1(kRuntimeServiceName),
+                                    logCallback, errorMessage)
+        || !stopRemoteProcessIfPresent(client, QStringLiteral("tn_app"),
+                                       logCallback, errorMessage)) {
+        rollbackRuntime();
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    const QString installCommand = QStringLiteral(
+        "if ! test -f %4; then cp -an %1/. %2/ || exit 1; fi && "
+        "install -m 755 %3 %4 && "
+        "if test -f %5; then install -m 755 %5 %6; fi 2>&1")
+        .arg(quote(stageDirectory), quote(QString::fromLatin1(kRuntimeDeployDirectory)),
+             quote(stagedExecutable), quote(QString::fromLatin1(kRuntimeExecutablePath)),
+             quote(stagedInferenceLibrary), quote(liveInferenceLibrary));
+    const SshExecResult copyResult = client.exec(installCommand);
+    appendExecOutput(logCallback, QStringLiteral("Installing runtime files ..."), copyResult);
+    if (!copyResult.success || copyResult.exitCode != 0) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Runtime file installation failed: %1")
+            .arg(copyResult.stdErr.trimmed());
+        rollbackRuntime();
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    appendLog(logCallback, QStringLiteral("Installing runtime service ..."));
+    reportStage(stageCallback, InstallStage, RunningState, trs("Installing service..."));
+
+    if (fixedLayout) {
+        // A one-key install owns display mode, WebEngine/GStreamer and service
+        // environment. App-only upgrades must not regenerate that definition.
+        if (systemdFixedLayout) {
+            const QString candidate = libraryDropIn + QStringLiteral(".new-") + upgradeId;
+            const QString installPaths = QStringLiteral(
+                "mkdir -p /etc/systemd/system/tn_app.service.d && printf '%s' %1 > %2 "
+                "&& chmod 644 %2 && mv -f %2 %3 && systemctl daemon-reload")
+                .arg(quote(LinuxHmiRuntimeLayout::systemdLibraryEnvironment(profile.chipType)),
+                     quote(candidate), quote(libraryDropIn));
+            const SshExecResult pathsResult = client.exec(installPaths);
+            if (!pathsResult.success || pathsResult.exitCode != 0) {
+                if (errorMessage) *errorMessage = QStringLiteral("Could not update runtime library paths: %1")
+                    .arg((pathsResult.stdOut + pathsResult.stdErr).trimmed());
+                rollbackRuntime();
+                client.disconnectFromHost();
+                return false;
+            }
+        }
+        appendLog(logCallback, QStringLiteral("Keeping the installed TN service and display backend; fixed-library paths use /usr/tnlib."));
+        reportStage(stageCallback, InstallStage, SucceededState, trs("Service installed"));
+        const bool started = startInstalledServiceAndVerify(connectionConfig,
+            QString::fromLatin1(kRuntimeServiceName), logCallback, stageCallback, errorMessage);
+        if (!started) rollbackRuntime();
+        client.disconnectFromHost();
+        return started;
+    }
+
+    LinuxRemoteGeneratedServiceRequest serviceRequest;
+    serviceRequest.serviceName = QString::fromLatin1(kRuntimeServiceName);
+    serviceRequest.serviceDescription = QStringLiteral("TN Runtime Service");
+    serviceRequest.remoteTempDir = QString::fromLatin1(kRemoteTempDirectory);
+    serviceRequest.targetExecutablePath = QString::fromLatin1(kRuntimeExecutablePath);
+    serviceRequest.workingDirectory = QString::fromLatin1(kRuntimeDeployDirectory);
+    serviceRequest.environmentVariables = QStringList{
+        QStringLiteral("DISPLAY=:0"),
+        QStringLiteral("XAUTHORITY=/home/tn/.Xauthority"),
+        QStringLiteral("QT_QPA_PLATFORM=xcb"),
+        QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH=/home/tn/plugins"),
+        QStringLiteral("LD_LIBRARY_PATH=/home/tn"),
+        QStringLiteral("QTWEBENGINE_DISABLE_SANDBOX=1")
+    };
+    serviceRequest.enableOnBoot = true;
+    serviceRequest.startAfterInstall = false;
+
+    LinuxRemoteService remoteService;
+    QString serviceError;
+    const LinuxRemoteServiceInstallResult installResult =
+        remoteService.installGeneratedService(connectionConfig, serviceRequest, &serviceError);
+    appendLog(logCallback, installResult.statusText.trimmed());
+    if (!installResult.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !serviceError.trimmed().isEmpty() ? serviceError.trimmed()
+                                                              : installResult.errorMessage.trimmed();
+        }
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        rollbackRuntime();
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, InstallStage, SucceededState, trs("Service installed"));
+
+    const bool started = startInstalledServiceAndVerify(connectionConfig,
+                                                        QString::fromLatin1(kRuntimeServiceName),
+                                                        logCallback, stageCallback, errorMessage);
+    if (!started) rollbackRuntime();
+    client.disconnectFromHost();
+    return started;
+}
+
+bool deployPrintPackageToHost(const QString &targetIp,
+                              const QString &profileId,
+                              const LogCallback &logCallback,
+                              const StageCallback &stageCallback,
+                              QString *errorMessage)
+{
+    const QVector<PrintProfileSpec> profiles = printProfileSpecs();
+    const PrintProfileSpec *profile = findPrintProfile(profileId, profiles);
+    if (profile == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Unknown printing profile: %1").arg(profileId);
+        }
+        return false;
+    }
+
+    const QString localPackage = localPrintPackagePath(*profile);
+    const QFileInfo packageInfo(localPackage);
+    if (!packageInfo.exists() || !packageInfo.isFile()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Local package not found: %1").arg(localPackage);
+        }
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+    SshClient client;
+    reportStage(stageCallback, ConnectionStage, RunningState, trs("Connecting..."));
+    if (!client.connectToHost(connectionConfig, errorMessage)) {
+        reportStage(stageCallback, ConnectionStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, ConnectionStage, SucceededState, trs("Connected"));
+
+    if (!ensureRemotePackageManagerIdle(client, errorMessage)) {
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const QString remoteZipPath = QStringLiteral("/tmp/") + profile->archiveFileName;
+    const QString remoteDirectory = QString::fromLatin1(kRemotePrintDirectory);
+    const QString cleanupCommand = QStringLiteral("rm -rf %1 %2")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory),
+             LinuxRemoteDeployHelpers::quoteShellArgument(remoteZipPath));
+    const auto cleanupRemoteFiles = [&]() {
+        const SshExecResult cleanupResult = client.exec(cleanupCommand);
+        appendExecOutput(logCallback, QStringLiteral("Cleaning temporary printing package ..."), cleanupResult);
+    };
+
+    LinuxHostProbeResult probe;
+    bool hasUnzip = false;
+    bool hasBusyBoxUnzip = false;
+    if (!collectTargetProbe(client, &probe, &hasUnzip, &hasBusyBoxUnzip, errorMessage)) {
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    const QString osId = LinuxHostProbe::osReleaseValue(probe.osReleaseText, QStringLiteral("ID")).toLower();
+    const QString osVersion = LinuxHostProbe::osReleaseValue(probe.osReleaseText,
+                                                             QStringLiteral("VERSION_ID"));
+    const QString machineArch = probe.machineArch.trimmed().toLower();
+    QString packageArchitecture;
+    if (!readProbeValue(client, QStringLiteral("dpkg --print-architecture"),
+                        &packageArchitecture, errorMessage)) {
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    if (osId != QStringLiteral("debian") || osVersion != QStringLiteral("11")
+        || packageArchitecture.trimmed() != QStringLiteral("arm64")
+        || (machineArch != QStringLiteral("aarch64") && machineArch != QStringLiteral("arm64"))) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral(
+                "Printing packages require Debian 11 ARM64; target is %1 %2 %3 (%4).")
+                                .arg(osId, osVersion, machineArch, packageArchitecture.trimmed());
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    if (!hasUnzip && !hasBusyBoxUnzip) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Target host does not support unzip.");
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+
+    QStringList installedProfiles;
+    if (!queryInstalledPrintProfiles(client, &installedProfiles, errorMessage)) {
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    if (installedProfiles.contains(profileId)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("The selected printing profile is already installed.");
+        }
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+
+    cleanupRemoteFiles();
+    if (!uploadFileWithVerification(client,
+                                    localPackage,
+                                    remoteZipPath,
+                                    trs("Uploading..."),
+                                    logCallback,
+                                    stageCallback,
+                                    errorMessage)) {
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, UploadStage, SucceededState, trs("Upload completed"), 100);
+
+    reportStage(stageCallback, ExtractStage, RunningState, trs("Extracting printing package..."));
+    const SshExecResult prepareResult = client.exec(
+        QStringLiteral("rm -rf %1 && mkdir -p %1")
+            .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory)));
+    const QString unzipCommand = LinuxRemoteDeployHelpers::buildUnzipCommand(
+        hasUnzip, hasBusyBoxUnzip, remoteZipPath, remoteDirectory);
+    const QString extractAndValidateCommand = QStringLiteral(
+        "%1 && test \"$(cat %2/profile.txt)\" = %3")
+        .arg(unzipCommand,
+             LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory),
+             LinuxRemoteDeployHelpers::quoteShellArgument(profile->id));
+    const SshExecResult unzipResult = prepareResult.success && prepareResult.exitCode == 0
+        ? client.exec(extractAndValidateCommand)
+        : prepareResult;
+    appendExecOutput(logCallback, QStringLiteral("Extracting printing package ..."), unzipResult);
+    if (!unzipResult.success || unzipResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !unzipResult.errorMessage.trimmed().isEmpty()
+                ? unzipResult.errorMessage.trimmed()
+                : (!unzipResult.stdErr.trimmed().isEmpty()
+                       ? unzipResult.stdErr.trimmed()
+                       : QStringLiteral("Failed to extract printing package."));
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, ExtractStage, SucceededState, trs("Extraction completed"));
+
+    if (!ensureRemotePackageManagerIdle(client, errorMessage)) {
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+
+    reportStage(stageCallback, InstallStage, RunningState, trs("Installing printing packages..."));
+    const QString installCommand = QStringLiteral(
+        "set -e; "
+        "cd %1/packages; "
+        "sha256sum -c ../SHA256SUMS; "
+        "export DEBIAN_FRONTEND=noninteractive; "
+        "package_names=$(for package_file in ./*.deb; do dpkg-deb -f \"$package_file\" Package; done); "
+        "test -n \"$package_names\"; "
+        "dpkg --unpack --force-confold ./*.deb 2>&1; "
+        "configured=0; "
+        "for attempt in 1 2 3; do "
+        "if dpkg --configure --force-confold $package_names 2>&1; then configured=1; break; fi; "
+        "done; "
+        "test \"$configured\" = 1")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory));
+    const SshExecResult installResult = client.exec(installCommand);
+    appendExecOutput(logCallback, QStringLiteral("Installing printing packages ..."), installResult);
+    if (!installResult.success || installResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !installResult.errorMessage.trimmed().isEmpty()
+                ? installResult.errorMessage.trimmed()
+                : (!installResult.stdErr.trimmed().isEmpty()
+                       ? installResult.stdErr.trimmed()
+                       : installResult.stdOut.trimmed());
+        }
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        cleanupRemoteFiles();
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, InstallStage, SucceededState, trs("Printing packages installed"));
+    cleanupRemoteFiles();
+
+    reportStage(stageCallback, StartStage, RunningState, trs("Starting printing services..."));
+    const SshExecResult startResult = client.exec(QStringLiteral(
+        "systemctl enable --now cups.service avahi-daemon.service 2>&1 && "
+        "systemctl restart cups.service 2>&1 && systemctl is-active --quiet cups.service"));
+    appendExecOutput(logCallback, QStringLiteral("Starting printing services ..."), startResult);
+    client.disconnectFromHost();
+    if (!startResult.success || startResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !startResult.errorMessage.trimmed().isEmpty()
+                ? startResult.errorMessage.trimmed()
+                : (!startResult.stdErr.trimmed().isEmpty()
+                       ? startResult.stdErr.trimmed()
+                       : QStringLiteral("CUPS did not start successfully."));
+        }
+        reportStage(stageCallback, StartStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, StartStage, SucceededState, trs("Printing services are running."));
+    return true;
+}
+
+bool deployVncPackageToHost(const QString &targetIp,
+                            const LogCallback &logCallback,
+                            const StageCallback &stageCallback,
+                            QString *errorMessage)
+{
+    SshConnectionConfig connectionConfig = buildDefaultSshConfig();
+    connectionConfig.host = targetIp.trimmed();
+    SshClient client;
+    reportStage(stageCallback, ConnectionStage, RunningState, trs("Connecting for VNC installation..."));
+    if (!client.connectToHost(connectionConfig, errorMessage)) {
+        reportStage(stageCallback, ConnectionStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    reportStage(stageCallback, ConnectionStage, SucceededState, trs("Connected for VNC installation"));
+
+    if (!ensureRemotePackageManagerIdle(client, errorMessage)) {
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    LinuxHostProbeResult probe;
+    bool hasUnzip = false;
+    bool hasBusyBoxUnzip = false;
+    if (!collectTargetProbe(client, &probe, &hasUnzip, &hasBusyBoxUnzip, errorMessage)) {
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    QString packageArchitecture;
+    if (!readProbeValue(client, QStringLiteral("dpkg --print-architecture"),
+                        &packageArchitecture, errorMessage)) {
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    const QString osId = LinuxHostProbe::osReleaseValue(probe.osReleaseText,
+                                                         QStringLiteral("ID")).toLower();
+    const QString osVersion = LinuxHostProbe::osReleaseValue(probe.osReleaseText,
+                                                              QStringLiteral("VERSION_ID"));
+    const QString machineArch = probe.machineArch.trimmed().toLower();
+    if (osId != QStringLiteral("debian")
+        || (osVersion != QStringLiteral("11") && osVersion != QStringLiteral("12"))
+        || packageArchitecture.trimmed() != QStringLiteral("arm64")
+        || (machineArch != QStringLiteral("aarch64") && machineArch != QStringLiteral("arm64"))) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("VNC packages require Debian 11/12 ARM64; target is %1 %2 %3 (%4).")
+                                .arg(osId, osVersion, machineArch, packageArchitecture.trimmed());
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    if (!hasUnzip && !hasBusyBoxUnzip) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Target host does not support unzip.");
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+
+    const QString localPackage = localVncPackagePath(osVersion);
+    const QFileInfo packageInfo(localPackage);
+    if (!packageInfo.exists() || !packageInfo.isFile()) {
+        if (errorMessage != nullptr)
+            *errorMessage = QStringLiteral("Local VNC package not found: %1").arg(localPackage);
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.disconnectFromHost();
+        return false;
+    }
+    const QString remoteZipPath = QStringLiteral("/tmp/") + packageInfo.fileName();
+    const QString remoteDirectory = QString::fromLatin1(kRemoteVncDirectory);
+    const QString cleanupCommand = QStringLiteral("rm -rf %1 %2")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory),
+             LinuxRemoteDeployHelpers::quoteShellArgument(remoteZipPath));
+    client.exec(cleanupCommand);
+
+    if (!uploadFileWithVerification(client,
+                                    localPackage,
+                                    remoteZipPath,
+                                    trs("Uploading VNC package..."),
+                                    logCallback,
+                                    stageCallback,
+                                    errorMessage)) {
+        reportStage(stageCallback, UploadStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.exec(cleanupCommand);
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, UploadStage, SucceededState, trs("VNC package uploaded"), 100);
+
+    reportStage(stageCallback, ExtractStage, RunningState, trs("Extracting VNC package..."));
+    const SshExecResult prepareResult = client.exec(
+        QStringLiteral("rm -rf %1 && mkdir -p %1")
+            .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory)));
+    const QString unzipCommand = LinuxRemoteDeployHelpers::buildUnzipCommand(
+        hasUnzip, hasBusyBoxUnzip, remoteZipPath, remoteDirectory);
+    const QString extractAndValidateCommand = QStringLiteral(
+        "%1 && test \"$(cat %2/profile.txt)\" = vnc")
+        .arg(unzipCommand, LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory));
+    const SshExecResult unzipResult = prepareResult.success && prepareResult.exitCode == 0
+        ? client.exec(extractAndValidateCommand)
+        : prepareResult;
+    if (!unzipResult.success || unzipResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !unzipResult.stdErr.trimmed().isEmpty()
+                ? unzipResult.stdErr.trimmed() : QStringLiteral("Failed to extract VNC package.");
+        }
+        reportStage(stageCallback, ExtractStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.exec(cleanupCommand);
+        client.disconnectFromHost();
+        return false;
+    }
+    reportStage(stageCallback, ExtractStage, SucceededState, trs("VNC package extracted"));
+
+    if (!ensureRemotePackageManagerIdle(client, errorMessage)) {
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.exec(cleanupCommand);
+        client.disconnectFromHost();
+        return false;
+    }
+
+    reportStage(stageCallback, InstallStage, RunningState, trs("Installing VNC packages..."));
+    const QString installCommand = QStringLiteral(
+        "set -e; "
+        "cd %1/packages; "
+        "sha256sum -c ../SHA256SUMS; "
+        "export DEBIAN_FRONTEND=noninteractive; "
+        "package_names=; set --; "
+        "for package_file in ./*.deb; do "
+        "package_name=$(dpkg-deb -f \"$package_file\" Package); "
+        "package_version=$(dpkg-deb -f \"$package_file\" Version); "
+        "installed_status=$(dpkg-query -W -f='${db:Status-Status}' \"$package_name\" 2>/dev/null || true); "
+        "installed_version=$(dpkg-query -W -f='${Version}' \"$package_name\" 2>/dev/null || true); "
+        "if [ \"$installed_status\" = installed ] "
+        "&& dpkg --compare-versions \"$installed_version\" ge \"$package_version\"; then "
+        "echo \"Skipping installed package: $package_name $installed_version\"; "
+        "else set -- \"$@\" \"$package_file\"; package_names=\"$package_names $package_name\"; fi; "
+        "done; "
+        "if [ \"$#\" -gt 0 ]; then "
+        "dpkg --unpack --force-confold \"$@\" 2>&1; configured=0; "
+        "for attempt in 1 2 3; do "
+        "if dpkg --configure --force-confold $package_names 2>&1; then configured=1; break; fi; "
+        "done; test \"$configured\" = 1; fi; "
+        "install -d -m 700 /root/.vnc; "
+        "if [ ! -s /root/.vnc/passwd ]; then "
+        "printf '%2\\n' | /usr/bin/vncpasswd -f > /root/.vnc/passwd; "
+        "chmod 600 /root/.vnc/passwd; fi")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirectory),
+             QString::fromLatin1(kSshPassword));
+    const SshExecResult installResult = client.exec(installCommand);
+    appendExecOutput(logCallback, QStringLiteral("Installing VNC packages ..."), installResult);
+    if (!installResult.success || installResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !installResult.stdErr.trimmed().isEmpty()
+                ? installResult.stdErr.trimmed() : installResult.stdOut.trimmed();
+        }
+        reportStage(stageCallback, InstallStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        client.exec(cleanupCommand);
+        client.disconnectFromHost();
+        return false;
+    }
+    const SshExecResult authorityResult = client.exec(QStringLiteral(
+        "auth=$(ps -eo args | awk '/[X]org .*:0/ {for(i=1;i<NF;i++) if($i==\"-auth\") {print $(i+1); exit}}'); "
+        "for candidate in \"$auth\" /home/tn/.Xauthority /run/lightdm/root/:0 /var/run/lightdm/root/:0 /root/.Xauthority; do "
+        "if [ -n \"$candidate\" ] && [ -r \"$candidate\" ]; then printf '%s\\n' \"$candidate\"; break; fi; done"));
+    const QString xAuthority = authorityResult.success && authorityResult.exitCode == 0
+        ? authorityResult.stdOut.trimmed() : QString();
+    client.exec(cleanupCommand);
+    client.disconnectFromHost();
+    reportStage(stageCallback, InstallStage, SucceededState, trs("VNC packages installed"));
+
+    LinuxRemoteGeneratedServiceRequest serviceRequest;
+    serviceRequest.serviceName = QString::fromLatin1(kVncServiceName);
+    serviceRequest.serviceDescription = QStringLiteral("TN VNC Remote Desktop Service");
+    serviceRequest.remoteTempDir = QString::fromLatin1(kRemoteTempDirectory);
+    serviceRequest.targetExecutablePath = QStringLiteral("/usr/bin/x0vncserver");
+    serviceRequest.workingDirectory = QStringLiteral("/root/.vnc");
+    serviceRequest.arguments = QStringList{
+        QStringLiteral("-fg"), QStringLiteral("-localhost no"), QStringLiteral("-display :0"),
+        QStringLiteral("-PasswordFile /root/.vnc/passwd"), QStringLiteral("-SecurityTypes VncAuth"),
+        QStringLiteral("-AlwaysShared"), QStringLiteral("-AcceptKeyEvents=1"),
+        QStringLiteral("-AcceptPointerEvents=1"), QStringLiteral("-rfbport 5900")};
+    if (osVersion == QStringLiteral("11")) {
+        serviceRequest.arguments << QStringLiteral("-AcceptCutText=0") << QStringLiteral("-SendCutText=0");
+    }
+    serviceRequest.environmentVariables = QStringList{
+        QStringLiteral("HOME=/root"), QStringLiteral("USER=root"), QStringLiteral("DISPLAY=:0")};
+    if (!xAuthority.isEmpty()) serviceRequest.environmentVariables << QStringLiteral("XAUTHORITY=") + xAuthority;
+    serviceRequest.enableOnBoot = true;
+    serviceRequest.startAfterInstall = false;
+
+    reportStage(stageCallback, StartStage, RunningState, trs("Installing and starting VNC service..."));
+    LinuxRemoteService remoteService;
+    QString serviceError;
+    const LinuxRemoteServiceInstallResult serviceResult =
+        remoteService.installGeneratedService(connectionConfig, serviceRequest, &serviceError);
+    if (!serviceResult.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !serviceError.trimmed().isEmpty()
+                ? serviceError.trimmed() : serviceResult.errorMessage.trimmed();
+        }
+        reportStage(stageCallback, StartStage, FailedState,
+                    errorMessage != nullptr ? *errorMessage : QString());
+        return false;
+    }
+    return startInstalledServiceAndVerify(connectionConfig,
+                                          QString::fromLatin1(kVncServiceName),
+                                          logCallback, stageCallback, errorMessage);
+}
+
+} // namespace
+
+InitializeTerminalDeviceDialog::InitializeTerminalDeviceDialog(const TerminalDeviceRecord &device,
+                                                               QWidget *parent)
+    : QDialog(parent)
+{
+    buildUi(device);
+}
+
+QString InitializeTerminalDeviceDialog::defaultTargetIp(const TerminalDeviceRecord &device)
+{
+    for (const QString &candidate : {device.lastConnectedIp, device.ip1, device.ip2, device.wifiIp}) {
+        const QString ip = candidate.trimmed();
+        if (!ip.isEmpty()) {
+            return ip;
+        }
+    }
+    return {};
+}
+
+void InitializeTerminalDeviceDialog::reject()
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress) {
+        return;
+    }
+    QDialog::reject();
+}
+
+QString InitializeTerminalDeviceDialog::selectedPrintProfileId() const
+{
+    return m_printProfileComboBox != nullptr
+        ? m_printProfileComboBox->currentData().toString()
+        : QString();
+}
+
+void InitializeTerminalDeviceDialog::updatePrintProfileItems()
+{
+    if (m_printProfileComboBox == nullptr) {
+        return;
+    }
+    auto *model = qobject_cast<QStandardItemModel *>(m_printProfileComboBox->model());
+    int noInstallationIndex = -1;
+    int firstAvailableIndex = -1;
+    for (int index = 0; index < m_printProfileComboBox->count(); ++index) {
+        const QString profileId = m_printProfileComboBox->itemData(index).toString();
+        const QString displayName = m_printProfileComboBox->itemData(index, Qt::UserRole + 1).toString();
+        const bool noInstallation = profileId == QString::fromLatin1(kNoPrintProfileId);
+        const bool installed = m_printProfilesDetected
+            && m_installedPrintProfileIds.contains(profileId);
+        m_printProfileComboBox->setItemText(
+            index, installed ? trs("%1 (Installed)").arg(displayName) : displayName);
+        if (model != nullptr && model->item(index) != nullptr) {
+            const bool available = noInstallation || (m_printProfilesDetected && !installed);
+            model->item(index)->setEnabled(available);
+            model->item(index)->setSelectable(available);
+        }
+        if (noInstallation) {
+            noInstallationIndex = index;
+        } else if (m_printProfilesDetected && !installed && firstAvailableIndex < 0) {
+            firstAvailableIndex = index;
+        }
+    }
+    const int selectedIndex = firstAvailableIndex >= 0
+        ? firstAvailableIndex
+        : noInstallationIndex;
+    if (selectedIndex >= 0) {
+        m_printProfileComboBox->setCurrentIndex(selectedIndex);
+    } else {
+        m_printProfileComboBox->setCurrentIndex(-1);
+    }
+}
+
+void InitializeTerminalDeviceDialog::resetVncState()
+{
+    m_vncDetected = false;
+    m_vncInstalled = false;
+    m_vncRunning = false;
+    if (m_vncStatusLabel != nullptr) {
+        m_vncStatusLabel->setText(trs("VNC installation has not been detected."));
+    }
+}
+
+void InitializeTerminalDeviceDialog::startVncDetection()
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress
+        || m_ipEdit == nullptr) {
+        return;
+    }
+    const QString targetIp = m_ipEdit->text().trimmed();
+    if (targetIp.isEmpty()) {
+        QMessageBox::warning(this, trs("Initialize Device"), trs("Please enter the target IP address."));
+        return;
+    }
+
+    m_vncOperationInProgress = true;
+    resetVncState();
+    if (m_vncStatusLabel != nullptr) {
+        m_vncStatusLabel->setText(trs("Detecting VNC installation and service status..."));
+    }
+    updateActionState();
+
+    QPointer<InitializeTerminalDeviceDialog> guard(this);
+    QThread *thread = QThread::create([guard, targetIp]() {
+        RemoteServiceDetectionResult result;
+        QString errorMessage;
+        detectRemoteService(targetIp, QString::fromLatin1(kVncServiceName),
+                            &result, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(guard.data(), [guard, result, errorMessage]() {
+            if (!guard.isNull()) {
+                guard->finishVncDetection(result.installed, result.running, errorMessage);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+}
+
+void InitializeTerminalDeviceDialog::finishVncDetection(bool installed,
+                                                         bool running,
+                                                         const QString &errorMessage)
+{
+    m_vncOperationInProgress = false;
+    m_vncDetected = errorMessage.trimmed().isEmpty();
+    m_vncInstalled = m_vncDetected && installed;
+    m_vncRunning = m_vncInstalled && running;
+    if (m_vncStatusLabel != nullptr) {
+        if (!m_vncDetected) {
+            m_vncStatusLabel->setText(
+                trs("VNC detection failed: %1").arg(normalizeInitializationError(errorMessage)));
+        } else if (!m_vncInstalled) {
+            m_vncStatusLabel->setText(trs("VNC is not installed."));
+        } else if (m_vncRunning) {
+            m_vncStatusLabel->setText(trs("VNC is installed and the service is running."));
+        } else {
+            m_vncStatusLabel->setText(trs("VNC is installed, but the service is not running."));
+        }
+    }
+    updateActionState();
+}
+
+void InitializeTerminalDeviceDialog::startVncService()
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress
+        || !m_vncDetected || !m_vncInstalled || m_vncRunning || m_ipEdit == nullptr) {
+        return;
+    }
+    const QString targetIp = m_ipEdit->text().trimmed();
+    if (targetIp.isEmpty()) {
+        return;
+    }
+
+    m_vncOperationInProgress = true;
+    if (m_vncStatusLabel != nullptr) {
+        m_vncStatusLabel->setText(trs("Starting VNC service..."));
+    }
+    updateActionState();
+
+    QPointer<InitializeTerminalDeviceDialog> guard(this);
+    QThread *thread = QThread::create([guard, targetIp]() {
+        RemoteServiceDetectionResult result;
+        QString errorMessage;
+        controlRemoteService(targetIp, QString::fromLatin1(kVncServiceName), true,
+                             &result, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(guard.data(), [guard, result, errorMessage]() {
+            if (!guard.isNull()) {
+                guard->finishVncService(result.installed, result.running, errorMessage);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+}
+
+void InitializeTerminalDeviceDialog::finishVncService(bool installed,
+                                                       bool running,
+                                                       const QString &errorMessage)
+{
+    m_vncOperationInProgress = false;
+    m_vncDetected = errorMessage.trimmed().isEmpty() || installed;
+    m_vncInstalled = installed;
+    m_vncRunning = installed && running;
+    if (m_vncStatusLabel != nullptr) {
+        if (!errorMessage.trimmed().isEmpty()) {
+            m_vncStatusLabel->setText(
+                trs("Failed to start VNC service: %1").arg(normalizeInitializationError(errorMessage)));
+        } else {
+            m_vncStatusLabel->setText(trs("VNC is installed and the service is running."));
+        }
+    }
+    updateActionState();
+}
+
+void InitializeTerminalDeviceDialog::resetRuntimeServiceState()
+{
+    m_runtimeDetected = false;
+    m_runtimeInstalled = false;
+    m_runtimeRunning = false;
+    if (m_runtimeStatusLabel != nullptr) {
+        m_runtimeStatusLabel->setText(trs("Runtime service status has not been detected."));
+    }
+}
+
+void InitializeTerminalDeviceDialog::startRuntimeServiceDetection()
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress || m_ipEdit == nullptr) {
+        return;
+    }
+    const QString targetIp = m_ipEdit->text().trimmed();
+    if (targetIp.isEmpty()) {
+        QMessageBox::warning(this, trs("Initialize Device"), trs("Please enter the target IP address."));
+        return;
+    }
+
+    m_runtimeOperationInProgress = true;
+    resetRuntimeServiceState();
+    if (m_runtimeStatusLabel != nullptr) {
+        m_runtimeStatusLabel->setText(trs("Detecting runtime service status..."));
+    }
+    updateActionState();
+
+    QPointer<InitializeTerminalDeviceDialog> guard(this);
+    QThread *thread = QThread::create([guard, targetIp]() {
+        RemoteServiceDetectionResult result;
+        QString errorMessage;
+        detectRemoteService(targetIp, QString::fromLatin1(kRuntimeServiceName),
+                            &result, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(guard.data(), [guard, result, errorMessage]() {
+            if (!guard.isNull()) {
+                guard->finishRuntimeServiceDetection(result.installed, result.running, errorMessage);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+}
+
+void InitializeTerminalDeviceDialog::finishRuntimeServiceDetection(
+    bool installed,
+    bool running,
+    const QString &errorMessage)
+{
+    m_runtimeOperationInProgress = false;
+    m_runtimeDetected = errorMessage.trimmed().isEmpty();
+    m_runtimeInstalled = m_runtimeDetected && installed;
+    m_runtimeRunning = m_runtimeInstalled && running;
+    if (m_runtimeStatusLabel != nullptr) {
+        if (!m_runtimeDetected) {
+            m_runtimeStatusLabel->setText(
+                trs("Runtime service detection failed: %1")
+                    .arg(normalizeInitializationError(errorMessage)));
+        } else if (!m_runtimeInstalled) {
+            m_runtimeStatusLabel->setText(trs("Runtime service is not installed."));
+        } else if (m_runtimeRunning) {
+            m_runtimeStatusLabel->setText(trs("Runtime service is installed and running."));
+        } else {
+            m_runtimeStatusLabel->setText(trs("Runtime service is installed but stopped."));
+        }
+    }
+    updateActionState();
+}
+
+void InitializeTerminalDeviceDialog::controlRuntimeService(bool start)
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress || !m_runtimeDetected || !m_runtimeInstalled
+        || m_runtimeRunning == start || m_ipEdit == nullptr) {
+        return;
+    }
+    const QString targetIp = m_ipEdit->text().trimmed();
+    if (targetIp.isEmpty()) {
+        return;
+    }
+
+    m_runtimeOperationInProgress = true;
+    if (m_runtimeStatusLabel != nullptr) {
+        m_runtimeStatusLabel->setText(
+            start ? trs("Starting runtime service...") : trs("Stopping runtime service..."));
+    }
+    updateActionState();
+
+    QPointer<InitializeTerminalDeviceDialog> guard(this);
+    QThread *thread = QThread::create([guard, targetIp, start]() {
+        RemoteServiceDetectionResult result;
+        QString errorMessage;
+        controlRemoteService(targetIp, QString::fromLatin1(kRuntimeServiceName), start,
+                             &result, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(guard.data(), [guard, start, result, errorMessage]() {
+            if (!guard.isNull()) {
+                guard->finishRuntimeServiceControl(start, result.installed,
+                                                   result.running, errorMessage);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+}
+
+void InitializeTerminalDeviceDialog::finishRuntimeServiceControl(
+    bool requestedRunning,
+    bool installed,
+    bool running,
+    const QString &errorMessage)
+{
+    m_runtimeOperationInProgress = false;
+    m_runtimeDetected = errorMessage.trimmed().isEmpty() || installed;
+    m_runtimeInstalled = installed;
+    m_runtimeRunning = installed && running;
+    if (m_runtimeStatusLabel != nullptr) {
+        if (!errorMessage.trimmed().isEmpty()) {
+            m_runtimeStatusLabel->setText(
+                (requestedRunning ? trs("Failed to start runtime service: %1")
+                                  : trs("Failed to stop runtime service: %1"))
+                    .arg(normalizeInitializationError(errorMessage)));
+        } else {
+            m_runtimeStatusLabel->setText(
+                requestedRunning ? trs("Runtime service is installed and running.")
+                                 : trs("Runtime service is installed but stopped."));
+        }
+    }
+    updateActionState();
+}
+
+void InitializeTerminalDeviceDialog::startPrintProfileDetection()
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress
+        || m_ipEdit == nullptr) {
+        return;
+    }
+    const QString targetIp = m_ipEdit->text().trimmed();
+    if (targetIp.isEmpty()) {
+        QMessageBox::warning(this, trs("Initialize Device"), trs("Please enter the target IP address."));
+        return;
+    }
+
+    m_printDetectionInProgress = true;
+    m_printProfilesDetected = false;
+    m_installedPrintProfileIds.clear();
+    if (m_printStatusLabel != nullptr) {
+        m_printStatusLabel->setText(trs("Detecting installed printing support..."));
+    }
+    updatePrintProfileItems();
+    updateActionState();
+
+    QPointer<InitializeTerminalDeviceDialog> guard(this);
+    QThread *thread = QThread::create([guard, targetIp]() {
+        QStringList installedProfileIds;
+        QString errorMessage;
+        if (!detectInstalledPrintProfiles(targetIp, &installedProfileIds, &errorMessage)
+            && errorMessage.trimmed().isEmpty()) {
+            errorMessage = QStringLiteral("Failed to detect installed printing support.");
+        }
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(guard.data(), [guard, installedProfileIds, errorMessage]() {
+            if (!guard.isNull()) {
+                guard->finishPrintProfileDetection(installedProfileIds, errorMessage);
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+}
+
+void InitializeTerminalDeviceDialog::finishPrintProfileDetection(
+    const QStringList &installedProfileIds,
+    const QString &errorMessage)
+{
+    m_printDetectionInProgress = false;
+    m_printProfilesDetected = errorMessage.trimmed().isEmpty();
+    m_installedPrintProfileIds = m_printProfilesDetected ? installedProfileIds : QStringList{};
+    updatePrintProfileItems();
+
+    if (m_printStatusLabel != nullptr) {
+        if (!m_printProfilesDetected) {
+            m_printStatusLabel->setText(trs("Detection failed: %1").arg(normalizeInitializationError(errorMessage)));
+        } else if (installedProfileIds.isEmpty()) {
+            m_printStatusLabel->setText(trs("No complete printing profile is installed."));
+        } else {
+            QString highestInstalledProfile;
+            const QVector<PrintProfileSpec> profiles = printProfileSpecs();
+            for (auto profile = profiles.crbegin(); profile != profiles.crend(); ++profile) {
+                if (installedProfileIds.contains(profile->id)) {
+                    highestInstalledProfile = profile->displayName;
+                    break;
+                }
+            }
+            m_printStatusLabel->setText(
+                trs("Installed level: %1").arg(highestInstalledProfile));
+        }
+    }
+    updateActionState();
+}
+
+void InitializeTerminalDeviceDialog::buildUi(const TerminalDeviceRecord &device)
+{
+    setWindowTitle(trs("Initialize Device"));
+    resize(UiScale::size(760, 560, this));
+
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(10, this),
+                               UiScale::px(10, this),
+                               UiScale::px(10, this),
+                               UiScale::px(10, this));
+    layout->setSpacing(UiScale::px(8, this));
+
+    auto *summaryGroup = new QGroupBox(trs("Device Summary"), this);
+    summaryGroup->setObjectName(QStringLiteral("initializeDeviceSummaryGroup"));
+    auto *summaryLayout = new QFormLayout(summaryGroup);
+    m_ipEdit = new QLineEdit(defaultTargetIp(device), summaryGroup);
+    m_ipEdit->setObjectName(QStringLiteral("initializeDeviceSummaryIpEdit"));
+    connect(m_ipEdit, &QLineEdit::textChanged, this, [this](const QString &) {
+        m_printProfilesDetected = false;
+        m_installedPrintProfileIds.clear();
+        updatePrintProfileItems();
+        resetVncState();
+        resetRuntimeServiceState();
+        updateActionState();
+    });
+    summaryLayout->addRow(trs("IP"), m_ipEdit);
+    auto *vncControls = new QWidget(summaryGroup);
+    auto *vncLayout = new QGridLayout(vncControls);
+    vncLayout->setContentsMargins(0, 0, 0, 0);
+    vncLayout->setHorizontalSpacing(UiScale::px(6, this));
+    vncLayout->setVerticalSpacing(UiScale::px(4, this));
+    m_detectVncButton = new QPushButton(trs("Detect VNC"), vncControls);
+    m_detectVncButton->setObjectName(QStringLiteral("initializeDetectVncButton"));
+    connect(m_detectVncButton, &QPushButton::clicked,
+            this, &InitializeTerminalDeviceDialog::startVncDetection);
+    m_installVncButton = new QPushButton(trs("Install VNC"), vncControls);
+    m_installVncButton->setObjectName(QStringLiteral("initializeInstallVncButton"));
+    m_installVncButton->setToolTip(
+        trs("Installs the offline VNC server and shares the physical screen on TCP port 5900."));
+    connect(m_installVncButton, &QPushButton::clicked, this, [this]() {
+        startOperation(OperationMode::Vnc);
+    });
+    m_enableVncButton = new QPushButton(trs("Enable Service"), vncControls);
+    m_enableVncButton->setObjectName(QStringLiteral("initializeEnableVncButton"));
+    connect(m_enableVncButton, &QPushButton::clicked,
+            this, &InitializeTerminalDeviceDialog::startVncService);
+    m_vncStatusLabel = new QLabel(vncControls);
+    m_vncStatusLabel->setObjectName(QStringLiteral("initializeVncStatusLabel"));
+    m_vncStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    vncLayout->addWidget(m_detectVncButton, 0, 0);
+    vncLayout->addWidget(m_installVncButton, 0, 1);
+    vncLayout->addWidget(m_enableVncButton, 0, 2);
+    vncLayout->setColumnStretch(3, 1);
+    vncLayout->addWidget(m_vncStatusLabel, 1, 0, 1, 4);
+    summaryLayout->addRow(QString(), vncControls);
+    layout->addWidget(summaryGroup);
+
+    auto *printGroup = new QGroupBox(trs("Printing Support"), this);
+    printGroup->setObjectName(QStringLiteral("initializePrintSupportGroup"));
+    auto *printLayout = new QGridLayout(printGroup);
+    printLayout->setContentsMargins(UiScale::px(8, this), UiScale::px(6, this),
+                                    UiScale::px(8, this), UiScale::px(8, this));
+    printLayout->setHorizontalSpacing(UiScale::px(6, this));
+    printLayout->setVerticalSpacing(UiScale::px(4, this));
+    auto *profileLabel = new QLabel(trs("Install type"), printGroup);
+    profileLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_printProfileComboBox = new QComboBox(printGroup);
+    m_printProfileComboBox->setObjectName(QStringLiteral("initializePrintProfileComboBox"));
+    m_printProfileComboBox->addItem(trs("Do not install"), QString::fromLatin1(kNoPrintProfileId));
+    m_printProfileComboBox->setItemData(0, trs("Skip printing support installation."), Qt::ToolTipRole);
+    m_printProfileComboBox->setItemData(0, trs("Do not install"), Qt::UserRole + 1);
+    for (const PrintProfileSpec &profile : printProfileSpecs()) {
+        m_printProfileComboBox->addItem(profile.displayName, profile.id);
+        const int index = m_printProfileComboBox->count() - 1;
+        m_printProfileComboBox->setItemData(index, profile.description, Qt::ToolTipRole);
+        m_printProfileComboBox->setItemData(index, profile.displayName, Qt::UserRole + 1);
+    }
+    connect(m_printProfileComboBox, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { updateActionState(); });
+    m_printProfileComboBox->setMinimumWidth(UiScale::px(185, this));
+    m_detectPrintButton = new QPushButton(trs("Detect Installed"), printGroup);
+    m_detectPrintButton->setObjectName(QStringLiteral("initializeDetectPrintButton"));
+    connect(m_detectPrintButton, &QPushButton::clicked,
+            this, &InitializeTerminalDeviceDialog::startPrintProfileDetection);
+    m_installPrintButton = new QPushButton(trs("Install Printing Support"), printGroup);
+    m_installPrintButton->setObjectName(QStringLiteral("initializeInstallPrintButton"));
+    connect(m_installPrintButton, &QPushButton::clicked, this, [this]() {
+        startOperation(OperationMode::Printing);
+    });
+    auto *printSupportButton = new QPushButton(trs("Supported Models"), printGroup);
+    printSupportButton->setObjectName(QStringLiteral("initializePrintSupportDetailsButton"));
+    connect(printSupportButton, &QPushButton::clicked, this, [this]() {
+        showPrintSupportDescriptionDialog(this);
+    });
+    m_printStatusLabel = new QLabel(trs("Detection is required before installation."), printGroup);
+    m_printStatusLabel->setObjectName(QStringLiteral("initializePrintStatusLabel"));
+    m_printStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    printLayout->addWidget(profileLabel, 0, 0);
+    printLayout->addWidget(m_printProfileComboBox, 0, 1);
+    printLayout->addWidget(m_detectPrintButton, 0, 2);
+    printLayout->addWidget(m_installPrintButton, 0, 3);
+    printLayout->addWidget(printSupportButton, 0, 4);
+    printLayout->addWidget(m_printStatusLabel, 1, 1, 1, 4);
+    printLayout->setColumnStretch(5, 1);
+    layout->addWidget(printGroup);
+
+    auto *runtimeGroup = new QGroupBox(trs("Runtime Library (tn_app)"), this);
+    runtimeGroup->setObjectName(QStringLiteral("initializeRuntimeServiceGroup"));
+    auto *runtimeLayout = new QGridLayout(runtimeGroup);
+    runtimeLayout->setContentsMargins(UiScale::px(8, this), UiScale::px(6, this),
+                                      UiScale::px(8, this), UiScale::px(8, this));
+    runtimeLayout->setHorizontalSpacing(UiScale::px(6, this));
+    runtimeLayout->setVerticalSpacing(UiScale::px(4, this));
+    m_detectRuntimeButton = new QPushButton(trs("Detect Status"), runtimeGroup);
+    m_detectRuntimeButton->setObjectName(QStringLiteral("initializeDetectRuntimeButton"));
+    connect(m_detectRuntimeButton, &QPushButton::clicked,
+            this, &InitializeTerminalDeviceDialog::startRuntimeServiceDetection);
+    m_startRuntimeButton = new QPushButton(trs("Start Service"), runtimeGroup);
+    m_startRuntimeButton->setObjectName(QStringLiteral("initializeStartRuntimeButton"));
+    connect(m_startRuntimeButton, &QPushButton::clicked, this, [this]() {
+        controlRuntimeService(true);
+    });
+    m_stopRuntimeButton = new QPushButton(trs("Stop Service"), runtimeGroup);
+    m_stopRuntimeButton->setObjectName(QStringLiteral("initializeStopRuntimeButton"));
+    connect(m_stopRuntimeButton, &QPushButton::clicked, this, [this]() {
+        controlRuntimeService(false);
+    });
+    m_runtimeStatusLabel = new QLabel(runtimeGroup);
+    m_runtimeStatusLabel->setObjectName(QStringLiteral("initializeRuntimeStatusLabel"));
+    m_runtimeStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    runtimeLayout->addWidget(m_detectRuntimeButton, 0, 0);
+    runtimeLayout->addWidget(m_startRuntimeButton, 0, 1);
+    runtimeLayout->addWidget(m_stopRuntimeButton, 0, 2);
+    runtimeLayout->setColumnStretch(3, 1);
+    runtimeLayout->addWidget(m_runtimeStatusLabel, 1, 0, 1, 4);
+    layout->addWidget(runtimeGroup);
+
+    auto *statusGroup = new QGroupBox(trs("Execution Status"), this);
+    statusGroup->setObjectName(QStringLiteral("initializeDeviceStatusGroup"));
+    auto *statusLayout = new QVBoxLayout(statusGroup);
+    statusLayout->setContentsMargins(UiScale::px(8, this), UiScale::px(6, this),
+                                     UiScale::px(8, this), UiScale::px(8, this));
+    m_overallProgress = new QProgressBar(statusGroup);
+    m_overallProgress->setObjectName(QStringLiteral("initializeOverallProgress"));
+    m_overallProgress->setRange(0, 100);
+    m_overallProgress->setValue(0);
+    m_overallProgress->setFormat(trs("Progress") + QStringLiteral(" %p%"));
+    statusLayout->addWidget(m_overallProgress);
+    m_statusTable = new QTableWidget(0, 3, statusGroup);
+    m_statusTable->setObjectName(QStringLiteral("initializeDeviceStatusTable"));
+    m_statusTable->setHorizontalHeaderLabels(
+        {trs("Current Stage"), trs("Information"), trs("Status")});
+    m_statusTable->verticalHeader()->setVisible(false);
+    m_statusTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_statusTable->setSelectionMode(QAbstractItemView::NoSelection);
+    m_statusTable->setFocusPolicy(Qt::NoFocus);
+    m_statusTable->horizontalHeader()->setStretchLastSection(false);
+    m_statusTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_statusTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_statusTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
+    m_statusTable->setColumnWidth(2, UiScale::px(180, this));
+    statusLayout->addWidget(m_statusTable);
+    layout->addWidget(statusGroup, 1);
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok
+                                           | QDialogButtonBox::Reset
+                                           | QDialogButtonBox::Close,
+                                       this);
+    m_buttonBox->setObjectName(QStringLiteral("initializeDeviceButtonBox"));
+    m_runtimeLibraryButton = m_buttonBox->addButton(trs("Initialize HMI Runtime"), QDialogButtonBox::ActionRole);
+    if (m_runtimeLibraryButton != nullptr) {
+        m_runtimeLibraryButton->setObjectName(QStringLiteral("initializeRuntimeLibraryButton"));
+        connect(m_runtimeLibraryButton, &QPushButton::clicked, this, [this]() {
+            startOperation(OperationMode::RuntimeLibrary);
+        });
+    }
+    m_rebootButton = m_buttonBox->addButton(trs("Reboot"), QDialogButtonBox::ActionRole);
+    if (m_rebootButton != nullptr) {
+        m_rebootButton->setObjectName(QStringLiteral("initializeRebootButton"));
+        connect(m_rebootButton, &QPushButton::clicked, this, [this]() {
+            startOperation(OperationMode::Reboot);
+        });
+    }
+    m_startButton = m_buttonBox->button(QDialogButtonBox::Ok);
+    if (m_startButton != nullptr) {
+        m_startButton->setText(trs("Initialize Agent"));
+        connect(m_startButton, &QPushButton::clicked, this, [this]() {
+            startOperation(OperationMode::Agent);
+        });
+    }
+    m_stopButton = m_buttonBox->button(QDialogButtonBox::Reset);
+    if (m_stopButton != nullptr) {
+        m_stopButton->setText(trs("Stop"));
+        m_stopButton->setEnabled(false);
+    }
+    if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+        closeButton->setText(trs("Close"));
+        connect(closeButton, &QPushButton::clicked, this, &QDialog::reject);
+    }
+    layout->addWidget(m_buttonBox);
+    resetVncState();
+    resetRuntimeServiceState();
+    updatePrintProfileItems();
+    resetStatusTable(OperationMode::Agent);
+    updateActionState();
+}
+
+void InitializeTerminalDeviceDialog::resetStatusTable(OperationMode mode)
+{
+    if (m_statusTable == nullptr) {
+        return;
+    }
+    m_activeMode = mode;
+    m_statusTable->clearContents();
+    m_statusTable->setRowCount(0);
+    m_uploadProgress = nullptr;
+    m_activeStage = -1;
+    if (m_overallProgress != nullptr) m_overallProgress->setValue(0);
+}
+
+void InitializeTerminalDeviceDialog::updateStageStatus(int stage,
+                                                        int state,
+                                                        const QString &information,
+                                                        int progress)
+{
+    if (m_statusTable == nullptr || stage < ConnectionStage || stage > StartStage) {
+        return;
+    }
+
+    int row = -1;
+    for (int candidate = 0; candidate < m_statusTable->rowCount(); ++candidate) {
+        if (QTableWidgetItem *stageItem = m_statusTable->item(candidate, 0);
+            stageItem != nullptr && stageItem->data(Qt::UserRole).toInt() == stage) {
+            row = candidate;
+            break;
+        }
+    }
+    if (row < 0) {
+        row = m_statusTable->rowCount();
+        m_statusTable->insertRow(row);
+        const QString stageName = stage == ConnectionStage ? trs("Connection")
+            : stage == UploadStage ? trs("File Upload")
+            : stage == ExtractStage ? trs("Extraction")
+            : stage == InstallStage
+                ? (m_activeMode == OperationMode::Printing ? trs("Package Installation")
+                                                           : trs("Service Installation"))
+            : (m_activeMode == OperationMode::Printing ? trs("Printing Service Start")
+                                                       : trs("Service Start"));
+        auto *stageItem = new QTableWidgetItem(stageName);
+        stageItem->setData(Qt::UserRole, stage);
+        stageItem->setTextAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+        m_statusTable->setItem(row, 0, stageItem);
+        auto *informationItem = new QTableWidgetItem(trs("Waiting"));
+        informationItem->setTextAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+        m_statusTable->setItem(row, 1, informationItem);
+        m_statusTable->setRowHeight(row, UiScale::px(30, this));
+        if (stage == UploadStage) {
+            auto *progressBar = new QProgressBar(m_statusTable);
+            progressBar->setRange(0, 100);
+            progressBar->setValue(0);
+            progressBar->setTextVisible(true);
+            progressBar->setFormat(trs("Waiting"));
+            progressBar->setMinimumWidth(UiScale::px(160, this));
+            m_statusTable->setCellWidget(row, 2, progressBar);
+            m_uploadProgress = progressBar;
+        } else {
+            auto *statusHost = new QWidget(m_statusTable);
+            auto *statusLayout = new QHBoxLayout(statusHost);
+            statusLayout->setContentsMargins(UiScale::px(6, this), 0, UiScale::px(6, this), 0);
+            statusLayout->setSpacing(UiScale::px(4, this));
+            auto *indicator = new QLabel(QString(QChar(0x25CF)), statusHost);
+            indicator->setObjectName(QStringLiteral("stageIndicator"));
+            auto *statusLabel = new QLabel(trs("Waiting"), statusHost);
+            statusLabel->setObjectName(QStringLiteral("stageStatusLabel"));
+            statusLayout->addWidget(indicator);
+            statusLayout->addWidget(statusLabel);
+            statusLayout->addStretch(1);
+            m_statusTable->setCellWidget(row, 2, statusHost);
+        }
+    }
+
+    m_activeStage = stage;
+    if (m_overallProgress != nullptr) {
+        const int stageBase = stage * 20;
+        const int stagePart = state == SucceededState ? 20
+            : state == RunningState && progress >= 0 ? qBound(0, progress, 100) / 5 : 0;
+        m_overallProgress->setValue(qMax(m_overallProgress->value(), stageBase + stagePart));
+    }
+    if (QTableWidgetItem *informationItem = m_statusTable->item(row, 1); informationItem != nullptr) {
+        informationItem->setText(information.trimmed().isEmpty() ? trs("Waiting") : information.trimmed());
+        informationItem->setToolTip(informationItem->text());
+    }
+
+    const QString stateText = state == RunningState ? trs("In progress")
+        : state == SucceededState ? trs("Succeeded")
+        : state == FailedState ? trs("Failed")
+        : state == SkippedState ? trs("Not required")
+        : trs("Waiting");
+    if (stage == UploadStage && m_uploadProgress != nullptr) {
+        if (progress >= 0) {
+            m_uploadProgress->setValue(qBound(0, progress, 100));
+        }
+        m_uploadProgress->setFormat(state == RunningState ? QStringLiteral("%p%") : stateText);
+        m_uploadProgress->setToolTip(information);
+    } else if (QWidget *statusHost = m_statusTable->cellWidget(row, 2); statusHost != nullptr) {
+        if (QLabel *statusLabel = statusHost->findChild<QLabel *>(QStringLiteral("stageStatusLabel"));
+            statusLabel != nullptr) {
+            statusLabel->setText(stateText);
+            statusLabel->setToolTip(information);
+        }
+        if (QLabel *indicator = statusHost->findChild<QLabel *>(QStringLiteral("stageIndicator"));
+            indicator != nullptr) {
+            QColor color = palette().color(QPalette::Disabled, QPalette::Text);
+            if (state == RunningState) {
+                color = QColor(30, 110, 200);
+            } else if (state == SucceededState) {
+                color = QColor(0, 145, 70);
+            } else if (state == FailedState) {
+                color = QColor(200, 50, 45);
+            }
+            QPalette indicatorPalette = indicator->palette();
+            indicatorPalette.setColor(QPalette::WindowText, color);
+            indicator->setPalette(indicatorPalette);
+            indicator->setToolTip(information);
+        }
+    }
+}
+
+void InitializeTerminalDeviceDialog::startOperation(OperationMode mode)
+{
+    if (m_initializationInProgress || m_printDetectionInProgress || m_vncOperationInProgress
+        || m_runtimeOperationInProgress
+        || m_ipEdit == nullptr) {
+        return;
+    }
+
+    const QString targetIp = m_ipEdit->text().trimmed();
+    if (targetIp.isEmpty()) {
+        QMessageBox::warning(this, trs("Initialize Device"), trs("Please enter the target IP address."));
+        return;
+    }
+
+    QString printProfileId;
+    if (mode == OperationMode::Printing) {
+        if (!m_printProfilesDetected) {
+            QMessageBox::warning(this, trs("Initialize Device"),
+                                 trs("Detect installed printing support first."));
+            return;
+        }
+        printProfileId = selectedPrintProfileId();
+        if (printProfileId.isEmpty() || m_installedPrintProfileIds.contains(printProfileId)) {
+            QMessageBox::warning(this, trs("Initialize Device"),
+                                 trs("Select a printing profile that is not installed."));
+            return;
+        }
+    } else if (mode == OperationMode::Vnc && (!m_vncDetected || m_vncInstalled)) {
+        QMessageBox::warning(this, trs("Initialize Device"),
+                             trs("Detect VNC installation before installing it."));
+        return;
+    }
+
+    m_initializationInProgress = true;
+    resetStatusTable(mode);
+    updateActionState();
+
+    QPointer<InitializeTerminalDeviceDialog> guard(this);
+    m_initializeThread = QThread::create([guard, mode, targetIp, printProfileId]() {
+        QString errorMessage;
+        const LogCallback logCallback = [](const QString &) {};
+        const StageCallback stageCallback = [guard](int stage, int state, const QString &information, int progress) {
+            if (guard.isNull()) {
+                return;
+            }
+            QMetaObject::invokeMethod(guard.data(), [guard, stage, state, information, progress]() {
+                if (!guard.isNull()) {
+                    guard->updateStageStatus(stage, state, information, progress);
+                }
+            }, Qt::QueuedConnection);
+        };
+
+        bool success = false;
+        if (mode == OperationMode::RuntimeLibrary) {
+            success = deployRuntimeLibraryToHost(targetIp, logCallback, stageCallback, &errorMessage);
+        } else if (mode == OperationMode::Printing) {
+            success = deployPrintPackageToHost(targetIp, printProfileId,
+                                               logCallback, stageCallback, &errorMessage);
+        } else if (mode == OperationMode::Vnc) {
+            success = deployVncPackageToHost(targetIp, logCallback, stageCallback, &errorMessage);
+        } else if (mode == OperationMode::Reboot) {
+            success = rebootHost(targetIp, logCallback, stageCallback, &errorMessage);
+        } else {
+            success = deployAgentToHost(targetIp, logCallback, stageCallback, &errorMessage);
+        }
+        if (guard.isNull()) {
+            return;
+        }
+
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, mode, success, errorMessage]() {
+                if (!guard.isNull()) {
+                    guard->finishOperation(mode, success, errorMessage);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(m_initializeThread, &QThread::finished, this, [this]() {
+        m_initializeThread = nullptr;
+    });
+    connect(m_initializeThread, &QThread::finished, m_initializeThread, &QObject::deleteLater);
+    m_initializeThread->start();
+}
+
+void InitializeTerminalDeviceDialog::finishOperation(OperationMode mode,
+                                                     bool success,
+                                                     const QString &errorMessage)
+{
+    const QString displayError = normalizeInitializationError(errorMessage);
+    if (!success && m_activeStage >= ConnectionStage && m_activeStage <= StartStage) {
+        updateStageStatus(m_activeStage, FailedState, displayError);
+    }
+
+    m_initializationInProgress = false;
+    updateActionState();
+
+    if (success) {
+        QMessageBox::information(this,
+                                 trs("Initialize Device"),
+                                 mode == OperationMode::RuntimeLibrary
+                                     ? trs("Runtime initialization completed successfully.")
+                                     : (mode == OperationMode::Printing
+                                            ? trs("Printing support installed successfully.")
+                                     : (mode == OperationMode::Vnc
+                                            ? trs("VNC installed successfully.")
+                                     : (mode == OperationMode::Reboot
+                                            ? trs("Reboot command sent successfully.")
+                                            : trs("Initialization completed successfully.")))));
+    } else {
+        QMessageBox::warning(this,
+                             trs("Initialize Device"),
+                                 (mode == OperationMode::Reboot ? trs("Reboot failed: %1")
+                                                            : trs("Initialization failed: %1"))
+                                 .arg(displayError));
+    }
+    if (success && mode == OperationMode::Printing) {
+        m_printProfilesDetected = false;
+        m_installedPrintProfileIds.clear();
+        updatePrintProfileItems();
+        QTimer::singleShot(0, this, &InitializeTerminalDeviceDialog::startPrintProfileDetection);
+    } else if (success && mode == OperationMode::Vnc) {
+        resetVncState();
+        QTimer::singleShot(0, this, &InitializeTerminalDeviceDialog::startVncDetection);
+    } else if (success && mode == OperationMode::RuntimeLibrary) {
+        resetRuntimeServiceState();
+        QTimer::singleShot(0, this, &InitializeTerminalDeviceDialog::startRuntimeServiceDetection);
+    }
+}
+
+void InitializeTerminalDeviceDialog::updateActionState()
+{
+    const bool hasTargetIp = m_ipEdit != nullptr && !m_ipEdit->text().trimmed().isEmpty();
+    const bool busy = m_initializationInProgress || m_printDetectionInProgress
+        || m_vncOperationInProgress || m_runtimeOperationInProgress;
+    if (m_ipEdit != nullptr) {
+        m_ipEdit->setEnabled(!busy);
+    }
+    if (m_startButton != nullptr) {
+        m_startButton->setEnabled(!busy && hasTargetIp);
+    }
+    if (m_detectVncButton != nullptr) {
+        m_detectVncButton->setEnabled(!busy && hasTargetIp);
+    }
+    if (m_installVncButton != nullptr) {
+        m_installVncButton->setEnabled(!busy && hasTargetIp && m_vncDetected && !m_vncInstalled);
+    }
+    if (m_enableVncButton != nullptr) {
+        m_enableVncButton->setEnabled(!busy && hasTargetIp && m_vncDetected
+                                      && m_vncInstalled && !m_vncRunning);
+    }
+    if (m_runtimeLibraryButton != nullptr) {
+        m_runtimeLibraryButton->setEnabled(!busy && hasTargetIp);
+    }
+    if (m_detectRuntimeButton != nullptr) {
+        m_detectRuntimeButton->setEnabled(!busy && hasTargetIp);
+    }
+    if (m_startRuntimeButton != nullptr) {
+        m_startRuntimeButton->setEnabled(!busy && hasTargetIp && m_runtimeDetected
+                                         && m_runtimeInstalled && !m_runtimeRunning);
+    }
+    if (m_stopRuntimeButton != nullptr) {
+        m_stopRuntimeButton->setEnabled(!busy && hasTargetIp && m_runtimeDetected
+                                        && m_runtimeInstalled && m_runtimeRunning);
+    }
+    if (m_detectPrintButton != nullptr) {
+        m_detectPrintButton->setEnabled(!busy && hasTargetIp);
+    }
+    if (m_printProfileComboBox != nullptr) {
+        m_printProfileComboBox->setEnabled(!busy && m_printProfileComboBox->currentIndex() >= 0);
+    }
+    if (m_installPrintButton != nullptr) {
+        m_installPrintButton->setEnabled(!busy && hasTargetIp && m_printProfilesDetected
+                                         && selectedPrintProfileId().trimmed().size() > 0
+                                         && selectedPrintProfileId() != QString::fromLatin1(kNoPrintProfileId)
+                                         && !m_installedPrintProfileIds.contains(selectedPrintProfileId()));
+    }
+    if (m_rebootButton != nullptr) {
+        m_rebootButton->setEnabled(!busy && hasTargetIp);
+    }
+    if (m_stopButton != nullptr) {
+        m_stopButton->setEnabled(false);
+    }
+    if (m_buttonBox != nullptr) {
+        if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+            closeButton->setEnabled(!busy);
+        }
+    }
+}

@@ -1,0 +1,2258 @@
+#include "interaction/InteractionRegistry.h"
+
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaType>
+#include <QSet>
+
+#include <algorithm>
+#include <functional>
+#include <limits>
+
+namespace {
+
+QString normalizedWidgetType(QString widgetType)
+{
+    widgetType = widgetType.trimmed().toLower();
+    if (widgetType == QStringLiteral("radio-button")) return QStringLiteral("radiobutton");
+    if (widgetType == QStringLiteral("combo-box") || widgetType == QStringLiteral("combox"))
+        return QStringLiteral("combobox");
+    if (widgetType == QStringLiteral("list-box")) return QStringLiteral("listbox");
+    return widgetType;
+}
+
+void addDiagnostic(InteractionValidationResult *result, const QString &code,
+                   const QString &path, const QString &message, bool supported = true)
+{
+    if (result == nullptr) return;
+    result->diagnostics.push_back({code, path, message});
+    if (supported) result->valid = false;
+    if (!supported) {
+        result->supported = false;
+        if (result->authoringStatus == QStringLiteral("complete"))
+            result->authoringStatus = QStringLiteral("partial");
+    }
+}
+
+bool isMapValue(const QVariant &value)
+{
+    return value.typeId() == QMetaType::QVariantMap;
+}
+
+bool isListValue(const QVariant &value)
+{
+    return value.typeId() == QMetaType::QVariantList;
+}
+
+bool isIntegerValue(const QVariant &value)
+{
+    switch (value.typeId()) {
+    case QMetaType::Int:
+    case QMetaType::UInt:
+    case QMetaType::LongLong:
+    case QMetaType::ULongLong:
+    case QMetaType::Short:
+    case QMetaType::UShort:
+    case QMetaType::SChar:
+    case QMetaType::UChar:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool nonEmptyString(const QVariant &value)
+{
+    return value.typeId() == QMetaType::QString
+        && !value.toString().trimmed().isEmpty();
+}
+
+void invalidValue(InteractionValidationResult *result, const QString &path,
+                  const QString &expected)
+{
+    addDiagnostic(result, QStringLiteral("invalid_parameter_value"), path,
+                  QStringLiteral("Expected %1.").arg(expected));
+}
+
+bool validateDeviceAddressValue(const QVariant &value,
+                                InteractionValidationResult *result,
+                                const QString &path)
+{
+    if (!isMapValue(value)) {
+        invalidValue(result, path, QStringLiteral("a device address object"));
+        return false;
+    }
+    const QVariantMap address = value.toMap();
+    bool valid = true;
+    for (const QString &key : {QStringLiteral("deviceId"), QStringLiteral("segment"),
+                               QStringLiteral("address"), QStringLiteral("type")}) {
+        if (!nonEmptyString(address.value(key))) {
+            invalidValue(result, path + QLatin1Char('/') + key,
+                         QStringLiteral("a non-empty string"));
+            valid = false;
+        }
+    }
+    if (!isIntegerValue(address.value(QStringLiteral("length")))
+        || address.value(QStringLiteral("length")).toLongLong() < 1) {
+        invalidValue(result, path + QStringLiteral("/length"),
+                     QStringLiteral("an integer greater than zero"));
+        valid = false;
+    }
+    if (address.contains(QStringLiteral("bitStart"))
+        && (!isIntegerValue(address.value(QStringLiteral("bitStart")))
+            || address.value(QStringLiteral("bitStart")).toInt() < -1)) {
+        invalidValue(result, path + QStringLiteral("/bitStart"),
+                     QStringLiteral("an integer of -1 or greater"));
+        valid = false;
+    }
+    return valid;
+}
+
+bool validateValueSourceValue(const QVariant &value,
+                              InteractionValidationResult *result,
+                              const QString &path)
+{
+    if (!isMapValue(value)) {
+        invalidValue(result, path, QStringLiteral("a typed value-source object"));
+        return false;
+    }
+    const QVariantMap source = value.toMap();
+    const QString sourceType = source.value(QStringLiteral("sourceType")).toString().trimmed();
+    const QVariantMap payload = source.value(sourceType).toMap();
+    if (sourceType.isEmpty() || payload.isEmpty() && sourceType != QStringLiteral("constant")) {
+        invalidValue(result, path, QStringLiteral("a value source with its selected payload"));
+        return false;
+    }
+    if (sourceType == QStringLiteral("constant")) {
+        if (!payload.contains(QStringLiteral("value"))) {
+            invalidValue(result, path + QStringLiteral("/constant/value"),
+                         QStringLiteral("a constant value"));
+            return false;
+        }
+        return true;
+    }
+    if (sourceType == QStringLiteral("deviceVariable"))
+        return validateDeviceAddressValue(payload, result, path + QStringLiteral("/deviceVariable"));
+    if (sourceType == QStringLiteral("controlProperty")) {
+        bool valid = true;
+        for (const QString &key : {QStringLiteral("controlId"), QStringLiteral("property")}) {
+            if (!nonEmptyString(payload.value(key))) {
+                invalidValue(result, path + QStringLiteral("/controlProperty/") + key,
+                             QStringLiteral("a non-empty string"));
+                valid = false;
+            }
+        }
+        return valid;
+    }
+    if (sourceType == QStringLiteral("systemVariable")) {
+        if (!nonEmptyString(payload.value(QStringLiteral("id")))) {
+            invalidValue(result, path + QStringLiteral("/systemVariable/id"),
+                         QStringLiteral("a non-empty system variable ID"));
+            return false;
+        }
+        return true;
+    }
+    if (sourceType == QStringLiteral("expression") || sourceType == QStringLiteral("function")) {
+        if (!nonEmptyString(payload.value(QStringLiteral("code")))) {
+            invalidValue(result, path + QLatin1Char('/') + sourceType + QStringLiteral("/code"),
+                         QStringLiteral("non-empty source code"));
+            return false;
+        }
+        return true;
+    }
+    if (sourceType == QStringLiteral("special")) {
+        const QString kind = payload.value(QStringLiteral("kind")).toString();
+        if (!QStringList{QStringLiteral("sysdate"), QStringLiteral("numberSequence"),
+                         QStringLiteral("barcode")}.contains(kind)) {
+            invalidValue(result, path + QStringLiteral("/special/kind"),
+                         QStringLiteral("a native special source kind"));
+            return false;
+        }
+        return true;
+    }
+    if (sourceType == QStringLiteral("eventOutput")) {
+        addDiagnostic(result, QStringLiteral("authoring_contract_unsupported"), path,
+                      QStringLiteral("eventOutput is present in the compatibility model schema, but the current native value-source editors do not author it."),
+                      false);
+        return false;
+    }
+    addDiagnostic(result, QStringLiteral("invalid_parameter_value"),
+                  path + QStringLiteral("/sourceType"),
+                  QStringLiteral("Unknown value-source type '%1'.").arg(sourceType));
+    return false;
+}
+
+void mergeValidationResult(InteractionValidationResult *destination,
+                           const InteractionValidationResult &source)
+{
+    if (destination == nullptr) return;
+    destination->valid = destination->valid && source.valid;
+    destination->supported = destination->supported && source.supported;
+    if (source.authoringStatus == QStringLiteral("unsupported"))
+        destination->authoringStatus = QStringLiteral("unsupported");
+    else if (source.authoringStatus == QStringLiteral("partial")
+             && destination->authoringStatus == QStringLiteral("complete"))
+        destination->authoringStatus = QStringLiteral("partial");
+    destination->diagnostics.append(source.diagnostics);
+}
+
+bool containsStepId(const QVariantList &steps, const QString &stepId, int depth = 0)
+{
+    if (depth > 64 || stepId.isEmpty()) return false;
+    for (const QVariant &stepValue : steps) {
+        if (!isMapValue(stepValue)) continue;
+        const QVariantMap step = stepValue.toMap();
+        if (step.value(QStringLiteral("id")).toString().trimmed() == stepId) return true;
+        const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+        if (containsStepId(parameters.value(QStringLiteral("thenSteps")).toList(), stepId, depth + 1)
+            || containsStepId(parameters.value(QStringLiteral("elseSteps")).toList(), stepId, depth + 1))
+            return true;
+        const QVariantMap branches = step.value(QStringLiteral("branches")).toMap();
+        for (auto it = branches.cbegin(); it != branches.cend(); ++it)
+            if (containsStepId(it.value().toMap().value(QStringLiteral("steps")).toList(),
+                               stepId, depth + 1)) return true;
+    }
+    return false;
+}
+
+QVariantMap existingEventWithId(const QVariantList &events, const QString &eventId)
+{
+    for (const QVariant &eventValue : events) {
+        if (!isMapValue(eventValue)) continue;
+        const QVariantMap event = eventValue.toMap();
+        if (event.value(QStringLiteral("id")).toString().trimmed() == eventId) return event;
+    }
+    return {};
+}
+
+void validateControlPropertyTarget(
+    const QList<InteractionControlPropertyDefinition> &definitions,
+    const QMap<QString, QString> &widgetTypesById,
+    InteractionValidationResult *result,
+    const QString &targetId,
+    const QString &propertyId,
+    const QString &propertyPath)
+{
+    if (targetId.isEmpty() || propertyId.isEmpty()) return;
+    const QString widgetType = widgetTypesById.value(targetId).trimmed();
+    if (widgetType.isEmpty()) {
+        addDiagnostic(result, QStringLiteral("widget_type_context_required"), propertyPath,
+                      QStringLiteral("The target widget type is required to validate property '%1'.")
+                          .arg(propertyId), false);
+        return;
+    }
+    const InteractionControlPropertyDefinition *found = nullptr;
+    for (const InteractionControlPropertyDefinition &candidate : definitions) {
+        if (candidate.id == propertyId) {
+            found = &candidate;
+            break;
+        }
+    }
+    if (found == nullptr
+        || (!found->widgetTypes.contains(QStringLiteral("*"))
+            && !found->widgetTypes.contains(widgetType, Qt::CaseInsensitive)))
+        addDiagnostic(result, QStringLiteral("invalid_control_property_target"), propertyPath,
+                      QStringLiteral("Property '%1' is not published for widget type '%2'.")
+                          .arg(propertyId, widgetType));
+}
+
+} // namespace
+
+bool InteractionRegistry::load(const QString &resourcePath)
+{
+    m_actions.clear();
+    m_systemInterfaces.clear();
+    m_controlProperties.clear();
+    m_supportedTriggersByWidgetType.clear();
+    m_parameterTypeAuthoringStatuses.clear();
+    m_parameterTypeUnsupportedReasons.clear();
+    m_runtimeEffectsByActionId.clear();
+    m_runtimeSourceReferenceActionIds.clear();
+    m_errorString.clear();
+
+    QFile file(resourcePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        m_errorString = QStringLiteral("Unable to open interaction registry: %1").arg(resourcePath);
+        return false;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        m_errorString = QStringLiteral("Invalid interaction registry JSON: %1").arg(parseError.errorString());
+        return false;
+    }
+
+    const QJsonObject root = document.object();
+    if (root.value(QStringLiteral("schemaVersion")).toInt() != 2) {
+        m_errorString = QStringLiteral("Unsupported interaction registry schemaVersion");
+        return false;
+    }
+
+    const QJsonObject authoringContract = root.value(QStringLiteral("authoringContract")).toObject();
+    if (authoringContract.value(QStringLiteral("contractVersion")).toInt() != 1) {
+        m_errorString = QStringLiteral("Unsupported interaction authoring contract version");
+        return false;
+    }
+    const QJsonObject parameterTypes = authoringContract.value(QStringLiteral("parameterTypes")).toObject();
+    for (auto it = parameterTypes.begin(); it != parameterTypes.end(); ++it) {
+        const QJsonObject contract = it.value().toObject();
+        const QString status = contract.value(QStringLiteral("authoringStatus")).toString();
+        if (!QStringList{QStringLiteral("complete"), QStringLiteral("partial"),
+                         QStringLiteral("unsupported")}.contains(status)) {
+            m_errorString = QStringLiteral("Invalid authoringStatus for parameter type: %1").arg(it.key());
+            return false;
+        }
+        const QString reason = contract.value(QStringLiteral("unsupportedReason")).toString().trimmed();
+        if (status != QStringLiteral("complete") && reason.isEmpty()) {
+            m_errorString = QStringLiteral("Missing unsupportedReason for parameter type: %1").arg(it.key());
+            return false;
+        }
+        m_parameterTypeAuthoringStatuses.insert(it.key(), status);
+        if (!reason.isEmpty()) m_parameterTypeUnsupportedReasons.insert(it.key(), reason);
+    }
+    const QSet<QString> allowedTriggers = {
+        QStringLiteral("click"), QStringLiteral("release"), QStringLiteral("doubleClick"),
+        QStringLiteral("press"), QStringLiteral("rightClick"), QStringLiteral("valueChanged"),
+        QStringLiteral("selectionChanged"), QStringLiteral("focusIn"), QStringLiteral("focusOut"),
+        QStringLiteral("rowSelectionChanged"), QStringLiteral("cellChanged")};
+    const QJsonObject triggers = authoringContract.value(
+        QStringLiteral("supportedTriggersByWidgetType")).toObject();
+    for (auto it = triggers.begin(); it != triggers.end(); ++it) {
+        QStringList supported;
+        QSet<QString> unique;
+        for (const QJsonValue &triggerValue : it.value().toArray()) {
+            const QString trigger = triggerValue.toString();
+            if (!allowedTriggers.contains(trigger) || unique.contains(trigger)) {
+                m_errorString = QStringLiteral("Invalid or duplicate supported trigger for widget type: %1")
+                    .arg(it.key());
+                return false;
+            }
+            unique.insert(trigger);
+            supported.push_back(trigger);
+        }
+        if (supported.isEmpty()) {
+            m_errorString = QStringLiteral("Widget type has no supported interaction triggers: %1")
+                .arg(it.key());
+            return false;
+        }
+        m_supportedTriggersByWidgetType.insert(it.key().trimmed().toLower(), supported);
+    }
+    const QJsonObject runtimeSourceReferences = authoringContract.value(
+        QStringLiteral("runtimeHandlerSourceReferences")).toObject();
+    if (!runtimeSourceReferences.value(QStringLiteral("evidence")).isString()
+        || runtimeSourceReferences.value(QStringLiteral("evidence")).toString().trimmed().isEmpty()) {
+        m_errorString = QStringLiteral("Runtime handler source-reference evidence is missing");
+        return false;
+    }
+    for (const QJsonValue &actionValue : runtimeSourceReferences.value(QStringLiteral("actionIds")).toArray()) {
+        const QString actionId = actionValue.toString().trimmed();
+        if (actionId.isEmpty() || m_runtimeSourceReferenceActionIds.contains(actionId)) {
+            m_errorString = QStringLiteral("Invalid or duplicate runtime action source reference: %1")
+                .arg(actionId);
+            return false;
+        }
+        m_runtimeSourceReferenceActionIds.insert(actionId);
+    }
+    const QJsonObject runtimeEffects = authoringContract.value(
+        QStringLiteral("runtimeEffectsByActionId")).toObject();
+    for (auto it = runtimeEffects.begin(); it != runtimeEffects.end(); ++it) {
+        QList<InteractionRuntimeEffect> effects;
+        for (const QJsonValue &effectValue : it.value().toArray()) {
+            const QJsonObject effectObject = effectValue.toObject();
+            InteractionRuntimeEffect effect;
+            effect.effect = effectObject.value(QStringLiteral("effect")).toString().trimmed();
+            effect.phase = effectObject.value(QStringLiteral("phase")).toString().trimmed();
+            effect.condition = effectObject.value(QStringLiteral("condition")).toString().trimmed();
+            effect.uncertainty = effectObject.value(QStringLiteral("uncertainty")).toString().trimmed();
+            for (const QJsonValue &dependency : effectObject.value(
+                     QStringLiteral("parameterDependencies")).toArray())
+                effect.parameterDependencies.push_back(dependency.toString());
+            if (effect.effect.isEmpty() || effect.phase != QStringLiteral("future_runtime")
+                || effect.parameterDependencies.isEmpty() || effect.condition.isEmpty()
+                || effect.uncertainty.isEmpty()) {
+                m_errorString = QStringLiteral("Invalid future runtime effect metadata for action: %1")
+                    .arg(it.key());
+                return false;
+            }
+            effects.push_back(effect);
+        }
+        m_runtimeEffectsByActionId.insert(it.key(), effects);
+    }
+
+    QSet<QString> actionIds;
+    const QSet<QString> supportedParameterTypes = {
+        QStringLiteral("string"), QStringLiteral("multiline"), QStringLiteral("luaScript"), QStringLiteral("json"),
+        QStringLiteral("boolean"), QStringLiteral("integer"), QStringLiteral("enum"),
+        QStringLiteral("valueSource"), QStringLiteral("deviceAddress"), QStringLiteral("writeAlgorithm"),
+        QStringLiteral("valueCondition"),
+        QStringLiteral("controlPropertyValue"),
+        QStringLiteral("pageTarget"),
+        QStringLiteral("recipeDefinition"),
+        QStringLiteral("interfaceTarget"), QStringLiteral("controlTarget"),
+        QStringLiteral("eventTarget"), QStringLiteral("controlPropertyName"),
+        QStringLiteral("windowArguments"), QStringLiteral("actionSteps"),
+        QStringLiteral("valueMappings"), QStringLiteral("resultMappings"),
+        QStringLiteral("controlUpdates"), QStringLiteral("gridRowFields"),
+        QStringLiteral("gridRowControlMappings"),
+        QStringLiteral("toolbarButtonTargets"),
+        QStringLiteral("remoteDatabaseQuery"), QStringLiteral("remoteDatabaseVisualQuery"),
+        QStringLiteral("remoteDatabaseVisualInsert"), QStringLiteral("remoteDatabaseVisualUpdate"),
+        QStringLiteral("remoteDatabaseVisualDelete"),
+        QStringLiteral("remoteDatabaseUpdate"),
+        QStringLiteral("remoteDatabaseDelete"), QStringLiteral("httpRequest"),
+        QStringLiteral("recordExportHeaders"), QStringLiteral("recordExportRows"),
+        QStringLiteral("systemAction"), QStringLiteral("luaScript"),
+        QStringLiteral("recipeDefinition"), QStringLiteral("json")
+    };
+    if (m_parameterTypeAuthoringStatuses.size() != supportedParameterTypes.size()) {
+        m_errorString = QStringLiteral("Interaction authoring contract contains an unknown parameter type");
+        return false;
+    }
+    for (const QString &type : supportedParameterTypes) {
+        if (!m_parameterTypeAuthoringStatuses.contains(type)) {
+            m_errorString = QStringLiteral("Missing authoring contract for parameter type: %1").arg(type);
+            return false;
+        }
+    }
+    QSet<QString> interfaceIds;
+    for (const QJsonValue &interfaceValue : root.value(QStringLiteral("systemInterfaces")).toArray()) {
+        const QJsonObject interfaceObject = interfaceValue.toObject();
+        InteractionSystemInterfaceDefinition definition;
+        definition.id = interfaceObject.value(QStringLiteral("id")).toString().trimmed();
+        definition.name = interfaceObject.value(QStringLiteral("name")).toString().trimmed();
+        definition.implementationRef = interfaceObject.value(QStringLiteral("implementationRef")).toString().trimmed();
+        if (definition.id.isEmpty() || definition.name.isEmpty() || interfaceIds.contains(definition.id)) {
+            m_errorString = QStringLiteral("Invalid or duplicate system interface id: %1").arg(definition.id);
+            return false;
+        }
+        interfaceIds.insert(definition.id);
+        m_systemInterfaces.push_back(definition);
+    }
+    const QJsonArray actionsArray = root.value(QStringLiteral("actions")).toArray();
+    QSet<QString> controlPropertyIds;
+    for (const QJsonValue &propertyValue : root.value(QStringLiteral("controlProperties")).toArray()) {
+        const QJsonObject propertyObject = propertyValue.toObject();
+        InteractionControlPropertyDefinition definition;
+        definition.id = propertyObject.value(QStringLiteral("id")).toString().trimmed();
+        definition.name = propertyObject.value(QStringLiteral("name")).toString().trimmed();
+        definition.dataType = propertyObject.value(QStringLiteral("dataType")).toString().trimmed();
+        for (const QJsonValue &widgetType : propertyObject.value(QStringLiteral("widgetTypes")).toArray()) {
+            definition.widgetTypes.push_back(widgetType.toString().trimmed());
+        }
+        if (definition.id.isEmpty() || definition.name.isEmpty() || definition.widgetTypes.isEmpty()
+            || controlPropertyIds.contains(definition.id)) {
+            m_errorString = QStringLiteral("Invalid or duplicate control property id: %1").arg(definition.id);
+            return false;
+        }
+        controlPropertyIds.insert(definition.id);
+        m_controlProperties.push_back(definition);
+    }
+    for (const QJsonValue &actionValue : actionsArray) {
+        const QJsonObject actionObject = actionValue.toObject();
+        InteractionActionDefinition definition;
+        definition.id = actionObject.value(QStringLiteral("id")).toString().trimmed();
+        definition.name = actionObject.value(QStringLiteral("name")).toString().trimmed();
+        definition.category = actionObject.value(QStringLiteral("category")).toString().trimmed();
+        definition.description = actionObject.value(QStringLiteral("description")).toString().trimmed();
+        definition.authoringStatus = QStringLiteral("complete");
+        QSet<QString> branchIds;
+        for (const QJsonValue &branchValue : actionObject.value(QStringLiteral("outcomeBranches")).toArray()) {
+            const QString branchId = branchValue.toString().trimmed();
+            if (branchId != QStringLiteral("error") || branchIds.contains(branchId)) {
+                m_errorString = QStringLiteral("Invalid outcome branch in action: %1").arg(definition.id);
+                m_actions.clear();
+                return false;
+            }
+            branchIds.insert(branchId);
+            definition.outcomeBranches.push_back(branchId);
+        }
+        if (definition.id.isEmpty() || definition.name.isEmpty() || actionIds.contains(definition.id)) {
+            m_errorString = QStringLiteral("Invalid or duplicate action id: %1").arg(definition.id);
+            m_actions.clear();
+            return false;
+        }
+        actionIds.insert(definition.id);
+        definition.runtimeHandlerStatus = m_runtimeSourceReferenceActionIds.contains(definition.id)
+            ? QStringLiteral("source_reference_present_unverified")
+            : QStringLiteral("not_assessed");
+
+        QSet<QString> parameterKeys;
+        const QJsonArray parametersArray = actionObject.value(QStringLiteral("parameters")).toArray();
+        for (const QJsonValue &parameterValue : parametersArray) {
+            const QJsonObject parameterObject = parameterValue.toObject();
+            InteractionParameterDefinition parameter;
+            parameter.key = parameterObject.value(QStringLiteral("key")).toString().trimmed();
+            parameter.label = parameterObject.value(QStringLiteral("label")).toString().trimmed();
+            parameter.type = parameterObject.value(QStringLiteral("type")).toString().trimmed();
+            parameter.required = parameterObject.value(QStringLiteral("required")).toBool(false);
+            parameter.advanced = parameterObject.value(QStringLiteral("advanced")).toBool(false);
+            parameter.defaultValue = parameterObject.value(QStringLiteral("default")).toVariant();
+            const QJsonObject visibleWhen = parameterObject.value(QStringLiteral("visibleWhen")).toObject();
+            parameter.visibleWhenKey = visibleWhen.value(QStringLiteral("key")).toString().trimmed();
+            parameter.visibleWhenValue = visibleWhen.value(QStringLiteral("equals")).toVariant();
+            for (const QJsonValue &candidate : visibleWhen.value(QStringLiteral("in")).toArray())
+                parameter.visibleWhenValues.push_back(candidate.toVariant());
+            if (parameter.key.isEmpty() || parameter.label.isEmpty()
+                || !supportedParameterTypes.contains(parameter.type)
+                || parameterKeys.contains(parameter.key)) {
+                m_errorString = QStringLiteral("Invalid parameter in action: %1").arg(definition.id);
+                m_actions.clear();
+                return false;
+            }
+            parameterKeys.insert(parameter.key);
+            for (const QJsonValue &optionValue : parameterObject.value(QStringLiteral("options")).toArray()) {
+                const QJsonObject optionObject = optionValue.toObject();
+                parameter.options.push_back({optionObject.value(QStringLiteral("value")).toString(),
+                                             optionObject.value(QStringLiteral("label")).toString()});
+            }
+            if ((parameter.type == QStringLiteral("enum")
+                 || parameter.type == QStringLiteral("writeAlgorithm"))
+                && parameter.options.isEmpty()) {
+                m_errorString = QStringLiteral("Enum parameter has no options: %1.%2")
+                    .arg(definition.id, parameter.key);
+                m_actions.clear();
+                return false;
+            }
+            definition.parameters.push_back(parameter);
+        }
+        for (const InteractionParameterDefinition &parameter : definition.parameters) {
+            if (!parameter.visibleWhenKey.isEmpty() && !parameterKeys.contains(parameter.visibleWhenKey)) {
+                m_errorString = QStringLiteral("Unknown visibleWhen key %1 in action %2")
+                    .arg(parameter.visibleWhenKey, definition.id);
+                m_actions.clear();
+                return false;
+            }
+            const QString typeStatus = m_parameterTypeAuthoringStatuses.value(parameter.type);
+            if (typeStatus == QStringLiteral("unsupported")) {
+                definition.authoringStatus = QStringLiteral("unsupported");
+            } else if (typeStatus == QStringLiteral("partial")
+                       && definition.authoringStatus == QStringLiteral("complete")) {
+                definition.authoringStatus = QStringLiteral("partial");
+            }
+        }
+        m_actions.push_back(definition);
+    }
+
+    for (const QString &actionId : m_runtimeSourceReferenceActionIds) {
+        if (!actionIds.contains(actionId)) {
+            m_errorString = QStringLiteral("Runtime source-reference metadata names an unknown action: %1")
+                .arg(actionId);
+            m_actions.clear();
+            return false;
+        }
+    }
+    for (auto it = m_runtimeEffectsByActionId.cbegin(); it != m_runtimeEffectsByActionId.cend(); ++it) {
+        if (!actionIds.contains(it.key())) {
+            m_errorString = QStringLiteral("Runtime effect metadata names an unknown action: %1")
+                .arg(it.key());
+            m_actions.clear();
+            return false;
+        }
+    }
+
+    if (m_actions.isEmpty()) {
+        m_errorString = QStringLiteral("Interaction registry contains no actions");
+        return false;
+    }
+    return true;
+}
+
+bool InteractionRegistry::isLoaded() const
+{
+    return !m_actions.isEmpty() && m_errorString.isEmpty();
+}
+
+QString InteractionRegistry::errorString() const
+{
+    return m_errorString;
+}
+
+QList<InteractionActionDefinition> InteractionRegistry::actions() const
+{
+    return m_actions;
+}
+
+QList<InteractionSystemInterfaceDefinition> InteractionRegistry::systemInterfaces() const
+{
+    return m_systemInterfaces;
+}
+
+QList<InteractionControlPropertyDefinition> InteractionRegistry::controlProperties(const QString &widgetType) const
+{
+    if (widgetType.trimmed().isEmpty()) {
+        return m_controlProperties;
+    }
+    QList<InteractionControlPropertyDefinition> result;
+    for (const InteractionControlPropertyDefinition &definition : m_controlProperties) {
+        if (definition.widgetTypes.contains(QStringLiteral("*"))
+            || definition.widgetTypes.contains(widgetType, Qt::CaseInsensitive)) {
+            result.push_back(definition);
+        }
+    }
+    return result;
+}
+
+const InteractionActionDefinition *InteractionRegistry::action(const QString &id) const
+{
+    for (const InteractionActionDefinition &definition : m_actions) {
+        if (definition.id == id) {
+            return &definition;
+        }
+    }
+    return nullptr;
+}
+
+QStringList InteractionRegistry::supportedTriggersForWidgetType(const QString &widgetType) const
+{
+    return m_supportedTriggersByWidgetType.value(normalizedWidgetType(widgetType));
+}
+
+QString InteractionRegistry::parameterTypeAuthoringStatus(const QString &type) const
+{
+    return m_parameterTypeAuthoringStatuses.value(type.trimmed(), QStringLiteral("unsupported"));
+}
+
+QList<InteractionRuntimeEffect> InteractionRegistry::runtimeEffects(const QString &actionId) const
+{
+    return m_runtimeEffectsByActionId.value(actionId.trimmed());
+}
+
+InteractionValidationResult InteractionRegistry::validateParameterValue(
+    const QString &actionId, const QString &parameterKey, const QVariant &value,
+    const QVariantMap &allParameters, const InteractionValidationContext &context) const
+{
+    InteractionValidationResult result;
+    const QString path = QStringLiteral("/parameters/") + parameterKey;
+    const InteractionActionDefinition *actionDefinition = action(actionId);
+    if (actionDefinition == nullptr) {
+        addDiagnostic(&result, QStringLiteral("unknown_action"), QStringLiteral("/actionType"),
+                      QStringLiteral("Unknown Interaction V2 action '%1'.").arg(actionId));
+        return result;
+    }
+    const InteractionParameterDefinition *parameter = nullptr;
+    for (const InteractionParameterDefinition &candidate : actionDefinition->parameters) {
+        if (candidate.key == parameterKey) {
+            parameter = &candidate;
+            break;
+        }
+    }
+    if (parameter == nullptr) {
+        addDiagnostic(&result, QStringLiteral("unknown_parameter"), path,
+                      QStringLiteral("Action '%1' does not declare parameter '%2'.")
+                          .arg(actionId, parameterKey));
+        return result;
+    }
+
+    const QString type = parameter->type;
+    result.authoringStatus = parameterTypeAuthoringStatus(type);
+    if (result.authoringStatus != QStringLiteral("complete")) {
+        result.supported = false;
+        const QString reason = m_parameterTypeUnsupportedReasons.value(type,
+            QStringLiteral("This parameter type has no complete native authoring contract yet."));
+        addDiagnostic(&result, QStringLiteral("authoring_contract_unsupported"), path,
+                      QStringLiteral("%1 %2: %3")
+                          .arg(result.authoringStatus, type, reason), false);
+    }
+
+    const auto stringValue = [&]() {
+        if (!value.isValid() || value.isNull()) return true;
+        if (value.typeId() == QMetaType::QString) return true;
+        invalidValue(&result, path, QStringLiteral("a string"));
+        return false;
+    };
+    const auto mapValue = [&]() {
+        if (isMapValue(value)) return true;
+        invalidValue(&result, path, QStringLiteral("a typed object"));
+        return false;
+    };
+    const auto listValue = [&]() {
+        if (isListValue(value)) return true;
+        invalidValue(&result, path, QStringLiteral("a typed array"));
+        return false;
+    };
+    const auto targetExists = [&](const QString &targetId, bool control) {
+        if (targetId.isEmpty()) return true;
+        const QSet<QString> &ids = control ? context.widgetIds : context.pageIds;
+        if (ids.isEmpty()) {
+            addDiagnostic(&result, QStringLiteral("target_context_required"), path,
+                          QStringLiteral("The %1 catalog must be supplied to validate target '%2'.")
+                              .arg(control ? QStringLiteral("widget") : QStringLiteral("page"), targetId),
+                          false);
+            return true;
+        }
+        if (!ids.contains(targetId)) {
+            addDiagnostic(&result, QStringLiteral("invalid_target_reference"), path,
+                          QStringLiteral("Target '%1' is not present in the supplied page context.")
+                              .arg(targetId));
+            return false;
+        }
+        return true;
+    };
+    const auto propertyAllowedForTarget = [&](const QString &targetId,
+                                              const QString &propertyId,
+                                              const QString &propertyPath) {
+        validateControlPropertyTarget(m_controlProperties, context.widgetTypesById,
+                                      &result, targetId, propertyId, propertyPath);
+    };
+
+    if (type == QStringLiteral("string") || type == QStringLiteral("multiline")
+        || type == QStringLiteral("luaScript") || type == QStringLiteral("pageTarget")
+        || type == QStringLiteral("recipeDefinition") || type == QStringLiteral("interfaceTarget")
+        || type == QStringLiteral("controlTarget") || type == QStringLiteral("eventTarget")
+        || type == QStringLiteral("controlPropertyName")) {
+        if (!stringValue()) return result;
+        if (parameter->required && !nonEmptyString(value)) {
+            invalidValue(&result, path, QStringLiteral("a non-empty string"));
+            return result;
+        }
+        const QString text = value.toString().trimmed();
+        if (!text.isEmpty() && type == QStringLiteral("pageTarget")
+            && !targetExists(text, false)) return result;
+        if (!text.isEmpty() && type == QStringLiteral("controlTarget")) {
+            if (actionId == QStringLiteral("selection.operate")
+                && parameterKey == QStringLiteral("widgetID")
+                && context.widgetIds.isEmpty()) {
+                result.diagnostics.push_back({
+                    QStringLiteral("selection_widget_context_required"), path,
+                    QStringLiteral("The current page's widget catalog is required to resolve the selection target.")});
+                result.supported = false;
+            } else if (!targetExists(text, true)) {
+                return result;
+            }
+        }
+        if (!text.isEmpty() && type == QStringLiteral("recipeDefinition")
+            && context.recipeIds.isEmpty()) {
+            addDiagnostic(&result, QStringLiteral("recipe_catalog_context_required"), path,
+                          QStringLiteral("The project recipe catalog must be supplied to validate recipe '%1'.")
+                              .arg(text), false);
+        } else if (!text.isEmpty() && type == QStringLiteral("recipeDefinition")
+                   && !context.recipeIds.contains(text)) {
+            addDiagnostic(&result, QStringLiteral("invalid_target_reference"), path,
+                          QStringLiteral("Recipe '%1' is not present in the supplied project context.")
+                              .arg(text));
+        }
+        if (!text.isEmpty() && type == QStringLiteral("interfaceTarget")) {
+            bool found = false;
+            for (const InteractionSystemInterfaceDefinition &definition : m_systemInterfaces)
+                found = found || definition.id == text;
+            if (!found) addDiagnostic(&result, QStringLiteral("invalid_target_reference"), path,
+                                      QStringLiteral("System interface '%1' is not registered.").arg(text));
+        }
+        if (!text.isEmpty() && type == QStringLiteral("controlPropertyName")) {
+            bool found = false;
+            for (const InteractionControlPropertyDefinition &definition : m_controlProperties)
+                found = found || definition.id == text;
+            if (!found) addDiagnostic(&result, QStringLiteral("invalid_enum_value"), path,
+                                      QStringLiteral("Control property '%1' is not registered.").arg(text));
+            if (found && actionId == QStringLiteral("control.update"))
+                propertyAllowedForTarget(allParameters.value(QStringLiteral("target")).toString(),
+                                         text, path);
+        }
+        return result;
+    }
+
+    if (type == QStringLiteral("boolean")) {
+        if (!value.isValid() || value.isNull() || value.typeId() == QMetaType::Bool) return result;
+        invalidValue(&result, path, QStringLiteral("a boolean"));
+        return result;
+    }
+    if (type == QStringLiteral("integer")) {
+        if (!value.isValid() || value.isNull() || isIntegerValue(value)) return result;
+        invalidValue(&result, path, QStringLiteral("an integer"));
+        return result;
+    }
+    if (type == QStringLiteral("enum")) {
+        if (!stringValue()) return result;
+        if (!value.isValid() || value.isNull()) return result;
+        bool found = false;
+        for (const InteractionEnumOption &option : parameter->options)
+            found = found || option.value == value.toString();
+        if (!found) addDiagnostic(&result, QStringLiteral("invalid_enum_value"), path,
+                                  QStringLiteral("Value '%1' is not listed for '%2'.")
+                                      .arg(value.toString(), parameterKey));
+        return result;
+    }
+    if (type == QStringLiteral("deviceAddress")) {
+        validateDeviceAddressValue(value, &result, path);
+        return result;
+    }
+    if (type == QStringLiteral("valueSource")) {
+        validateValueSourceValue(value, &result, path);
+        return result;
+    }
+    if (type == QStringLiteral("writeAlgorithm")) {
+        if (!mapValue()) return result;
+        const QVariantMap algorithm = value.toMap();
+        const QString rawType = algorithm.value(QStringLiteral("type")).toString().trimmed();
+        const QVariantMap config = algorithm.value(QStringLiteral("config")).toMap();
+        QString mode = rawType;
+        if (rawType == QStringLiteral("cycleState")
+            && config.value(QStringLiteral("presetMode")).toString() == QStringLiteral("toggle01"))
+            mode = QStringLiteral("toggle01");
+        bool listed = false;
+        for (const InteractionEnumOption &option : parameter->options)
+            listed = listed || option.value == mode || option.value == rawType;
+        if (!listed || !isMapValue(algorithm.value(QStringLiteral("config")))) {
+            invalidValue(&result, path, QStringLiteral("a declared write-algorithm type and config object"));
+            return result;
+        }
+        const QSet<QString> valueModes{
+            QStringLiteral("writeConstant"), QStringLiteral("deviceVariableSource"),
+            QStringLiteral("systemVariableSource"), QStringLiteral("functionSource"),
+            QStringLiteral("expressionSource")};
+        const QSet<QString> rangeModes{
+            QStringLiteral("jogPlus"), QStringLiteral("jogMinus"), QStringLiteral("holdJogPlus"),
+            QStringLiteral("holdJogMinus"), QStringLiteral("cycleZeroToMax"),
+            QStringLiteral("autoIncrease"), QStringLiteral("autoDecrease"),
+            QStringLiteral("cycleCustom"), QStringLiteral("periodicIncrease"),
+            QStringLiteral("periodicDecrease"), QStringLiteral("loopJogPlus"),
+            QStringLiteral("loopJogMinus"), QStringLiteral("holdLoopJogPlus"),
+            QStringLiteral("holdLoopJogMinus")};
+        if (valueModes.contains(mode)) {
+            validateValueSourceValue(config.value(QStringLiteral("writeValue")), &result,
+                                     path + QStringLiteral("/config/writeValue"));
+        } else if (mode == QStringLiteral("controlSource")) {
+            if (!nonEmptyString(config.value(QStringLiteral("widgetId"))))
+                invalidValue(&result, path + QStringLiteral("/config/widgetId"),
+                             QStringLiteral("a non-empty source control ID"));
+        } else if (rangeModes.contains(mode)) {
+            for (const QString &key : {QStringLiteral("delta")})
+                if (!nonEmptyString(config.value(key)))
+                    invalidValue(&result, path + QStringLiteral("/config/") + key,
+                                 QStringLiteral("a configured numeric string"));
+            const QSet<QString> minimumModes{
+                QStringLiteral("jogMinus"), QStringLiteral("holdJogMinus"),
+                QStringLiteral("autoDecrease"), QStringLiteral("cycleCustom"),
+                QStringLiteral("periodicIncrease"), QStringLiteral("periodicDecrease"),
+                QStringLiteral("loopJogPlus"), QStringLiteral("loopJogMinus"),
+                QStringLiteral("holdLoopJogPlus"), QStringLiteral("holdLoopJogMinus")};
+            const QSet<QString> maximumModes{
+                QStringLiteral("jogPlus"), QStringLiteral("holdJogPlus"),
+                QStringLiteral("cycleZeroToMax"), QStringLiteral("autoIncrease"),
+                QStringLiteral("cycleCustom"), QStringLiteral("periodicIncrease"),
+                QStringLiteral("periodicDecrease"), QStringLiteral("loopJogPlus"),
+                QStringLiteral("loopJogMinus"), QStringLiteral("holdLoopJogPlus"),
+                QStringLiteral("holdLoopJogMinus")};
+            const QSet<QString> delayModes{
+                QStringLiteral("cycleZeroToMax"), QStringLiteral("autoIncrease"),
+                QStringLiteral("autoDecrease"), QStringLiteral("cycleCustom"),
+                QStringLiteral("periodicIncrease"), QStringLiteral("periodicDecrease")};
+            const QSet<QString> speedModes{
+                QStringLiteral("holdJogPlus"), QStringLiteral("holdJogMinus"),
+                QStringLiteral("holdLoopJogPlus"), QStringLiteral("holdLoopJogMinus")};
+            if (minimumModes.contains(mode) && !nonEmptyString(config.value(QStringLiteral("minValue"))))
+                invalidValue(&result, path + QStringLiteral("/config/minValue"),
+                             QStringLiteral("a configured numeric string"));
+            if (maximumModes.contains(mode) && !nonEmptyString(config.value(QStringLiteral("maxValue"))))
+                invalidValue(&result, path + QStringLiteral("/config/maxValue"),
+                             QStringLiteral("a configured numeric string"));
+            if (delayModes.contains(mode) && !nonEmptyString(config.value(QStringLiteral("delay"))))
+                invalidValue(&result, path + QStringLiteral("/config/delay"),
+                             QStringLiteral("a configured duration string"));
+            if (speedModes.contains(mode)
+                && (!nonEmptyString(config.value(QStringLiteral("delay")))
+                    || !nonEmptyString(config.value(QStringLiteral("speed")))))
+                invalidValue(&result, path + QStringLiteral("/config/speed"),
+                             QStringLiteral("configured hold delay and speed strings"));
+        }
+        return result;
+    }
+    if (type == QStringLiteral("valueCondition")) {
+        if (!mapValue()) return result;
+        const QVariantMap conditionValue = value.toMap();
+        validateValueSourceValue(conditionValue.value(QStringLiteral("source")), &result,
+                                 path + QStringLiteral("/source"));
+        const QVariantMap condition = conditionValue.value(QStringLiteral("condition")).toMap();
+        const QString comparison = condition.value(QStringLiteral("type")).toString();
+        const QStringList comparisons{QStringLiteral("=="), QStringLiteral("!="),
+                                      QStringLiteral(">"), QStringLiteral(">="),
+                                      QStringLiteral("<"), QStringLiteral("<="),
+                                      QStringLiteral("range")};
+        if (!comparisons.contains(comparison)) {
+            invalidValue(&result, path + QStringLiteral("/condition/type"),
+                         QStringLiteral("a native comparison operator"));
+        } else if (comparison == QStringLiteral("range")) {
+            if (!nonEmptyString(condition.value(QStringLiteral("minimum")))
+                || !nonEmptyString(condition.value(QStringLiteral("maximum"))))
+                invalidValue(&result, path + QStringLiteral("/condition"),
+                             QStringLiteral("range minimum and maximum strings"));
+        } else if (!nonEmptyString(condition.value(QStringLiteral("value")))) {
+            invalidValue(&result, path + QStringLiteral("/condition/value"),
+                         QStringLiteral("a non-empty comparison value"));
+        }
+        return result;
+    }
+    if (type == QStringLiteral("controlPropertyValue")) {
+        if (!mapValue()) return result;
+        if (actionId == QStringLiteral("control.update"))
+            propertyAllowedForTarget(allParameters.value(QStringLiteral("target")).toString(),
+                                     allParameters.value(QStringLiteral("property")).toString(), path);
+        const QVariantMap propertyValue = value.toMap();
+        if (!propertyValue.value(QStringLiteral("sourceType")).toString().isEmpty()) {
+            validateValueSourceValue(value, &result, path);
+            return result;
+        }
+        const QString mode = propertyValue.value(QStringLiteral("mode")).toString();
+        if (mode == QStringLiteral("valueSource")) {
+            validateValueSourceValue(propertyValue.value(QStringLiteral("valueSource")), &result,
+                                     path + QStringLiteral("/valueSource"));
+            return result;
+        }
+        if (mode == QStringLiteral("condition")) {
+            const QVariantMap binding = propertyValue.value(QStringLiteral("binding")).toMap();
+            validateDeviceAddressValue(binding, &result, path + QStringLiteral("/binding"));
+            const QVariantMap condition = propertyValue.value(QStringLiteral("condition")).toMap();
+            const QString conditionType = condition.value(QStringLiteral("type")).toString();
+            if (conditionType == QStringLiteral("range")) {
+                if (!nonEmptyString(condition.value(QStringLiteral("minimum")))
+                    || !nonEmptyString(condition.value(QStringLiteral("maximum"))))
+                    invalidValue(&result, path + QStringLiteral("/condition"),
+                                 QStringLiteral("range minimum and maximum strings"));
+            } else if (!QStringList{QStringLiteral("=="), QStringLiteral("!="),
+                                   QStringLiteral(">"), QStringLiteral(">="),
+                                   QStringLiteral("<"), QStringLiteral("<=")}.contains(conditionType)
+                       || !nonEmptyString(condition.value(QStringLiteral("value")))) {
+                invalidValue(&result, path + QStringLiteral("/condition"),
+                             QStringLiteral("a typed comparison condition"));
+            }
+            return result;
+        }
+        invalidValue(&result, path, QStringLiteral("a control-property value-source or condition object"));
+        return result;
+    }
+
+    if (type == QStringLiteral("json")) {
+        if (actionId != QStringLiteral("selection.operate")
+            || parameterKey != QStringLiteral("values")) {
+            result.authoringStatus = QStringLiteral("unsupported");
+            result.supported = false;
+            result.diagnostics.push_back({
+                QStringLiteral("authoring_contract_unsupported"), path,
+                QStringLiteral("The native JSON contract is scoped to selection.operate.values; arbitrary JSON is not accepted.")});
+            return result;
+        }
+
+        const auto contextRequired = [&result](const QString &code, const QString &contextPath,
+                                               const QString &message) {
+            result.diagnostics.push_back({code, contextPath, message});
+            result.supported = false;
+        };
+        const auto onlyKeys = [&result](const QVariantMap &object, const QSet<QString> &allowed,
+                                        const QString &objectPath) {
+            for (auto it = object.cbegin(); it != object.cend(); ++it) {
+                if (!allowed.contains(it.key()))
+                    invalidValue(&result, objectPath + QLatin1Char('/') + it.key(),
+                                 QStringLiteral("only the published selection-value fields"));
+            }
+        };
+
+        const QVariant targetValue = allParameters.value(QStringLiteral("widgetID"));
+        const QString targetId = targetValue.toString().trimmed();
+        if (!nonEmptyString(targetValue))
+            invalidValue(&result, QStringLiteral("/parameters/widgetID"),
+                         QStringLiteral("a non-empty same-page target widget ID"));
+
+        QString targetType;
+        if (!targetId.isEmpty()) {
+            if (context.widgetIds.isEmpty()) {
+                contextRequired(QStringLiteral("selection_widget_context_required"),
+                                QStringLiteral("/parameters/widgetID"),
+                                QStringLiteral("The current page's widget catalog is required to resolve the selection target."));
+            } else if (!context.widgetIds.contains(targetId)) {
+                addDiagnostic(&result, QStringLiteral("invalid_target_reference"),
+                              QStringLiteral("/parameters/widgetID"),
+                              QStringLiteral("Selection target '%1' is not present on the current page.").arg(targetId));
+            } else {
+                targetType = context.widgetTypesById.value(targetId).trimmed();
+                if (targetType.isEmpty() && context.widgetId == targetId)
+                    targetType = context.widgetType.trimmed();
+                if (targetType.isEmpty()) {
+                    contextRequired(QStringLiteral("selection_widget_type_context_required"),
+                                    QStringLiteral("/parameters/widgetID"),
+                                    QStringLiteral("The selection target's widget type is required to validate runtime support."));
+                } else {
+                    targetType = normalizedWidgetType(targetType);
+                    if (!QStringList{QStringLiteral("combobox"), QStringLiteral("listbox"),
+                                     QStringLiteral("tree"), QStringLiteral("grid")}.contains(targetType))
+                        addDiagnostic(&result, QStringLiteral("invalid_selection_target_type"),
+                                      QStringLiteral("/parameters/widgetID"),
+                                      QStringLiteral("selection.operate supports combo boxes, list boxes, trees, and grids; '%1' is not a supported target type.")
+                                          .arg(targetType));
+                }
+            }
+        }
+
+        const QVariant operationValue = allParameters.value(QStringLiteral("operation"),
+                                                             QStringLiteral("selectById"));
+        QString operation;
+        if (operationValue.typeId() != QMetaType::QString) {
+            invalidValue(&result, QStringLiteral("/parameters/operation"),
+                         QStringLiteral("one of clearSelection, selectById, or selectByIndex"));
+        } else {
+            operation = operationValue.toString();
+            if (!QStringList{QStringLiteral("clearSelection"), QStringLiteral("selectById"),
+                             QStringLiteral("selectByIndex")}.contains(operation))
+                addDiagnostic(&result, QStringLiteral("invalid_enum_value"),
+                              QStringLiteral("/parameters/operation"),
+                              QStringLiteral("Selection operation '%1' is not published.").arg(operation));
+        }
+        if (allParameters.contains(QStringLiteral("clearBeforeSelect"))
+            && allParameters.value(QStringLiteral("clearBeforeSelect")).typeId() != QMetaType::Bool)
+            invalidValue(&result, QStringLiteral("/parameters/clearBeforeSelect"),
+                         QStringLiteral("a boolean"));
+
+        const QVariant fieldValue = allParameters.value(QStringLiteral("field"));
+        if (allParameters.contains(QStringLiteral("field"))
+            && fieldValue.typeId() != QMetaType::QString)
+            invalidValue(&result, QStringLiteral("/parameters/field"),
+                         QStringLiteral("the editor's string field value"));
+        const QString field = fieldValue.toString().trimmed();
+        if (operation == QStringLiteral("selectById")) {
+            if (!nonEmptyString(fieldValue))
+                invalidValue(&result, QStringLiteral("/parameters/field"),
+                             QStringLiteral("the selected ID field (id for non-grid controls or a grid column field)"));
+            else if (targetType == QStringLiteral("grid")) {
+                if (!context.gridColumnsByWidgetId.contains(targetId)) {
+                    contextRequired(QStringLiteral("grid_column_context_required"),
+                                    QStringLiteral("/parameters/field"),
+                                    QStringLiteral("The target grid's native column definitions are required to validate its selection field."));
+                } else {
+                    bool fieldFound = false;
+                    for (const QVariant &columnValue : context.gridColumnsByWidgetId.value(targetId)) {
+                        if (!isMapValue(columnValue)) continue;
+                        const QVariantMap column = columnValue.toMap();
+                        QString columnField = column.value(QStringLiteral("field")).toString().trimmed();
+                        if (columnField.isEmpty())
+                            columnField = column.value(QStringLiteral("name")).toString().trimmed();
+                        if (columnField == field) {
+                            fieldFound = true;
+                            break;
+                        }
+                    }
+                    if (!fieldFound)
+                        addDiagnostic(&result, QStringLiteral("invalid_grid_column_reference"),
+                                      QStringLiteral("/parameters/field"),
+                                      QStringLiteral("Grid selection field '%1' is not a field or name in target grid '%2'.")
+                                          .arg(field, targetId));
+                }
+            } else if (!targetType.isEmpty() && targetType != QStringLiteral("grid")
+                       && field != QStringLiteral("id")) {
+                invalidValue(&result, QStringLiteral("/parameters/field"),
+                             QStringLiteral("id for non-grid selection targets"));
+            }
+        } else if ((operation == QStringLiteral("clearSelection")
+                    || operation == QStringLiteral("selectByIndex"))
+                   && !field.isEmpty()) {
+            invalidValue(&result, QStringLiteral("/parameters/field"),
+                         QStringLiteral("an empty string for clearSelection or selectByIndex"));
+        }
+
+        if (!isListValue(value)) {
+            invalidValue(&result, path, QStringLiteral("a typed selection-value array"));
+            return result;
+        }
+        const QVariantList values = value.toList();
+        if (operation != QStringLiteral("clearSelection") && values.isEmpty())
+            invalidValue(&result, path,
+                         QStringLiteral("at least one selection value for selectById or selectByIndex"));
+
+        for (int index = 0; index < values.size(); ++index) {
+            const QString itemPath = QStringLiteral("%1/%2").arg(path).arg(index);
+            if (!isMapValue(values.at(index))) {
+                invalidValue(&result, itemPath,
+                             QStringLiteral("a fixed, manual, or widget selection-value object"));
+                continue;
+            }
+            const QVariantMap entry = values.at(index).toMap();
+            const QVariant sourceTypeValue = entry.value(QStringLiteral("sourceType"));
+            if (!nonEmptyString(sourceTypeValue)) {
+                invalidValue(&result, itemPath + QStringLiteral("/sourceType"),
+                             QStringLiteral("fixed, manual, or widget"));
+                continue;
+            }
+            const QString sourceType = sourceTypeValue.toString();
+            if (sourceType == QStringLiteral("fixed") || sourceType == QStringLiteral("manual")) {
+                onlyKeys(entry, {QStringLiteral("sourceType"), QStringLiteral("value")}, itemPath);
+                const QVariant literalValue = entry.value(QStringLiteral("value"));
+                if (!entry.contains(QStringLiteral("value"))
+                    || literalValue.typeId() != QMetaType::QString) {
+                    invalidValue(&result, itemPath + QStringLiteral("/value"),
+                                 QStringLiteral("the editor's string value"));
+                    continue;
+                }
+                if (operation == QStringLiteral("selectByIndex")) {
+                    if (sourceType != QStringLiteral("manual")) {
+                        invalidValue(&result, itemPath + QStringLiteral("/sourceType"),
+                                     QStringLiteral("manual; fixed-value input is not offered for selectByIndex"));
+                        continue;
+                    }
+                    bool parsed = false;
+                    const qlonglong indexValue = literalValue.toString().trimmed().toLongLong(&parsed, 10);
+                    if (!parsed || indexValue < 0
+                        || indexValue > std::numeric_limits<int>::max())
+                        invalidValue(&result, itemPath + QStringLiteral("/value"),
+                                     QStringLiteral("a non-negative 32-bit decimal integer for selectByIndex"));
+                }
+            } else if (sourceType == QStringLiteral("widget")) {
+                onlyKeys(entry, {QStringLiteral("sourceType"), QStringLiteral("source")}, itemPath);
+                if (!isMapValue(entry.value(QStringLiteral("source")))) {
+                    invalidValue(&result, itemPath + QStringLiteral("/source"),
+                                 QStringLiteral("the editor's source control reference object"));
+                    continue;
+                }
+                const QVariantMap source = entry.value(QStringLiteral("source")).toMap();
+                onlyKeys(source, {QStringLiteral("widgetID"), QStringLiteral("widgetType")},
+                         itemPath + QStringLiteral("/source"));
+                const QVariant sourceIdValue = source.value(QStringLiteral("widgetID"));
+                const QVariant sourceTypeValue = source.value(QStringLiteral("widgetType"));
+                const QString sourceId = sourceIdValue.toString().trimmed();
+                if (!nonEmptyString(sourceIdValue) || !nonEmptyString(sourceTypeValue))
+                    invalidValue(&result, itemPath + QStringLiteral("/source"),
+                                 QStringLiteral("widgetID and widgetType from a same-page control reference"));
+                if (!sourceId.isEmpty()) {
+                    if (context.widgetIds.isEmpty()) {
+                        contextRequired(QStringLiteral("selection_source_context_required"),
+                                        itemPath + QStringLiteral("/source/widgetID"),
+                                        QStringLiteral("The current page's widget catalog is required to resolve this selection source."));
+                    } else if (!context.widgetIds.contains(sourceId)) {
+                        addDiagnostic(&result, QStringLiteral("invalid_selection_source_reference"),
+                                      itemPath + QStringLiteral("/source/widgetID"),
+                                      QStringLiteral("Selection source '%1' is not present on the current page.").arg(sourceId));
+                    } else {
+                        const QString actualSourceType = context.widgetTypesById.value(sourceId).trimmed();
+                        if (!actualSourceType.isEmpty()
+                            && normalizedWidgetType(actualSourceType)
+                                != normalizedWidgetType(sourceTypeValue.toString()))
+                            addDiagnostic(&result, QStringLiteral("invalid_selection_source_type"),
+                                          itemPath + QStringLiteral("/source/widgetType"),
+                                          QStringLiteral("The stored source widget type does not match current-page widget '%1'.")
+                                              .arg(sourceId));
+                    }
+                }
+                if (operation == QStringLiteral("selectByIndex"))
+                    contextRequired(QStringLiteral("selection_index_source_value_unverified"),
+                                    itemPath + QStringLiteral("/source"),
+                                    QStringLiteral("The widget source's runtime value cannot be proven to be a non-negative integer before execution."));
+            } else {
+                invalidValue(&result, itemPath + QStringLiteral("/sourceType"),
+                             QStringLiteral("fixed, manual, or widget"));
+            }
+        }
+        return result;
+    }
+    if (type == QStringLiteral("actionSteps")) {
+        if (!listValue()) return result;
+        const QVariantList steps = value.toList();
+        for (int index = 0; index < steps.size(); ++index) {
+            if (!isMapValue(steps.at(index)))
+                invalidValue(&result, QStringLiteral("%1/%2").arg(path).arg(index),
+                             QStringLiteral("a nested interaction step object"));
+        }
+        return result;
+    }
+    if (type == QStringLiteral("valueMappings") || type == QStringLiteral("resultMappings")
+        || type == QStringLiteral("windowArguments")) {
+        if (!listValue()) return result;
+        QSet<QString> names;
+        const QVariantList mappings = value.toList();
+        for (int index = 0; index < mappings.size(); ++index) {
+            const QString itemPath = QStringLiteral("%1/%2").arg(path).arg(index);
+            if (!isMapValue(mappings.at(index))) {
+                invalidValue(&result, itemPath, QStringLiteral("a typed mapping object"));
+                continue;
+            }
+            const QVariantMap mapping = mappings.at(index).toMap();
+            if (type == QStringLiteral("resultMappings")) {
+                const QString name = mapping.value(QStringLiteral("output")).toString().trimmed();
+                if (!nonEmptyString(mapping.value(QStringLiteral("output"))))
+                    invalidValue(&result, itemPath + QStringLiteral("/output"),
+                                 QStringLiteral("a non-empty callable output name"));
+                if (!name.isEmpty() && names.contains(name))
+                    addDiagnostic(&result, QStringLiteral("invalid_duplicate_mapping"),
+                                  itemPath + QStringLiteral("/output"),
+                                  QStringLiteral("Output '%1' is mapped more than once.").arg(name));
+                names.insert(name);
+                if (!nonEmptyString(mapping.value(QStringLiteral("targetControlId")))
+                    || !nonEmptyString(mapping.value(QStringLiteral("targetProperty"))))
+                    invalidValue(&result, itemPath,
+                                 QStringLiteral("a result mapping with targetControlId and targetProperty"));
+                targetExists(mapping.value(QStringLiteral("targetControlId")).toString(), true);
+                propertyAllowedForTarget(mapping.value(QStringLiteral("targetControlId")).toString(),
+                                         mapping.value(QStringLiteral("targetProperty")).toString(),
+                                         itemPath + QStringLiteral("/targetProperty"));
+            } else {
+                const QString name = mapping.value(QStringLiteral("inputName"),
+                                                   mapping.value(QStringLiteral("name"))).toString().trimmed();
+                if (name.isEmpty())
+                    invalidValue(&result, itemPath + QStringLiteral("/inputName"),
+                                 QStringLiteral("a non-empty callable input name"));
+                if (!name.isEmpty() && names.contains(name))
+                    addDiagnostic(&result, QStringLiteral("invalid_duplicate_mapping"),
+                                  itemPath + QStringLiteral("/inputName"),
+                                  QStringLiteral("Input '%1' is mapped more than once.").arg(name));
+                names.insert(name);
+                validateValueSourceValue(mapping.value(QStringLiteral("value")), &result,
+                                         itemPath + QStringLiteral("/value"));
+                if (type == QStringLiteral("windowArguments"))
+                    targetExists(mapping.value(QStringLiteral("targetControlId")).toString(), true);
+                if (type == QStringLiteral("windowArguments")
+                    && !mapping.value(QStringLiteral("targetControlId")).toString().trimmed().isEmpty())
+                    propertyAllowedForTarget(mapping.value(QStringLiteral("targetControlId")).toString(),
+                        mapping.value(QStringLiteral("targetProperty"), QStringLiteral("value")).toString(),
+                        itemPath + QStringLiteral("/targetProperty"));
+            }
+        }
+        return result;
+    }
+    if (type == QStringLiteral("controlUpdates")) {
+        if (!listValue()) return result;
+        const QVariantList updates = value.toList();
+        for (int index = 0; index < updates.size(); ++index) {
+            const QString itemPath = QStringLiteral("%1/%2").arg(path).arg(index);
+            if (!isMapValue(updates.at(index))) {
+                invalidValue(&result, itemPath, QStringLiteral("a control update object"));
+                continue;
+            }
+            const QVariantMap update = updates.at(index).toMap();
+            if (!nonEmptyString(update.value(QStringLiteral("target")))
+                || !nonEmptyString(update.value(QStringLiteral("property"))))
+                invalidValue(&result, itemPath,
+                             QStringLiteral("a target control and property"));
+            targetExists(update.value(QStringLiteral("target")).toString(), true);
+            propertyAllowedForTarget(update.value(QStringLiteral("target")).toString(),
+                                     update.value(QStringLiteral("property")).toString(),
+                                     itemPath + QStringLiteral("/property"));
+            validateValueSourceValue(update.value(QStringLiteral("value")), &result,
+                                     itemPath + QStringLiteral("/value"));
+        }
+        return result;
+    }
+    if (type == QStringLiteral("gridRowFields")) {
+        if (!listValue()) return result;
+        const QVariantList fields = value.toList();
+        const QString targetGridId = allParameters.value(QStringLiteral("widgetID")).toString().trimmed();
+        if (targetGridId.isEmpty())
+            invalidValue(&result, QStringLiteral("/parameters/widgetID"),
+                         QStringLiteral("the target grid control ID"));
+        else
+            targetExists(targetGridId, true);
+        const bool hasGridColumns = !targetGridId.isEmpty()
+            && context.gridColumnsByWidgetId.contains(targetGridId);
+        if (!hasGridColumns)
+            addDiagnostic(&result, QStringLiteral("grid_column_context_required"), path,
+                          QStringLiteral("The target grid's native column definitions are required to validate row fields."),
+                          false);
+        QSet<QString> mappedFields;
+        for (int index = 0; index < fields.size(); ++index) {
+            const QString itemPath = QStringLiteral("%1/%2").arg(path).arg(index);
+            if (!isMapValue(fields.at(index))) {
+                invalidValue(&result, itemPath, QStringLiteral("a grid row field object"));
+                continue;
+            }
+            const QVariantMap field = fields.at(index).toMap();
+            const QString fieldKey = field.value(QStringLiteral("field")).toString().trimmed();
+            const QString mode = field.value(QStringLiteral("valueMode"),
+                                             QStringLiteral("fixed")).toString();
+            if (!nonEmptyString(field.value(QStringLiteral("field")))
+                || !nonEmptyString(field.value(QStringLiteral("type")))
+                || !QStringList{QStringLiteral("fixed"), QStringLiteral("manual"),
+                                QStringLiteral("widget")}.contains(mode))
+                invalidValue(&result, itemPath,
+                             QStringLiteral("a field name, grid column type, and fixed/manual/widget valueMode"));
+            if (!fieldKey.isEmpty() && mappedFields.contains(fieldKey))
+                addDiagnostic(&result, QStringLiteral("invalid_duplicate_mapping"),
+                              itemPath + QStringLiteral("/field"),
+                              QStringLiteral("Grid column '%1' is configured more than once.").arg(fieldKey));
+            mappedFields.insert(fieldKey);
+            if (hasGridColumns) {
+                bool columnFound = false;
+                for (const QVariant &columnValue : context.gridColumnsByWidgetId.value(targetGridId)) {
+                    const QVariantMap column = columnValue.toMap();
+                    const QString columnKey = column.value(QStringLiteral("field"),
+                                                           column.value(QStringLiteral("name"))).toString().trimmed();
+                    if (columnKey != fieldKey) continue;
+                    columnFound = true;
+                    if (column.value(QStringLiteral("type")).toString().compare(
+                            field.value(QStringLiteral("type")).toString(), Qt::CaseInsensitive) != 0)
+                        invalidValue(&result, itemPath + QStringLiteral("/type"),
+                                     QStringLiteral("the type declared by target grid column '%1'").arg(fieldKey));
+                    break;
+                }
+                if (!columnFound)
+                    addDiagnostic(&result, QStringLiteral("invalid_grid_column_reference"),
+                                  itemPath + QStringLiteral("/field"),
+                                  QStringLiteral("Column '%1' does not exist on target grid '%2'.")
+                                      .arg(fieldKey, targetGridId));
+            }
+            if (mode == QStringLiteral("widget")) {
+                const QVariantMap source = field.value(QStringLiteral("source")).toMap();
+                if (!nonEmptyString(source.value(QStringLiteral("widgetID"))))
+                    invalidValue(&result, itemPath + QStringLiteral("/source/widgetID"),
+                                 QStringLiteral("a source widget ID"));
+                if (!nonEmptyString(source.value(QStringLiteral("widgetType"))))
+                    invalidValue(&result, itemPath + QStringLiteral("/source/widgetType"),
+                                 QStringLiteral("a source widget type"));
+                targetExists(source.value(QStringLiteral("widgetID")).toString(), true);
+            } else if ((mode == QStringLiteral("fixed") || mode == QStringLiteral("manual"))
+                       && (!field.contains(QStringLiteral("value"))
+                           || field.value(QStringLiteral("value")).typeId() != QMetaType::QString)) {
+                invalidValue(&result, itemPath + QStringLiteral("/value"),
+                             QStringLiteral("a string value for fixed/manual row input"));
+            }
+        }
+        return result;
+    }
+    if (type == QStringLiteral("gridRowControlMappings")) {
+        if (!listValue()) return result;
+        const QVariantList fields = value.toList();
+        const QString targetGridId = allParameters.value(QStringLiteral("target")).toString().trimmed();
+        if (targetGridId.isEmpty())
+            invalidValue(&result, QStringLiteral("/parameters/target"),
+                         QStringLiteral("the target grid control ID"));
+        else
+            targetExists(targetGridId, true);
+        const bool hasGridColumns = !targetGridId.isEmpty()
+            && context.gridColumnsByWidgetId.contains(targetGridId);
+        if (!hasGridColumns)
+            addDiagnostic(&result, QStringLiteral("grid_column_context_required"), path,
+                          QStringLiteral("The target grid's native column definitions are required to validate copied row fields."),
+                          false);
+        QSet<QString> mappedFields;
+        for (int index = 0; index < fields.size(); ++index) {
+            const QString itemPath = QStringLiteral("%1/%2").arg(path).arg(index);
+            if (!isMapValue(fields.at(index))) {
+                invalidValue(&result, itemPath, QStringLiteral("a grid field-to-control mapping object"));
+                continue;
+            }
+            const QVariantMap field = fields.at(index).toMap();
+            const QString fieldKey = field.value(QStringLiteral("field")).toString().trimmed();
+            if (!nonEmptyString(field.value(QStringLiteral("field")))
+                || !nonEmptyString(field.value(QStringLiteral("type")))
+                || !nonEmptyString(field.value(QStringLiteral("targetControlId"))))
+                invalidValue(&result, itemPath,
+                             QStringLiteral("a grid field, grid column type, and target control ID"));
+            if (!fieldKey.isEmpty() && mappedFields.contains(fieldKey))
+                addDiagnostic(&result, QStringLiteral("invalid_duplicate_mapping"),
+                              itemPath + QStringLiteral("/field"),
+                              QStringLiteral("Grid column '%1' is configured more than once.").arg(fieldKey));
+            mappedFields.insert(fieldKey);
+            if (hasGridColumns) {
+                bool columnFound = false;
+                for (const QVariant &columnValue : context.gridColumnsByWidgetId.value(targetGridId)) {
+                    const QVariantMap column = columnValue.toMap();
+                    const QString columnKey = column.value(QStringLiteral("field"),
+                                                           column.value(QStringLiteral("name"))).toString().trimmed();
+                    if (columnKey != fieldKey) continue;
+                    columnFound = true;
+                    if (column.value(QStringLiteral("type")).toString().compare(
+                            field.value(QStringLiteral("type")).toString(), Qt::CaseInsensitive) != 0)
+                        invalidValue(&result, itemPath + QStringLiteral("/type"),
+                                     QStringLiteral("the type declared by target grid column '%1'").arg(fieldKey));
+                    break;
+                }
+                if (!columnFound)
+                    addDiagnostic(&result, QStringLiteral("invalid_grid_column_reference"),
+                                  itemPath + QStringLiteral("/field"),
+                                  QStringLiteral("Column '%1' does not exist on target grid '%2'.")
+                                      .arg(fieldKey, targetGridId));
+            }
+            if (field.contains(QStringLiteral("targetControlType"))
+                && !nonEmptyString(field.value(QStringLiteral("targetControlType"))))
+                invalidValue(&result, itemPath + QStringLiteral("/targetControlType"),
+                             QStringLiteral("a target widget type when present"));
+            targetExists(field.value(QStringLiteral("targetControlId")).toString(), true);
+        }
+        return result;
+    }
+    if (type == QStringLiteral("toolbarButtonTargets")) {
+        if (!listValue()) return result;
+        QSet<QString> ids;
+        const QVariantList targets = value.toList();
+        for (int index = 0; index < targets.size(); ++index) {
+            const QString id = targets.at(index).toString().trimmed();
+            if (!nonEmptyString(targets.at(index)))
+                invalidValue(&result, QStringLiteral("%1/%2").arg(path).arg(index),
+                             QStringLiteral("a non-empty toolbar button ID"));
+            if (!id.isEmpty() && ids.contains(id))
+                addDiagnostic(&result, QStringLiteral("invalid_duplicate_mapping"),
+                              QStringLiteral("%1/%2").arg(path).arg(index),
+                              QStringLiteral("Toolbar button ID '%1' is duplicated.").arg(id));
+            ids.insert(id);
+        }
+        return result;
+    }
+    if (type == QStringLiteral("recordExportHeaders")) {
+        if (!listValue()) return result;
+        const QVariantList headers = value.toList();
+        QSet<QString> uniqueHeaders;
+        for (int index = 0; index < headers.size(); ++index) {
+            const QString header = headers.at(index).toString().trimmed();
+            if (!nonEmptyString(headers.at(index)))
+                invalidValue(&result, QStringLiteral("%1/%2").arg(path).arg(index),
+                             QStringLiteral("a non-empty column header"));
+            if (!header.isEmpty() && uniqueHeaders.contains(header))
+                addDiagnostic(&result, QStringLiteral("invalid_duplicate_mapping"),
+                              QStringLiteral("%1/%2").arg(path).arg(index),
+                              QStringLiteral("CSV header '%1' is duplicated.").arg(header));
+            uniqueHeaders.insert(header);
+        }
+        return result;
+    }
+    if (type == QStringLiteral("recordExportRows")) {
+        if (!listValue()) return result;
+        const QVariantList rows = value.toList();
+        const QVariantList headers = allParameters.value(QStringLiteral("headers")).toList();
+        for (int index = 0; index < rows.size(); ++index) {
+            const QString rowPath = QStringLiteral("%1/%2").arg(path).arg(index);
+            if (!isMapValue(rows.at(index))) {
+                invalidValue(&result, rowPath, QStringLiteral("a record row object"));
+                continue;
+            }
+            const QVariantList values = rows.at(index).toMap().value(QStringLiteral("values")).toList();
+            if (!headers.isEmpty() && values.size() != headers.size())
+                invalidValue(&result, rowPath + QStringLiteral("/values"),
+                             QStringLiteral("one typed value source for every configured header"));
+            for (int valueIndex = 0; valueIndex < values.size(); ++valueIndex)
+                validateValueSourceValue(values.at(valueIndex), &result,
+                                         QStringLiteral("%1/values/%2").arg(rowPath).arg(valueIndex));
+        }
+        return result;
+    }
+    if (type == QStringLiteral("httpRequest")) {
+        if (!mapValue()) return result;
+        const QVariantMap request = value.toMap();
+        const QString method = request.value(QStringLiteral("method")).toString().toUpper();
+        if (!QStringList{QStringLiteral("GET"), QStringLiteral("POST"), QStringLiteral("PUT"),
+                         QStringLiteral("PATCH"), QStringLiteral("DELETE")}.contains(method))
+            invalidValue(&result, path + QStringLiteral("/method"),
+                         QStringLiteral("a supported HTTP method"));
+        if (request.contains(QStringLiteral("useDefaultPath"))
+            && request.value(QStringLiteral("useDefaultPath")).typeId() != QMetaType::Bool)
+            invalidValue(&result, path + QStringLiteral("/useDefaultPath"),
+                         QStringLiteral("a boolean"));
+        if (request.contains(QStringLiteral("path"))
+            && request.value(QStringLiteral("path")).typeId() != QMetaType::QString)
+            invalidValue(&result, path + QStringLiteral("/path"), QStringLiteral("a string"));
+        const QVariantList parameters = request.value(QStringLiteral("parameters")).toList();
+        for (int index = 0; index < parameters.size(); ++index) {
+            const QString itemPath = QStringLiteral("%1/parameters/%2").arg(path).arg(index);
+            const QVariantMap requestParameter = parameters.at(index).toMap();
+            if (!nonEmptyString(requestParameter.value(QStringLiteral("name"))))
+                invalidValue(&result, itemPath + QStringLiteral("/name"),
+                             QStringLiteral("a request parameter name"));
+            validateValueSourceValue(requestParameter.value(QStringLiteral("source")), &result,
+                                     itemPath + QStringLiteral("/source"));
+        }
+        const QVariantMap business = request.value(QStringLiteral("businessSuccess")).toMap();
+        if (business.value(QStringLiteral("enabled")).toBool()
+            && !nonEmptyString(business.value(QStringLiteral("path"))))
+            invalidValue(&result, path + QStringLiteral("/businessSuccess/path"),
+                         QStringLiteral("a response path when businessSuccess is enabled"));
+        return result;
+    }
+    if (type == QStringLiteral("systemAction")) {
+        if (!mapValue()) return result;
+        const QVariantMap config = value.toMap();
+        if (!nonEmptyString(config.value(QStringLiteral("actionId"))))
+            invalidValue(&result, path + QStringLiteral("/actionId"),
+                         QStringLiteral("a catalog action ID"));
+        if (config.contains(QStringLiteral("arguments"))
+            && !isMapValue(config.value(QStringLiteral("arguments"))))
+            invalidValue(&result, path + QStringLiteral("/arguments"),
+                         QStringLiteral("a catalog-defined arguments object"));
+        if (config.contains(QStringLiteral("target"))
+            && !isMapValue(config.value(QStringLiteral("target"))))
+            invalidValue(&result, path + QStringLiteral("/target"),
+                         QStringLiteral("a catalog target object"));
+        return result;
+    }
+    if (type.startsWith(QStringLiteral("remoteDatabase"))) {
+        if (!mapValue()) return result;
+        const QVariantMap databaseConfig = value.toMap();
+        const bool rawSql = type == QStringLiteral("remoteDatabaseQuery")
+            || type == QStringLiteral("remoteDatabaseUpdate")
+            || type == QStringLiteral("remoteDatabaseDelete");
+        if (rawSql && databaseConfig.contains(QStringLiteral("sql"))
+            && databaseConfig.value(QStringLiteral("sql")).typeId() != QMetaType::QString)
+            invalidValue(&result, path + QStringLiteral("/sql"), QStringLiteral("SQL text"));
+        if (databaseConfig.contains(QStringLiteral("parameters"))
+            && !isListValue(databaseConfig.value(QStringLiteral("parameters"))))
+            invalidValue(&result, path + QStringLiteral("/parameters"),
+                         QStringLiteral("the native SQL parameter-row array"));
+        return result;
+    }
+
+    addDiagnostic(&result, QStringLiteral("authoring_contract_unsupported"), path,
+                  QStringLiteral("No native typed validator is registered for parameter type '%1'.")
+                      .arg(type), false);
+    result.authoringStatus = QStringLiteral("unsupported");
+    return result;
+}
+
+InteractionValidationResult InteractionRegistry::validateStep(
+    const QVariantMap &step, const InteractionValidationContext &context) const
+{
+    InteractionValidationResult result;
+    if (context.recursiveDepth > 64) {
+        addDiagnostic(&result, QStringLiteral("invalid_action_graph"), QStringLiteral("/"),
+                      QStringLiteral("Interaction steps exceed the native maximum nesting depth of 64."));
+        return result;
+    }
+    const QString stepId = step.value(QStringLiteral("id")).toString().trimmed();
+    bool existingStep = false;
+    for (const QVariant &eventValue : context.existingEvents)
+        existingStep = existingStep || containsStepId(
+            eventValue.toMap().value(QStringLiteral("steps")).toList(), stepId);
+    const QSet<QString> requestedFields = context.requestedStepFieldsByStepId.value(stepId);
+    const bool hasRequestedStepFields = context.requestedStepFieldsByStepId.contains(stepId);
+    const bool hasRequestedParameters = context.requestedParameterKeysByStepId.contains(stepId);
+    const bool actionTypeRequested = requestedFields.contains(QStringLiteral("actionType"));
+    const bool fullStepRequested = !existingStep || actionTypeRequested;
+    const bool allParametersRequested = fullStepRequested
+        || requestedFields.contains(QStringLiteral("parameters"));
+    const bool patchScoped = existingStep && !allParametersRequested
+        && hasRequestedParameters;
+    if (existingStep && !fullStepRequested && !hasRequestedStepFields && !hasRequestedParameters)
+        return result;
+    const QString actionId = step.value(QStringLiteral("actionType")).toString().trimmed();
+    const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+    const QVariantMap execution = step.value(QStringLiteral("execution")).toMap();
+    if (stepId.isEmpty())
+        addDiagnostic(&result, QStringLiteral("invalid_step_id"), QStringLiteral("/id"),
+                      QStringLiteral("Interaction V2 steps require a stable non-empty ID."));
+    const bool validateParameters = fullStepRequested || allParametersRequested || patchScoped;
+    const bool validateExecution = !existingStep || fullStepRequested
+        || requestedFields.contains(QStringLiteral("execution"));
+    const bool validateBranches = !existingStep || fullStepRequested
+        || requestedFields.contains(QStringLiteral("branches"));
+    if (validateParameters && !isMapValue(step.value(QStringLiteral("parameters"))))
+        addDiagnostic(&result, QStringLiteral("invalid_step_parameters"), QStringLiteral("/parameters"),
+                      QStringLiteral("Step parameters must be an object."));
+    if (validateExecution && !isMapValue(step.value(QStringLiteral("execution"))))
+        addDiagnostic(&result, QStringLiteral("invalid_step_execution"), QStringLiteral("/execution"),
+                      QStringLiteral("Step execution settings must be an object."));
+    const InteractionActionDefinition *actionDefinition = action(actionId);
+    if (actionDefinition == nullptr) {
+        addDiagnostic(&result, QStringLiteral("unknown_action"), QStringLiteral("/actionType"),
+                      QStringLiteral("Unknown Interaction V2 action '%1'.").arg(actionId));
+        return result;
+    }
+    result.authoringStatus = (fullStepRequested || allParametersRequested)
+        ? actionDefinition->authoringStatus : QStringLiteral("complete");
+    if ((fullStepRequested || allParametersRequested)
+        && result.authoringStatus != QStringLiteral("complete")) {
+        result.supported = false;
+        addDiagnostic(&result, QStringLiteral("authoring_action_partial"), QStringLiteral("/actionType"),
+                      QStringLiteral("Action '%1' has %2 authoring coverage; consult its parameter-type diagnostics before accepting the change.")
+                          .arg(actionId, result.authoringStatus), false);
+    }
+
+    if (validateExecution) {
+        const QString onError = execution.value(QStringLiteral("onError")).toString();
+        if (!QStringList{QStringLiteral("stopEvent"), QStringLiteral("errorBranch"),
+                         QStringLiteral("continue")}.contains(onError))
+            addDiagnostic(&result, QStringLiteral("invalid_execution_policy"), QStringLiteral("/execution/onError"),
+                          QStringLiteral("onError must be stopEvent, errorBranch, or continue."));
+        const QVariant retryCount = execution.value(QStringLiteral("retryCount"));
+        const QVariant retryDelay = execution.value(QStringLiteral("retryDelayMs"));
+        if (!isIntegerValue(retryCount) || retryCount.toLongLong() < 0)
+            addDiagnostic(&result, QStringLiteral("invalid_execution_policy"), QStringLiteral("/execution/retryCount"),
+                          QStringLiteral("retryCount must be a non-negative integer."));
+        if (!isIntegerValue(retryDelay) || retryDelay.toLongLong() < 0)
+            addDiagnostic(&result, QStringLiteral("invalid_execution_policy"), QStringLiteral("/execution/retryDelayMs"),
+                          QStringLiteral("retryDelayMs must be a non-negative integer."));
+        if (onError == QStringLiteral("errorBranch")
+            && !actionDefinition->outcomeBranches.contains(QStringLiteral("error")))
+            addDiagnostic(&result, QStringLiteral("invalid_execution_policy"), QStringLiteral("/execution/onError"),
+                          QStringLiteral("This action does not publish an error outcome branch."));
+    }
+
+    QSet<QString> declaredKeys;
+    for (const InteractionParameterDefinition &parameter : actionDefinition->parameters)
+        declaredKeys.insert(parameter.key);
+    QSet<QString> reservedParameterKeys{QStringLiteral("catalogActionId")};
+    if (actionId == QStringLiteral("flow.condition")) {
+        reservedParameterKeys.insert(QStringLiteral("thenSteps"));
+        reservedParameterKeys.insert(QStringLiteral("elseSteps"));
+    }
+    if (actionId == QStringLiteral("function.call")) {
+        reservedParameterKeys.insert(QStringLiteral("inputs"));
+        reservedParameterKeys.insert(QStringLiteral("outputs"));
+    }
+    const QSet<QString> requestedKeys = context.requestedParameterKeysByStepId.value(stepId);
+    if (patchScoped) {
+        for (const QString &key : requestedKeys) {
+            if (!declaredKeys.contains(key) && !reservedParameterKeys.contains(key))
+                addDiagnostic(&result, QStringLiteral("unknown_parameter"),
+                              QStringLiteral("/parameters/") + key,
+                              QStringLiteral("Action '%1' does not declare requested parameter '%2'.")
+                                  .arg(actionId, key));
+        }
+    } else if (allParametersRequested) {
+        for (auto it = parameters.cbegin(); it != parameters.cend(); ++it) {
+            if (!declaredKeys.contains(it.key()) && !reservedParameterKeys.contains(it.key()))
+                addDiagnostic(&result, QStringLiteral("undeclared_parameter"),
+                              QStringLiteral("/parameters/") + it.key(),
+                              QStringLiteral("Action '%1' does not declare parameter '%2'.")
+                                  .arg(actionId, it.key()));
+        }
+    }
+
+    if (validateParameters) for (const InteractionParameterDefinition &parameter : actionDefinition->parameters) {
+        const bool requested = allParametersRequested || (patchScoped && requestedKeys.contains(parameter.key));
+        const bool controllingValueRequested = patchScoped
+            && requestedKeys.contains(parameter.visibleWhenKey);
+        if (!requested && !controllingValueRequested) continue;
+        const bool visible = interactionParameterIsVisible(parameter, parameters);
+        const QVariant value = parameters.value(parameter.key);
+        if (visible && parameter.required
+            && (!parameters.contains(parameter.key)
+                || !interactionParameterValueIsPresent(parameter, value))) {
+            addDiagnostic(&result, QStringLiteral("missing_required_parameter"),
+                          QStringLiteral("/parameters/") + parameter.key,
+                          QStringLiteral("Required visible parameter '%1' is missing or empty.")
+                              .arg(parameter.key));
+            continue;
+        }
+        if (!parameters.contains(parameter.key)) continue;
+        if (!requested && !(controllingValueRequested && visible)) continue;
+        mergeValidationResult(&result,
+            validateParameterValue(actionId, parameter.key, value, parameters, context));
+    }
+
+    const bool validateEventInvocation = actionId == QStringLiteral("event.invoke")
+        && (allParametersRequested || requestedKeys.contains(QStringLiteral("eventId"))
+            || requestedKeys.contains(QStringLiteral("arguments"))
+            || requestedKeys.contains(QStringLiteral("resultMapping")));
+    const bool validateFunctionInvocation = actionId == QStringLiteral("function.call")
+        && (allParametersRequested || requestedKeys.contains(QStringLiteral("functionId"))
+            || requestedKeys.contains(QStringLiteral("inputs"))
+            || requestedKeys.contains(QStringLiteral("outputs")));
+    if (validateEventInvocation) {
+        const QString targetEventId = parameters.value(QStringLiteral("eventId")).toString().trimmed();
+        QVariantMap targetEvent;
+        const QVariantList &eventGraph = context.eventGraph.isEmpty()
+            ? context.existingEvents : context.eventGraph;
+        for (const QVariant &eventValue : eventGraph) {
+            const QVariantMap candidate = eventValue.toMap();
+            if (candidate.value(QStringLiteral("id")).toString().trimmed() == targetEventId) {
+                targetEvent = candidate;
+                break;
+            }
+        }
+        if (!targetEventId.isEmpty() && targetEvent.isEmpty()) {
+            addDiagnostic(&result, QStringLiteral("invalid_event_reference"),
+                          QStringLiteral("/parameters/eventId"),
+                          QStringLiteral("Referenced callable event '%1' is not in the supplied event graph.")
+                              .arg(targetEventId));
+        } else if (!targetEvent.isEmpty()) {
+            const bool callable = targetEvent.value(QStringLiteral("callable")).toBool()
+                || !targetEvent.value(QStringLiteral("inputs")).toList().isEmpty()
+                || !targetEvent.value(QStringLiteral("outputs")).toList().isEmpty();
+            const QVariantList arguments = parameters.value(QStringLiteral("arguments")).toList();
+            const QVariantList mappings = parameters.value(QStringLiteral("resultMapping")).toList();
+            if ((!arguments.isEmpty() || !mappings.isEmpty()) && !callable) {
+                addDiagnostic(&result, QStringLiteral("invalid_event_contract"),
+                              QStringLiteral("/parameters"),
+                              QStringLiteral("Input/output mappings require the referenced event to publish a callable contract."));
+            } else if (callable) {
+                QSet<QString> inputNames;
+                QSet<QString> outputNames;
+                for (const QVariant &fieldValue : targetEvent.value(QStringLiteral("inputs")).toList())
+                    inputNames.insert(fieldValue.toMap().value(QStringLiteral("name")).toString());
+                for (const QVariant &fieldValue : targetEvent.value(QStringLiteral("outputs")).toList())
+                    outputNames.insert(fieldValue.toMap().value(QStringLiteral("name")).toString());
+                QSet<QString> mappedInputs;
+                for (const QVariant &mappingValue : arguments) {
+                    const QVariantMap mapping = mappingValue.toMap();
+                    const QString name = mapping.value(QStringLiteral("inputName"),
+                                                       mapping.value(QStringLiteral("name"))).toString();
+                    if (!inputNames.contains(name))
+                        addDiagnostic(&result, QStringLiteral("invalid_event_contract"),
+                                      QStringLiteral("/parameters/arguments"),
+                                      QStringLiteral("Input '%1' is not declared by event '%2'.")
+                                          .arg(name, targetEventId));
+                    mappedInputs.insert(name);
+                }
+                for (const QVariant &fieldValue : targetEvent.value(QStringLiteral("inputs")).toList()) {
+                    const QVariantMap field = fieldValue.toMap();
+                    const QString name = field.value(QStringLiteral("name")).toString();
+                    if (field.value(QStringLiteral("required")).toBool()
+                        && !field.contains(QStringLiteral("default"))
+                        && !mappedInputs.contains(name))
+                        addDiagnostic(&result, QStringLiteral("missing_callable_input"),
+                                      QStringLiteral("/parameters/arguments"),
+                                      QStringLiteral("Required input '%1' is not mapped for event '%2'.")
+                                          .arg(name, targetEventId));
+                }
+                for (const QVariant &mappingValue : mappings) {
+                    const QString name = mappingValue.toMap().value(QStringLiteral("output")).toString();
+                    if (!outputNames.contains(name))
+                        addDiagnostic(&result, QStringLiteral("invalid_event_contract"),
+                                      QStringLiteral("/parameters/resultMapping"),
+                                      QStringLiteral("Output '%1' is not declared by event '%2'.")
+                                          .arg(name, targetEventId));
+                }
+            }
+        }
+    } else if (validateFunctionInvocation) {
+        const QString functionId = parameters.value(QStringLiteral("functionId")).toString().trimmed();
+        if (context.callableInputsByFunctionId.contains(functionId)) {
+            QMap<QString, QVariantMap> declaredInputs;
+            QSet<QString> mappedInputs;
+            for (const QVariant &fieldValue : context.callableInputsByFunctionId.value(functionId))
+                declaredInputs.insert(fieldValue.toMap().value(QStringLiteral("name")).toString(),
+                                      fieldValue.toMap());
+            for (const QVariant &mappingValue : parameters.value(QStringLiteral("inputs")).toList()) {
+                const QVariantMap mapping = mappingValue.toMap();
+                const QString name = mapping.value(QStringLiteral("name")).toString();
+                if (!declaredInputs.contains(name))
+                    addDiagnostic(&result, QStringLiteral("invalid_function_contract"),
+                                  QStringLiteral("/parameters/inputs"),
+                                  QStringLiteral("Input '%1' is not declared by function '%2'.")
+                                      .arg(name, functionId));
+                if (declaredInputs.contains(name)) {
+                    const QVariantMap contract = declaredInputs.value(name);
+                    if (mapping.value(QStringLiteral("dataType")).toString()
+                        != contract.value(QStringLiteral("dataType")).toString())
+                        addDiagnostic(&result, QStringLiteral("invalid_function_contract"),
+                                      QStringLiteral("/parameters/inputs"),
+                                      QStringLiteral("Input '%1' dataType does not match function '%2'.")
+                                          .arg(name, functionId));
+                }
+                validateValueSourceValue(mapping.value(QStringLiteral("value")), &result,
+                                         QStringLiteral("/parameters/inputs/") + name + QStringLiteral("/value"));
+                mappedInputs.insert(name);
+            }
+            for (const QVariant &fieldValue : context.callableInputsByFunctionId.value(functionId)) {
+                const QVariantMap field = fieldValue.toMap();
+                const QString name = field.value(QStringLiteral("name")).toString();
+                if (field.value(QStringLiteral("required")).toBool()
+                    && !field.contains(QStringLiteral("default"))
+                    && !mappedInputs.contains(name))
+                    addDiagnostic(&result, QStringLiteral("missing_callable_input"),
+                                  QStringLiteral("/parameters/inputs"),
+                                  QStringLiteral("Required input '%1' is not mapped for function '%2'.")
+                                      .arg(name, functionId));
+            }
+            const QVariantList declaredOutputs = context.callableOutputsByFunctionId.value(functionId);
+            const QVariantList outputs = parameters.value(QStringLiteral("outputs")).toList();
+            if (!declaredOutputs.isEmpty() && outputs.isEmpty())
+                addDiagnostic(&result, QStringLiteral("missing_callable_output"),
+                              QStringLiteral("/parameters/outputs"),
+                              QStringLiteral("Function '%1' requires its declared output mapping.")
+                                  .arg(functionId));
+            for (const QVariant &outputValue : outputs) {
+                const QVariantMap output = outputValue.toMap();
+                const QString name = output.value(QStringLiteral("name")).toString();
+                const auto outputIt = std::find_if(declaredOutputs.cbegin(), declaredOutputs.cend(),
+                    [&name](const QVariant &candidate) {
+                        return candidate.toMap().value(QStringLiteral("name")).toString() == name;
+                    });
+                if (outputIt == declaredOutputs.cend()) {
+                    addDiagnostic(&result, QStringLiteral("invalid_function_contract"),
+                                  QStringLiteral("/parameters/outputs"),
+                                  QStringLiteral("Output '%1' is not declared by function '%2'.")
+                                      .arg(name, functionId));
+                    continue;
+                }
+                const QVariantMap outputContract = outputIt->toMap();
+                if (output.value(QStringLiteral("dataType")).toString()
+                    != outputContract.value(QStringLiteral("dataType")).toString())
+                    addDiagnostic(&result, QStringLiteral("invalid_function_contract"),
+                                  QStringLiteral("/parameters/outputs"),
+                                  QStringLiteral("Output '%1' dataType does not match function '%2'.")
+                                      .arg(name, functionId));
+                const QVariantMap target = output.value(QStringLiteral("target")).toMap();
+                const QString targetType = target.value(QStringLiteral("targetType")).toString();
+                if (!QStringList{QStringLiteral("none"), QStringLiteral("controlProperty"),
+                                 QStringLiteral("deviceVariable")}.contains(targetType))
+                    addDiagnostic(&result, QStringLiteral("invalid_function_contract"),
+                                  QStringLiteral("/parameters/outputs/targetType"),
+                                  QStringLiteral("Function output target type is not supported."));
+                else if (targetType == QStringLiteral("controlProperty")) {
+                    if (!nonEmptyString(target.value(QStringLiteral("controlId")))
+                        || !nonEmptyString(target.value(QStringLiteral("property"))))
+                        invalidValue(&result, QStringLiteral("/parameters/outputs/target"),
+                                     QStringLiteral("a control ID and property"));
+                    else if (!context.widgetIds.isEmpty()
+                             && !context.widgetIds.contains(target.value(QStringLiteral("controlId")).toString()))
+                        addDiagnostic(&result, QStringLiteral("invalid_target_reference"),
+                                      QStringLiteral("/parameters/outputs/target/controlId"),
+                                      QStringLiteral("Function output control is not present in the supplied page context."));
+                    else
+                        validateControlPropertyTarget(
+                            m_controlProperties, context.widgetTypesById, &result,
+                            target.value(QStringLiteral("controlId")).toString(),
+                            target.value(QStringLiteral("property")).toString(),
+                            QStringLiteral("/parameters/outputs/target/property"));
+                } else if (targetType == QStringLiteral("deviceVariable")) {
+                    validateDeviceAddressValue(target.value(QStringLiteral("deviceVariable")), &result,
+                                               QStringLiteral("/parameters/outputs/target/deviceVariable"));
+                }
+            }
+        } else {
+            result.supported = false;
+            if (result.authoringStatus == QStringLiteral("complete"))
+                result.authoringStatus = QStringLiteral("partial");
+            addDiagnostic(&result, QStringLiteral("callable_catalog_required"),
+                          QStringLiteral("/parameters/functionId"),
+                          QStringLiteral("The selected common function's input contract must be supplied before this call can be fully validated."),
+                          false);
+        }
+        if (!context.callableOutputsByFunctionId.contains(functionId)) {
+            result.supported = false;
+            if (result.authoringStatus == QStringLiteral("complete"))
+                result.authoringStatus = QStringLiteral("partial");
+            addDiagnostic(&result, QStringLiteral("callable_output_contract_required"),
+                          QStringLiteral("/parameters/outputs"),
+                          QStringLiteral("The selected common function's output definition must be supplied with its input contract."),
+                          false);
+        }
+    }
+
+    const QVariantMap branches = step.value(QStringLiteral("branches")).toMap();
+    InteractionValidationContext childContext = context;
+    childContext.recursiveDepth = context.recursiveDepth + 1;
+    if (validateBranches && step.contains(QStringLiteral("branches"))
+        && !isMapValue(step.value(QStringLiteral("branches"))))
+        addDiagnostic(&result, QStringLiteral("invalid_outcome_branches"), QStringLiteral("/branches"),
+                      QStringLiteral("Outcome branches must be an object."));
+    if (validateBranches) for (auto it = branches.cbegin(); it != branches.cend(); ++it) {
+        if (!actionDefinition->outcomeBranches.contains(it.key())) {
+            addDiagnostic(&result, QStringLiteral("invalid_outcome_branch"),
+                          QStringLiteral("/branches/") + it.key(),
+                          QStringLiteral("Action '%1' does not publish outcome branch '%2'.")
+                              .arg(actionId, it.key()));
+            continue;
+        }
+        if (!isMapValue(it.value())) {
+            addDiagnostic(&result, QStringLiteral("invalid_outcome_branch"),
+                          QStringLiteral("/branches/") + it.key(),
+                          QStringLiteral("An outcome branch must be an object."));
+            continue;
+        }
+        const QVariantMap branch = it.value().toMap();
+        if (!QStringList{QStringLiteral("continue"), QStringLiteral("stopEvent")}
+                 .contains(branch.value(QStringLiteral("afterHandling")).toString()))
+            addDiagnostic(&result, QStringLiteral("invalid_outcome_branch"),
+                          QStringLiteral("/branches/") + it.key() + QStringLiteral("/afterHandling"),
+                          QStringLiteral("afterHandling must be continue or stopEvent."));
+        if (!isListValue(branch.value(QStringLiteral("steps")))) {
+            addDiagnostic(&result, QStringLiteral("invalid_outcome_branch"),
+                          QStringLiteral("/branches/") + it.key() + QStringLiteral("/steps"),
+                          QStringLiteral("Outcome branch steps must be an array."));
+            continue;
+        }
+        for (const QVariant &child : branch.value(QStringLiteral("steps")).toList()) {
+            if (!isMapValue(child)) {
+                addDiagnostic(&result, QStringLiteral("invalid_step"),
+                              QStringLiteral("/branches/") + it.key() + QStringLiteral("/steps"),
+                              QStringLiteral("Each branch entry must be an action step object."));
+                continue;
+            }
+            const QVariantMap childMap = child.toMap();
+            const QString childAction = childMap.value(QStringLiteral("actionType")).toString();
+            if (childAction == QStringLiteral("flow.condition")
+                || !childMap.value(QStringLiteral("branches")).toMap().isEmpty()) {
+                addDiagnostic(&result, QStringLiteral("invalid_action_graph"),
+                              QStringLiteral("/branches/") + it.key() + QStringLiteral("/steps"),
+                              QStringLiteral("Error handling is a single linear level; nested conditions and error branches are not supported."));
+                continue;
+            }
+            mergeValidationResult(&result, validateStep(childMap, childContext));
+        }
+    }
+
+    const bool validateConditionBranches = actionId == QStringLiteral("flow.condition")
+        && (allParametersRequested || requestedKeys.contains(QStringLiteral("thenSteps"))
+            || requestedKeys.contains(QStringLiteral("elseSteps")));
+    if (validateConditionBranches) {
+        for (const QString &branchName : {QStringLiteral("thenSteps"), QStringLiteral("elseSteps")}) {
+            if (!parameters.contains(branchName)) continue;
+            const QVariant branchValue = parameters.value(branchName);
+            if (!isListValue(branchValue)) {
+                addDiagnostic(&result, QStringLiteral("invalid_action_graph"),
+                              QStringLiteral("/parameters/") + branchName,
+                              QStringLiteral("Conditional action branches must be arrays of action steps."));
+                continue;
+            }
+            for (const QVariant &child : branchValue.toList()) {
+                if (!isMapValue(child)) {
+                    addDiagnostic(&result, QStringLiteral("invalid_step"),
+                                  QStringLiteral("/parameters/") + branchName,
+                                  QStringLiteral("Each conditional branch entry must be an action step object."));
+                    continue;
+                }
+                mergeValidationResult(&result, validateStep(child.toMap(), childContext));
+            }
+        }
+    }
+    return result;
+}
+
+InteractionValidationResult InteractionRegistry::validateEvent(
+    const QVariantMap &event, const InteractionValidationContext &context) const
+{
+    InteractionValidationResult result;
+    const QString eventId = event.value(QStringLiteral("id")).toString().trimmed();
+    const bool existingEvent = !existingEventWithId(context.existingEvents, eventId).isEmpty();
+    const bool scopedEvent = existingEvent && context.requestedEventFieldsById.contains(eventId);
+    const QSet<QString> requestedEventFields = context.requestedEventFieldsById.value(eventId);
+    const auto shouldValidateEventField = [&](const QString &field) {
+        return !scopedEvent || requestedEventFields.contains(field);
+    };
+    const bool validateCallableFields = shouldValidateEventField(QStringLiteral("callable"))
+        || shouldValidateEventField(QStringLiteral("inputs"))
+        || shouldValidateEventField(QStringLiteral("outputs"));
+    if (eventId.isEmpty())
+        addDiagnostic(&result, QStringLiteral("invalid_event_id"), QStringLiteral("/id"),
+                      QStringLiteral("Interaction V2 events require a stable non-empty ID."));
+    const QVariant triggerValue = event.value(QStringLiteral("trigger"));
+    const QVariantMap trigger = triggerValue.toMap();
+    const QString triggerType = trigger.value(QStringLiteral("type")).toString().trimmed();
+    const QVariant triggerParametersValue = trigger.value(QStringLiteral("parameters"));
+    if (shouldValidateEventField(QStringLiteral("trigger")) && !isMapValue(triggerValue)) {
+        addDiagnostic(&result, QStringLiteral("invalid_trigger"), QStringLiteral("/trigger"),
+                      QStringLiteral("Event trigger must be an object."));
+    } else if (shouldValidateEventField(QStringLiteral("trigger"))) {
+        const QStringList knownTriggers{
+            QStringLiteral("click"), QStringLiteral("release"), QStringLiteral("doubleClick"),
+            QStringLiteral("press"), QStringLiteral("rightClick"), QStringLiteral("valueChanged"),
+            QStringLiteral("selectionChanged"), QStringLiteral("focusIn"), QStringLiteral("focusOut"),
+            QStringLiteral("rowSelectionChanged"), QStringLiteral("cellChanged")};
+        if (!knownTriggers.contains(triggerType))
+            addDiagnostic(&result, QStringLiteral("invalid_trigger"), QStringLiteral("/trigger/type"),
+                          QStringLiteral("Trigger '%1' is not published by the native Interaction V2 model.")
+                              .arg(triggerType));
+        if (!isMapValue(triggerParametersValue))
+            addDiagnostic(&result, QStringLiteral("invalid_trigger"), QStringLiteral("/trigger/parameters"),
+                          QStringLiteral("Trigger parameters must be an object."));
+        else if (!triggerParametersValue.toMap().isEmpty()) {
+            result.supported = false;
+            result.authoringStatus = QStringLiteral("partial");
+            addDiagnostic(&result, QStringLiteral("trigger_parameter_contract_pending"),
+                          QStringLiteral("/trigger/parameters"),
+                          QStringLiteral("The event-level trigger parameter payload has no per-trigger native item schema yet."),
+                          false);
+        }
+    }
+    if (shouldValidateEventField(QStringLiteral("trigger")) && !context.widgetType.trimmed().isEmpty()) {
+        const QStringList supported = supportedTriggersForWidgetType(context.widgetType);
+        if (!supported.contains(triggerType))
+            addDiagnostic(&result, QStringLiteral("invalid_widget_trigger"),
+                          QStringLiteral("/trigger/type"),
+                          QStringLiteral("Widget type '%1' does not publish trigger '%2'.")
+                              .arg(context.widgetType, triggerType));
+    }
+    if (shouldValidateEventField(QStringLiteral("enabled"))
+        && event.value(QStringLiteral("enabled")).typeId() != QMetaType::Bool)
+        addDiagnostic(&result, QStringLiteral("invalid_event_enabled"), QStringLiteral("/enabled"),
+                      QStringLiteral("Event enabled must be a boolean."));
+    if (validateCallableFields && event.contains(QStringLiteral("callable"))
+        && event.value(QStringLiteral("callable")).typeId() != QMetaType::Bool)
+        addDiagnostic(&result, QStringLiteral("invalid_event_callable"), QStringLiteral("/callable"),
+                      QStringLiteral("Event callable must be a boolean."));
+
+    const auto validateContractFields = [&](const QString &fieldName) {
+        if (!event.contains(fieldName)) return;
+        const QVariant fieldListValue = event.value(fieldName);
+        if (!isListValue(fieldListValue)) {
+            addDiagnostic(&result, QStringLiteral("invalid_event_contract"),
+                          QStringLiteral("/") + fieldName,
+                          QStringLiteral("Event %1 must be an array.").arg(fieldName));
+            return;
+        }
+        QSet<QString> names;
+        const QVariantList fields = fieldListValue.toList();
+        for (int index = 0; index < fields.size(); ++index) {
+            const QString fieldPath = QStringLiteral("/%1/%2").arg(fieldName).arg(index);
+            if (!isMapValue(fields.at(index))) {
+                invalidValue(&result, fieldPath, QStringLiteral("an event contract-field object"));
+                continue;
+            }
+            const QVariantMap field = fields.at(index).toMap();
+            const QString name = field.value(QStringLiteral("name")).toString().trimmed();
+            if (name.isEmpty() || !nonEmptyString(field.value(QStringLiteral("dataType"))))
+                invalidValue(&result, fieldPath,
+                             QStringLiteral("a non-empty name and dataType"));
+            if (!name.isEmpty() && names.contains(name))
+                addDiagnostic(&result, QStringLiteral("invalid_event_contract"),
+                              fieldPath + QStringLiteral("/name"),
+                              QStringLiteral("Contract field '%1' is duplicated.").arg(name));
+            names.insert(name);
+            if (field.contains(QStringLiteral("required"))
+                && field.value(QStringLiteral("required")).typeId() != QMetaType::Bool)
+                invalidValue(&result, fieldPath + QStringLiteral("/required"),
+                             QStringLiteral("a boolean"));
+        }
+    };
+    if (validateCallableFields) {
+        validateContractFields(QStringLiteral("inputs"));
+        validateContractFields(QStringLiteral("outputs"));
+    }
+    if (validateCallableFields && !event.value(QStringLiteral("callable")).toBool()
+        && (!event.value(QStringLiteral("inputs")).toList().isEmpty()
+            || !event.value(QStringLiteral("outputs")).toList().isEmpty()))
+        addDiagnostic(&result, QStringLiteral("invalid_event_contract"), QStringLiteral("/callable"),
+                      QStringLiteral("Input/output fields require callable=true."));
+
+    const QVariant stepsValue = event.value(QStringLiteral("steps"));
+    if (shouldValidateEventField(QStringLiteral("steps")) && !isListValue(stepsValue)) {
+        addDiagnostic(&result, QStringLiteral("invalid_event_steps"), QStringLiteral("/steps"),
+                      QStringLiteral("Event steps must be an array."));
+    } else if (shouldValidateEventField(QStringLiteral("steps"))) {
+        InteractionValidationContext stepContext = context;
+        stepContext.recursiveDepth = 0;
+        const QVariantList steps = stepsValue.toList();
+        for (int index = 0; index < steps.size(); ++index) {
+            if (!isMapValue(steps.at(index))) {
+                invalidValue(&result, QStringLiteral("/steps/%1").arg(index),
+                             QStringLiteral("an action step object"));
+                continue;
+            }
+            mergeValidationResult(&result, validateStep(steps.at(index).toMap(), stepContext));
+        }
+    }
+
+    // This is a pure validator. Prefix diagnostics for callers that validate
+    // one event without the full project validator, and never rewrite fields.
+    const QString escapedEventId = QString(eventId).replace(QLatin1Char('~'), QStringLiteral("~0"))
+        .replace(QLatin1Char('/'), QStringLiteral("~1"));
+    const QString prefix = QStringLiteral("/events/") + (escapedEventId.isEmpty() ? QStringLiteral("?") : escapedEventId);
+    for (InteractionValidationDiagnostic &diagnostic : result.diagnostics)
+        diagnostic.path = prefix + diagnostic.path;
+    return result;
+}
+
+InteractionValidationResult InteractionRegistry::validateProposedEvents(
+    const QVariantList &proposedEvents, const InteractionValidationContext &context) const
+{
+    InteractionValidationResult result;
+    QMap<QString, QVariantMap> proposedById;
+    QSet<QString> proposedIds;
+    for (int index = 0; index < proposedEvents.size(); ++index) {
+        if (!isMapValue(proposedEvents.at(index))) {
+            invalidValue(&result, QStringLiteral("/events/%1").arg(index),
+                         QStringLiteral("an Interaction V2 event object"));
+            continue;
+        }
+        const QVariantMap event = proposedEvents.at(index).toMap();
+        const QString eventId = event.value(QStringLiteral("id")).toString().trimmed();
+        if (eventId.isEmpty()) {
+            addDiagnostic(&result, QStringLiteral("invalid_event_id"),
+                          QStringLiteral("/events/%1/id").arg(index),
+                          QStringLiteral("Proposed events require a stable non-empty ID."));
+            continue;
+        }
+        if (proposedIds.contains(eventId)) {
+            addDiagnostic(&result, QStringLiteral("invalid_duplicate_event_id"),
+                          QStringLiteral("/events/%1/id").arg(index),
+                          QStringLiteral("Proposed event ID '%1' is duplicated.").arg(eventId));
+            continue;
+        }
+        proposedIds.insert(eventId);
+        proposedById.insert(eventId, event);
+    }
+
+    QMap<QString, QVariantMap> allEventsById;
+    for (const QVariant &eventValue : context.existingEvents) {
+        if (!isMapValue(eventValue)) continue;
+        const QVariantMap event = eventValue.toMap();
+        const QString id = event.value(QStringLiteral("id")).toString().trimmed();
+        if (!id.isEmpty() && !allEventsById.contains(id)) allEventsById.insert(id, event);
+    }
+    for (auto it = proposedById.cbegin(); it != proposedById.cend(); ++it)
+        allEventsById.insert(it.key(), it.value());
+
+    InteractionValidationContext graphContext = context;
+    graphContext.eventGraph.clear();
+    for (auto it = allEventsById.cbegin(); it != allEventsById.cend(); ++it)
+        graphContext.eventGraph.push_back(it.value());
+
+    QSet<QString> stepIdsInPreservedEvents;
+    const auto collectStepIds = [&](const QVariantList &steps, QSet<QString> *ids,
+                                    const auto &self, int depth) -> void {
+        if (depth > 64 || ids == nullptr) return;
+        for (const QVariant &stepValue : steps) {
+            if (!isMapValue(stepValue)) continue;
+            const QVariantMap step = stepValue.toMap();
+            const QString id = step.value(QStringLiteral("id")).toString().trimmed();
+            if (!id.isEmpty()) ids->insert(id);
+            const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+            self(parameters.value(QStringLiteral("thenSteps")).toList(), ids, self, depth + 1);
+            self(parameters.value(QStringLiteral("elseSteps")).toList(), ids, self, depth + 1);
+            const QVariantMap branches = step.value(QStringLiteral("branches")).toMap();
+            for (auto branchIt = branches.cbegin(); branchIt != branches.cend(); ++branchIt)
+                self(branchIt.value().toMap().value(QStringLiteral("steps")).toList(), ids, self, depth + 1);
+        }
+    };
+    for (const QVariant &eventValue : context.existingEvents) {
+        const QVariantMap event = eventValue.toMap();
+        const QString id = event.value(QStringLiteral("id")).toString().trimmed();
+        if (proposedIds.contains(id)) continue; // replacement: its old step IDs are in scope
+        collectStepIds(event.value(QStringLiteral("steps")).toList(),
+                       &stepIdsInPreservedEvents, collectStepIds, 0);
+    }
+
+    QMap<QString, QStringList> referencesByEvent;
+    QSet<QString> claimedProposedStepIds;
+    const auto collectEventReferences = [&](const QVariantList &steps, QStringList *refs,
+                                            const auto &self, int depth) -> void {
+        if (depth > 64 || refs == nullptr) return;
+        for (const QVariant &stepValue : steps) {
+            if (!isMapValue(stepValue)) continue;
+            const QVariantMap step = stepValue.toMap();
+            if (step.value(QStringLiteral("actionType")).toString() == QStringLiteral("event.invoke")) {
+                const QString target = step.value(QStringLiteral("parameters")).toMap()
+                    .value(QStringLiteral("eventId")).toString().trimmed();
+                if (!target.isEmpty()) refs->push_back(target);
+            }
+            const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+            self(parameters.value(QStringLiteral("thenSteps")).toList(), refs, self, depth + 1);
+            self(parameters.value(QStringLiteral("elseSteps")).toList(), refs, self, depth + 1);
+            const QVariantMap branches = step.value(QStringLiteral("branches")).toMap();
+            for (auto branchIt = branches.cbegin(); branchIt != branches.cend(); ++branchIt)
+                self(branchIt.value().toMap().value(QStringLiteral("steps")).toList(), refs, self, depth + 1);
+        }
+    };
+    const auto collectTouchedEventReferences = [&](const QVariantList &steps, QStringList *refs,
+                                                   const auto &self, int depth,
+                                                   bool fullEvent) -> void {
+        if (depth > 64 || refs == nullptr) return;
+        for (const QVariant &stepValue : steps) {
+            if (!isMapValue(stepValue)) continue;
+            const QVariantMap step = stepValue.toMap();
+            const QString stepId = step.value(QStringLiteral("id")).toString().trimmed();
+            bool existingStep = false;
+            for (const QVariant &eventValue : context.existingEvents)
+                existingStep = existingStep || containsStepId(
+                    eventValue.toMap().value(QStringLiteral("steps")).toList(), stepId);
+            const QSet<QString> requestedFields =
+                context.requestedStepFieldsByStepId.value(stepId);
+            const QSet<QString> requestedParameters =
+                context.requestedParameterKeysByStepId.value(stepId);
+            const bool touched = fullEvent || !existingStep
+                || requestedFields.contains(QStringLiteral("actionType"))
+                || requestedFields.contains(QStringLiteral("parameters"))
+                || requestedParameters.contains(QStringLiteral("eventId"));
+            if (touched
+                && step.value(QStringLiteral("actionType")).toString() == QStringLiteral("event.invoke")) {
+                const QString target = step.value(QStringLiteral("parameters")).toMap()
+                    .value(QStringLiteral("eventId")).toString().trimmed();
+                if (!target.isEmpty()) refs->push_back(target);
+            }
+            const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+            self(parameters.value(QStringLiteral("thenSteps")).toList(), refs, self, depth + 1, fullEvent);
+            self(parameters.value(QStringLiteral("elseSteps")).toList(), refs, self, depth + 1, fullEvent);
+            const QVariantMap branches = step.value(QStringLiteral("branches")).toMap();
+            for (auto branchIt = branches.cbegin(); branchIt != branches.cend(); ++branchIt)
+                self(branchIt.value().toMap().value(QStringLiteral("steps")).toList(),
+                     refs, self, depth + 1, fullEvent);
+        }
+    };
+
+    for (auto it = proposedById.cbegin(); it != proposedById.cend(); ++it) {
+        InteractionValidationResult eventResult = validateEvent(it.value(), graphContext);
+        mergeValidationResult(&result, eventResult);
+        const QVariantList rootSteps = it.value().value(QStringLiteral("steps")).toList();
+        const bool scopedEvent = context.requestedEventFieldsById.contains(it.key())
+            && !existingEventWithId(context.existingEvents, it.key()).isEmpty();
+        // The set-based helper detects collisions with preserved events; a
+        // second walk below detects duplicate IDs inside the proposed event.
+        QSet<QString> seenWithinEvent;
+        const auto checkStepIds = [&](const QVariantList &steps, const auto &self,
+                                      int depth) -> void {
+            if (depth > 64) return;
+            for (const QVariant &stepValue : steps) {
+                if (!isMapValue(stepValue)) continue;
+                const QVariantMap step = stepValue.toMap();
+                const QString id = step.value(QStringLiteral("id")).toString().trimmed();
+                bool existingStep = false;
+                for (const QVariant &oldEvent : context.existingEvents) {
+                    const QVariantMap oldEventMap = oldEvent.toMap();
+                    if (oldEventMap.value(QStringLiteral("id")).toString().trimmed() == it.key())
+                        existingStep = existingStep || containsStepId(
+                            oldEventMap.value(QStringLiteral("steps")).toList(), id);
+                }
+                const QSet<QString> requestedFields = context.requestedStepFieldsByStepId.value(id);
+                const bool checkThisId = !scopedEvent || !existingStep
+                    || requestedFields.contains(QStringLiteral("id"));
+                if (!id.isEmpty() && checkThisId) {
+                    if (seenWithinEvent.contains(id) || stepIdsInPreservedEvents.contains(id)
+                        || claimedProposedStepIds.contains(id))
+                        addDiagnostic(&result, QStringLiteral("invalid_duplicate_step_id"),
+                                      QStringLiteral("/events/%1/steps").arg(it.key()),
+                                      QStringLiteral("Step ID '%1' is already used by another in-scope step.").arg(id));
+                    seenWithinEvent.insert(id);
+                    claimedProposedStepIds.insert(id);
+                }
+                const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+                self(parameters.value(QStringLiteral("thenSteps")).toList(), self, depth + 1);
+                self(parameters.value(QStringLiteral("elseSteps")).toList(), self, depth + 1);
+                const QVariantMap branches = step.value(QStringLiteral("branches")).toMap();
+                for (auto branchIt = branches.cbegin(); branchIt != branches.cend(); ++branchIt)
+                    self(branchIt.value().toMap().value(QStringLiteral("steps")).toList(), self, depth + 1);
+            }
+        };
+        checkStepIds(rootSteps, checkStepIds, 0);
+        QStringList references;
+        collectTouchedEventReferences(rootSteps, &references, collectTouchedEventReferences,
+                                      0, !scopedEvent);
+        references.removeDuplicates();
+        referencesByEvent.insert(it.key(), references);
+    }
+
+    // Validate only the graph reachable from proposed events. Untouched,
+    // unreachable legacy events are neither rejected nor rewritten.
+    QSet<QString> visiting;
+    QSet<QString> visited;
+    QStringList path;
+    std::function<bool(const QString &)> visit = [&](const QString &eventId) {
+        if (visiting.contains(eventId)) {
+            path.push_back(eventId);
+            return false;
+        }
+        if (visited.contains(eventId)) return true;
+        const auto current = allEventsById.constFind(eventId);
+        if (current == allEventsById.cend()) return true;
+        visiting.insert(eventId);
+        path.push_back(eventId);
+        QStringList references;
+        if (referencesByEvent.contains(eventId)) {
+            references = referencesByEvent.value(eventId);
+        } else {
+            collectEventReferences(current.value().value(QStringLiteral("steps")).toList(),
+                                   &references, collectEventReferences, 0);
+            references.removeDuplicates();
+        }
+        for (const QString &target : references) {
+            if (!allEventsById.contains(target)) {
+                addDiagnostic(&result, QStringLiteral("invalid_event_reference"),
+                              QStringLiteral("/events/%1/steps").arg(eventId),
+                              QStringLiteral("Referenced event '%1' does not exist in the supplied graph.")
+                                  .arg(target));
+                continue;
+            }
+            if (!visit(target)) return false;
+        }
+        path.removeLast();
+        visiting.remove(eventId);
+        visited.insert(eventId);
+        return true;
+    };
+    for (const QString &proposedId : proposedIds) {
+        path.clear();
+        if (!visit(proposedId)) {
+            addDiagnostic(&result, QStringLiteral("invalid_event_cycle"),
+                          QStringLiteral("/events"),
+                          QStringLiteral("Circular event invocation is not supported: %1")
+                              .arg(path.join(QStringLiteral(" -> "))));
+            break;
+        }
+    }
+    return result;
+}

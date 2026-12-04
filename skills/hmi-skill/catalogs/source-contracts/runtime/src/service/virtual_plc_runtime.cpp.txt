@@ -1,0 +1,1238 @@
+#include "service/virtual_plc_runtime.h"
+
+#include "app/runtime_service_registry.h"
+#include "document/runtime_project.h"
+#include "service/collected_io_runtime_service.h"
+#include "service/collected_variable_registry.h"
+#include "service/virtual_plc_service.h"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QString>
+
+namespace
+{
+
+int localIntegerTypeBits(const std::string& dataType)
+{
+    const QString type = QString::fromStdString(dataType).trimmed().toUpper();
+    if (type == QStringLiteral("INT8") || type == QStringLiteral("UINT8")) return 8;
+    if (type == QStringLiteral("INT16") || type == QStringLiteral("UINT16")) return 16;
+    if (type == QStringLiteral("INT32") || type == QStringLiteral("UINT32")) return 32;
+    if (type == QStringLiteral("INT64") || type == QStringLiteral("UINT64")) return 64;
+    return 0;
+}
+
+class CPthreadMutexLocker
+{
+public:
+    explicit CPthreadMutexLocker(pthread_mutex_t* mutex)
+        : m_pMutex(mutex)
+    {
+        if (m_pMutex != NULL)
+        {
+            pthread_mutex_lock(m_pMutex);
+        }
+    }
+
+    ~CPthreadMutexLocker()
+    {
+        if (m_pMutex != NULL)
+        {
+            pthread_mutex_unlock(m_pMutex);
+        }
+    }
+
+private:
+    pthread_mutex_t* m_pMutex;
+};
+
+} // namespace
+
+CVirtualPlcRuntime::CVirtualPlcRuntime()
+    : m_pServiceRegistry(NULL)
+    , m_bInited(false)
+    , m_bProjectLoaded(false)
+    , m_bLocksInited(false)
+{
+}
+
+CVirtualPlcRuntime::~CVirtualPlcRuntime()
+{
+    shutdownVirtualPlcRuntime();
+}
+
+void CVirtualPlcRuntime::setServiceRegistry(CRuntimeServiceRegistry* serviceRegistry)
+{
+    m_pServiceRegistry = serviceRegistry;
+}
+
+bool CVirtualPlcRuntime::init()
+{
+    return initVirtualPlcRuntime();
+}
+
+void CVirtualPlcRuntime::shutdown()
+{
+    shutdownVirtualPlcRuntime();
+}
+
+bool CVirtualPlcRuntime::initVirtualPlcRuntime()
+{
+    m_sLastError.clear();
+    if (m_bInited)
+    {
+        return true;
+    }
+
+    if (pthread_mutex_init(&m_varMapLock, NULL) != 0)
+    {
+        m_sLastError = "virtual_plc_runtime_var_lock_init_failed";
+        return false;
+    }
+    if (pthread_mutex_init(&m_pageSubscribeLock, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_varMapLock);
+        m_sLastError = "virtual_plc_runtime_page_lock_init_failed";
+        return false;
+    }
+    if (pthread_mutex_init(&m_devSubscribeLock, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_pageSubscribeLock);
+        pthread_mutex_destroy(&m_varMapLock);
+        m_sLastError = "virtual_plc_runtime_dev_lock_init_failed";
+        return false;
+    }
+    if (pthread_mutex_init(&m_publishLock, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_devSubscribeLock);
+        pthread_mutex_destroy(&m_pageSubscribeLock);
+        pthread_mutex_destroy(&m_varMapLock);
+        m_sLastError = "virtual_plc_runtime_publish_lock_init_failed";
+        return false;
+    }
+    if (pthread_mutex_init(&m_sessionLock, NULL) != 0)
+    {
+        pthread_mutex_destroy(&m_publishLock);
+        pthread_mutex_destroy(&m_devSubscribeLock);
+        pthread_mutex_destroy(&m_pageSubscribeLock);
+        pthread_mutex_destroy(&m_varMapLock);
+        m_sLastError = "virtual_plc_runtime_session_lock_init_failed";
+        return false;
+    }
+
+    m_bLocksInited = true;
+    clearProjectState();
+    m_bInited = true;
+    return true;
+}
+
+bool CVirtualPlcRuntime::shutdownVirtualPlcRuntime()
+{
+    if (!m_bInited)
+    {
+        return true;
+    }
+
+    clearProjectState();
+    m_bProjectLoaded = false;
+    m_bInited = false;
+
+    if (m_bLocksInited)
+    {
+        pthread_mutex_destroy(&m_sessionLock);
+        pthread_mutex_destroy(&m_publishLock);
+        pthread_mutex_destroy(&m_devSubscribeLock);
+        pthread_mutex_destroy(&m_pageSubscribeLock);
+        pthread_mutex_destroy(&m_varMapLock);
+        m_bLocksInited = false;
+    }
+
+    return true;
+}
+
+bool CVirtualPlcRuntime::loadProject(const CRuntimeProject& project)
+{
+    m_sLastError.clear();
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_runtime_not_inited";
+        return false;
+    }
+
+    std::map<std::string, RuntimeVarEntry> varEntries;
+    std::map<std::string, std::string> deviceAddressToUniqueKey;
+    std::map<std::string, RuntimeCollectedDeviceRecord> deviceRecords;
+    std::map<std::string, std::set<std::string> > deviceConfiguredKeys;
+    std::map<std::string, CCollectedDeviceWorkerSession*> sessionMap;
+
+    const RuntimeCollectedDeviceRecordList& collectedDevices = project.collectedDeviceRecords();
+    std::set<std::string> disabledDeviceIds;
+    for (int i = 0; i < collectedDevices.size(); ++i)
+    {
+        const RuntimeCollectedDeviceRecord& record = collectedDevices.at(i);
+        const std::string deviceId = normalizedToken(record.deviceId.toStdString());
+        if (!record.enabled)
+        {
+            disabledDeviceIds.insert(deviceId);
+            continue;
+        }
+        if (deviceId.empty())
+        {
+            continue;
+        }
+
+        deviceRecords[deviceId] = record;
+        deviceConfiguredKeys[deviceId];
+        sessionMap[deviceId] = NULL;
+    }
+
+    const RuntimeCollectedVariableRecordList& collectedVariables = project.collectedVariableRecords();
+    for (int i = 0; i < collectedVariables.size(); ++i)
+    {
+        const RuntimeCollectedVariableRecord& record = collectedVariables.at(i);
+        if (disabledDeviceIds.count(normalizedToken(record.deviceId.toStdString()))) continue;
+        const std::string uniqueKey = buildUniqueKey(
+            record.deviceId.toStdString(),
+            record.segment.toStdString(),
+            record.address.toStdString(),
+            record.dataType.toStdString(),
+            record.dataLength,
+            record.bitStart);
+        if (uniqueKey.empty())
+        {
+            continue;
+        }
+
+        RuntimeVarEntry entry;
+        entry.deviceId = normalizedToken(record.deviceId.toStdString());
+        entry.segment = normalizedToken(record.segment.toStdString());
+        entry.address = normalizedToken(record.address.toStdString());
+        entry.dataType = normalizedToken(record.dataType.toStdString());
+        entry.dataLength = record.dataLength;
+        entry.bitStart = record.bitStart;
+        varEntries[uniqueKey] = entry;
+        deviceConfiguredKeys[entry.deviceId].insert(uniqueKey);
+        deviceAddressToUniqueKey[normalizedDeviceAddressKey(
+            entry.deviceId,
+            entry.segment,
+            entry.address,
+            entry.dataType,
+            entry.dataLength,
+            entry.bitStart)] = uniqueKey;
+    }
+
+    {
+        CPthreadMutexLocker varLocker(&m_varMapLock);
+        m_mapVarEntries.swap(varEntries);
+        m_mapDeviceAddressToUniqueKey.swap(deviceAddressToUniqueKey);
+    }
+    {
+        CPthreadMutexLocker pageLocker(&m_pageSubscribeLock);
+        m_mapPageSubscribedKeys.clear();
+        m_mapKeyPageMap.clear();
+    }
+    {
+        CPthreadMutexLocker devLocker(&m_devSubscribeLock);
+        m_mapDeviceRecords.swap(deviceRecords);
+        m_mapDeviceConfiguredKeys.swap(deviceConfiguredKeys);
+        m_mapDeviceSubscribedKeys.clear();
+    }
+    {
+        CPthreadMutexLocker publishLocker(&m_publishLock);
+        m_setPendingPublishKeys.clear();
+    }
+    {
+        CPthreadMutexLocker sessionLocker(&m_sessionLock);
+        m_mapSessions.swap(sessionMap);
+    }
+
+    m_bProjectLoaded = true;
+    CVirtualPlcService* virtualPlcService = m_pServiceRegistry == NULL
+        ? NULL : static_cast<CVirtualPlcService*>(m_pServiceRegistry->service("virtual_plc_service"));
+    if (virtualPlcService != NULL) {
+        const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+        for (std::map<std::string, RuntimeVarEntry>::const_iterator it = m_mapVarEntries.begin();
+             it != m_mapVarEntries.end(); ++it) {
+            const RuntimeVarEntry& entry = it->second;
+            if (entry.deviceId != "0") continue;
+            const QVariantMap addressInfo{
+                {QStringLiteral("deviceId"), QStringLiteral("0")},
+                {QStringLiteral("segment"), QString::fromStdString(entry.segment)},
+                {QStringLiteral("address"), QString::fromStdString(entry.address)},
+                {QStringLiteral("type"), QString::fromStdString(entry.dataType)},
+                {QStringLiteral("length"), entry.dataLength},
+                {QStringLiteral("bitStart"), entry.bitStart}};
+            QVariant logicalValue;
+            if (virtualPlcService->readRuntimeAddress(addressInfo, logicalValue))
+                updateVariableEntry(it->first, &logicalValue, true, timestampMs);
+        }
+    }
+    return true;
+}
+
+void CVirtualPlcRuntime::unloadProject()
+{
+    clearProjectState();
+    m_bProjectLoaded = false;
+}
+
+bool CVirtualPlcRuntime::registerPage(
+    const std::string& pageInstanceId,
+    const std::vector<std::string>& uniqueKeys)
+{
+    return updatePageSubscriptions(pageInstanceId, uniqueKeys);
+}
+
+bool CVirtualPlcRuntime::updatePageSubscriptions(
+    const std::string& pageInstanceId,
+    const std::vector<std::string>& uniqueKeys)
+{
+    const std::string normalizedPageId = normalizedPageInstanceId(pageInstanceId);
+    if (normalizedPageId.empty())
+    {
+        return false;
+    }
+
+    std::set<std::string> normalizedKeys;
+    for (std::size_t i = 0; i < uniqueKeys.size(); ++i)
+    {
+        const std::string normalizedKey = normalizedUniqueKey(uniqueKeys[i]);
+        if (!normalizedKey.empty())
+        {
+            normalizedKeys.insert(normalizedKey);
+        }
+    }
+
+    {
+        CPthreadMutexLocker pageLocker(&m_pageSubscribeLock);
+
+        std::map<std::string, std::set<std::string> >::iterator existingPageIt =
+            m_mapPageSubscribedKeys.find(normalizedPageId);
+        if (existingPageIt != m_mapPageSubscribedKeys.end())
+        {
+            for (std::set<std::string>::const_iterator keyIt = existingPageIt->second.begin();
+                 keyIt != existingPageIt->second.end();
+                 ++keyIt)
+            {
+                std::map<std::string, std::set<std::string> >::iterator reverseIt =
+                    m_mapKeyPageMap.find(*keyIt);
+                if (reverseIt != m_mapKeyPageMap.end())
+                {
+                    reverseIt->second.erase(normalizedPageId);
+                    if (reverseIt->second.empty())
+                    {
+                        m_mapKeyPageMap.erase(reverseIt);
+                    }
+                }
+            }
+        }
+
+        m_mapPageSubscribedKeys[normalizedPageId] = normalizedKeys;
+        for (std::set<std::string>::const_iterator keyIt = normalizedKeys.begin();
+             keyIt != normalizedKeys.end();
+             ++keyIt)
+        {
+            m_mapKeyPageMap[*keyIt].insert(normalizedPageId);
+        }
+    }
+
+    rebuildDeviceSubscribedKeys();
+    return true;
+}
+
+void CVirtualPlcRuntime::rebuildDeviceSubscribedKeys()
+{
+    {
+        CPthreadMutexLocker devLocker(&m_devSubscribeLock);
+        m_mapDeviceSubscribedKeys.clear();
+        for (std::map<std::string, std::set<std::string> >::const_iterator keyIt = m_mapKeyPageMap.begin();
+             keyIt != m_mapKeyPageMap.end();
+             ++keyIt)
+        {
+            const QString normalizedKey = QString::fromStdString(keyIt->first).trimmed();
+            const int splitIndex = normalizedKey.indexOf(QLatin1Char(':'));
+            if (splitIndex <= 0)
+            {
+                continue;
+            }
+
+            const std::string deviceId = normalizedKey.left(splitIndex).toStdString();
+            m_mapDeviceSubscribedKeys[deviceId].insert(keyIt->first);
+        }
+    }
+}
+
+void CVirtualPlcRuntime::unregisterPage(const std::string& pageInstanceId)
+{
+    const std::string normalizedPageId = normalizedPageInstanceId(pageInstanceId);
+    if (normalizedPageId.empty())
+    {
+        return;
+    }
+
+    {
+        CPthreadMutexLocker pageLocker(&m_pageSubscribeLock);
+        std::map<std::string, std::set<std::string> >::iterator existingPageIt =
+            m_mapPageSubscribedKeys.find(normalizedPageId);
+        if (existingPageIt == m_mapPageSubscribedKeys.end())
+        {
+            return;
+        }
+
+        for (std::set<std::string>::const_iterator keyIt = existingPageIt->second.begin();
+             keyIt != existingPageIt->second.end();
+             ++keyIt)
+        {
+            std::map<std::string, std::set<std::string> >::iterator reverseIt =
+                m_mapKeyPageMap.find(*keyIt);
+            if (reverseIt != m_mapKeyPageMap.end())
+            {
+                reverseIt->second.erase(normalizedPageId);
+                if (reverseIt->second.empty())
+                {
+                    m_mapKeyPageMap.erase(reverseIt);
+                }
+            }
+        }
+
+        m_mapPageSubscribedKeys.erase(existingPageIt);
+    }
+
+    rebuildDeviceSubscribedKeys();
+}
+
+bool CVirtualPlcRuntime::readValue(
+    const std::string& uniqueKey,
+    QVariant& outValue) const
+{
+    RuntimeVarEntry entry;
+    if (!findVariableEntry(uniqueKey, entry))
+    {
+        return false;
+    }
+
+    outValue = entry.value;
+    return true;
+}
+
+RuntimeReadResult CVirtualPlcRuntime::readValueOther(const std::string& uniqueKey) const
+{
+    RuntimeReadResult result;
+    RuntimeVarEntry entry;
+    if (!findVariableEntry(uniqueKey, entry))
+    {
+        return result;
+    }
+
+    result.found = true;
+    result.hasSampledSuccess = entry.hasSampledSuccess;
+    result.value = entry.value;
+    result.lastSampleTimeMs = entry.lastSampleTimeMs;
+    result.deviceId = entry.deviceId;
+    result.segment = entry.segment;
+    result.address = entry.address;
+    result.dataType = entry.dataType;
+    result.dataLength = entry.dataLength;
+    result.bitStart = entry.bitStart;
+    return result;
+}
+
+bool CVirtualPlcRuntime::writeValue(
+    const std::string& uniqueKey,
+    const QVariant& value,
+    CRuntimeVariableWriteResult* outResult)
+{
+    if (outResult != NULL)
+    {
+        outResult->reset();
+    }
+
+    m_sLastError.clear();
+    if (!m_bInited)
+    {
+        m_sLastError = "virtual_plc_runtime_not_inited";
+    }
+    else if (!m_bProjectLoaded)
+    {
+        m_sLastError = "virtual_plc_runtime_project_not_loaded";
+    }
+    else if (m_pServiceRegistry == NULL)
+    {
+        m_sLastError = "service_registry_not_ready";
+    }
+    if (!m_sLastError.empty())
+    {
+        if (outResult != NULL)
+        {
+            outResult->setSourceKey(normalizedUniqueKey(uniqueKey));
+            outResult->setRequestedValue(value);
+            outResult->setTimestamp(QDateTime::currentMSecsSinceEpoch());
+            outResult->setErrorCode(m_sLastError);
+            outResult->setErrorText(m_sLastError);
+        }
+        return false;
+    }
+
+    const std::string normalizedKey = normalizedUniqueKey(uniqueKey);
+    RuntimeVarEntry entry;
+    if (!findVariableEntry(normalizedKey, entry))
+    {
+        m_sLastError = "virtual_plc_runtime_variable_not_found";
+        if (outResult != NULL)
+        {
+            outResult->setSourceKey(normalizedKey);
+            outResult->setRequestedValue(value);
+            outResult->setTimestamp(QDateTime::currentMSecsSinceEpoch());
+            outResult->setErrorCode(m_sLastError);
+            outResult->setErrorText(m_sLastError);
+        }
+        return false;
+    }
+
+    if (outResult != NULL)
+    {
+        outResult->setSourceKey(normalizedKey);
+        outResult->setRequestedValue(value);
+        outResult->setTimestamp(QDateTime::currentMSecsSinceEpoch());
+        outResult->setDeviceId(entry.deviceId);
+        outResult->setSegment(entry.segment);
+        outResult->setAddress(entry.address);
+        outResult->setVirtualSegment(entry.segment);
+        outResult->setVirtualAddress(entry.address);
+    }
+
+    if (entry.deviceId == "0")
+    {
+        CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+            m_pServiceRegistry->service("virtual_plc_service"));
+        if (virtualPlcService == NULL)
+        {
+            m_sLastError = "virtual_plc_service_not_ready";
+            if (outResult != NULL)
+            {
+                outResult->setErrorCode(m_sLastError);
+                outResult->setErrorText(m_sLastError);
+            }
+            return false;
+        }
+        const QVariantMap addressInfo{
+            {QStringLiteral("deviceId"), QStringLiteral("0")},
+            {QStringLiteral("segment"), QString::fromStdString(entry.segment)},
+            {QStringLiteral("address"), QString::fromStdString(entry.address)},
+            {QStringLiteral("type"), QString::fromStdString(entry.dataType)},
+            {QStringLiteral("length"), entry.dataLength},
+            {QStringLiteral("bitStart"), entry.bitStart}};
+        CRuntimeVariableWriteResult localWriteResult;
+        CRuntimeVariableWriteResult& writeResult = outResult == NULL
+            ? localWriteResult : *outResult;
+        if (!virtualPlcService->writeRuntimeAddress(addressInfo, value, writeResult))
+        {
+            m_sLastError = virtualPlcService->lastError();
+            if (m_sLastError.empty())
+            {
+                m_sLastError = "virtual_plc_write_failed";
+            }
+            if (outResult != NULL)
+            {
+                outResult->setErrorCode(m_sLastError);
+                outResult->setErrorText(m_sLastError);
+            }
+            return false;
+        }
+
+        const qint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+        if (!updateVariableEntry(normalizedKey, &value, true, timestampMs))
+        {
+            m_sLastError = "virtual_plc_runtime_cache_update_failed";
+            if (outResult != NULL)
+            {
+                outResult->setErrorCode(m_sLastError);
+                outResult->setErrorText(m_sLastError);
+            }
+            return false;
+        }
+
+        if (outResult != NULL)
+        {
+            outResult->setSourceType("virtual_plc");
+            outResult->setSuccess(true);
+            outResult->setAppliedValue(value);
+            outResult->setTimestamp(timestampMs);
+        }
+        return true;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        m_pServiceRegistry->service("collected_variable_registry"));
+    CCollectedIoRuntimeService* collectedRuntimeService = static_cast<CCollectedIoRuntimeService*>(
+        m_pServiceRegistry->service("collected_io_runtime_service"));
+    if (registry == NULL || collectedRuntimeService == NULL)
+    {
+        m_sLastError = "collected_runtime_route_not_ready";
+        if (outResult != NULL)
+        {
+            outResult->setErrorCode(m_sLastError);
+            outResult->setErrorText(m_sLastError);
+        }
+        return false;
+    }
+
+    RuntimeCollectedVariableRecord record;
+    if (!registry->findVariableByDeviceAddress(
+            entry.deviceId,
+            entry.segment,
+            entry.address,
+            entry.dataType,
+            entry.dataLength,
+            entry.bitStart,
+            record))
+    {
+        m_sLastError = "collected_variable_not_found";
+        if (outResult != NULL)
+        {
+            outResult->setErrorCode(m_sLastError);
+            outResult->setErrorText(m_sLastError);
+        }
+        return false;
+    }
+
+    CRuntimeVariableWriteResult localResult;
+    CRuntimeVariableWriteResult& resultRef = outResult == NULL ? localResult : *outResult;
+    if (!collectedRuntimeService->writeCollectedVariable(
+            record.variableId.trimmed().toStdString(),
+            value,
+            resultRef))
+    {
+        m_sLastError = resultRef.errorCode().empty()
+            ? std::string("virtual_plc_runtime_write_failed")
+            : resultRef.errorCode();
+        return false;
+    }
+
+    resultRef.setSourceKey(normalizedKey);
+    resultRef.setRequestedValue(value);
+    resultRef.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    return true;
+}
+
+bool CVirtualPlcRuntime::updateExternalValue(
+    const std::string& deviceId, const std::string& segment,
+    const std::string& address, const std::string& dataType,
+    int dataLength, const QVariant& value, qint64 timestampMs)
+{
+    return updateExternalValue(
+        deviceId, segment, address, dataType, dataLength, value, timestampMs, -1);
+}
+
+bool CVirtualPlcRuntime::updateExternalValue(
+    const std::string& deviceId,
+    const std::string& segment,
+    const std::string& address,
+    const std::string& dataType,
+    int dataLength,
+    const QVariant& value,
+    qint64 timestampMs,
+    int bitStart)
+{
+    const std::string deviceAddressKey = normalizedDeviceAddressKey(
+        deviceId,
+        segment,
+        address,
+        dataType,
+        dataLength,
+        bitStart);
+    if (deviceAddressKey.empty())
+    {
+        return false;
+    }
+
+    std::string uniqueKey;
+    {
+        CPthreadMutexLocker locker(&m_varMapLock);
+        const std::map<std::string, std::string>::const_iterator keyIt =
+            m_mapDeviceAddressToUniqueKey.find(deviceAddressKey);
+        if (keyIt == m_mapDeviceAddressToUniqueKey.end())
+        {
+            return false;
+        }
+        uniqueKey = keyIt->second;
+    }
+
+    return updateVariableEntry(uniqueKey, &value, true, timestampMs);
+}
+
+bool CVirtualPlcRuntime::updateLocalValue(
+    const std::string& segment,
+    const std::string& address,
+    const QVariant& value,
+    qint64 timestampMs)
+{
+    const std::string normalizedSegment = normalizedToken(segment);
+    const auto normalizedLocalAddress = [&normalizedSegment](const std::string& rawAddress) {
+        QString result = QString::fromStdString(rawAddress).trimmed().toUpper();
+        const QString segmentPrefix = QString::fromStdString(normalizedSegment);
+        if (result.startsWith(segmentPrefix))
+        {
+            result.remove(0, segmentPrefix.size());
+        }
+        if (result.startsWith(QLatin1Char(':')))
+        {
+            result.remove(0, 1);
+        }
+        return result.trimmed().toStdString();
+    };
+    const std::string normalizedAddress = normalizedLocalAddress(address);
+    if (normalizedSegment.empty() || normalizedAddress.empty())
+    {
+        return false;
+    }
+
+    const bool wordSegment = normalizedSegment == "LW" || normalizedSegment == "RW";
+    bool changedAddressOk = false;
+    const qlonglong changedAddress = QString::fromStdString(normalizedAddress).toLongLong(&changedAddressOk);
+    std::vector<std::pair<std::string, RuntimeVarEntry> > matchingEntries;
+    {
+        CPthreadMutexLocker locker(&m_varMapLock);
+        const std::string localSegmentPrefix = "0:" + normalizedSegment + ":";
+        for (std::map<std::string, RuntimeVarEntry>::const_iterator it =
+                 m_mapVarEntries.lower_bound(localSegmentPrefix);
+             it != m_mapVarEntries.end()
+                 && it->first.compare(0, localSegmentPrefix.size(), localSegmentPrefix) == 0;
+             ++it)
+        {
+            const std::string entryAddress = normalizedLocalAddress(it->second.address);
+            bool matches = entryAddress == normalizedAddress;
+            if (wordSegment && changedAddressOk) {
+                bool entryAddressOk = false;
+                const qlonglong entryStart = QString::fromStdString(entryAddress).toLongLong(&entryAddressOk);
+                const int typeBits = localIntegerTypeBits(it->second.dataType);
+                const int wordCount = qMax(1, (typeBits + 15) / 16);
+                matches = entryAddressOk && typeBits > 0
+                    && changedAddress >= entryStart
+                    && changedAddress < entryStart + wordCount;
+            }
+            if (matches) matchingEntries.push_back(*it);
+        }
+    }
+
+    bool updated = false;
+    CVirtualPlcService* virtualPlcService = m_pServiceRegistry == NULL
+        ? NULL : static_cast<CVirtualPlcService*>(m_pServiceRegistry->service("virtual_plc_service"));
+    for (std::size_t i = 0; i < matchingEntries.size(); ++i)
+    {
+        QVariant logicalValue = value;
+        if (wordSegment && virtualPlcService != NULL) {
+            const RuntimeVarEntry& entry = matchingEntries[i].second;
+            const QVariantMap addressInfo{
+                {QStringLiteral("deviceId"), QStringLiteral("0")},
+                {QStringLiteral("segment"), QString::fromStdString(entry.segment)},
+                {QStringLiteral("address"), QString::fromStdString(entry.address)},
+                {QStringLiteral("type"), QString::fromStdString(entry.dataType)},
+                {QStringLiteral("length"), entry.dataLength},
+                {QStringLiteral("bitStart"), entry.bitStart}};
+            if (!virtualPlcService->readRuntimeAddress(addressInfo, logicalValue)) continue;
+        }
+        if (updateVariableEntry(matchingEntries[i].first, &logicalValue, true, timestampMs))
+        {
+            updated = true;
+        }
+    }
+
+    if (updated)
+    {
+        return true;
+    }
+
+    const QString localKeyPrefix = QStringLiteral("0:%1:%2:")
+        .arg(QString::fromStdString(normalizedSegment),
+             QString::fromStdString(normalizedAddress));
+    std::vector<std::string> subscribedLocalKeys;
+    {
+        CPthreadMutexLocker pageLocker(&m_pageSubscribeLock);
+        const std::string prefix = localKeyPrefix.toStdString();
+        for (std::map<std::string, std::set<std::string> >::const_iterator it =
+                 m_mapKeyPageMap.lower_bound(prefix);
+             it != m_mapKeyPageMap.end()
+                 && it->first.compare(0, prefix.size(), prefix) == 0;
+             ++it)
+        {
+            subscribedLocalKeys.push_back(it->first);
+        }
+    }
+
+    for (std::size_t i = 0; i < subscribedLocalKeys.size(); ++i)
+    {
+        enqueuePendingPublishKey(subscribedLocalKeys[i]);
+        updated = true;
+    }
+    return updated;
+}
+
+bool CVirtualPlcRuntime::markExternalValueState(
+    const std::string& deviceId, const std::string& segment,
+    const std::string& address, const std::string& dataType,
+    int dataLength, bool hasSampledSuccess, qint64 timestampMs)
+{
+    return markExternalValueState(
+        deviceId, segment, address, dataType, dataLength,
+        hasSampledSuccess, timestampMs, -1);
+}
+
+bool CVirtualPlcRuntime::markExternalValueState(
+    const std::string& deviceId,
+    const std::string& segment,
+    const std::string& address,
+    const std::string& dataType,
+    int dataLength,
+    bool hasSampledSuccess,
+    qint64 timestampMs,
+    int bitStart)
+{
+    const std::string deviceAddressKey = normalizedDeviceAddressKey(
+        deviceId,
+        segment,
+        address,
+        dataType,
+        dataLength,
+        bitStart);
+    if (deviceAddressKey.empty())
+    {
+        return false;
+    }
+
+    std::string uniqueKey;
+    {
+        CPthreadMutexLocker locker(&m_varMapLock);
+        const std::map<std::string, std::string>::const_iterator keyIt =
+            m_mapDeviceAddressToUniqueKey.find(deviceAddressKey);
+        if (keyIt == m_mapDeviceAddressToUniqueKey.end())
+        {
+            return false;
+        }
+        uniqueKey = keyIt->second;
+    }
+
+    return updateVariableEntry(uniqueKey, NULL, hasSampledSuccess, timestampMs);
+}
+
+bool CVirtualPlcRuntime::updateSampleResult(
+    const RuntimeCollectedVariableRecord& record,
+    const RuntimeCollectedValueUpdate& update)
+{
+    const std::string uniqueKey = buildUniqueKey(
+        record.deviceId.trimmed().toStdString(),
+        record.segment.trimmed().toStdString(),
+        record.address.trimmed().toStdString(),
+        record.dataType.trimmed().toStdString(),
+        record.dataLength,
+        record.bitStart);
+    if (uniqueKey.empty())
+    {
+        return false;
+    }
+
+    const qint64 timestampMs = update.timestampMs > 0 ? update.timestampMs : QDateTime::currentMSecsSinceEpoch();
+    if (update.isTimedOut)
+    {
+        return updateVariableEntry(uniqueKey, NULL, false, timestampMs);
+    }
+    if (!update.hasValue)
+    {
+        return false;
+    }
+    return updateVariableEntry(uniqueKey, &update.value, true, timestampMs);
+}
+
+bool CVirtualPlcRuntime::updateVariableEntry(
+    const std::string& uniqueKey,
+    const QVariant* value,
+    bool hasSampledSuccess,
+    qint64 timestampMs)
+{
+    const std::string normalizedKey = normalizedUniqueKey(uniqueKey);
+    if (normalizedKey.empty())
+    {
+        return false;
+    }
+
+    bool shouldPublish = false;
+    {
+        CPthreadMutexLocker locker(&m_varMapLock);
+        std::map<std::string, RuntimeVarEntry>::iterator entryIt = m_mapVarEntries.find(normalizedKey);
+        if (entryIt == m_mapVarEntries.end())
+        {
+            return false;
+        }
+        const bool traceUpdates =
+            qEnvironmentVariableIsSet("TN_APP_V2_COLLECTED_UPDATE_TRACE");
+        if (entryIt->second.lastSampleTimeMs > 0
+            && timestampMs > 0
+            && timestampMs < entryIt->second.lastSampleTimeMs)
+        {
+            // A read that began before a newer write/recovery result may
+            // complete later.  Never let that stale sample roll the runtime
+            // value or its quality state backwards.
+            if (traceUpdates)
+            {
+                qInfo().noquote() << QStringLiteral(
+                    "runtime update ignored stale key=%1 incoming=%2 current=%3 sampled=%4")
+                    .arg(QString::fromStdString(normalizedKey),
+                         QString::number(timestampMs),
+                         QString::number(entryIt->second.lastSampleTimeMs),
+                         hasSampledSuccess ? QStringLiteral("true") : QStringLiteral("false"));
+            }
+            return true;
+        }
+
+        const bool sampledStateChanged = entryIt->second.hasSampledSuccess != hasSampledSuccess;
+        bool valueChanged = false;
+        if (value != NULL)
+        {
+            valueChanged = entryIt->second.value != *value;
+            entryIt->second.value = *value;
+        }
+
+        entryIt->second.hasSampledSuccess = hasSampledSuccess;
+        entryIt->second.lastSampleTimeMs = timestampMs;
+        shouldPublish = sampledStateChanged || valueChanged;
+        if (traceUpdates)
+        {
+            qInfo().noquote() << QStringLiteral(
+                "runtime update applied key=%1 sampled=%2 value=%3 timestamp=%4")
+                .arg(QString::fromStdString(normalizedKey),
+                     hasSampledSuccess ? QStringLiteral("true") : QStringLiteral("false"),
+                     value == NULL ? QStringLiteral("<unchanged>") : value->toString(),
+                     QString::number(timestampMs));
+        }
+    }
+
+    if (shouldPublish)
+    {
+        enqueuePendingPublishKey(normalizedKey);
+    }
+    return true;
+}
+
+void CVirtualPlcRuntime::enqueuePendingPublishKey(const std::string& uniqueKey)
+{
+    const std::string normalizedKey = normalizedUniqueKey(uniqueKey);
+    if (normalizedKey.empty())
+    {
+        return;
+    }
+
+    CPthreadMutexLocker publishLocker(&m_publishLock);
+    m_setPendingPublishKeys.insert(normalizedKey);
+}
+
+bool CVirtualPlcRuntime::hasVariable(const std::string& uniqueKey) const
+{
+    CPthreadMutexLocker locker(&m_varMapLock);
+    return m_mapVarEntries.find(normalizedUniqueKey(uniqueKey)) != m_mapVarEntries.end();
+}
+
+bool CVirtualPlcRuntime::findVariableEntry(
+    const std::string& uniqueKey,
+    RuntimeVarEntry& outEntry) const
+{
+    CPthreadMutexLocker locker(&m_varMapLock);
+    const std::map<std::string, RuntimeVarEntry>::const_iterator it =
+        m_mapVarEntries.find(normalizedUniqueKey(uniqueKey));
+    if (it == m_mapVarEntries.end())
+    {
+        return false;
+    }
+
+    outEntry = it->second;
+    return true;
+}
+
+std::size_t CVirtualPlcRuntime::variableCount() const
+{
+    CPthreadMutexLocker locker(&m_varMapLock);
+    return m_mapVarEntries.size();
+}
+
+std::size_t CVirtualPlcRuntime::deviceCount() const
+{
+    CPthreadMutexLocker locker(&m_devSubscribeLock);
+    return m_mapDeviceConfiguredKeys.size();
+}
+
+std::size_t CVirtualPlcRuntime::sessionCount() const
+{
+    CPthreadMutexLocker locker(&m_sessionLock);
+    return m_mapSessions.size();
+}
+
+std::vector<std::string> CVirtualPlcRuntime::uniqueKeys() const
+{
+    std::vector<std::string> result;
+    CPthreadMutexLocker locker(&m_varMapLock);
+    for (std::map<std::string, RuntimeVarEntry>::const_iterator it = m_mapVarEntries.begin();
+         it != m_mapVarEntries.end();
+         ++it)
+    {
+        result.push_back(it->first);
+    }
+    return result;
+}
+
+bool CVirtualPlcRuntime::hasDeviceSessionMapping(const std::string& deviceId) const
+{
+    CPthreadMutexLocker locker(&m_sessionLock);
+    return m_mapSessions.find(normalizedToken(deviceId)) != m_mapSessions.end();
+}
+
+bool CVirtualPlcRuntime::hasPageSubscription(const std::string& pageInstanceId) const
+{
+    CPthreadMutexLocker locker(&m_pageSubscribeLock);
+    return m_mapPageSubscribedKeys.find(normalizedPageInstanceId(pageInstanceId)) != m_mapPageSubscribedKeys.end();
+}
+
+std::size_t CVirtualPlcRuntime::pageSubscriptionCount(const std::string& pageInstanceId) const
+{
+    CPthreadMutexLocker locker(&m_pageSubscribeLock);
+    const std::map<std::string, std::set<std::string> >::const_iterator it =
+        m_mapPageSubscribedKeys.find(normalizedPageInstanceId(pageInstanceId));
+    if (it == m_mapPageSubscribedKeys.end())
+    {
+        return 0;
+    }
+    return it->second.size();
+}
+
+std::size_t CVirtualPlcRuntime::subscribedVariableCountForDevice(const std::string& deviceId) const
+{
+    CPthreadMutexLocker locker(&m_devSubscribeLock);
+    const std::map<std::string, std::set<std::string> >::const_iterator it =
+        m_mapDeviceSubscribedKeys.find(normalizedToken(deviceId));
+    if (it == m_mapDeviceSubscribedKeys.end())
+    {
+        return 0;
+    }
+    return it->second.size();
+}
+
+std::vector<std::string> CVirtualPlcRuntime::subscribedUniqueKeysForDevice(const std::string& deviceId) const
+{
+    std::vector<std::string> result;
+    CPthreadMutexLocker locker(&m_devSubscribeLock);
+    const std::map<std::string, std::set<std::string> >::const_iterator it =
+        m_mapDeviceSubscribedKeys.find(normalizedToken(deviceId));
+    if (it == m_mapDeviceSubscribedKeys.end())
+    {
+        return result;
+    }
+
+    result.assign(it->second.begin(), it->second.end());
+    return result;
+}
+
+std::vector<std::string> CVirtualPlcRuntime::subscribedUniqueKeysForPage(
+    const std::string& pageInstanceId) const
+{
+    std::vector<std::string> result;
+    CPthreadMutexLocker locker(&m_pageSubscribeLock);
+    const std::map<std::string, std::set<std::string> >::const_iterator it =
+        m_mapPageSubscribedKeys.find(normalizedPageInstanceId(pageInstanceId));
+    if (it != m_mapPageSubscribedKeys.end())
+    {
+        result.assign(it->second.begin(), it->second.end());
+    }
+    return result;
+}
+
+std::size_t CVirtualPlcRuntime::pendingPublishCount() const
+{
+    CPthreadMutexLocker locker(&m_publishLock);
+    return m_setPendingPublishKeys.size();
+}
+
+bool CVirtualPlcRuntime::hasPendingPublishKey(const std::string& uniqueKey) const
+{
+    CPthreadMutexLocker locker(&m_publishLock);
+    return m_setPendingPublishKeys.find(normalizedUniqueKey(uniqueKey)) != m_setPendingPublishKeys.end();
+}
+
+std::map<std::string, std::vector<std::string> > CVirtualPlcRuntime::takePendingPublishPageKeys()
+{
+    std::map<std::string, std::vector<std::string> > result;
+    std::set<std::string> pendingKeys;
+    {
+        CPthreadMutexLocker publishLocker(&m_publishLock);
+        pendingKeys.swap(m_setPendingPublishKeys);
+    }
+    if (pendingKeys.empty())
+    {
+        return result;
+    }
+
+    std::map<std::string, std::set<std::string> > pageChangedKeySet;
+    {
+        CPthreadMutexLocker pageLocker(&m_pageSubscribeLock);
+        for (std::set<std::string>::const_iterator keyIt = pendingKeys.begin();
+             keyIt != pendingKeys.end();
+             ++keyIt)
+        {
+            const std::map<std::string, std::set<std::string> >::const_iterator pageIt =
+                m_mapKeyPageMap.find(*keyIt);
+            if (pageIt == m_mapKeyPageMap.end())
+            {
+                continue;
+            }
+
+            for (std::set<std::string>::const_iterator pageIdIt = pageIt->second.begin();
+                 pageIdIt != pageIt->second.end();
+                 ++pageIdIt)
+            {
+                pageChangedKeySet[*pageIdIt].insert(*keyIt);
+            }
+        }
+    }
+
+    for (std::map<std::string, std::set<std::string> >::const_iterator pageIt = pageChangedKeySet.begin();
+         pageIt != pageChangedKeySet.end();
+         ++pageIt)
+    {
+        result[pageIt->first] = std::vector<std::string>(pageIt->second.begin(), pageIt->second.end());
+    }
+    return result;
+}
+
+void CVirtualPlcRuntime::clearPendingPublishKeys()
+{
+    CPthreadMutexLocker locker(&m_publishLock);
+    m_setPendingPublishKeys.clear();
+}
+
+std::string CVirtualPlcRuntime::buildUniqueKey(
+    const std::string& deviceId, const std::string& segment,
+    const std::string& address, const std::string& dataType,
+    int dataLength) const
+{
+    return buildUniqueKey(deviceId, segment, address, dataType, dataLength, -1);
+}
+
+std::string CVirtualPlcRuntime::buildUniqueKey(
+    const std::string& deviceId,
+    const std::string& segment,
+    const std::string& address,
+    const std::string& dataType,
+    int dataLength,
+    int bitStart) const
+{
+    const QString normalizedDeviceId = QString::fromStdString(deviceId).trimmed().toUpper();
+    const QString normalizedSegment = QString::fromStdString(segment).trimmed().toUpper();
+    const QString normalizedAddress = QString::fromStdString(address).trimmed().toUpper();
+    const QString normalizedDataType = QString::fromStdString(dataType).trimmed().toUpper();
+    if (normalizedDeviceId.isEmpty()
+        || normalizedSegment.isEmpty()
+        || normalizedAddress.isEmpty()
+        || normalizedDataType.isEmpty()
+        || dataLength <= 0)
+    {
+        return std::string();
+    }
+
+    const QString base = QStringLiteral("%1:%2:%3:%4:%5")
+        .arg(normalizedDeviceId,
+             normalizedSegment,
+             normalizedAddress,
+             normalizedDataType,
+             QString::number(dataLength));
+    return (bitStart >= 0 ? base + QStringLiteral(":%1").arg(bitStart) : base).toStdString();
+}
+
+std::string CVirtualPlcRuntime::lastError() const
+{
+    return m_sLastError;
+}
+
+std::string CVirtualPlcRuntime::normalizedToken(const std::string& value) const
+{
+    return QString::fromStdString(value).trimmed().toUpper().toStdString();
+}
+
+std::string CVirtualPlcRuntime::normalizedUniqueKey(const std::string& uniqueKey) const
+{
+    return QString::fromStdString(uniqueKey).trimmed().toUpper().toStdString();
+}
+
+std::string CVirtualPlcRuntime::normalizedPageInstanceId(const std::string& pageInstanceId) const
+{
+    return QString::fromStdString(pageInstanceId).trimmed().toStdString();
+}
+
+std::string CVirtualPlcRuntime::normalizedDeviceAddressKey(
+    const std::string& deviceId,
+    const std::string& segment,
+    const std::string& address,
+    const std::string& dataType,
+    int dataLength,
+    int bitStart) const
+{
+    const std::string normalizedDeviceId = normalizedToken(deviceId);
+    const std::string normalizedSegment = normalizedToken(segment);
+    const std::string normalizedAddress = normalizedToken(address);
+    const std::string normalizedDataType = normalizedToken(dataType);
+    if (normalizedDeviceId.empty()
+        || normalizedSegment.empty()
+        || normalizedAddress.empty()
+        || normalizedDataType.empty()
+        || dataLength <= 0)
+    {
+        return std::string();
+    }
+
+    const QString base = QStringLiteral("%1:%2:%3:%4:%5")
+        .arg(QString::fromStdString(normalizedDeviceId),
+             QString::fromStdString(normalizedSegment),
+             QString::fromStdString(normalizedAddress),
+             QString::fromStdString(normalizedDataType),
+             QString::number(dataLength));
+    return (bitStart >= 0 ? base + QStringLiteral(":%1").arg(bitStart) : base).toStdString();
+}
+
+void CVirtualPlcRuntime::clearProjectState()
+{
+    if (!m_bLocksInited)
+    {
+        m_mapVarEntries.clear();
+        m_mapDeviceAddressToUniqueKey.clear();
+        m_mapDeviceRecords.clear();
+        m_mapPageSubscribedKeys.clear();
+        m_mapDeviceSubscribedKeys.clear();
+        m_mapDeviceConfiguredKeys.clear();
+        m_mapKeyPageMap.clear();
+        m_mapSessions.clear();
+        m_setPendingPublishKeys.clear();
+        return;
+    }
+
+    {
+        CPthreadMutexLocker varLocker(&m_varMapLock);
+        m_mapVarEntries.clear();
+        m_mapDeviceAddressToUniqueKey.clear();
+    }
+    {
+        CPthreadMutexLocker pageLocker(&m_pageSubscribeLock);
+        m_mapPageSubscribedKeys.clear();
+        m_mapKeyPageMap.clear();
+    }
+    {
+        CPthreadMutexLocker devLocker(&m_devSubscribeLock);
+        m_mapDeviceRecords.clear();
+        m_mapDeviceSubscribedKeys.clear();
+        m_mapDeviceConfiguredKeys.clear();
+    }
+    {
+        CPthreadMutexLocker publishLocker(&m_publishLock);
+        m_setPendingPublishKeys.clear();
+    }
+    {
+        CPthreadMutexLocker sessionLocker(&m_sessionLock);
+        m_mapSessions.clear();
+    }
+}

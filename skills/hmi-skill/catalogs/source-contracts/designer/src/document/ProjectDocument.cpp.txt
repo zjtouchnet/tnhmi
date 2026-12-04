@@ -1,0 +1,1824 @@
+#include "document/ProjectDocument.h"
+
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DocumentCommandStack.h"
+#include "document/DeviceDefinition.h"
+#include "document/DevicePoint.h"
+#include "document/PageDocument.h"
+#include "device/DevicePluginCatalogService.h"
+#include "document/VariableRepository.h"
+
+#include <QDir>
+#include <QCollator>
+#include <QHash>
+#include <QMetaType>
+#include <QRegularExpression>
+#include <QSet>
+#include <QVariantList>
+#include <QtGlobal>
+
+namespace {
+
+constexpr auto kLocalHmiBindingDeviceId = "0";
+constexpr auto kLocalHmiInterfaceId = "__local_hmi__";
+
+QString normalizeUsageDeviceId(const QString &value)
+{
+    const QString trimmed = value.trimmed();
+    if (trimmed.compare(QString::fromLatin1(kLocalHmiBindingDeviceId), Qt::CaseInsensitive) == 0
+        || trimmed.compare(QString::fromLatin1(kLocalHmiInterfaceId), Qt::CaseInsensitive) == 0) {
+        return QString::fromLatin1(kLocalHmiBindingDeviceId);
+    }
+    return trimmed;
+}
+
+QString addressCatalogIdentity(const AddressUsageRecord &record)
+{
+    return QStringLiteral("%1|%2|%3|%4|%5")
+        .arg(normalizeUsageDeviceId(record.deviceId).trimmed().toUpper(),
+             record.segment.trimmed().toUpper(),
+             record.address.trimmed().toUpper(),
+             QString::number(record.bitStart),
+             QString::number(record.dataLength));
+}
+
+bool isRecipeSegment(const QString &segment)
+{
+    return segment.trimmed().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0;
+}
+
+bool isStringSegment(const QString &segment)
+{
+    const QString normalized = segment.trimmed().toUpper();
+    return normalized == QStringLiteral("RS");
+}
+
+bool isRecipeAddress(const QString &address)
+{
+    return address.trimmed().startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive);
+}
+
+QVariantMap normalizedUsageBinding(QVariantMap binding)
+{
+    const QString deviceId = normalizeUsageDeviceId(binding.value(QStringLiteral("deviceId")).toString());
+    const QString segment = binding.value(QStringLiteral("segment")).toString().trimmed();
+    const QString address = binding.value(QStringLiteral("address")).toString().trimmed();
+    const bool enabled = binding.value(QStringLiteral("enabled")).toBool();
+
+    if (deviceId.isEmpty()) {
+        binding.remove(QStringLiteral("deviceId"));
+    } else {
+        binding.insert(QStringLiteral("deviceId"), deviceId);
+    }
+    if (segment.isEmpty()) {
+        binding.remove(QStringLiteral("segment"));
+    } else {
+        binding.insert(QStringLiteral("segment"), segment);
+    }
+    if (address.isEmpty()) {
+        binding.remove(QStringLiteral("address"));
+    } else {
+        binding.insert(QStringLiteral("address"), address);
+    }
+    binding.insert(QStringLiteral("enabled"),
+                   enabled || !deviceId.isEmpty() || !segment.isEmpty() || !address.isEmpty());
+    return binding;
+}
+
+bool hasUsableBindingAddress(const QVariantMap &binding)
+{
+    return !binding.value(QStringLiteral("deviceId")).toString().trimmed().isEmpty()
+        && !binding.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+        && !binding.value(QStringLiteral("address")).toString().trimmed().isEmpty();
+}
+
+QString bindingDataType(const QVariantMap &props, const QVariantMap &binding = QVariantMap())
+{
+    const QString explicitType = binding.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    if (!explicitType.isEmpty()) {
+        return explicitType;
+    }
+    const QVariantMap source = props.value(QStringLiteral("dataBindingConfig")).toMap().value(QStringLiteral("source")).toMap();
+    return source.value(QStringLiteral("type")).toString().trimmed().toUpper();
+}
+
+int bindingDataLength(const QVariantMap &props, const QVariantMap &binding = QVariantMap())
+{
+    if (isRecipeSegment(binding.value(QStringLiteral("segment")).toString())
+        || isRecipeAddress(binding.value(QStringLiteral("address")).toString())) {
+        return 1;
+    }
+    if (binding.value(QStringLiteral("bitStart"), -1).toInt() >= 0) return 1;
+    const int explicitLength = binding.value(QStringLiteral("length")).toInt();
+    if (explicitLength > 0) {
+        return explicitLength;
+    }
+    const QVariantMap source = props.value(QStringLiteral("dataBindingConfig")).toMap().value(QStringLiteral("source")).toMap();
+    return qMax(1, source.value(QStringLiteral("length"), 1).toInt());
+}
+
+int animationBindingRegisterSpan(const QVariantMap &binding)
+{
+    const QString type = binding.value(QStringLiteral("type")).toString().trimmed().toUpper();
+    const int length = qMax(1, binding.value(QStringLiteral("length"), 1).toInt());
+    int wordsPerValue = 1;
+    if (type.contains(QStringLiteral("64"))) {
+        wordsPerValue = 4;
+    } else if (type.contains(QStringLiteral("32")) || type.contains(QStringLiteral("FLOAT"))) {
+        wordsPerValue = 2;
+    }
+    return wordsPerValue * (binding.value(QStringLiteral("bitStart"), -1).toInt() >= 0 ? 1 : length);
+}
+
+QVariantMap offsetAnimationBinding(const QVariantMap &binding, int registerOffset)
+{
+    bool addressOk = false;
+    const qlonglong address = binding.value(QStringLiteral("address")).toString().trimmed().toLongLong(&addressOk);
+    if (!addressOk || registerOffset < 0) {
+        return QVariantMap();
+    }
+    QVariantMap shifted = binding;
+    shifted.insert(QStringLiteral("address"), QString::number(address + registerOffset));
+    return shifted;
+}
+
+QVector<QPair<QString, QVariantMap> > animationBindingChannels(const QString &animationKey,
+                                                                const QVariantMap &animationConfig)
+{
+    const QVariantMap binding = animationConfig.value(QStringLiteral("binding")).toMap();
+    const QVariantMap params = animationConfig.value(QStringLiteral("params")).toMap();
+    const bool positionAnimation = animationKey == QStringLiteral("translate")
+        && (params.value(QStringLiteral("animationCategory")).toString() == QStringLiteral("position")
+            || params.value(QStringLiteral("driveMode")).toString() == QStringLiteral("position"));
+    if (positionAnimation) {
+        return {{animationKey, binding}};
+    }
+    const bool continuous = params.value(QStringLiteral("driveMode")).toString().trimmed()
+        .compare(QStringLiteral("continuous"), Qt::CaseInsensitive) == 0;
+    if (!continuous || (animationKey != QStringLiteral("translate") && animationKey != QStringLiteral("rotate"))) {
+        return {{animationKey, binding}};
+    }
+
+    const int span = animationBindingRegisterSpan(binding);
+    const QVariantMap firstValue = offsetAnimationBinding(binding, span);
+    if (firstValue.isEmpty()) {
+        return QVector<QPair<QString, QVariantMap> >();
+    }
+    QVector<QPair<QString, QVariantMap> > channels;
+    channels.append(qMakePair(animationKey + QStringLiteral(".state"), binding));
+    if (animationKey == QStringLiteral("rotate")) {
+        channels.append(qMakePair(animationKey + QStringLiteral(".angle"), firstValue));
+        return channels;
+    }
+    if (params.value(QStringLiteral("motionMode")).toString() == QStringLiteral("pathProgress")) {
+        channels.append(qMakePair(animationKey + QStringLiteral(".progress"), firstValue));
+        return channels;
+    }
+    const QVariantMap secondValue = offsetAnimationBinding(binding, span * 2);
+    if (secondValue.isEmpty()) {
+        return QVector<QPair<QString, QVariantMap> >();
+    }
+    channels.append(qMakePair(animationKey + QStringLiteral(".x"), firstValue));
+    channels.append(qMakePair(animationKey + QStringLiteral(".y"), secondValue));
+    return channels;
+}
+
+QVariantMap localHmiBindingFromAddressText(const QString &addressText)
+{
+    const QString trimmed = addressText.trimmed();
+    if (trimmed.isEmpty()) {
+        return QVariantMap();
+    }
+
+    int splitIndex = 0;
+    while (splitIndex < trimmed.size()
+           && (trimmed.at(splitIndex).isLetter() || trimmed.at(splitIndex) == QLatin1Char('_'))) {
+        ++splitIndex;
+    }
+
+    const QString segment = trimmed.left(splitIndex).trimmed().toUpper();
+    if (segment.isEmpty()) {
+        return QVariantMap();
+    }
+
+    QVariantMap binding;
+    binding.insert(QStringLiteral("deviceId"), QString::fromLatin1(kLocalHmiBindingDeviceId));
+    binding.insert(QStringLiteral("segment"), segment);
+    QString address = trimmed.mid(splitIndex).trimmed();
+    if (address.startsWith(QLatin1Char(':'))) {
+        address.remove(0, 1);
+    }
+    binding.insert(QStringLiteral("address"), address);
+    binding.insert(QStringLiteral("enabled"), true);
+    return binding;
+}
+
+bool deviceIdsMatch(const QString &left, const QString &right)
+{
+    return normalizeUsageDeviceId(left).compare(normalizeUsageDeviceId(right),
+                                                 Qt::CaseInsensitive) == 0;
+}
+
+bool bindingTargetsDevice(const QVariantMap &binding, const QString &deviceId)
+{
+    return !deviceId.trimmed().isEmpty()
+        && deviceIdsMatch(binding.value(QStringLiteral("deviceId")).toString(), deviceId);
+}
+
+int removeUnknownDeviceReferences(QVariant *value, const QString &deviceId)
+{
+    if (value == nullptr) {
+        return 0;
+    }
+
+    if (value->typeId() == QMetaType::QVariantMap) {
+        QVariantMap map = value->toMap();
+        if (bindingTargetsDevice(map, deviceId)) {
+            *value = QVariantMap();
+            return 1;
+        }
+
+        int removedCount = 0;
+        for (QVariantMap::iterator it = map.begin(); it != map.end(); ++it) {
+            QVariant nested = it.value();
+            removedCount += removeUnknownDeviceReferences(&nested, deviceId);
+            it.value() = nested;
+        }
+        *value = map;
+        return removedCount;
+    }
+
+    if (value->typeId() == QMetaType::QVariantList) {
+        QVariantList list = value->toList();
+        int removedCount = 0;
+        for (QVariant &entry : list) {
+            removedCount += removeUnknownDeviceReferences(&entry, deviceId);
+        }
+        *value = list;
+        return removedCount;
+    }
+
+    return 0;
+}
+
+int removeDeviceReferencesFromWidgetProps(QVariantMap *props, const QString &deviceId)
+{
+    if (props == nullptr || deviceId.trimmed().isEmpty()) {
+        return 0;
+    }
+
+    int removedCount = 0;
+    const auto removeDirectBinding = [props, &deviceId, &removedCount](const QString &key) {
+        if (bindingTargetsDevice(props->value(key).toMap(), deviceId)) {
+            props->remove(key);
+            ++removedCount;
+        }
+    };
+    removeDirectBinding(QStringLiteral("readDevice"));
+    removeDirectBinding(QStringLiteral("writeDevice"));
+
+    const auto removeMultiValueBindings =
+        [props, &deviceId, &removedCount](const QString &key) {
+            const QVariantList previousEntries = props->value(key).toList();
+            QVariantList retainedEntries;
+            retainedEntries.reserve(previousEntries.size());
+            for (const QVariant &entryValue : previousEntries) {
+                const QVariantMap entry = entryValue.toMap();
+                const QVariantMap readDevice = entry.value(QStringLiteral("binding"))
+                                                   .toMap()
+                                                   .value(QStringLiteral("readDevice"))
+                                                   .toMap();
+                if (bindingTargetsDevice(readDevice, deviceId)) {
+                    ++removedCount;
+                } else {
+                    retainedEntries.push_back(entryValue);
+                }
+            }
+            if (retainedEntries.size() != previousEntries.size()) {
+                if (retainedEntries.isEmpty()) {
+                    props->remove(key);
+                } else {
+                    props->insert(key, retainedEntries);
+                }
+            }
+        };
+    removeMultiValueBindings(QStringLiteral("gridBindings"));
+    removeMultiValueBindings(QStringLiteral("chartBindings"));
+
+    QVariantMap animations = props->value(QStringLiteral("animations")).toMap();
+    bool animationsChanged = false;
+    for (QVariantMap::iterator it = animations.begin(); it != animations.end(); ++it) {
+        QVariantMap animation = it.value().toMap();
+        if (!bindingTargetsDevice(animation.value(QStringLiteral("binding")).toMap(), deviceId)) {
+            continue;
+        }
+        animation.remove(QStringLiteral("binding"));
+        animation.insert(QStringLiteral("enabled"), false);
+        it.value() = animation;
+        animationsChanged = true;
+        ++removedCount;
+    }
+    if (animationsChanged) {
+        props->insert(QStringLiteral("animations"), animations);
+    }
+
+    if (bindingTargetsDevice(props->value(QStringLiteral("movie_binding")).toMap(), deviceId)) {
+        props->remove(QStringLiteral("movie_binding"));
+        props->insert(QStringLiteral("eanble_movie"), false);
+        ++removedCount;
+    }
+
+    QVariantMap functionKey = props->value(QStringLiteral("functionKey")).toMap();
+    if (bindingTargetsDevice(functionKey.value(QStringLiteral("notify")).toMap(), deviceId)) {
+        functionKey.remove(QStringLiteral("notify"));
+        props->insert(QStringLiteral("functionKey"), functionKey);
+        ++removedCount;
+    }
+
+    QVariantList events = props->value(QStringLiteral("events")).toList();
+    bool eventsChanged = false;
+    for (QVariant &eventValue : events) {
+        QVariantMap event = eventValue.toMap();
+        const QVariantList previousActions = event.value(QStringLiteral("actions")).toList();
+        QVariantList retainedActions;
+        retainedActions.reserve(previousActions.size());
+        for (const QVariant &actionValue : previousActions) {
+            QVariantMap action = actionValue.toMap();
+            if (action.value(QStringLiteral("type")).toString().trimmed()
+                != QStringLiteral("controlConfig")) {
+                retainedActions.push_back(actionValue);
+                continue;
+            }
+
+            QVariantMap params = action.value(QStringLiteral("params")).toMap();
+            const QVariantList previousItems = params.value(QStringLiteral("items")).toList();
+            QVariantList retainedItems;
+            retainedItems.reserve(previousItems.size());
+            for (const QVariant &itemValue : previousItems) {
+                const QVariantMap item = itemValue.toMap();
+                const bool isTarget = item.value(QStringLiteral("vType")).toString().trimmed()
+                                          .compare(QStringLiteral("dc"), Qt::CaseInsensitive) == 0
+                    && deviceIdsMatch(item.value(QStringLiteral("value1")).toString(), deviceId);
+                if (isTarget) {
+                    ++removedCount;
+                    eventsChanged = true;
+                } else {
+                    retainedItems.push_back(itemValue);
+                }
+            }
+            if (retainedItems.isEmpty() && !previousItems.isEmpty()) {
+                eventsChanged = true;
+                continue;
+            }
+            if (retainedItems.size() != previousItems.size()) {
+                params.insert(QStringLiteral("items"), retainedItems);
+                action.insert(QStringLiteral("params"), params);
+            }
+            retainedActions.push_back(action);
+        }
+        if (retainedActions.size() != previousActions.size()) {
+            event.insert(QStringLiteral("actions"), retainedActions);
+        }
+        eventValue = event;
+    }
+    if (eventsChanged) {
+        props->insert(QStringLiteral("events"), events);
+    }
+
+    QVariant remainingProps = *props;
+    removedCount += removeUnknownDeviceReferences(&remainingProps, deviceId);
+    *props = remainingProps.toMap();
+    return removedCount;
+}
+
+QSet<QString> devicePointIds(const ProjectDocument *projectDocument, const QString &deviceId)
+{
+    QSet<QString> ids;
+    if (projectDocument == nullptr || projectDocument->acquisitionDocument() == nullptr) {
+        return ids;
+    }
+
+    DeviceDefinition *device = projectDocument->acquisitionDocument()->findDevice(deviceId);
+    if (device == nullptr) {
+        return ids;
+    }
+    for (DevicePoint *point : device->points()) {
+        if (point != nullptr && !point->variableId().trimmed().isEmpty()) {
+            ids.insert(point->variableId().trimmed());
+        }
+    }
+    return ids;
+}
+
+QString normalizedSegmentBitWordKey(const QString &bitWord)
+{
+    QString normalized = bitWord.trimmed().toUpper();
+    normalized.remove(QLatin1Char(' '));
+    normalized.remove(QLatin1Char('-'));
+    return normalized;
+}
+
+int dataTypeBitSize(const QString &dataType)
+{
+    const QString type = dataType.trimmed().toUpper();
+    if (type == QStringLiteral("BOOL")) return 1;
+    if (type == QStringLiteral("INT8") || type == QStringLiteral("UINT8")
+        || type == QStringLiteral("STRING") || type == QStringLiteral("RAW")) return 8;
+    if (type == QStringLiteral("INT16") || type == QStringLiteral("UINT16") || type == QStringLiteral("BCD16")) return 16;
+    if (type == QStringLiteral("INT32") || type == QStringLiteral("UINT32")
+        || type == QStringLiteral("BCD32") || type == QStringLiteral("REAL32")) return 32;
+    if (type == QStringLiteral("INT64") || type == QStringLiteral("UINT64")
+        || type == QStringLiteral("BCD64") || type == QStringLiteral("REAL64")) return 64;
+    return 16;
+}
+
+int segmentDisplayUnitBitSize(const QString &bitWord)
+{
+    const QString key = normalizedSegmentBitWordKey(bitWord);
+    if (key == QStringLiteral("BIT")) return 1;
+    if (key == QStringLiteral("BYTE") || key == QStringLiteral("STRING")) return 8;
+    if (key == QStringLiteral("W") || key == QStringLiteral("WORD")) return 16;
+    if (key == QStringLiteral("DW(FLOAT)") || key == QStringLiteral("DW")
+        || key == QStringLiteral("DB") || key == QStringLiteral("D")) return 32;
+    if (key == QStringLiteral("QW") || key == QStringLiteral("LW")) return 64;
+    return 16;
+}
+
+int segmentBaseBitSize(const DeviceInterfaceSegment &segment)
+{
+    const QString key = normalizedSegmentBitWordKey(segment.bitWord);
+    if (key == QStringLiteral("BIT")) return 1;
+    if (key == QStringLiteral("BYTE") || key == QStringLiteral("STRING")) return 8;
+    if (key == QStringLiteral("W") || key == QStringLiteral("WORD")) return 16;
+    if (key == QStringLiteral("DW(FLOAT)") || key == QStringLiteral("DW")
+        || key == QStringLiteral("DB") || key == QStringLiteral("D")) return 32;
+    if (key == QStringLiteral("QW") || key == QStringLiteral("LW")) return 64;
+    return 0;
+}
+
+int addressColumnCount(const QString &formatStr)
+{
+    const QString trimmed = formatStr.trimmed();
+    if (trimmed.contains(QStringLiteral("_Bit_"), Qt::CaseInsensitive)) {
+        return 16;
+    }
+    if (trimmed.endsWith(QLatin1Char('o'))) {
+        return 8;
+    }
+    if (trimmed.endsWith(QStringLiteral("dd"))) {
+        return 16;
+    }
+    if (trimmed.endsWith(QLatin1Char('D'))) {
+        return 10;
+    }
+    return 10;
+}
+
+bool segmentMaximumDisplayCell(const DeviceInterfaceSegment &segment,
+                               qulonglong *maximumCell)
+{
+    if (maximumCell == nullptr) {
+        return false;
+    }
+    const QStringList rangeParts = segment.addrRange.trimmed().split(QLatin1Char('-'));
+    if (rangeParts.size() != 2) {
+        return false;
+    }
+    bool maximumOk = false;
+    const qulonglong maximumAddress = rangeParts.at(1).trimmed().toULongLong(&maximumOk);
+    if (!maximumOk) {
+        return false;
+    }
+    const bool bitView = segment.deviceType.contains(QStringLiteral("_Bit"), Qt::CaseInsensitive);
+    *maximumCell = bitView
+        ? (maximumAddress + 1) * 16 - 1
+        : maximumAddress;
+    return true;
+}
+
+QVector<DeviceInterfaceSegment> localHmiUsageSegments()
+{
+    const auto makeSegment = [](const QString &name,
+                                const QString &bitWord,
+                                const QString &formatStr,
+                                const QString &addrRange,
+                                const QString &memo) {
+        DeviceInterfaceSegment segment;
+        segment.interfaceId = QString::fromLatin1(kLocalHmiInterfaceId);
+        segment.deviceType = name;
+        segment.bitWord = bitWord;
+        segment.formatStr = formatStr;
+        segment.addrRange = addrRange;
+        segment.memo = memo;
+        return segment;
+    };
+
+    return {
+        makeSegment(QStringLiteral("LB"), QStringLiteral("Bit"), QStringLiteral("LB_o"), QStringLiteral("0-1048575"), QString()),
+        makeSegment(QStringLiteral("LW"), QStringLiteral("Word"), QStringLiteral("LW_D"), QStringLiteral("0-524287"), QString()),
+        makeSegment(QStringLiteral("LW_Bit"), QStringLiteral("Bit"), QStringLiteral("LW_Bit_dd"), QStringLiteral("0-524287"), QString()),
+        makeSegment(QStringLiteral("RW"), QStringLiteral("Word"), QStringLiteral("RW_D"), QStringLiteral("0-524287"), QString()),
+        makeSegment(QStringLiteral("RW_Bit"), QStringLiteral("Bit"), QStringLiteral("RW_Bit_Dh"), QStringLiteral("0-524287"), QString()),
+        makeSegment(QStringLiteral("RECIPE"),
+                    QStringLiteral("Word"),
+                    QStringLiteral("RECIPE.<recipeId>.<record>.<field>"),
+                    QStringLiteral("-"),
+                    QString())
+    };
+}
+
+bool parseBindingStartCell(const QString &address,
+                           const DeviceInterfaceSegment &segment,
+                           qulonglong *startCell)
+{
+    if (startCell == nullptr) {
+        return false;
+    }
+    const QString trimmed = address.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+
+    static const QRegularExpression s7DbAddress(
+        QStringLiteral(R"(^DB\d+\.DB([XBWD])(\d+)(?:\.(\d+))?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch s7Match = s7DbAddress.match(trimmed);
+    if (s7Match.hasMatch()) {
+        bool offsetOk = false;
+        const qulonglong offset = s7Match.captured(2).toULongLong(&offsetOk);
+        if (!offsetOk) return false;
+        if (!s7Match.captured(3).isEmpty()) {
+            bool bitOk = false;
+            const qulonglong bit = s7Match.captured(3).toULongLong(&bitOk);
+            if (!bitOk || bit >= 8) return false;
+            *startCell = offset * 8 + bit;
+        } else {
+            *startCell = offset;
+        }
+        return true;
+    }
+
+    const bool s7Segment = segment.interfaceId.contains(
+                               QStringLiteral("s7"), Qt::CaseInsensitive)
+        || segment.interfaceId.contains(QStringLiteral("siemens"), Qt::CaseInsensitive);
+    static const QRegularExpression s7DbTuple(QStringLiteral(R"(^(\d+)\.(\d+)$)"));
+    const QRegularExpressionMatch tupleMatch = s7DbTuple.match(trimmed);
+    if (s7Segment
+        && segment.bitWord.compare(QStringLiteral("BIT"), Qt::CaseInsensitive) != 0
+        && tupleMatch.hasMatch()) {
+        bool offsetOk = false;
+        const qulonglong offset = tupleMatch.captured(2).toULongLong(&offsetOk);
+        if (!offsetOk) return false;
+        *startCell = offset;
+        return true;
+    }
+
+    const int dotIndex = trimmed.indexOf(QLatin1Char('.'));
+    if (dotIndex >= 0) {
+        bool baseOk = false;
+        bool bitOk = false;
+        const qulonglong baseValue = trimmed.left(dotIndex).trimmed().toULongLong(&baseOk);
+        const qulonglong bitValue = trimmed.mid(dotIndex + 1).trimmed().toULongLong(&bitOk);
+        if (!baseOk || !bitOk) {
+            return false;
+        }
+        bool dotRangeOk = false;
+        const int dotRange = segment.dotRange.trimmed().toInt(&dotRangeOk);
+        const int columnCount = dotRangeOk && dotRange > 0
+            ? dotRange : addressColumnCount(segment.formatStr);
+        *startCell = baseValue * static_cast<qulonglong>(columnCount) + bitValue;
+        return true;
+    }
+
+    bool ok = false;
+    const qulonglong value = trimmed.toULongLong(&ok);
+    if (!ok) {
+        return false;
+    }
+    *startCell = value;
+    return true;
+}
+
+QString addressUsageIndexKey(const QString &deviceId, const QString &segment)
+{
+    return normalizeUsageDeviceId(deviceId).toUpper() + QStringLiteral("::") + segment.trimmed().toUpper();
+}
+
+bool sameAddressUsageRecord(const AddressUsageRecord &left, const AddressUsageRecord &right)
+{
+    return left.deviceId == right.deviceId
+        && left.segment == right.segment
+        && left.address == right.address
+        && left.addressEnd == right.addressEnd
+        && left.dataType == right.dataType
+        && left.dataLength == right.dataLength
+        && left.bitStart == right.bitStart
+        && left.elementBitSize == right.elementBitSize
+        && left.occupiedBitCount == right.occupiedBitCount
+        && left.displayUnitBitSize == right.displayUnitBitSize
+        && left.displayStartCell == right.displayStartCell
+        && left.displayEndCell == right.displayEndCell
+        && left.pageId == right.pageId
+        && left.pageName == right.pageName
+        && left.controlId == right.controlId
+        && left.controlName == right.controlName
+        && left.controlType == right.controlType
+        && left.bindingKind == right.bindingKind;
+}
+
+bool sameAddressUsageRecordList(const AddressUsageRecordList &left, const AddressUsageRecordList &right)
+{
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (int index = 0; index < left.size(); ++index) {
+        if (!sameAddressUsageRecord(left.at(index), right.at(index))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+ProjectDocument::ProjectDocument(QObject *parent)
+    : QObject(parent)
+    , m_variableRepository(new VariableRepository(this))
+    , m_acquisitionDocument(new AcquisitionDocument(QStringLiteral("acquisition.main"),
+                                                    QStringLiteral("Acquisition"),
+                                                    this))
+{
+    qRegisterMetaType<AddressUsageChangeEvent>("AddressUsageChangeEvent");
+    m_variableRepository->syncDeviceMembers(m_acquisitionDocument);
+    m_recipeBuiltinFields = defaultRecipeBuiltinFields();
+    syncRecipeVariables();
+}
+
+PageDocument *ProjectDocument::createPageDocument(const QString &pageName, const QString &uiCode)
+{
+    QString resolvedUiCode = uiCode.trimmed();
+    if (resolvedUiCode.isEmpty()) {
+        QString baseUiCode = pageName.trimmed();
+        if (baseUiCode.isEmpty()) {
+            baseUiCode = QStringLiteral("page");
+        }
+        QString normalizedUiCode;
+        for (const QChar ch : baseUiCode) {
+            if (ch.isLetterOrNumber()) {
+                normalizedUiCode.append(ch.toLower());
+                continue;
+            }
+            if (ch.isSpace() || ch == QChar('-') || ch == QChar('_')) {
+                if (!normalizedUiCode.endsWith(QLatin1Char('.'))) {
+                    normalizedUiCode.append(QLatin1Char('.'));
+                }
+            }
+        }
+        while (normalizedUiCode.endsWith(QLatin1Char('.'))) {
+            normalizedUiCode.chop(1);
+        }
+        if (normalizedUiCode.isEmpty()) {
+            normalizedUiCode = QStringLiteral("page");
+        }
+        resolvedUiCode = normalizedUiCode;
+        int suffix = 2;
+        while (findPageDocumentByUiCode(resolvedUiCode) != nullptr) {
+            resolvedUiCode = QStringLiteral("%1.%2").arg(normalizedUiCode).arg(suffix++);
+        }
+    } else if (findPageDocumentByUiCode(resolvedUiCode) != nullptr) {
+        return nullptr;
+    }
+
+    auto *document = new PageDocument(resolvedUiCode, pageName, this);
+    m_variableRepository->ensureDefaultVariablesForPage(document);
+    m_pageDocuments.push_back(document);
+    connectPageDocumentAddressUsage(document);
+    updatePageAddressUsage(document, AddressUsageChangeType::Add);
+    emit pageDocumentAdded(document);
+    return document;
+}
+
+PageDocument *ProjectDocument::findPageDocumentByUiCode(const QString &uiCode) const
+{
+    const QString normalizedUiCode = uiCode.trimmed();
+    for (PageDocument *document : m_pageDocuments) {
+        if (document != nullptr
+            && document->uiCode().compare(normalizedUiCode, Qt::CaseInsensitive) == 0) {
+            return document;
+        }
+    }
+
+    return nullptr;
+}
+
+bool ProjectDocument::removePageDocument(PageDocument *document)
+{
+    if (document == nullptr) {
+        return false;
+    }
+
+    const int index = m_pageDocuments.indexOf(document);
+    if (index < 0) {
+        return false;
+    }
+
+    if (m_variableRepository != nullptr) {
+        m_variableRepository->removeVariablesForPage(document);
+    }
+
+    const QString pageStorageCode = document->uiCode().trimmed();
+    if (m_defaultHomePageCode == pageStorageCode) {
+        setDefaultHomePageCode(QString());
+    }
+
+    const AddressUsageRecordList removedRecords = m_pageAddressUsageIndex.take(document->uiCode().trimmed());
+    removeAddressUsageRecords(removedRecords);
+    m_pageDocuments.removeAt(index);
+    if (!removedRecords.isEmpty()) {
+        AddressUsageChangeEvent event;
+        event.scope = AddressUsageChangeScope::Page;
+        event.changeType = AddressUsageChangeType::Remove;
+        event.refreshHint = AddressUsageRefreshHint::Partial;
+        event.pageId = document->uiCode().trimmed();
+        notifyAddressUsageChanged(event);
+    }
+    emit pageDocumentRemoved(document);
+    document->deleteLater();
+    return true;
+}
+
+bool ProjectDocument::movePageDocument(PageDocument *document,
+                                       PageDocument *beforeDocument,
+                                       const QString &targetFolderId)
+{
+    const int sourceIndex = m_pageDocuments.indexOf(document);
+    if (document == nullptr || sourceIndex < 0 || beforeDocument == document) {
+        return false;
+    }
+
+    m_pageDocuments.removeAt(sourceIndex);
+    int targetIndex = beforeDocument != nullptr ? m_pageDocuments.indexOf(beforeDocument) : -1;
+    if (targetIndex < 0) {
+        targetIndex = m_pageDocuments.size();
+        for (int index = m_pageDocuments.size() - 1; index >= 0; --index) {
+            PageDocument *candidate = m_pageDocuments.at(index);
+            if (candidate != nullptr
+                && candidate->pageFolderId().trimmed().compare(targetFolderId.trimmed(), Qt::CaseInsensitive) == 0) {
+                targetIndex = index + 1;
+                break;
+            }
+        }
+    }
+    m_pageDocuments.insert(targetIndex, document);
+    document->setPageFolderId(targetFolderId.trimmed());
+    document->setDirty(true);
+    emit pageDocumentsReordered();
+    return true;
+}
+
+void ProjectDocument::setPageDocumentOrder(const QStringList &uiCodes)
+{
+    QVector<PageDocument *> ordered;
+    ordered.reserve(m_pageDocuments.size());
+    QSet<PageDocument *> included;
+    for (const QString &uiCode : uiCodes) {
+        PageDocument *document = findPageDocumentByUiCode(uiCode);
+        if (document != nullptr && !included.contains(document)) {
+            ordered.push_back(document);
+            included.insert(document);
+        }
+    }
+    for (PageDocument *document : std::as_const(m_pageDocuments)) {
+        if (document != nullptr && !included.contains(document)) {
+            ordered.push_back(document);
+        }
+    }
+    if (ordered != m_pageDocuments) {
+        m_pageDocuments = ordered;
+        emit pageDocumentsReordered();
+    }
+}
+
+void ProjectDocument::resetProject(bool createDefaultPage)
+{
+    while (!m_pageDocuments.isEmpty()) {
+        removePageDocument(m_pageDocuments.back());
+    }
+    m_pageFolders.clear();
+    m_defaultHomePageCode.clear();
+    m_userAccounts.clear();
+    m_recipeBuiltinFields = defaultRecipeBuiltinFields();
+    m_recipeDefinitions.clear();
+    m_recipeParameters.clear();
+    m_recipeDataRecords.clear();
+    m_recipePlcTargets.clear();
+    m_recipePlcFieldMappings.clear();
+    m_collectInfoSimulations = QJsonArray();
+    m_commonFunctions = QJsonArray();
+    m_sourceProjectDataPath.clear();
+
+    if (m_variableRepository != nullptr) {
+        m_variableRepository->resetBuiltInVariables();
+        syncRecipeVariables();
+    }
+    if (m_acquisitionDocument != nullptr) {
+        m_acquisitionDocument->clearLocations();
+        m_acquisitionDocument->resetLocalHmiPoints();
+        m_acquisitionDocument->setDirty(false);
+        if (m_acquisitionDocument->commandStack() != nullptr) {
+            m_acquisitionDocument->commandStack()->setClean();
+        }
+    }
+
+    if (createDefaultPage) {
+        createPageDocument(QStringLiteral("BlankPage"));
+    }
+
+    emit userAccountsChanged();
+    emit recipeModelChanged();
+    rebuildAddressUsageIndex();
+}
+
+QVector<PageDocument *> ProjectDocument::pageDocuments() const
+{
+    return m_pageDocuments;
+}
+
+QVector<PageFolderRecord> ProjectDocument::pageFolders() const
+{
+    return m_pageFolders;
+}
+
+QString ProjectDocument::addPageFolder(const QString &folderName,
+                                       const QString &parentFolderId,
+                                       const QString &folderId)
+{
+    const QString normalizedName = folderName.trimmed();
+    if (normalizedName.isEmpty()) {
+        return QString();
+    }
+
+    PageFolderRecord folder;
+    folder.folderId = folderId.trimmed().isEmpty()
+        ? QDir::fromNativeSeparators(
+              QDir::cleanPath(
+                  parentFolderId.trimmed().isEmpty()
+                      ? normalizedName
+                      : QDir(parentFolderId.trimmed())
+                            .filePath(normalizedName)))
+        : folderId.trimmed();
+    for (const PageFolderRecord &existing : std::as_const(m_pageFolders)) {
+        if (existing.folderId.compare(
+                folder.folderId, Qt::CaseInsensitive) == 0) {
+            return QString();
+        }
+    }
+    folder.folderName = normalizedName;
+    folder.parentFolderId = parentFolderId.trimmed();
+    folder.sortIndex = m_pageFolders.size() + 1;
+    m_pageFolders.push_back(folder);
+    emit pageFoldersChanged();
+    return folder.folderId;
+}
+
+void ProjectDocument::setPageFolders(const QVector<PageFolderRecord> &folders)
+{
+    m_pageFolders = folders;
+    emit pageFoldersChanged();
+}
+
+QString ProjectDocument::defaultHomePageCode() const
+{
+    return m_defaultHomePageCode;
+}
+
+void ProjectDocument::setDefaultHomePageCode(const QString &pageCode)
+{
+    const QString normalizedCode = pageCode.trimmed();
+    if (m_defaultHomePageCode == normalizedCode) {
+        return;
+    }
+    m_defaultHomePageCode = normalizedCode;
+    emit defaultHomePageCodeChanged(m_defaultHomePageCode);
+}
+
+QVector<UserAccountRecord> ProjectDocument::userAccounts() const
+{
+    return m_userAccounts;
+}
+
+void ProjectDocument::setUserAccounts(const QVector<UserAccountRecord> &users)
+{
+    m_userAccounts = users;
+    emit userAccountsChanged();
+}
+
+QVector<RecipeBuiltinFieldRecord> ProjectDocument::recipeBuiltinFields() const
+{
+    return m_recipeBuiltinFields;
+}
+
+QVector<RecipeDefinitionRecord> ProjectDocument::recipeDefinitions() const
+{
+    return m_recipeDefinitions;
+}
+
+void ProjectDocument::setRecipeDefinitions(const QVector<RecipeDefinitionRecord> &definitions)
+{
+    m_recipeDefinitions = definitions;
+    syncRecipeVariables();
+    emit recipeModelChanged();
+}
+
+QVector<RecipeParameterRecord> ProjectDocument::recipeParameters() const
+{
+    return m_recipeParameters;
+}
+
+void ProjectDocument::setRecipeParameters(const QVector<RecipeParameterRecord> &parameters)
+{
+    m_recipeParameters = parameters;
+    syncRecipeVariables();
+    emit recipeModelChanged();
+}
+
+QVector<RecipeDataRecord> ProjectDocument::recipeDataRecords() const
+{
+    return m_recipeDataRecords;
+}
+
+void ProjectDocument::setRecipeDataRecords(const QVector<RecipeDataRecord> &records)
+{
+    m_recipeDataRecords = records;
+    syncRecipeVariables();
+    emit recipeModelChanged();
+}
+
+QVector<RecipePlcTargetRecord> ProjectDocument::recipePlcTargets() const
+{
+    return m_recipePlcTargets;
+}
+
+void ProjectDocument::setRecipePlcTargets(const QVector<RecipePlcTargetRecord> &targets)
+{
+    m_recipePlcTargets = targets;
+    emit recipeModelChanged();
+}
+
+QVector<RecipePlcFieldMappingRecord> ProjectDocument::recipePlcFieldMappings() const
+{
+    return m_recipePlcFieldMappings;
+}
+
+QJsonArray ProjectDocument::collectInfoSimulations() const
+{
+    return m_collectInfoSimulations;
+}
+
+QJsonArray ProjectDocument::commonFunctions() const
+{
+    return m_commonFunctions;
+}
+
+void ProjectDocument::setCommonFunctions(const QJsonArray &functions)
+{
+    if (m_commonFunctions == functions) return;
+    m_commonFunctions = functions;
+    emit commonFunctionsChanged();
+}
+
+void ProjectDocument::setCollectInfoSimulations(const QJsonArray &simulations)
+{
+    if (m_collectInfoSimulations == simulations) return;
+    m_collectInfoSimulations = simulations;
+    emit collectInfoSimulationsChanged();
+}
+
+void ProjectDocument::setRecipePlcFieldMappings(const QVector<RecipePlcFieldMappingRecord> &mappings)
+{
+    m_recipePlcFieldMappings = mappings;
+    emit recipeModelChanged();
+}
+
+VariableRepository *ProjectDocument::variableRepository() const
+{
+    return m_variableRepository;
+}
+
+AcquisitionDocument *ProjectDocument::acquisitionDocument() const
+{
+    return m_acquisitionDocument;
+}
+
+QString ProjectDocument::projectFilePath() const
+{
+    return m_projectFilePath;
+}
+
+void ProjectDocument::setProjectFilePath(const QString &filePath)
+{
+    m_projectFilePath = filePath.trimmed();
+}
+
+QString ProjectDocument::sourceProjectDataPath() const
+{
+    return m_sourceProjectDataPath;
+}
+
+void ProjectDocument::setSourceProjectDataPath(const QString &filePath)
+{
+    m_sourceProjectDataPath = filePath.trimmed();
+}
+
+void ProjectDocument::notifyProjectReloaded()
+{
+    // dc_dev_var is the source of manually configured device points.  Keep the
+    // shared variable cache in step with the address-occupancy cache on load.
+    if (m_variableRepository != nullptr && m_acquisitionDocument != nullptr) {
+        m_variableRepository->syncDeviceVariables(m_acquisitionDocument);
+    }
+    rebuildAddressUsageIndex();
+    emit projectReloaded();
+}
+
+void ProjectDocument::notifyAddressUsageChanged(const AddressUsageChangeEvent &event)
+{
+    rebuildAddressCatalogIndex();
+    emit addressUsageChanged(event);
+}
+
+AddressUsageRecordList ProjectDocument::collectPageAddressUsageRecords(const PageDocument *pageDocument) const
+{
+    QHash<QString, QVector<DeviceInterfaceSegment>> segmentCache;
+    auto loadSegments = [this, &segmentCache](const QString &deviceId) -> QVector<DeviceInterfaceSegment> {
+        const QString normalizedDeviceId = normalizeUsageDeviceId(deviceId);
+        const auto cached = segmentCache.constFind(normalizedDeviceId);
+        if (cached != segmentCache.constEnd()) {
+            return cached.value();
+        }
+
+        QVector<DeviceInterfaceSegment> segments;
+        if (normalizedDeviceId == QString::fromLatin1(kLocalHmiBindingDeviceId)) {
+            segments = localHmiUsageSegments();
+        } else if (m_acquisitionDocument != nullptr) {
+            DeviceDefinition *device = m_acquisitionDocument->findDevice(normalizedDeviceId);
+            if (device != nullptr && !device->interfaceId().trimmed().isEmpty()) {
+                DevicePluginCatalogService catalogService;
+                QString errorMessage;
+                segments = catalogService.loadSegmentsForDevice(*device, &errorMessage);
+                Q_UNUSED(errorMessage);
+            }
+        }
+        segmentCache.insert(normalizedDeviceId, segments);
+        return segments;
+    };
+
+    AddressUsageRecordList pageRecords;
+    auto appendBinding = [&pageRecords, &loadSegments, pageDocument](const PageWidgetRecord &record,
+                                                                     const QVariantMap &binding,
+                                                                     const QString &bindingKind,
+                                                                     const QString &typeOverride = QString(),
+                                                                     int lengthOverride = -1,
+                                                                     bool usePropsBindingDefaults = true) {
+        const QVariantMap normalizedBinding = normalizedUsageBinding(binding);
+        if (!hasUsableBindingAddress(normalizedBinding)) {
+            return;
+        }
+
+        const QString deviceId = normalizedBinding.value(QStringLiteral("deviceId")).toString().trimmed();
+        const QString segmentName = normalizedBinding.value(QStringLiteral("segment")).toString().trimmed();
+        QString address = normalizedBinding.value(QStringLiteral("address")).toString().trimmed();
+        if (deviceId == QString::fromLatin1(kLocalHmiBindingDeviceId)
+            && address.startsWith(segmentName, Qt::CaseInsensitive)) {
+            address = address.mid(segmentName.size()).trimmed();
+            if (address.startsWith(QLatin1Char(':'))) {
+                address.remove(0, 1);
+            }
+        }
+        const QVector<DeviceInterfaceSegment> segments = loadSegments(deviceId);
+
+        DeviceInterfaceSegment matchedSegment;
+        bool hasSegment = false;
+        for (const DeviceInterfaceSegment &segment : segments) {
+            if (segment.deviceType.trimmed().compare(segmentName, Qt::CaseInsensitive) == 0) {
+                matchedSegment = segment;
+                hasSegment = true;
+                break;
+            }
+        }
+        if (!hasSegment) {
+            return;
+        }
+
+        QString dataType = typeOverride.trimmed().toUpper();
+        if (dataType.isEmpty() && usePropsBindingDefaults) {
+            dataType = bindingDataType(record.state.props, normalizedBinding);
+        }
+        const int dataLength = lengthOverride > 0
+            ? lengthOverride
+            : (usePropsBindingDefaults ? bindingDataLength(record.state.props, normalizedBinding) : 1);
+        const int bitStart = normalizedBinding.value(QStringLiteral("bitStart"), -1).toInt();
+        const int segmentBits = qMax(1, segmentBaseBitSize(matchedSegment));
+        if (dataType.isEmpty()) {
+            dataType = isStringSegment(matchedSegment.deviceType)
+                ? QStringLiteral("STRING")
+                : QStringLiteral("RAW");
+        }
+        const int elementBitSize = segmentBits == 1
+            ? 1
+            : qMax(segmentBits, dataTypeBitSize(dataType));
+        const int occupiedBitCount = qMax(1, dataLength) * qMax(1, elementBitSize);
+        const int displayUnitBitSize = qMax(1, segmentDisplayUnitBitSize(matchedSegment.bitWord));
+        qulonglong startCell = 0;
+        if (!parseBindingStartCell(address, matchedSegment, &startCell)) {
+            return;
+        }
+
+        const qulonglong cellCount = static_cast<qulonglong>((occupiedBitCount + displayUnitBitSize - 1) / displayUnitBitSize);
+        AddressUsageRecord usage;
+        usage.deviceId = normalizeUsageDeviceId(deviceId);
+        usage.segment = segmentName;
+        usage.address = address;
+        usage.dataType = dataType;
+        usage.dataLength = dataLength;
+        usage.bitStart = bitStart;
+        usage.elementBitSize = elementBitSize;
+        usage.occupiedBitCount = occupiedBitCount;
+        usage.displayUnitBitSize = displayUnitBitSize;
+        usage.displayStartCell = startCell;
+        usage.displayEndCell = startCell + qMax<qulonglong>(1, cellCount) - 1;
+        qulonglong maximumDisplayCell = 0;
+        if (deviceId == QString::fromLatin1(kLocalHmiBindingDeviceId)
+            && segmentMaximumDisplayCell(matchedSegment, &maximumDisplayCell)
+            && usage.displayEndCell > maximumDisplayCell) {
+            return;
+        }
+        usage.pageId = pageDocument != nullptr ? pageDocument->uiCode() : QString();
+        usage.pageName = pageDocument == nullptr
+            ? QString()
+            : (pageDocument->displayName().trimmed().isEmpty()
+                   ? pageDocument->uiCode()
+                   : pageDocument->displayName().trimmed());
+        usage.controlId = record.state.widgetId.trimmed();
+        usage.controlName = record.state.displayName.trimmed().isEmpty()
+            ? record.state.widgetType.trimmed()
+            : record.state.displayName.trimmed();
+        usage.controlType = record.state.widgetType.trimmed();
+        usage.bindingKind = bindingKind;
+        usage.sourceFlags = AddressCatalogSourceControlBinding;
+        usage.addressEnd = QString::number(usage.displayEndCell);
+
+        pageRecords.push_back(usage);
+    };
+
+    if (pageDocument != nullptr) {
+        const QVector<PageWidgetRecord> records = pageDocument->widgetRecords();
+        for (const PageWidgetRecord &record : records) {
+            const QVariantMap &props = record.state.props;
+            appendBinding(record,
+                          props.value(QStringLiteral("readDevice")).toMap(),
+                          QStringLiteral("read"));
+
+            const auto appendMultiValueBindings = [&appendBinding, &record](const QVariantList &entries,
+                                                                             const QString &bindingKindPrefix) {
+                for (const QVariant &entryValue : entries) {
+                    const QVariantMap entry = entryValue.toMap();
+                    const QString id = entry.value(QStringLiteral("id")).toString().trimmed();
+                    const QVariantMap binding = entry.value(QStringLiteral("binding")).toMap();
+                    const QVariantMap readDevice = binding.value(QStringLiteral("readDevice")).toMap();
+                    appendBinding(record,
+                                  readDevice,
+                                  QStringLiteral("%1.%2").arg(bindingKindPrefix,
+                                                               id.isEmpty() ? QStringLiteral("unknown") : id),
+                                  readDevice.value(QStringLiteral("type")).toString(),
+                                  readDevice.value(QStringLiteral("length")).toInt(),
+                                  false);
+                }
+            };
+            appendMultiValueBindings(props.value(QStringLiteral("gridBindings")).toList(),
+                                     QStringLiteral("grid"));
+            appendMultiValueBindings(props.value(QStringLiteral("chartBindings")).toList(),
+                                     QStringLiteral("chart"));
+
+            const QVariantMap writeDevice = props.value(QStringLiteral("writeDevice")).toMap();
+            if (writeDevice.value(QStringLiteral("enabled")).toBool()) {
+                appendBinding(record,
+                              writeDevice,
+                              QStringLiteral("write"));
+            }
+
+            if (record.state.widgetType.trimmed().compare(QStringLiteral("timer"), Qt::CaseInsensitive) == 0) {
+                const QVariantMap timer = props.value(QStringLiteral("timer")).toMap();
+                const auto appendTimerAddress = [&appendBinding, &record, &timer](const QString &key,
+                                                                                  const QString &kind,
+                                                                                  const QString &type) {
+                    appendBinding(record, timer.value(key).toMap(), kind, type, 1, false);
+                };
+                appendTimerAddress(QStringLiteral("input"), QStringLiteral("timer.IN"), QStringLiteral("BOOL"));
+                appendTimerAddress(QStringLiteral("output"), QStringLiteral("timer.Q"), QStringLiteral("BOOL"));
+                appendTimerAddress(QStringLiteral("measurement"), QStringLiteral("timer.TI"), QStringLiteral("BOOL"));
+                const QVariantMap elapsed = timer.value(QStringLiteral("elapsed")).toMap();
+                if (elapsed.value(QStringLiteral("enabled"), false).toBool()) {
+                    appendBinding(record, elapsed.value(QStringLiteral("address")).toMap(),
+                                  QStringLiteral("timer.ET"), QStringLiteral("UINT16"), 1, false);
+                }
+                const QVariantMap preset = timer.value(QStringLiteral("preset")).toMap();
+                if (!preset.value(QStringLiteral("constant"), false).toBool()) {
+                    appendBinding(record, preset.value(QStringLiteral("address")).toMap(),
+                                  QStringLiteral("timer.PT"), QStringLiteral("UINT16"), 1, false);
+                }
+                const QString timerMode = timer.value(QStringLiteral("mode")).toString();
+                if (timerMode == QStringLiteral("accumulatedOnDelay")
+                    || timerMode == QStringLiteral("accumulatedOffDelay")) {
+                    appendTimerAddress(QStringLiteral("reset"), QStringLiteral("timer.R"), QStringLiteral("BOOL"));
+                }
+            }
+
+            const QVariantMap animations = props.value(QStringLiteral("animations")).toMap();
+            for (QVariantMap::const_iterator animationIt = animations.constBegin();
+                 animationIt != animations.constEnd();
+                 ++animationIt) {
+                const QVariantMap animationConfig = animationIt.value().toMap();
+                const QVector<QPair<QString, QVariantMap> > channels =
+                    animationBindingChannels(animationIt.key(), animationConfig);
+                for (const QPair<QString, QVariantMap> &channel : channels) {
+                    appendBinding(record,
+                                  channel.second,
+                                  QStringLiteral("animation.%1").arg(channel.first),
+                                  channel.second.value(QStringLiteral("type")).toString(),
+                                  channel.second.value(QStringLiteral("length")).toInt(),
+                                  false);
+                }
+            }
+
+            const QVariantMap pictureMovieBinding = props.value(QStringLiteral("movie_binding")).toMap();
+            appendBinding(record,
+                          pictureMovieBinding,
+                          QStringLiteral("picture.movie"),
+                          pictureMovieBinding.value(QStringLiteral("type")).toString(),
+                          pictureMovieBinding.value(QStringLiteral("length")).toInt(),
+                          false);
+
+            const QVariantMap functionKey = props.value(QStringLiteral("functionKey")).toMap();
+            const QVariantMap notifyBinding = functionKey.value(QStringLiteral("notify")).toMap();
+            if (notifyBinding.value(QStringLiteral("enabled")).toBool()) {
+                appendBinding(record,
+                              notifyBinding,
+                              QStringLiteral("functionKey.notify"),
+                              QStringLiteral("BOOL"),
+                              1,
+                              false);
+            }
+
+            const QVariantList events = props.value(QStringLiteral("events")).toList();
+            for (int eventIndex = 0; eventIndex < events.size(); ++eventIndex) {
+                const QVariantMap eventItem = events.at(eventIndex).toMap();
+                const QString trigger = eventItem.value(QStringLiteral("trigger")).toString().trimmed();
+                const QVariantList actions = eventItem.value(QStringLiteral("actions")).toList();
+                for (int actionIndex = 0; actionIndex < actions.size(); ++actionIndex) {
+                    const QVariantMap action = actions.at(actionIndex).toMap();
+                    const QString actionType = action.value(QStringLiteral("type")).toString().trimmed();
+                    const QVariantMap params = action.value(QStringLiteral("params")).toMap();
+                    if (actionType == QStringLiteral("controlConfig")) {
+                        const QVariantList items = params.value(QStringLiteral("items")).toList();
+                        for (int itemIndex = 0; itemIndex < items.size(); ++itemIndex) {
+                            const QVariantMap item = items.at(itemIndex).toMap();
+                            if (item.value(QStringLiteral("vType")).toString().trimmed()
+                                != QStringLiteral("dc")) {
+                                continue;
+                            }
+
+                            QVariantMap dcBinding;
+                            dcBinding.insert(QStringLiteral("deviceId"),
+                                             item.value(QStringLiteral("value1")).toString().trimmed());
+                            dcBinding.insert(QStringLiteral("segment"),
+                                             item.value(QStringLiteral("value2")).toString().trimmed());
+                            dcBinding.insert(QStringLiteral("address"),
+                                             item.value(QStringLiteral("value3")).toString().trimmed());
+                            appendBinding(record,
+                                          dcBinding,
+                                          QStringLiteral("event.%1.%2.%3.controlConfig.%4")
+                                              .arg(trigger.isEmpty() ? QStringLiteral("unknown") : trigger)
+                                              .arg(eventIndex)
+                                              .arg(actionIndex)
+                                              .arg(itemIndex),
+                                          item.value(QStringLiteral("value4")).toString(),
+                                          1,
+                                          false);
+                        }
+                        continue;
+                    }
+
+                    if (actionType == QStringLiteral("writeBit")) {
+                        appendBinding(record,
+                                      localHmiBindingFromAddressText(
+                                          params.value(QStringLiteral("address")).toString()),
+                                      QStringLiteral("event.%1.%2.%3.writeBit")
+                                          .arg(trigger.isEmpty() ? QStringLiteral("unknown") : trigger)
+                                          .arg(eventIndex)
+                                          .arg(actionIndex),
+                                      QStringLiteral("BOOL"),
+                                      1,
+                                      false);
+                        continue;
+                    }
+
+                    if (actionType == QStringLiteral("writeWord")) {
+                        appendBinding(record,
+                                      localHmiBindingFromAddressText(
+                                          params.value(QStringLiteral("address")).toString()),
+                                      QStringLiteral("event.%1.%2.%3.writeWord")
+                                          .arg(trigger.isEmpty() ? QStringLiteral("unknown") : trigger)
+                                          .arg(eventIndex)
+                                          .arg(actionIndex),
+                                      QString(),
+                                      1,
+                                      false);
+                    }
+                }
+            }
+        }
+    }
+
+    return pageRecords;
+}
+
+AddressUsageRecordList ProjectDocument::collectManualAddressRecords() const
+{
+    AddressUsageRecordList records;
+    if (m_acquisitionDocument == nullptr) {
+        return records;
+    }
+
+    DevicePluginCatalogService catalogService;
+    for (AcquisitionLocation *location : m_acquisitionDocument->locations()) {
+        if (location == nullptr) {
+            continue;
+        }
+        for (DeviceDefinition *device : location->devices()) {
+            if (device == nullptr) {
+                continue;
+            }
+
+            QString errorMessage;
+            const QVector<DeviceInterfaceSegment> segments =
+                catalogService.loadSegmentsForDevice(*device, &errorMessage);
+            Q_UNUSED(errorMessage);
+
+            for (DevicePoint *point : device->points()) {
+                if (point == nullptr) {
+                    continue;
+                }
+
+            const QString segmentName = point->fieldValue(QStringLiteral("dc_addr_map_name")).toString().trimmed();
+            QString address = point->fieldValue(QStringLiteral("offset_addr")).toString().trimmed();
+            if (address.isEmpty()) {
+                address = point->addressText().trimmed();
+            }
+            if (segmentName.isEmpty() || address.isEmpty()) {
+                continue;
+            }
+
+            AddressUsageRecord record;
+            record.deviceId = normalizeUsageDeviceId(device->deviceId());
+            record.segment = segmentName;
+            record.address = address;
+            record.dataType = point->dataType().trimmed().toUpper();
+            record.dataLength = qMax(1, point->fieldValue(QStringLiteral("data_length"),
+                                                           point->fieldValue(QStringLiteral("__length"), 1)).toInt());
+            record.bitStart = point->fieldValue(QStringLiteral("bit_start"), -1).toInt();
+            record.sourceFlags = AddressCatalogSourceManualPoint;
+            record.manualPointId = point->pointId();
+            record.manualPointName = point->pointName();
+            record.manualPointDescription = point->description();
+            record.hasDisplayRange = false;
+
+            for (const DeviceInterfaceSegment &segment : segments) {
+                if (segment.deviceType.trimmed().compare(segmentName, Qt::CaseInsensitive) != 0) {
+                    continue;
+                }
+
+                const int segmentBits = qMax(1, segmentBaseBitSize(segment));
+                if (record.dataType.isEmpty()) {
+                    record.dataType = isStringSegment(segment.deviceType)
+                        ? QStringLiteral("STRING")
+                        : QStringLiteral("RAW");
+                }
+                record.elementBitSize = segmentBits == 1
+                    ? 1
+                    : qMax(segmentBits, dataTypeBitSize(record.dataType));
+                record.occupiedBitCount = qMax(1, record.dataLength) * record.elementBitSize;
+                record.displayUnitBitSize = qMax(1, segmentDisplayUnitBitSize(segment.bitWord));
+                qulonglong startCell = 0;
+                if (parseBindingStartCell(address, segment, &startCell)) {
+                    const qulonglong cellCount = static_cast<qulonglong>(
+                        (record.occupiedBitCount + record.displayUnitBitSize - 1)
+                        / record.displayUnitBitSize);
+                    record.displayStartCell = startCell;
+                    record.displayEndCell = startCell + qMax<qulonglong>(1, cellCount) - 1;
+                    record.addressEnd = QString::number(record.displayEndCell);
+                    record.hasDisplayRange = true;
+                }
+                break;
+            }
+
+                records.push_back(record);
+            }
+        }
+    }
+
+    // Local HMI user points are persisted in the same point table but are not
+    // attached to a communication location.  Keep them in the address catalog
+    // as manual points too, so the existing configured-address views and the
+    // new address-tag library expose the same set of points.
+    if (DeviceDefinition *localDevice = m_acquisitionDocument->localHmiDevice()) {
+        for (DevicePoint *point : localDevice->points()) {
+            if (point == nullptr) continue;
+            const QString segmentName =
+                point->fieldValue(QStringLiteral("dc_addr_map_name")).toString().trimmed();
+            const QString address = point->fieldValue(
+                QStringLiteral("offset_addr"), point->addressText()).toString().trimmed();
+            if (segmentName.isEmpty() || address.isEmpty()) continue;
+
+            AddressUsageRecord record;
+            record.deviceId = normalizeUsageDeviceId(localDevice->deviceId());
+            record.segment = segmentName;
+            record.address = address;
+            record.dataType = point->dataType().trimmed().toUpper();
+            record.dataLength = qMax(1, point->fieldValue(
+                QStringLiteral("data_length"),
+                point->fieldValue(QStringLiteral("__length"), 1)).toInt());
+            record.bitStart = point->fieldValue(QStringLiteral("bit_start"), -1).toInt();
+            record.sourceFlags = AddressCatalogSourceManualPoint;
+            record.manualPointId = point->pointId();
+            record.manualPointName = point->pointName();
+            record.manualPointDescription = point->description();
+            record.hasDisplayRange = false;
+            records.push_back(record);
+        }
+    }
+    return records;
+}
+
+void ProjectDocument::rebuildAddressCatalogIndex()
+{
+    m_addressCatalogIndex.clear();
+    QHash<QString, AddressUsageRecord> uniqueRecords;
+
+    const auto mergeRecord = [&uniqueRecords](const AddressUsageRecord &record) {
+        const QString identity = addressCatalogIdentity(record);
+        if (identity.endsWith(QStringLiteral("|"))) {
+            return;
+        }
+        const auto existing = uniqueRecords.constFind(identity);
+        if (existing == uniqueRecords.constEnd()) {
+            uniqueRecords.insert(identity, record);
+            return;
+        }
+
+        AddressUsageRecord merged = existing.value();
+        merged.sourceFlags |= record.sourceFlags;
+        if (!merged.hasDisplayRange && record.hasDisplayRange) {
+            merged.elementBitSize = record.elementBitSize;
+            merged.occupiedBitCount = record.occupiedBitCount;
+            merged.displayUnitBitSize = record.displayUnitBitSize;
+            merged.displayStartCell = record.displayStartCell;
+            merged.displayEndCell = record.displayEndCell;
+            merged.addressEnd = record.addressEnd;
+            merged.hasDisplayRange = true;
+        }
+        if ((record.sourceFlags & AddressCatalogSourceManualPoint) != 0) {
+            merged.manualPointId = record.manualPointId;
+            merged.manualPointName = record.manualPointName;
+            merged.manualPointDescription = record.manualPointDescription;
+            merged.dataType = record.dataType;
+            merged.dataLength = record.dataLength;
+            merged.bitStart = record.bitStart;
+            merged.elementBitSize = record.elementBitSize;
+            merged.occupiedBitCount = record.occupiedBitCount;
+            merged.displayUnitBitSize = record.displayUnitBitSize;
+            merged.displayStartCell = record.displayStartCell;
+            merged.displayEndCell = record.displayEndCell;
+            merged.addressEnd = record.addressEnd;
+            merged.hasDisplayRange = record.hasDisplayRange;
+        }
+        uniqueRecords.insert(identity, merged);
+    };
+
+    for (const AddressUsageRecord &record : collectManualAddressRecords()) {
+        mergeRecord(record);
+    }
+    for (auto it = m_addressUsageIndex.constBegin(); it != m_addressUsageIndex.constEnd(); ++it) {
+        for (AddressUsageRecord record : it.value()) {
+            record.sourceFlags |= AddressCatalogSourceControlBinding;
+            mergeRecord(record);
+        }
+    }
+    for (const AddressUsageRecord &record : uniqueRecords) {
+        m_addressCatalogIndex[addressUsageIndexKey(record.deviceId, record.segment)].push_back(record);
+    }
+}
+
+void ProjectDocument::rebuildAddressCatalog()
+{
+    AddressUsageChangeEvent event;
+    event.scope = AddressUsageChangeScope::ControlBinding;
+    event.changeType = AddressUsageChangeType::Bulk;
+    event.refreshHint = AddressUsageRefreshHint::Full;
+    notifyAddressUsageChanged(event);
+}
+
+void ProjectDocument::insertAddressUsageRecords(const AddressUsageRecordList &records)
+{
+    for (const AddressUsageRecord &record : records) {
+        m_addressUsageIndex[addressUsageIndexKey(record.deviceId, record.segment)].push_back(record);
+    }
+}
+
+void ProjectDocument::removeAddressUsageRecords(const AddressUsageRecordList &records)
+{
+    for (const AddressUsageRecord &record : records) {
+        const QString key = addressUsageIndexKey(record.deviceId, record.segment);
+        auto it = m_addressUsageIndex.find(key);
+        if (it == m_addressUsageIndex.end()) {
+            continue;
+        }
+
+        AddressUsageRecordList &list = it.value();
+        for (int index = 0; index < list.size(); ++index) {
+            if (!sameAddressUsageRecord(list.at(index), record)) {
+                continue;
+            }
+            list.removeAt(index);
+            break;
+        }
+        if (list.isEmpty()) {
+            m_addressUsageIndex.erase(it);
+        }
+    }
+}
+
+void ProjectDocument::updatePageAddressUsage(PageDocument *pageDocument, AddressUsageChangeType changeType)
+{
+    if (pageDocument == nullptr) {
+        return;
+    }
+
+    const QString pageId = pageDocument->uiCode().trimmed();
+    const AddressUsageRecordList previousRecords = m_pageAddressUsageIndex.value(pageId);
+    const AddressUsageRecordList nextRecords = collectPageAddressUsageRecords(pageDocument);
+    if (sameAddressUsageRecordList(previousRecords, nextRecords)) {
+        return;
+    }
+
+    removeAddressUsageRecords(previousRecords);
+    if (nextRecords.isEmpty()) {
+        m_pageAddressUsageIndex.remove(pageId);
+    } else {
+        m_pageAddressUsageIndex.insert(pageId, nextRecords);
+        insertAddressUsageRecords(nextRecords);
+    }
+
+    AddressUsageChangeEvent event;
+    event.scope = AddressUsageChangeScope::ControlBinding;
+    if (changeType == AddressUsageChangeType::Unknown) {
+        if (previousRecords.isEmpty() && !nextRecords.isEmpty()) {
+            event.changeType = AddressUsageChangeType::Add;
+        } else if (!previousRecords.isEmpty() && nextRecords.isEmpty()) {
+            event.changeType = AddressUsageChangeType::Remove;
+        } else {
+            event.changeType = AddressUsageChangeType::Update;
+        }
+    } else {
+        event.changeType = changeType;
+    }
+    event.refreshHint = AddressUsageRefreshHint::Partial;
+    event.pageId = pageId;
+    notifyAddressUsageChanged(event);
+}
+
+void ProjectDocument::rebuildAddressUsageIndex()
+{
+    m_addressUsageIndex.clear();
+    m_pageAddressUsageIndex.clear();
+
+    for (PageDocument *pageDocument : std::as_const(m_pageDocuments)) {
+        if (pageDocument == nullptr) {
+            continue;
+        }
+        const AddressUsageRecordList pageRecords = collectPageAddressUsageRecords(pageDocument);
+        if (pageRecords.isEmpty()) {
+            continue;
+        }
+        m_pageAddressUsageIndex.insert(pageDocument->uiCode().trimmed(), pageRecords);
+        insertAddressUsageRecords(pageRecords);
+    }
+
+    AddressUsageChangeEvent event;
+    event.scope = AddressUsageChangeScope::ControlBinding;
+    event.changeType = AddressUsageChangeType::Bulk;
+    event.refreshHint = AddressUsageRefreshHint::Full;
+    notifyAddressUsageChanged(event);
+}
+
+AddressUsageRecordList ProjectDocument::addressUsageRecords(const QString &deviceId,
+                                                             const QString &segment) const
+{
+    return m_addressUsageIndex.value(addressUsageIndexKey(deviceId, segment));
+}
+
+AddressUsageRecordList ProjectDocument::addressUsageRecordsForDevice(const QString &deviceId) const
+{
+    AddressUsageRecordList records;
+    const QString normalizedDeviceId = normalizeUsageDeviceId(deviceId).trimmed();
+    for (auto it = m_addressUsageIndex.constBegin(); it != m_addressUsageIndex.constEnd(); ++it) {
+        for (const AddressUsageRecord &record : it.value()) {
+            if (normalizeUsageDeviceId(record.deviceId).compare(normalizedDeviceId, Qt::CaseInsensitive) == 0)
+                records.push_back(record);
+        }
+    }
+    return records;
+}
+
+AddressUsageRecordList ProjectDocument::addressCatalogRecords(const QString &deviceId,
+                                                               const QString &segment) const
+{
+    return m_addressCatalogIndex.value(addressUsageIndexKey(deviceId, segment));
+}
+
+AddressUsageRecordList ProjectDocument::addressCatalogRecordsForDevice(
+    const QString &deviceId) const
+{
+    AddressUsageRecordList records;
+    const QString normalizedDeviceId = normalizeUsageDeviceId(deviceId).trimmed();
+    for (auto it = m_addressCatalogIndex.constBegin(); it != m_addressCatalogIndex.constEnd(); ++it) {
+        for (const AddressUsageRecord &record : it.value()) {
+            if (normalizeUsageDeviceId(record.deviceId).compare(
+                    normalizedDeviceId, Qt::CaseInsensitive) == 0) {
+                records.push_back(record);
+            }
+        }
+    }
+
+    QCollator collator;
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+    collator.setNumericMode(true);
+    std::stable_sort(records.begin(), records.end(), [&collator](
+                         const AddressUsageRecord &left,
+                         const AddressUsageRecord &right) {
+        const int segmentOrder = collator.compare(
+            left.segment.trimmed(), right.segment.trimmed());
+        if (segmentOrder != 0) return segmentOrder < 0;
+
+        const int addressOrder = collator.compare(
+            left.address.trimmed(), right.address.trimmed());
+        if (addressOrder != 0) return addressOrder < 0;
+
+        if (left.bitStart != right.bitStart) return left.bitStart < right.bitStart;
+        return left.dataLength < right.dataLength;
+    });
+    return records;
+}
+
+DeviceBindingUsageSummary ProjectDocument::deviceBindingUsage(const QString &deviceId) const
+{
+    DeviceBindingUsageSummary summary;
+    const QSet<QString> pointIds = devicePointIds(this, deviceId);
+    for (PageDocument *pageDocument : m_pageDocuments) {
+        if (pageDocument == nullptr) {
+            continue;
+        }
+
+        int pageBindingCount = 0;
+        for (const PageWidgetRecord &record : pageDocument->widgetRecords()) {
+            QVariantMap props = record.state.props;
+            const int removed = removeDeviceReferencesFromWidgetProps(&props, deviceId);
+            if (removed > 0) {
+                pageBindingCount += removed;
+                ++summary.controlCount;
+            }
+        }
+        for (const BindingRecord &binding : pageDocument->bindings()) {
+            if (pointIds.contains(binding.variableId.trimmed())) {
+                ++pageBindingCount;
+            }
+        }
+        if (pageBindingCount <= 0) {
+            continue;
+        }
+
+        ++summary.pageCount;
+        summary.bindingCount += pageBindingCount;
+        summary.pageNames.push_back(pageDocument->displayName().trimmed().isEmpty()
+                                        ? pageDocument->uiCode()
+                                        : pageDocument->displayName().trimmed());
+    }
+    return summary;
+}
+
+DeviceBindingUsageSummary ProjectDocument::removeDeviceBindings(const QString &deviceId)
+{
+    DeviceBindingUsageSummary summary;
+    const QSet<QString> pointIds = devicePointIds(this, deviceId);
+    for (PageDocument *pageDocument : m_pageDocuments) {
+        if (pageDocument == nullptr) {
+            continue;
+        }
+
+        int pageBindingCount = 0;
+        QVector<PageWidgetRecord> records = pageDocument->widgetRecords();
+        for (PageWidgetRecord &record : records) {
+            QVariantMap props = record.state.props;
+            const int removed = removeDeviceReferencesFromWidgetProps(&props, deviceId);
+            if (removed <= 0) {
+                continue;
+            }
+            record.state.props = props;
+            normalizeWidgetRuntimeState(record.state);
+            pageBindingCount += removed;
+            ++summary.controlCount;
+        }
+        if (pageBindingCount > 0) {
+            pageDocument->setWidgetRecords(records);
+        }
+
+        QVector<BindingRecord> retainedBindings;
+        const QVector<BindingRecord> previousBindings = pageDocument->bindings();
+        retainedBindings.reserve(previousBindings.size());
+        for (const BindingRecord &binding : previousBindings) {
+            if (pointIds.contains(binding.variableId.trimmed())) {
+                ++pageBindingCount;
+            } else {
+                retainedBindings.push_back(binding);
+            }
+        }
+        if (retainedBindings.size() != previousBindings.size()) {
+            pageDocument->clearBindings();
+            for (const BindingRecord &binding : retainedBindings) {
+                pageDocument->addBinding(binding);
+            }
+        }
+        if (pageBindingCount <= 0) {
+            continue;
+        }
+
+        ++summary.pageCount;
+        summary.bindingCount += pageBindingCount;
+        summary.pageNames.push_back(pageDocument->displayName().trimmed().isEmpty()
+                                        ? pageDocument->uiCode()
+                                        : pageDocument->displayName().trimmed());
+    }
+    rebuildAddressUsageIndex();
+    return summary;
+}
+
+void ProjectDocument::connectPageDocumentAddressUsage(PageDocument *document)
+{
+    if (document == nullptr) {
+        return;
+    }
+
+    // Qt::UniqueConnection cannot deduplicate lambda/functor connections.
+    // A receiver member makes the live page-to-index connection reliable while
+    // still preventing duplicate connections.
+    connect(document,
+            &DesignerDocument::changed,
+            this,
+            &ProjectDocument::handlePageAddressUsageContentChanged,
+            Qt::UniqueConnection);
+    connect(document,
+            &PageDocument::uiCodeRenamed,
+            this,
+            &ProjectDocument::handlePageUiCodeRenamed,
+            Qt::UniqueConnection);
+}
+
+void ProjectDocument::handlePageUiCodeRenamed(const QString &oldUiCode,
+                                              const QString &newUiCode)
+{
+    const AddressUsageRecordList oldRecords = m_pageAddressUsageIndex.take(oldUiCode.trimmed());
+    removeAddressUsageRecords(oldRecords);
+    if (m_variableRepository != nullptr) {
+        m_variableRepository->renameVariablesForPage(oldUiCode, newUiCode);
+    }
+    if (m_defaultHomePageCode.compare(oldUiCode.trimmed(), Qt::CaseInsensitive) == 0) {
+        setDefaultHomePageCode(newUiCode);
+    }
+}
+
+void ProjectDocument::handlePageAddressUsageContentChanged()
+{
+    auto *document = qobject_cast<PageDocument *>(sender());
+    if (document == nullptr || !m_pageDocuments.contains(document)) {
+        return;
+    }
+    updatePageAddressUsage(document, AddressUsageChangeType::Update);
+}
+
+void ProjectDocument::syncRecipeVariables()
+{
+    if (m_variableRepository != nullptr) {
+        m_variableRepository->syncRecipeVariables(this);
+    }
+}

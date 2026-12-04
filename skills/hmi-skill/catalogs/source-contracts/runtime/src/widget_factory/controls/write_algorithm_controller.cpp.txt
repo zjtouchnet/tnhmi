@@ -1,0 +1,1626 @@
+#include "widget_factory/controls/write_algorithm_controller.h"
+
+#include "app/runtime_service_registry.h"
+#include "document/runtime_variable_write_result.h"
+#include "runtime/runtime_common_picture_utils.h"
+#include "runtime/runtime_lua_engine.h"
+#include "runtime/runtime_page_host.h"
+#include "service/virtual_plc_service.h"
+#include "hmi_draw_catalog.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/widget_factory.h"
+
+#include <Qsci/qsciscintilla.h>
+
+#include <QDir>
+#include <QDebug>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QRegularExpression>
+#include <QStringList>
+#include <QTimer>
+#include <QTextStream>
+#include <QWidget>
+
+namespace
+{
+
+struct ButtonStepResult
+{
+    QVariant value;
+    bool valid = false;
+    bool reachedBoundary = false;
+    bool wrapped = false;
+};
+
+QVariant coerceValueForSegment(const QString& segment, const QVariant& value);
+bool boolFromVariant(const QVariant& value);
+
+bool hasExplicitConfigValue(const QVariantMap& config, const QString& key)
+{
+    const QVariant value = config.value(key);
+    if (!value.isValid() || value.isNull())
+    {
+        return false;
+    }
+    if (value.type() == QVariant::String)
+    {
+        return !value.toString().trimmed().isEmpty();
+    }
+    return true;
+}
+
+CVirtualPlcService* sharedVirtualPlcService()
+{
+    CRuntimeServiceRegistry* serviceRegistry = CWidgetFactory::sharedServiceRegistry();
+    if (serviceRegistry == NULL)
+    {
+        return NULL;
+    }
+
+    return static_cast<CVirtualPlcService*>(serviceRegistry->service("virtual_plc_service"));
+}
+
+bool readWriteTargetValue(
+    CVirtualPlcService* virtualPlcService,
+    const QVariantMap& writeDevice,
+    QVariant& outValue)
+{
+    if (virtualPlcService->readRuntimeAddress(writeDevice, outValue)
+        && outValue.isValid()
+        && !outValue.isNull())
+    {
+        return true;
+    }
+
+    CRuntimeVariableWriteResult readResult;
+    return virtualPlcService->readDeviceAddressDirect(writeDevice, outValue, readResult)
+        && outValue.isValid()
+        && !outValue.isNull();
+}
+
+bool writeTraceEnabled()
+{
+    const QString rawValue = qEnvironmentVariable("TN_APP_V2_UI_IO_TRACE_LOG").trimmed();
+    if (rawValue.isEmpty())
+    {
+        return true;
+    }
+
+    const QString normalizedValue = rawValue.toLower();
+    return normalizedValue != QStringLiteral("0")
+        && normalizedValue != QStringLiteral("false")
+        && normalizedValue != QStringLiteral("off")
+        && normalizedValue != QStringLiteral("no");
+}
+
+void writeTraceLog(const QString& message)
+{
+    Q_UNUSED(message);
+}
+
+QString writeVariableKey(const QString& segment, const QString& address)
+{
+    return QStringLiteral("%1%2").arg(segment, address);
+}
+
+QString writeDeviceText(const QVariantMap& writeDevice)
+{
+    return QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(writeDevice))
+            .toJson(QJsonDocument::Compact));
+}
+
+QString writeDeviceFieldSummary(const QVariantMap& writeDevice)
+{
+    return QStringLiteral("deviceId=%1 segment=%2 address=%3 type=%4 length=%5 enabled=%6")
+        .arg(writeDevice.value(QStringLiteral("deviceId")).toString().trimmed(),
+             writeDevice.value(QStringLiteral("segment")).toString().trimmed(),
+             writeDevice.value(QStringLiteral("address")).toString().trimmed(),
+             writeDevice.value(QStringLiteral("type")).toString().trimmed(),
+             writeDevice.value(QStringLiteral("length")).toString(),
+             writeDevice.value(QStringLiteral("enabled")).toBool() ? QStringLiteral("true") : QStringLiteral("false"));
+}
+
+QString buttonWriteMode(const CRuntimeWidget& widget)
+{
+    const QVariantMap writeAlgorithm = widget.prop(QStringLiteral("write.algorithm")).toMap();
+    const QString configuredMode = writeAlgorithm
+        .value(QStringLiteral("type")).toString().trimmed();
+    if (!configuredMode.isEmpty())
+    {
+        const QString presetMode = writeAlgorithm.value(QStringLiteral("config")).toMap()
+            .value(QStringLiteral("presetMode")).toString().trimmed();
+        if (configuredMode == QStringLiteral("cycleState")
+            && presetMode == QStringLiteral("toggle01"))
+        {
+            return QStringLiteral("toggle");
+        }
+        const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed().toLower();
+        if (configuredMode == QStringLiteral("cycleState")
+            && (widgetType == QStringLiteral("bit_lamp")
+                || widgetType == QStringLiteral("set_bit")))
+        {
+            return QStringLiteral("toggle");
+        }
+        return configuredMode;
+    }
+
+    const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed().toLower();
+    if (widgetType == QStringLiteral("knob")
+        || (widgetType == QStringLiteral("chart")
+            && widget.prop(QStringLiteral("bcg.commandKey")).toString().trimmed().toLower()
+                == QStringLiteral("knob")))
+    {
+        return QStringLiteral("direct");
+    }
+
+    const QVariantMap wordLamp = widget.prop(QStringLiteral("wordLamp")).toMap();
+    if (wordLamp.value(QStringLiteral("controlMode")).toString().trimmed() != QStringLiteral("switch"))
+    {
+        return QString();
+    }
+
+    const bool cycleEnabled = wordLamp.value(QStringLiteral("cycleMode")).toString().trimmed()
+        == QStringLiteral("enabled");
+    const bool decrement = wordLamp.value(QStringLiteral("operationMode")).toString().trimmed()
+        == QStringLiteral("decrement");
+    if (decrement)
+    {
+        return cycleEnabled ? QStringLiteral("stepWrapSub") : QStringLiteral("stepSub");
+    }
+    return cycleEnabled ? QStringLiteral("stepWrapAdd") : QStringLiteral("stepAdd");
+}
+
+QVariantMap buttonWriteConfig(const CRuntimeWidget& widget)
+{
+    QVariantMap config = widget.prop(QStringLiteral("write.algorithm")).toMap()
+        .value(QStringLiteral("config")).toMap();
+    if (!config.isEmpty())
+    {
+        return config;
+    }
+
+    const QVariantMap wordLamp = widget.prop(QStringLiteral("wordLamp")).toMap();
+    if (wordLamp.value(QStringLiteral("controlMode")).toString().trimmed() == QStringLiteral("switch"))
+    {
+        const int stateCount = qMax(2, wordLamp.value(QStringLiteral("stateCount"), 2).toInt());
+        config.insert(QStringLiteral("delta"), 1);
+        config.insert(QStringLiteral("minValue"), 0);
+        config.insert(QStringLiteral("maxValue"), stateCount - 1);
+    }
+    return config;
+}
+
+QVariantMap effectiveWriteDevice(const CRuntimeWidget& widget)
+{
+    const QVariantMap writeDevice = widget.prop(QStringLiteral("writeDevice")).toMap();
+    if (!writeDevice.value(QStringLiteral("enabled")).toBool())
+    {
+        return QVariantMap();
+    }
+
+    if (!writeDevice.value(QStringLiteral("useDiffAddress")).toBool())
+    {
+        const QVariantMap readDevice = widget.prop(QStringLiteral("readDevice")).toMap();
+        if (readDevice.value(QStringLiteral("enabled")).toBool())
+        {
+            return readDevice;
+        }
+    }
+
+    return writeDevice;
+}
+
+QVariantList pictureStates(const CRuntimeWidget& widget)
+{
+    QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    if (imageStates.isEmpty())
+    {
+        imageStates = widget.prop(QStringLiteral("stateImages")).toList();
+    }
+    return imageStates;
+}
+
+QStringList normalCommonPictureStateValues(const CRuntimeWidget& widget,
+                                           const QString& currentText)
+{
+    const QVariantMap props = widget.props();
+    const QVariantList imageStates = pictureStates(widget);
+
+    QVariantMap matchedState;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        if (state.isEmpty())
+        {
+            continue;
+        }
+
+        if (matchedState.isEmpty()
+            && state.value(QStringLiteral("value")).toString().trimmed() == currentText)
+        {
+            matchedState = state;
+        }
+    }
+
+    QStringList values = RuntimeCommonPictureUtils::normalCommonPictureStateValues(props, matchedState);
+    if (!values.isEmpty())
+    {
+        return values;
+    }
+
+    return RuntimeCommonPictureUtils::normalCommonPictureStateValues(props);
+}
+
+QString stateValueText(const QVariant& value)
+{
+    if (!value.isValid() || value.isNull())
+    {
+        return QString();
+    }
+
+    const QVariantMap valueMap = value.toMap();
+    if (!valueMap.isEmpty())
+    {
+        return valueMap.value(QStringLiteral("value")).toString().trimmed();
+    }
+
+    if (value.type() == QVariant::Bool)
+    {
+        return value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    }
+
+    return value.toString().trimmed();
+}
+
+QVariant cyclePictureStateValue(const CRuntimeWidget& widget,
+                                const QString& segment,
+                                const QVariant& currentValue)
+{
+    QStringList stateValues;
+    int currentIndex = -1;
+    const QString currentText = stateValueText(currentValue);
+    const QVariantList imageStates = pictureStates(widget);
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QString stateValue = imageStates.at(index).toMap()
+                                       .value(QStringLiteral("value"))
+                                       .toString()
+                                       .trimmed();
+        if (stateValue.isEmpty())
+        {
+            continue;
+        }
+        if (currentIndex < 0 && stateValue == currentText)
+        {
+            currentIndex = stateValues.size();
+        }
+        stateValues.push_back(stateValue);
+    }
+
+    if (stateValues.size() <= 1)
+    {
+        stateValues = normalCommonPictureStateValues(widget, currentText);
+        currentIndex = stateValues.indexOf(currentText);
+    }
+
+    if (stateValues.isEmpty())
+    {
+        return QVariant();
+    }
+
+    const int nextIndex = currentIndex >= 0
+        ? (currentIndex + 1) % stateValues.size()
+        : 0;
+    return coerceValueForSegment(segment, stateValues.at(nextIndex));
+}
+
+bool buttonReleaseOnUpEnabled(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("releaseOnUp")).toBool();
+}
+
+bool isEventWriteMode(const QString& mode)
+{
+    return mode == QStringLiteral("windowOpen")
+        || mode == QStringLiteral("windowClose")
+        || mode == QStringLiteral("backlightOn")
+        || mode == QStringLiteral("backlightOff");
+}
+
+bool isHoldWriteMode(const QString& mode)
+{
+    return mode == QStringLiteral("holdJogPlus")
+        || mode == QStringLiteral("holdJogMinus")
+        || mode == QStringLiteral("holdLoopJogPlus")
+        || mode == QStringLiteral("holdLoopJogMinus");
+}
+
+bool isAutoWriteMode(const QString& mode)
+{
+    return mode == QStringLiteral("autoIncrease")
+        || mode == QStringLiteral("autoDecrease");
+}
+
+bool isPeriodicWriteMode(const QString& mode)
+{
+    return mode == QStringLiteral("periodicIncrease")
+        || mode == QStringLiteral("periodicDecrease")
+        || mode == QStringLiteral("periodicToggle");
+}
+
+bool isCycleWriteMode(const QString& mode)
+{
+    return mode == QStringLiteral("cycleZeroToMax")
+        || mode == QStringLiteral("cycleCustom");
+}
+
+bool isManualCustomCycleMode(const QString& mode)
+{
+    return mode == QStringLiteral("manualCycleCustom");
+}
+
+bool isScheduledWriteMode(const QString& mode)
+{
+    return isAutoWriteMode(mode)
+        || isPeriodicWriteMode(mode)
+        || isCycleWriteMode(mode);
+}
+
+bool commonSecurityAllowsWrite(const QWidget* sourceWidget)
+{
+    if (sourceWidget == NULL)
+    {
+        return true;
+    }
+
+    const QVariant valueGate = sourceWidget->property("tn_security_value_gate");
+    if (valueGate.isValid()
+        && valueGate.toBool()
+        && !sourceWidget->property("tn_security_value_allowed").toBool())
+    {
+        return false;
+    }
+
+    const QVariant permissionGranted = sourceWidget->property("tn_security_permission_granted");
+    return !permissionGranted.isValid() || permissionGranted.toBool();
+}
+
+bool isReleaseDrivenClickMode(const CRuntimeWidget& widget, const QString& mode)
+{
+    if (!buttonReleaseOnUpEnabled(widget))
+    {
+        return false;
+    }
+    if (isHoldWriteMode(mode)
+        || isAutoWriteMode(mode)
+        || isPeriodicWriteMode(mode)
+        || isCycleWriteMode(mode)
+        || isEventWriteMode(mode)
+        || mode == QStringLiteral("momentary"))
+    {
+        return false;
+    }
+    return true;
+}
+
+int durationMsFromText(const QString& text, int defaultValue)
+{
+    const QString trimmed = text.trimmed().toLower();
+    if (trimmed.isEmpty())
+    {
+        return defaultValue;
+    }
+
+    static const QRegularExpression regex(
+        QStringLiteral("^([+-]?\\d+(?:\\.\\d+)?)\\s*(.*)$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = regex.match(trimmed);
+    if (!match.hasMatch())
+    {
+        return defaultValue;
+    }
+
+    bool ok = false;
+    const double number = match.captured(1).toDouble(&ok);
+    if (!ok)
+    {
+        return defaultValue;
+    }
+
+    const QString unit = match.captured(2).trimmed().toLower();
+    const bool isMilliseconds = unit == QStringLiteral("ms")
+        || unit == QStringLiteral("\u6beb\u79d2");
+    const double milliseconds = isMilliseconds
+        ? number
+        : number * 1000.0;
+    return qMax(1, qRound(milliseconds));
+}
+
+int scheduledDelayMsFromConfig(const QVariantMap& config)
+{
+    if (config.contains(QStringLiteral("intervalMs")))
+    {
+        const int value = config.value(QStringLiteral("intervalMs")).toInt();
+        return qBound(100, value - value % 100, 25500);
+    }
+    const QString delayText = config.value(QStringLiteral("delay")).toString().trimmed();
+    if (!delayText.isEmpty())
+    {
+        return durationMsFromText(delayText, 100);
+    }
+    return durationMsFromText(config.value(QStringLiteral("frequency")).toString(), 100);
+}
+
+CRuntimePageHost* pageHostForWidget(QWidget* source)
+{
+    for (QWidget* current = source; current != NULL; current = current->parentWidget())
+    {
+        bool ok = false;
+        const qulonglong rawHost = current->property("runtimePageHost").toULongLong(&ok);
+        if (ok && rawHost != 0)
+        {
+            return reinterpret_cast<CRuntimePageHost*>(quintptr(rawHost));
+        }
+    }
+    return NULL;
+}
+
+void invokeBitMacro(const CRuntimeWidget& widget, QWidget* source,
+                    const QVariant& previousValue, const QVariant& nextValue)
+{
+    const QString functionName = widget.prop(QStringLiteral("macroFunction")).toString().trimmed();
+    CRuntimePageHost* host = pageHostForWidget(source);
+    if (functionName.isEmpty())
+    {
+        const QString legacyScript = widget.prop(QStringLiteral("macroScript")).toString().trimmed();
+        if (!legacyScript.isEmpty() && host != NULL && host->luaEngine() != NULL)
+        {
+            host->luaEngine()->executeRawScript(
+                legacyScript.toStdString(), QStringLiteral("legacy bit macro"));
+        }
+        return;
+    }
+    if (buttonWriteMode(widget) == QStringLiteral("toggle"))
+    {
+        const bool rising = !boolFromVariant(previousValue) && boolFromVariant(nextValue);
+        const bool falling = boolFromVariant(previousValue) && !boolFromVariant(nextValue);
+        const QString configuredTrigger = widget.prop(QStringLiteral("macroTriggerMode")).toString();
+        const QString trigger = configuredTrigger.isEmpty() ? QStringLiteral("both") : configuredTrigger;
+        if ((trigger == QStringLiteral("rising") && !rising)
+            || (trigger == QStringLiteral("falling") && !falling)
+            || (trigger == QStringLiteral("both") && !rising && !falling)) return;
+    }
+    if (host != NULL) host->invokeScriptFunction(functionName.toStdString());
+}
+
+QString buttonWriteSegment(const QVariantMap& writeDevice)
+{
+    QString segment = writeDevice.value(QStringLiteral("segment")).toString().trimmed();
+    const QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    if (segment.isEmpty())
+    {
+        int index = 0;
+        while (index < address.size() && address.at(index).isLetter())
+        {
+            ++index;
+        }
+        segment = address.left(index);
+    }
+    return segment;
+}
+
+QString buttonWriteAddress(const QVariantMap& writeDevice, const QString& segment)
+{
+    QString address = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+    if (!segment.isEmpty() && address.startsWith(segment, Qt::CaseInsensitive))
+    {
+        address = address.mid(segment.size()).trimmed();
+    }
+    if (address.startsWith(QLatin1Char(':')))
+    {
+        address.remove(0, 1);
+    }
+    return address.trimmed();
+}
+
+QVariant defaultValueForSegment(const QString& segment)
+{
+    if (segment == QStringLiteral("LB")
+        || segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT"))
+    {
+        return QVariant(false);
+    }
+    if (segment == QStringLiteral("LW") || segment == QStringLiteral("RW"))
+    {
+        return QVariant(0);
+    }
+    return QVariant();
+}
+
+bool writeModeRequiresCurrentValue(const QString& mode)
+{
+    return mode.isEmpty()
+        || mode == QStringLiteral("toggle")
+        || mode == QStringLiteral("toggle2")
+        || mode == QStringLiteral("cycleState")
+        || mode == QStringLiteral("stepAdd")
+        || mode == QStringLiteral("stepSub")
+        || mode == QStringLiteral("jogPlus")
+        || mode == QStringLiteral("jogMinus")
+        || mode == QStringLiteral("stepWrapAdd")
+        || mode == QStringLiteral("stepWrapSub")
+        || mode == QStringLiteral("loopJogPlus")
+        || mode == QStringLiteral("loopJogMinus")
+        || mode == QStringLiteral("expr");
+}
+
+bool boolFromVariant(const QVariant& value)
+{
+    if (!value.isValid() || value.isNull())
+    {
+        return false;
+    }
+    if (value.type() == QVariant::Bool)
+    {
+        return value.toBool();
+    }
+
+    if (value.type() == QVariant::String)
+    {
+        return value.toString().trimmed() == QStringLiteral("1");
+    }
+
+    bool ok = false;
+    const int intValue = value.toInt(&ok);
+    return ok && intValue != 0;
+}
+
+bool comparableAsNumber(const QVariant& value, double& outNumber)
+{
+    bool ok = false;
+    outNumber = value.toDouble(&ok);
+    return ok;
+}
+
+QVariant coerceValueForSegment(const QString& segment, const QVariant& value)
+{
+    if (segment == QStringLiteral("LB")
+        || segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT"))
+    {
+        return QVariant(boolFromVariant(value));
+    }
+    if (segment == QStringLiteral("LW") || segment == QStringLiteral("RW"))
+    {
+        return value;
+    }
+    return value;
+}
+
+QVariant toggleValueForSegment(const QString& segment, const QVariant& currentValue)
+{
+    if (segment == QStringLiteral("LB")
+        || segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT"))
+    {
+        return QVariant(!boolFromVariant(currentValue));
+    }
+    return QVariant(currentValue.toInt() == 0 ? 1 : 0);
+}
+
+ButtonStepResult steppedValueForSegment(
+    const QString& segment,
+    const QVariant& currentValue,
+    const QVariantMap& config,
+    int direction,
+    bool wrap)
+{
+    ButtonStepResult result;
+    const qlonglong current = currentValue.toLongLong();
+    const qlonglong delta = config.value(QStringLiteral("delta"), 1).toLongLong();
+    const bool hasMin = hasExplicitConfigValue(config, QStringLiteral("minValue"));
+    const bool hasMax = hasExplicitConfigValue(config, QStringLiteral("maxValue"));
+    const qlonglong minimum = hasMin ? config.value(QStringLiteral("minValue")).toLongLong() : current;
+    const qlonglong maximum = hasMax ? config.value(QStringLiteral("maxValue")).toLongLong() : current;
+    qlonglong next = current + delta * direction;
+    bool reachedBoundary = false;
+    bool wrapped = false;
+    if (wrap && hasMin && hasMax && minimum <= maximum)
+    {
+        if (current < minimum || current > maximum)
+        {
+            next = direction >= 0 ? minimum : maximum;
+            wrapped = true;
+        }
+        else if (next > maximum)
+        {
+            next = minimum;
+            wrapped = true;
+        }
+        else if (next < minimum)
+        {
+            next = maximum;
+            wrapped = true;
+        }
+    }
+    else
+    {
+        if (hasMax && next > maximum)
+        {
+            next = maximum;
+            reachedBoundary = true;
+        }
+        if (hasMin && next < minimum)
+        {
+            next = minimum;
+            reachedBoundary = true;
+        }
+    }
+
+    result.value = QVariant(static_cast<int>(next));
+    result.valid = true;
+    result.reachedBoundary = reachedBoundary;
+    result.wrapped = wrapped;
+    return result;
+}
+
+QVariant valueFromToken(
+    const QString& token,
+    const QVariant& inputValue,
+    const QVariant& currentValue)
+{
+    const QString trimmed = token.trimmed();
+    if (trimmed.compare(QStringLiteral("input"), Qt::CaseInsensitive) == 0)
+    {
+        return inputValue;
+    }
+    if (trimmed.compare(QStringLiteral("readValue"), Qt::CaseInsensitive) == 0)
+    {
+        return currentValue;
+    }
+    if ((trimmed.startsWith(QLatin1Char('\'')) && trimmed.endsWith(QLatin1Char('\'')))
+        || (trimmed.startsWith(QLatin1Char('"')) && trimmed.endsWith(QLatin1Char('"'))))
+    {
+        return trimmed.mid(1, trimmed.size() - 2);
+    }
+    bool integerOk = false;
+    const qlonglong integerValue = trimmed.toLongLong(&integerOk);
+    if (integerOk)
+    {
+        return QVariant(integerValue);
+    }
+
+    bool doubleOk = false;
+    const double doubleValue = trimmed.toDouble(&doubleOk);
+    if (doubleOk)
+    {
+        return QVariant(doubleValue);
+    }
+
+    return QVariant(trimmed);
+}
+
+bool compareExpressionValues(const QVariant& leftValue, const QString& op, const QVariant& rightValue)
+{
+    double leftNumber = 0.0;
+    double rightNumber = 0.0;
+    if (comparableAsNumber(leftValue, leftNumber) && comparableAsNumber(rightValue, rightNumber))
+    {
+        if (op == QStringLiteral("=="))
+        {
+            return qFuzzyCompare(leftNumber + 1.0, rightNumber + 1.0);
+        }
+        if (op == QStringLiteral("!="))
+        {
+            return !qFuzzyCompare(leftNumber + 1.0, rightNumber + 1.0);
+        }
+        if (op == QStringLiteral(">"))
+        {
+            return leftNumber > rightNumber;
+        }
+        if (op == QStringLiteral(">="))
+        {
+            return leftNumber >= rightNumber;
+        }
+        if (op == QStringLiteral("<"))
+        {
+            return leftNumber < rightNumber;
+        }
+        if (op == QStringLiteral("<="))
+        {
+            return leftNumber <= rightNumber;
+        }
+    }
+
+    const QString leftText = leftValue.toString();
+    const QString rightText = rightValue.toString();
+    if (op == QStringLiteral("=="))
+    {
+        return leftText == rightText;
+    }
+    if (op == QStringLiteral("!="))
+    {
+        return leftText != rightText;
+    }
+    if (op == QStringLiteral(">"))
+    {
+        return leftText > rightText;
+    }
+    if (op == QStringLiteral(">="))
+    {
+        return leftText >= rightText;
+    }
+    if (op == QStringLiteral("<"))
+    {
+        return leftText < rightText;
+    }
+    if (op == QStringLiteral("<="))
+    {
+        return leftText <= rightText;
+    }
+    return false;
+}
+
+QVariant evaluateSimpleWriteExpression(
+    const QString& expression,
+    const QVariant& inputValue,
+    const QVariant& currentValue)
+{
+    const QString trimmed = expression.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return QVariant();
+    }
+
+    static const QRegularExpression ternaryRegex(
+        QStringLiteral("^(.+?)(==|!=|>=|<=|>|<)(.+?)\\?(.*):(.*)$"));
+    const QRegularExpressionMatch ternaryMatch = ternaryRegex.match(trimmed);
+    if (ternaryMatch.hasMatch())
+    {
+        const QVariant leftValue = valueFromToken(ternaryMatch.captured(1), inputValue, currentValue);
+        const QVariant rightValue = valueFromToken(ternaryMatch.captured(3), inputValue, currentValue);
+        const bool condition = compareExpressionValues(leftValue, ternaryMatch.captured(2), rightValue);
+        return valueFromToken(condition ? ternaryMatch.captured(4) : ternaryMatch.captured(5), inputValue, currentValue);
+    }
+
+    static const QRegularExpression arithmeticRegex(
+        QStringLiteral("^(input|readValue)\\s*([+\\-*/])\\s*([+-]?\\d+(?:\\.\\d+)?)$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch arithmeticMatch = arithmeticRegex.match(trimmed);
+    if (arithmeticMatch.hasMatch())
+    {
+        const QVariant baseValue = valueFromToken(arithmeticMatch.captured(1), inputValue, currentValue);
+        bool baseOk = false;
+        bool operandOk = false;
+        const double base = baseValue.toDouble(&baseOk);
+        const double operand = arithmeticMatch.captured(3).toDouble(&operandOk);
+        if (baseOk && operandOk)
+        {
+            const QString op = arithmeticMatch.captured(2);
+            if (op == QStringLiteral("+"))
+            {
+                return QVariant(base + operand);
+            }
+            if (op == QStringLiteral("-"))
+            {
+                return QVariant(base - operand);
+            }
+            if (op == QStringLiteral("*"))
+            {
+                return QVariant(base * operand);
+            }
+            if (op == QStringLiteral("/") && !qFuzzyIsNull(operand))
+            {
+                return QVariant(base / operand);
+            }
+        }
+    }
+
+    return valueFromToken(trimmed, inputValue, currentValue);
+}
+
+bool isCanonicalWriteExpression(const QString& expression)
+{
+    return expression.contains(QRegularExpression(QStringLiteral("\\breturn\\b")));
+}
+
+QVariant evaluateWriteExpression(const QString& expression,
+                                 QWidget* sourceWidget,
+                                 const QVariant& currentValue)
+{
+    if (isCanonicalWriteExpression(expression))
+    {
+        CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(sourceWidget);
+        CRuntimeLuaEngine* luaEngine = pageHost != NULL ? pageHost->luaEngine() : NULL;
+        if (luaEngine != NULL)
+        {
+            return luaEngine->evaluateBindingExpressionValue(expression, currentValue);
+        }
+        return QVariant();
+    }
+
+    // Keep historical input/readValue expressions executable for existing projects.
+    return evaluateSimpleWriteExpression(expression, QVariant(), currentValue);
+}
+
+QWidget* rootPageWidget(QWidget* widget)
+{
+    QWidget* current = widget;
+    while (current != NULL && current->parentWidget() != NULL)
+    {
+        current = current->parentWidget();
+    }
+    return current;
+}
+
+QVariant controlSourceValue(QWidget* widget, const QVariantMap& config)
+{
+    if (widget == NULL)
+    {
+        return QVariant();
+    }
+
+    const QString widgetId = config.value(QStringLiteral("widgetId")).toString().trimmed();
+    if (widgetId.isEmpty())
+    {
+        return QVariant();
+    }
+
+    QWidget* rootWidget = rootPageWidget(widget);
+    if (rootWidget == NULL)
+    {
+        return QVariant();
+    }
+
+    QWidget* sourceControl = rootWidget->findChild<QWidget*>(widgetId);
+    if (sourceControl == NULL)
+    {
+        return QVariant();
+    }
+
+    const QString widgetType = config.value(QStringLiteral("widgetType")).toString().trimmed().toLower();
+    if (widgetType == QStringLiteral("edit") || widgetType == QStringLiteral("sci_edit"))
+    {
+        if (QLineEdit* lineEdit = qobject_cast<QLineEdit*>(sourceControl))
+        {
+            return lineEdit->text();
+        }
+        if (QsciScintilla* sciEdit = qobject_cast<QsciScintilla*>(sourceControl))
+        {
+            return sciEdit->text();
+        }
+        if (QPlainTextEdit* plainTextEdit = qobject_cast<QPlainTextEdit*>(sourceControl))
+        {
+            return plainTextEdit->toPlainText();
+        }
+    }
+    if ((widgetType == QStringLiteral("checkbox")
+            || widgetType == QStringLiteral("radiobutton")
+            || widgetType == QStringLiteral("switch")
+            || widgetType == QStringLiteral("toggle_switch"))
+        && sourceControl->property("value").isValid())
+    {
+        return sourceControl->property("value");
+    }
+    if ((widgetType == QStringLiteral("combobox")
+            || widgetType == QStringLiteral("listbox"))
+        && sourceControl->property("value").isValid())
+    {
+        return sourceControl->property("value");
+    }
+
+    static const char* propertyCandidates[] = {
+        "value",
+        "checked",
+        "currentIndex",
+        "currentText",
+        "text"
+    };
+    for (int index = 0; index < static_cast<int>(sizeof(propertyCandidates) / sizeof(propertyCandidates[0])); ++index)
+    {
+        const QVariant value = sourceControl->property(propertyCandidates[index]);
+        if (value.isValid())
+        {
+            return value;
+        }
+    }
+
+    return QVariant();
+}
+
+ButtonStepResult stepResultForMode(
+    const QString& mode,
+    const QString& segment,
+    const QVariant& currentValue,
+    const QVariantMap& config)
+{
+    QVariantMap effectiveConfig = config;
+    if (mode == QStringLiteral("cycleZeroToMax"))
+    {
+        effectiveConfig.insert(QStringLiteral("minValue"), QStringLiteral("0"));
+    }
+
+    if (mode == QStringLiteral("stepAdd")
+        || mode == QStringLiteral("jogPlus")
+        || mode == QStringLiteral("holdJogPlus")
+        || mode == QStringLiteral("autoIncrease"))
+    {
+        return steppedValueForSegment(segment, currentValue, effectiveConfig, 1, false);
+    }
+    if (mode == QStringLiteral("stepSub")
+        || mode == QStringLiteral("jogMinus")
+        || mode == QStringLiteral("holdJogMinus")
+        || mode == QStringLiteral("autoDecrease"))
+    {
+        return steppedValueForSegment(segment, currentValue, effectiveConfig, -1, false);
+    }
+    if (mode == QStringLiteral("periodicIncrease"))
+    {
+        return steppedValueForSegment(segment, currentValue, effectiveConfig, 1, true);
+    }
+    if (mode == QStringLiteral("periodicDecrease"))
+    {
+        return steppedValueForSegment(segment, currentValue, effectiveConfig, -1, true);
+    }
+    if (mode == QStringLiteral("loopJogPlus")
+        || mode == QStringLiteral("holdLoopJogPlus")
+        || mode == QStringLiteral("cycleZeroToMax"))
+    {
+        return steppedValueForSegment(segment, currentValue, effectiveConfig, 1, true);
+    }
+    if (mode == QStringLiteral("loopJogMinus")
+        || mode == QStringLiteral("holdLoopJogMinus"))
+    {
+        return steppedValueForSegment(segment, currentValue, effectiveConfig, -1, true);
+    }
+
+    return ButtonStepResult();
+}
+
+QVariant buttonWriteValueForTrigger(
+    const CRuntimeWidget& widget,
+    QWidget* sourceWidget,
+    const QString& segment,
+    const QVariant& currentValue,
+    CWriteAlgorithmController::EWriteTrigger trigger)
+{
+    const QString type = buttonWriteMode(widget);
+    const QVariantMap config = buttonWriteConfig(widget);
+
+    if (type == QStringLiteral("momentary"))
+    {
+        if (trigger == CWriteAlgorithmController::WriteOnPress)
+        {
+            return coerceValueForSegment(segment, 1);
+        }
+        if (trigger == CWriteAlgorithmController::WriteOnRelease)
+        {
+            return coerceValueForSegment(segment, 0);
+        }
+        return QVariant();
+    }
+
+    if (isEventWriteMode(type))
+    {
+        return QVariant();
+    }
+
+    const bool releaseDrivenMode = isReleaseDrivenClickMode(widget, type);
+    if (trigger == CWriteAlgorithmController::WriteOnRelease && !releaseDrivenMode)
+    {
+        return QVariant();
+    }
+    if (trigger != CWriteAlgorithmController::WriteOnClick
+        && trigger != CWriteAlgorithmController::WriteOnRelease)
+    {
+        return QVariant();
+    }
+
+    if (type == QStringLiteral("controlSource"))
+    {
+        const QVariant sourceValue = controlSourceValue(sourceWidget, config);
+        return sourceValue.isValid()
+            ? coerceValueForSegment(segment, sourceValue)
+            : QVariant();
+    }
+
+    if (type == QStringLiteral("setOn"))
+    {
+        return coerceValueForSegment(segment, 1);
+    }
+    if (type == QStringLiteral("setOff"))
+    {
+        return coerceValueForSegment(segment, 0);
+    }
+    if (type == QStringLiteral("toggle") || type == QStringLiteral("toggle2"))
+    {
+        return toggleValueForSegment(segment, currentValue);
+    }
+    if (type == QStringLiteral("cycleState"))
+    {
+        return cyclePictureStateValue(widget, segment, currentValue);
+    }
+    if (type == QStringLiteral("stepAdd") || type == QStringLiteral("stepSub")
+        || type == QStringLiteral("jogPlus") || type == QStringLiteral("jogMinus"))
+    {
+        return stepResultForMode(type, segment, currentValue, config).value;
+    }
+    if (type == QStringLiteral("stepWrapAdd"))
+    {
+        return steppedValueForSegment(segment, currentValue, config, 1, true).value;
+    }
+    if (type == QStringLiteral("stepWrapSub"))
+    {
+        return steppedValueForSegment(segment, currentValue, config, -1, true).value;
+    }
+    if (type == QStringLiteral("loopJogPlus"))
+    {
+        return steppedValueForSegment(segment, currentValue, config, 1, true).value;
+    }
+    if (type == QStringLiteral("loopJogMinus"))
+    {
+        return steppedValueForSegment(segment, currentValue, config, -1, true).value;
+    }
+    if (type == QStringLiteral("setConst") || type == QStringLiteral("writeConstant"))
+    {
+        return coerceValueForSegment(segment, config.value(QStringLiteral("writeValue")));
+    }
+    if (type == QStringLiteral("expr"))
+    {
+        const QString expression = config.value(QStringLiteral("expression")).toString().trimmed();
+        if (!expression.isEmpty())
+        {
+            return coerceValueForSegment(
+                segment,
+                evaluateWriteExpression(expression, sourceWidget, currentValue));
+        }
+    }
+    if (type == QStringLiteral("direct"))
+    {
+        const QVariant directValue = widget.prop(QStringLiteral("value"));
+        if (directValue.isValid())
+        {
+            return coerceValueForSegment(segment, directValue);
+        }
+    }
+
+    if (config.contains(QStringLiteral("writeValue")))
+    {
+        return coerceValueForSegment(segment, config.value(QStringLiteral("writeValue")));
+    }
+    if (type.isEmpty())
+    {
+        return toggleValueForSegment(segment, currentValue);
+    }
+    return QVariant();
+}
+
+} // namespace
+
+CWriteAlgorithmController::CWriteAlgorithmController(QWidget* sourceWidget)
+    : QObject(sourceWidget)
+    , m_pSourceWidget(sourceWidget)
+    , m_pHoldDelayTimer(sourceWidget != NULL ? new QTimer(sourceWidget) : NULL)
+    , m_pRepeatTimer(sourceWidget != NULL ? new QTimer(sourceWidget) : NULL)
+    , m_bPointerPressed(false)
+    , m_iCustomCycleDirection(1)
+{
+    if (m_pHoldDelayTimer != NULL)
+    {
+        m_pHoldDelayTimer->setSingleShot(true);
+        QObject::connect(m_pHoldDelayTimer, &QTimer::timeout, this, [this]() {
+            const bool scheduledMode = isScheduledWriteMode(m_sRepeatMode);
+            if (!scheduledMode && !m_bPointerPressed)
+            {
+                return;
+            }
+            if (!performModeStep(m_sRepeatMode))
+            {
+                stopWriteTimers();
+                return;
+            }
+            if (m_pRepeatTimer != NULL && !m_sRepeatMode.isEmpty())
+            {
+                m_pRepeatTimer->start();
+            }
+        });
+    }
+
+    if (m_pRepeatTimer != NULL)
+    {
+        QObject::connect(m_pRepeatTimer, &QTimer::timeout, this, [this]() {
+            if (!performModeStep(m_sRepeatMode))
+            {
+                stopWriteTimers();
+            }
+        });
+    }
+}
+
+CWriteAlgorithmController::~CWriteAlgorithmController()
+{
+    if (m_bPointerPressed && buttonWriteMode(m_widget) == QStringLiteral("momentary"))
+        writeConfiguredValue(WriteOnRelease);
+    stopWriteTimers();
+}
+
+void CWriteAlgorithmController::setRuntimeWidget(const CRuntimeWidget& widget)
+{
+    m_widget = widget;
+    m_iCustomCycleDirection = 1;
+}
+
+void CWriteAlgorithmController::updateRuntimeProperty(const QString& propertyName, const QVariant& value)
+{
+    QVariantMap props = m_widget.props();
+    props.insert(propertyName, value);
+    m_widget.setProps(props);
+}
+
+void CWriteAlgorithmController::handleClick()
+{
+    const QString mode = buttonWriteMode(m_widget);
+    if (mode.isEmpty())
+    {
+        if (!buttonReleaseOnUpEnabled(m_widget))
+        {
+            writeConfiguredValue(WriteOnClick);
+        }
+        return;
+    }
+
+    if (isHoldWriteMode(mode))
+    {
+        return;
+    }
+
+    if (isManualCustomCycleMode(mode))
+    {
+        performModeStep(mode);
+        return;
+    }
+
+    if (isReleaseDrivenClickMode(m_widget, mode))
+    {
+        return;
+    }
+
+    if (isAutoWriteMode(mode) || isPeriodicWriteMode(mode) || isCycleWriteMode(mode))
+    {
+        return;
+    }
+
+    writeConfiguredValue(WriteOnClick);
+}
+
+void CWriteAlgorithmController::handlePress()
+{
+    m_bPointerPressed = true;
+    writeConfiguredValue(WriteOnPress);
+    startHoldWriteIfNeeded();
+}
+
+void CWriteAlgorithmController::handleRelease()
+{
+    m_bPointerPressed = false;
+    if (isHoldWriteMode(buttonWriteMode(m_widget)))
+    {
+        stopWriteTimers();
+    }
+    writeConfiguredValue(WriteOnRelease);
+}
+
+void CWriteAlgorithmController::handleCancel()
+{
+    const QString mode = buttonWriteMode(m_widget);
+    m_bPointerPressed = false;
+    if (isHoldWriteMode(mode))
+    {
+        stopWriteTimers();
+    }
+    if (mode == QStringLiteral("momentary"))
+    {
+        writeConfiguredValue(WriteOnRelease);
+    }
+}
+
+void CWriteAlgorithmController::writeInteractiveValue(const QVariant& value, EWriteTrigger trigger)
+{
+    updateRuntimeProperty(QStringLiteral("value"), value);
+    if (m_pSourceWidget != NULL)
+    {
+        m_pSourceWidget->setProperty("value", value);
+    }
+    writeConfiguredValue(trigger);
+}
+
+void CWriteAlgorithmController::handleWindowOpen()
+{
+    if (m_bWindowActive) return;
+    m_bWindowActive = true;
+    writeEventModeValue(QStringLiteral("windowOpen"));
+    const QString mode = buttonWriteMode(m_widget);
+    if (isScheduledWriteMode(mode))
+    {
+        startScheduledWrite(mode);
+    }
+}
+
+void CWriteAlgorithmController::handleWindowClose()
+{
+    if (!m_bWindowActive) return;
+    m_bWindowActive = false;
+    m_bPointerPressed = false;
+    stopWriteTimers();
+    writeEventModeValue(QStringLiteral("windowClose"));
+}
+
+void CWriteAlgorithmController::handleBacklightOn()
+{
+    writeEventModeValue(QStringLiteral("backlightOn"));
+}
+
+void CWriteAlgorithmController::handleBacklightOff()
+{
+    writeEventModeValue(QStringLiteral("backlightOff"));
+}
+
+void CWriteAlgorithmController::stopWriteTimers()
+{
+    if (m_pHoldDelayTimer != NULL)
+    {
+        m_pHoldDelayTimer->stop();
+    }
+    if (m_pRepeatTimer != NULL)
+    {
+        m_pRepeatTimer->stop();
+    }
+    m_sRepeatMode.clear();
+}
+
+void CWriteAlgorithmController::startHoldWriteIfNeeded()
+{
+    const QString mode = buttonWriteMode(m_widget);
+    if (!isHoldWriteMode(mode))
+    {
+        return;
+    }
+
+    const QVariantMap config = buttonWriteConfig(m_widget);
+    m_sRepeatMode = mode;
+    if (m_pRepeatTimer != NULL)
+    {
+        m_pRepeatTimer->setInterval(durationMsFromText(config.value(QStringLiteral("speed")).toString(), 100));
+    }
+    if (m_pHoldDelayTimer != NULL)
+    {
+        m_pHoldDelayTimer->start(durationMsFromText(config.value(QStringLiteral("delay")).toString(), 100));
+    }
+}
+
+void CWriteAlgorithmController::startScheduledWrite(const QString& mode)
+{
+    stopWriteTimers();
+
+    const QVariantMap config = buttonWriteConfig(m_widget);
+    m_sRepeatMode = mode;
+    const int interval = scheduledDelayMsFromConfig(config);
+    if (m_pRepeatTimer != NULL)
+    {
+        m_pRepeatTimer->setInterval(interval);
+    }
+    if (m_pHoldDelayTimer == NULL)
+    {
+        if (!performModeStep(mode))
+        {
+            stopWriteTimers();
+            return;
+        }
+        if (m_pRepeatTimer != NULL && isScheduledWriteMode(mode)) {
+            m_pRepeatTimer->start(interval);
+        }
+        return;
+    }
+    m_pHoldDelayTimer->start(interval);
+}
+
+bool CWriteAlgorithmController::performModeStep(const QString& mode)
+{
+    if (mode.isEmpty())
+    {
+        return false;
+    }
+
+    // Common security normally guards mouse gestures. Scheduled write modes
+    // run from timers, so they must enforce the same gate before every write.
+    // Keep scheduled timers alive while blocked so they resume automatically
+    // when the configured enable value becomes active again.
+    if (!commonSecurityAllowsWrite(m_pSourceWidget))
+    {
+        return isScheduledWriteMode(mode);
+    }
+
+    const QVariantMap writeDevice = effectiveWriteDevice(m_widget);
+    const QString segment = buttonWriteSegment(writeDevice);
+    const QString address = buttonWriteAddress(writeDevice, segment);
+    if (segment.isEmpty() || address.isEmpty())
+    {
+        return false;
+    }
+
+    CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+    if (virtualPlcService == NULL)
+    {
+        return isScheduledWriteMode(mode);
+    }
+
+    QVariant currentValue;
+    if (!readWriteTargetValue(virtualPlcService, writeDevice, currentValue))
+    {
+        return isScheduledWriteMode(mode);
+    }
+
+    const QVariantMap config = buttonWriteConfig(m_widget);
+    ButtonStepResult result;
+    if (mode == QStringLiteral("cycleCustom")
+        || mode == QStringLiteral("manualCycleCustom"))
+    {
+        const bool hasMin = hasExplicitConfigValue(config, QStringLiteral("minValue"));
+        const bool hasMax = hasExplicitConfigValue(config, QStringLiteral("maxValue"));
+        if (!hasMin || !hasMax)
+        {
+            return false;
+        }
+        const qlonglong minimum = config.value(QStringLiteral("minValue")).toLongLong();
+        const qlonglong maximum = config.value(QStringLiteral("maxValue")).toLongLong();
+        if (minimum > maximum)
+        {
+            return false;
+        }
+        const qlonglong current = currentValue.toLongLong();
+        if (current >= maximum)
+        {
+            m_iCustomCycleDirection = -1;
+        }
+        else if (current <= minimum)
+        {
+            m_iCustomCycleDirection = 1;
+        }
+        result = steppedValueForSegment(
+            segment,
+            currentValue,
+            config,
+            m_iCustomCycleDirection,
+            false);
+    }
+    else
+    {
+        if (mode == QStringLiteral("periodicToggle"))
+        {
+            result.value = toggleValueForSegment(segment, currentValue);
+            result.valid = true;
+        }
+        else result = stepResultForMode(mode, segment, currentValue, config);
+    }
+    if (!result.valid)
+    {
+        return false;
+    }
+
+    if (result.value == currentValue)
+    {
+        return false;
+    }
+
+    CRuntimeVariableWriteResult writeResult;
+    const bool writeOk = virtualPlcService->queueRuntimeAddressWrite(
+        writeDevice,
+        result.value,
+        writeResult);
+    writeTraceLog(QStringLiteral(
+        "performModeStep | mode=%1 key=%2 current=%3 next=%4 ok=%5 error=%6 fields={%7} writeDevice=%8")
+        .arg(mode,
+            writeVariableKey(segment, address),
+            currentValue.toString(),
+            result.value.toString(),
+            writeOk ? QStringLiteral("true") : QStringLiteral("false"),
+            QString::fromStdString(writeResult.errorCode()),
+            writeDeviceFieldSummary(writeDevice),
+            writeDeviceText(writeDevice)));
+    if (!writeOk)
+    {
+        writeTraceLog(QStringLiteral(
+            "performModeStep runtime write failed | mode=%1 key=%2 error=%3 errorText=%4 fields={%5} writeDevice=%6")
+            .arg(mode,
+                 writeVariableKey(segment, address),
+                 QString::fromStdString(writeResult.errorCode()),
+                 QString::fromStdString(writeResult.errorText()),
+                 writeDeviceFieldSummary(writeDevice),
+                 writeDeviceText(writeDevice)));
+        return isScheduledWriteMode(mode);
+    }
+    invokeBitMacro(m_widget, m_pSourceWidget, currentValue, result.value);
+
+    if (mode == QStringLiteral("cycleCustom")
+        || mode == QStringLiteral("manualCycleCustom"))
+    {
+        const qlonglong minimum = config.value(QStringLiteral("minValue")).toLongLong();
+        const qlonglong maximum = config.value(QStringLiteral("maxValue")).toLongLong();
+        const qlonglong writtenValue = result.value.toLongLong();
+        if (writtenValue >= maximum)
+        {
+            m_iCustomCycleDirection = -1;
+        }
+        else if (writtenValue <= minimum)
+        {
+            m_iCustomCycleDirection = 1;
+        }
+        return mode == QStringLiteral("cycleCustom");
+    }
+
+    if (isCycleWriteMode(mode))
+    {
+        return true;
+    }
+    if (isPeriodicWriteMode(mode))
+    {
+        return true;
+    }
+    if (isAutoWriteMode(mode))
+    {
+        return !result.reachedBoundary;
+    }
+    if (isHoldWriteMode(mode))
+    {
+        return m_bPointerPressed;
+    }
+    return false;
+}
+
+void CWriteAlgorithmController::writeConfiguredValue(EWriteTrigger trigger)
+{
+    const QVariantMap writeDevice = effectiveWriteDevice(m_widget);
+    if (writeDevice.isEmpty())
+    {
+        return;
+    }
+
+    const QString segment = buttonWriteSegment(writeDevice);
+    const QString address = buttonWriteAddress(writeDevice, segment);
+    if (segment.isEmpty() || address.isEmpty())
+    {
+        return;
+    }
+
+    CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+    if (virtualPlcService == NULL)
+    {
+        return;
+    }
+
+    QVariantMap currentValueDevice = writeDevice;
+    const QString currentMode = buttonWriteMode(m_widget);
+    if ((currentMode == QStringLiteral("toggle") || currentMode == QStringLiteral("toggle2"))
+        && writeDevice.value(QStringLiteral("useDiffAddress")).toBool())
+    {
+        const QVariantMap readDevice = m_widget.prop(QStringLiteral("readDevice")).toMap();
+        if (readDevice.value(QStringLiteral("enabled")).toBool()) currentValueDevice = readDevice;
+    }
+    QVariant currentValue;
+    const bool currentValueAvailable = virtualPlcService->readRuntimeAddress(currentValueDevice, currentValue)
+        && currentValue.isValid()
+        && !currentValue.isNull();
+    const bool requiresCurrentValue =
+        writeModeRequiresCurrentValue(buttonWriteMode(m_widget));
+    const bool effectiveCurrentValueAvailable =
+        currentValueAvailable
+        || (requiresCurrentValue
+            && readWriteTargetValue(virtualPlcService, currentValueDevice, currentValue));
+    if (requiresCurrentValue && !effectiveCurrentValueAvailable)
+    {
+        writeTraceLog(QStringLiteral(
+            "writeConfiguredValue skipped | mode=%1 key=%2 reason=current_value_unavailable")
+            .arg(buttonWriteMode(m_widget), writeVariableKey(segment, address)));
+        return;
+    }
+    if (!effectiveCurrentValueAvailable)
+    {
+        currentValue = defaultValueForSegment(segment);
+    }
+
+    const QVariant nextValue = buttonWriteValueForTrigger(
+        m_widget,
+        m_pSourceWidget,
+        segment,
+        currentValue,
+        trigger);
+    if (!nextValue.isValid())
+    {
+        return;
+    }
+
+    const QString mode = buttonWriteMode(m_widget);
+    if ((mode == QStringLiteral("jogPlus") || mode == QStringLiteral("jogMinus"))
+        && nextValue == currentValue)
+    {
+        writeTraceLog(QStringLiteral(
+            "writeConfiguredValue skipped | mode=%1 key=%2 reason=boundary_unchanged value=%3")
+            .arg(mode, writeVariableKey(segment, address), currentValue.toString()));
+        return;
+    }
+
+    CRuntimeVariableWriteResult writeResult;
+    const bool writeOk = virtualPlcService->queueRuntimeAddressWrite(
+        writeDevice,
+        nextValue,
+        writeResult);
+    writeTraceLog(QStringLiteral(
+        "writeConfiguredValue | mode=%1 key=%2 current=%3 next=%4 trigger=%5 ok=%6 error=%7 fields={%8} writeDevice=%9")
+        .arg(buttonWriteMode(m_widget),
+            writeVariableKey(segment, address),
+            currentValue.toString(),
+            nextValue.toString(),
+            QString::number(static_cast<int>(trigger)),
+            writeOk ? QStringLiteral("true") : QStringLiteral("false"),
+            QString::fromStdString(writeResult.errorCode()),
+            writeDeviceFieldSummary(writeDevice),
+            writeDeviceText(writeDevice)));
+    if (writeOk) invokeBitMacro(m_widget, m_pSourceWidget, currentValue, nextValue);
+}
+
+void CWriteAlgorithmController::writeEventModeValue(const QString& expectedMode)
+{
+    const QString mode = buttonWriteMode(m_widget);
+    if (mode != expectedMode)
+    {
+        return;
+    }
+
+    const QVariantMap writeDevice = effectiveWriteDevice(m_widget);
+    if (writeDevice.isEmpty())
+    {
+        return;
+    }
+
+    const QString segment = buttonWriteSegment(writeDevice);
+    const QString address = buttonWriteAddress(writeDevice, segment);
+    if (segment.isEmpty() || address.isEmpty())
+    {
+        return;
+    }
+
+    CVirtualPlcService* virtualPlcService = sharedVirtualPlcService();
+    if (virtualPlcService == NULL)
+    {
+        return;
+    }
+
+    const QVariantMap config = buttonWriteConfig(m_widget);
+    if (!config.contains(QStringLiteral("writeValue")))
+    {
+        return;
+    }
+
+    const QVariant nextValue = coerceValueForSegment(segment, config.value(QStringLiteral("writeValue")));
+    QVariant previousValue;
+    virtualPlcService->readRuntimeAddress(writeDevice, previousValue);
+    CRuntimeVariableWriteResult writeResult;
+    const bool writeOk = virtualPlcService->queueRuntimeAddressWrite(
+        writeDevice,
+        nextValue,
+        writeResult);
+    writeTraceLog(QStringLiteral(
+        "writeEventModeValue | mode=%1 key=%2 next=%3 ok=%4 error=%5")
+        .arg(mode,
+            writeVariableKey(segment, address),
+            nextValue.toString(),
+            writeOk ? QStringLiteral("true") : QStringLiteral("false"),
+            QString::fromStdString(writeResult.errorCode())));
+    if (writeOk) invokeBitMacro(m_widget, m_pSourceWidget, previousValue, nextValue);
+}

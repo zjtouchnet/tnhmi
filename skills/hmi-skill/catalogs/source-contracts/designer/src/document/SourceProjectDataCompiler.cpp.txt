@@ -1,0 +1,419 @@
+#include "document/SourceProjectDataCompiler.h"
+#include "document/CommonFunctionStorage.h"
+
+#include "document/CanonicalJson.h"
+#include "document/SourceProjectDataDocument.h"
+#include "document/SimulationConfigStorage.h"
+#include "database/DesignerSQLiteDatabase.h"
+#include "workspace/SiteSettingsRepository.h"
+
+#include <QCryptographicHash>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) *errorMessage = message;
+    return false;
+}
+
+std::string localBytes(const QString &value)
+{
+    const QByteArray bytes = value.toLocal8Bit();
+    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+}
+
+QString databaseError()
+{
+    std::string message = g_designerSQLiteDatabase.lastError();
+    if (message.empty()) message = g_designerSQLiteDatabase.error();
+    return QString::fromLocal8Bit(message.data(), static_cast<int>(message.size()));
+}
+
+QString sqlText(const QString &value)
+{
+    return QStringLiteral("CAST(X'%1' AS TEXT)")
+        .arg(QString::fromLatin1(value.toUtf8().toHex()));
+}
+
+bool execute(const QString &sql, QString *errorMessage)
+{
+    if (g_designerSQLiteDatabase.execSQL(localBytes(sql), "")) return true;
+    return fail(errorMessage, databaseError());
+}
+
+bool insertSnapshot(
+                    const QString &section,
+                    const QJsonValue &value,
+                    QString *errorMessage)
+{
+    const QByteArray bytes = CanonicalJson::serialize(value);
+    const QString hash = QString::fromLatin1(
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    return execute(QStringLiteral(
+        "INSERT INTO tn_source_project_data "
+        "(section_name, json_text, source_sha256) VALUES (%1, %2, %3)")
+        .arg(sqlText(section),
+             sqlText(QString::fromUtf8(bytes)),
+             sqlText(hash)),
+        errorMessage);
+}
+
+bool compileHistory(const QJsonObject &history,
+                    QString *errorMessage)
+{
+    if (!execute(
+            QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS history_task ("
+                "task_id TEXT PRIMARY KEY,"
+                "task_name TEXT NOT NULL,"
+                "enabled INTEGER NOT NULL DEFAULT 1,"
+                "sample_mode TEXT NOT NULL DEFAULT 'periodic',"
+                "sample_period_ms INTEGER NOT NULL DEFAULT 1000,"
+                "trigger_expression TEXT,"
+                "storage_directory TEXT,"
+                "retention_days INTEGER NOT NULL DEFAULT 30,"
+                "sort_index INTEGER NOT NULL DEFAULT 0)"),
+            errorMessage)
+        || !execute(
+            QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS history_task_point ("
+                "task_id TEXT NOT NULL,"
+                "device_id TEXT NOT NULL,"
+                "point_id TEXT NOT NULL,"
+                "enabled INTEGER NOT NULL DEFAULT 1,"
+                "deadband REAL NOT NULL DEFAULT 0,"
+                "sort_index INTEGER NOT NULL DEFAULT 0,"
+                "PRIMARY KEY(task_id, device_id, point_id))"),
+            errorMessage)
+        || !execute(QStringLiteral("DELETE FROM history_task_point"), errorMessage)
+        || !execute(QStringLiteral("DELETE FROM history_task"), errorMessage)) {
+        return false;
+    }
+
+    const QJsonArray groups = history.value(QStringLiteral("groups")).toArray();
+    for (int groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
+        const QJsonObject group = groups.at(groupIndex).toObject();
+        const QString taskId =
+            group.value(QStringLiteral("groupId")).toString().trimmed();
+        const QJsonObject trigger =
+            group.value(QStringLiteral("trigger")).toObject();
+        const QJsonObject storage =
+            group.value(QStringLiteral("storage")).toObject();
+        const QString insertTask = QStringLiteral(
+            "INSERT INTO history_task "
+            "(task_id, task_name, enabled, sample_mode, sample_period_ms, "
+            "trigger_expression, storage_directory, retention_days, sort_index) "
+            "VALUES (%1, %2, %3, %4, %5, %6, %7, %8, %9)")
+            .arg(sqlText(taskId),
+                 sqlText(group.value(QStringLiteral("name")).toString()))
+            .arg(group.value(QStringLiteral("enabled")).toBool(true) ? 1 : 0)
+            .arg(sqlText(group.value(QStringLiteral("sampleMode"))
+                             .toString(QStringLiteral("periodic"))))
+            .arg(group.value(QStringLiteral("samplePeriodMs")).toInt(1000))
+            .arg(sqlText(trigger.value(QStringLiteral("expression")).toString()),
+                 sqlText(storage.value(QStringLiteral("directory")).toString()))
+            .arg(storage.value(QStringLiteral("retentionDays")).toInt(30))
+            .arg(groupIndex);
+        if (!execute(insertTask, errorMessage)) {
+            return false;
+        }
+
+        const QJsonArray points =
+            group.value(QStringLiteral("points")).toArray();
+        for (int pointIndex = 0; pointIndex < points.size(); ++pointIndex) {
+            const QJsonObject point = points.at(pointIndex).toObject();
+            const QString insertPoint = QStringLiteral(
+                "INSERT INTO history_task_point "
+                "(task_id, device_id, point_id, enabled, deadband, sort_index) "
+                "VALUES (%1, %2, %3, %4, %5, %6)")
+                .arg(sqlText(taskId),
+                     sqlText(point.value(QStringLiteral("deviceId")).toString()),
+                     sqlText(point.value(QStringLiteral("pointId")).toString()))
+                .arg(point.value(QStringLiteral("enabled")).toBool(true) ? 1 : 0)
+                .arg(QString::number(
+                    point.value(QStringLiteral("deadband")).toDouble(), 'g', 17))
+                .arg(pointIndex);
+            if (!execute(insertPoint, errorMessage)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool compileOperationRecordConfiguration(const QJsonObject &settings,
+                                         QString *errorMessage)
+{
+    const QJsonObject config = settings.value(QStringLiteral("operationRecord")).toObject();
+    const QString targetsJson = QString::fromUtf8(
+        QJsonDocument(config.value(QStringLiteral("targets")).toArray())
+            .toJson(QJsonDocument::Compact));
+    if (!execute(QStringLiteral("DROP TABLE IF EXISTS dc_dev_var_ui_sim"), errorMessage)
+        || !execute(
+            QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS runtime_operation_config ("
+                "config_id INTEGER PRIMARY KEY CHECK(config_id=1),"
+                "enabled INTEGER NOT NULL DEFAULT 0,"
+                "auto_new_controls INTEGER NOT NULL DEFAULT 0,"
+                "max_records INTEGER NOT NULL DEFAULT 10000,"
+                "retention_days INTEGER NOT NULL DEFAULT 90,"
+                "full_policy TEXT NOT NULL DEFAULT 'deleteOldest',"
+                "external_target TEXT NOT NULL DEFAULT 'none',"
+                "targets_json TEXT NOT NULL DEFAULT '[]',"
+                "schema_version INTEGER NOT NULL DEFAULT 1)"),
+            errorMessage)
+        || !execute(QStringLiteral("DELETE FROM runtime_operation_config"), errorMessage)) {
+        return false;
+    }
+    return execute(
+        QStringLiteral(
+            "INSERT INTO runtime_operation_config "
+            "(config_id, enabled, auto_new_controls, max_records, retention_days, "
+            "full_policy, external_target, targets_json, schema_version) "
+            "VALUES (1, %1, %2, %3, %4, %5, %6, %7, %8)")
+            .arg(config.value(QStringLiteral("enabled")).toBool() ? 1 : 0)
+            .arg(config.value(QStringLiteral("autoNewControls")).toBool() ? 1 : 0)
+            .arg(config.value(QStringLiteral("maxRecords")).toInt(10000))
+            .arg(config.value(QStringLiteral("retentionDays")).toInt(90))
+            .arg(sqlText(config.value(QStringLiteral("fullPolicy"))
+                             .toString(QStringLiteral("deleteOldest"))),
+                 sqlText(config.value(QStringLiteral("externalTarget"))
+                             .toString(QStringLiteral("none"))),
+                 sqlText(targetsJson))
+            .arg(config.value(QStringLiteral("schemaVersion")).toInt(1)),
+        errorMessage);
+}
+
+bool compileCollectInfoSimulations(const QJsonArray &simulations,
+                                   QString *errorMessage)
+{
+    if (!execute(
+            QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS dc_dev_var_ui_sim ("
+                "dev_id TEXT NOT NULL,"
+                "segment TEXT NOT NULL,"
+                "address TEXT NOT NULL,"
+                "data_type TEXT,"
+                "data_len INTEGER NOT NULL DEFAULT 1,"
+                "bit_start INTEGER NOT NULL DEFAULT -1,"
+                "sim_type TEXT,"
+                "default_value TEXT,"
+                "min TEXT,"
+                "max TEXT,"
+                "float_size INTEGER NOT NULL DEFAULT 0,"
+                "char_size INTEGER NOT NULL DEFAULT 0,"
+                "freq INTEGER NOT NULL DEFAULT 0,"
+                "mode TEXT,"
+                "PRIMARY KEY (dev_id, segment, address, bit_start, data_len))"),
+            errorMessage)
+        || !execute(QStringLiteral("DELETE FROM dc_dev_var_ui_sim"),
+                    errorMessage)) {
+        return false;
+    }
+    for (const QJsonValue &value : simulations) {
+        const QJsonObject record = value.toObject();
+        if (!execute(
+                QStringLiteral(
+                    "INSERT INTO dc_dev_var_ui_sim "
+                    "(dev_id,segment,address,data_type,data_len,bit_start,sim_type,default_value,"
+                    "min,max,float_size,char_size,freq,mode) "
+                    "VALUES(%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14)")
+                    .arg(sqlText(record.value(QStringLiteral("deviceId")).toString()),
+                         sqlText(record.value(QStringLiteral("segment")).toString()),
+                         sqlText(record.value(QStringLiteral("address")).toString()),
+                         sqlText(record.value(QStringLiteral("dataType")).toString()))
+                    .arg(qMax(1, record.value(QStringLiteral("length")).toInt(1)))
+                    .arg(record.value(QStringLiteral("bitStart")).toInt(-1))
+                    .arg(sqlText(record.value(QStringLiteral("simType")).toString()),
+                         sqlText(record.value(QStringLiteral("defaultValue")).toString()),
+                         sqlText(record.value(QStringLiteral("min")).toString()),
+                         sqlText(record.value(QStringLiteral("max")).toString()))
+                    .arg(record.value(QStringLiteral("floatSize")).toInt())
+                    .arg(record.value(QStringLiteral("charSize")).toInt())
+                    .arg(record.value(QStringLiteral("freq")).toInt())
+                    .arg(sqlText(record.value(QStringLiteral("mode")).toString())),
+                errorMessage)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool compilePidLoops(const QJsonArray &loops, QString *errorMessage)
+{
+    if (!execute(
+            QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS pid_loop ("
+                "loop_id TEXT PRIMARY KEY,"
+                "loop_name TEXT NOT NULL,"
+                "enabled INTEGER NOT NULL DEFAULT 0,"
+                "description TEXT,"
+                "algorithm TEXT NOT NULL DEFAULT 'position',"
+                "cycle_ms INTEGER NOT NULL DEFAULT 500,"
+                "direction TEXT NOT NULL DEFAULT 'direct',"
+                "startup_mode TEXT NOT NULL DEFAULT 'auto',"
+                "pv_json TEXT NOT NULL,"
+                "sp_json TEXT NOT NULL,"
+                "out_json TEXT NOT NULL,"
+                "mode_json TEXT NOT NULL,"
+                "manual_output_json TEXT NOT NULL,"
+                "status_output_json TEXT NOT NULL,"
+                "kp REAL NOT NULL DEFAULT 1,"
+                "ti REAL NOT NULL DEFAULT 0,"
+                "td REAL NOT NULL DEFAULT 0,"
+                "derivative_filter REAL NOT NULL DEFAULT 0,"
+                "deadband REAL NOT NULL DEFAULT 0,"
+                "sp_min REAL NOT NULL DEFAULT 0,"
+                "sp_max REAL NOT NULL DEFAULT 100,"
+                "out_min REAL NOT NULL DEFAULT 0,"
+                "out_max REAL NOT NULL DEFAULT 100,"
+                "pv_timeout_ms INTEGER NOT NULL DEFAULT 1500,"
+                "failure_policy TEXT NOT NULL DEFAULT 'hold',"
+                "sort_index INTEGER NOT NULL DEFAULT 0)"),
+            errorMessage)
+        || !execute(QStringLiteral("DELETE FROM pid_loop"), errorMessage)) {
+        return false;
+    }
+
+    const auto jsonText = [](const QJsonValue &value) {
+        return QString::fromUtf8(QJsonDocument(value.toObject())
+                                     .toJson(QJsonDocument::Compact));
+    };
+    for (int index = 0; index < loops.size(); ++index) {
+        const QJsonObject loop = loops.at(index).toObject();
+        const QString sql = QStringLiteral(
+            "INSERT INTO pid_loop (loop_id,loop_name,enabled,description,algorithm,cycle_ms,"
+            "direction,startup_mode,pv_json,sp_json,out_json,mode_json,manual_output_json,"
+            "status_output_json,kp,ti,td,derivative_filter,deadband,sp_min,sp_max,out_min,out_max,"
+            "pv_timeout_ms,failure_policy,sort_index) VALUES ("
+            "%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,"
+            "%22,%23,%24,%25,%26)")
+            .arg(sqlText(loop.value(QStringLiteral("id")).toString()),
+                 sqlText(loop.value(QStringLiteral("name")).toString()))
+            .arg(loop.value(QStringLiteral("enabled")).toBool() ? 1 : 0)
+            .arg(sqlText(loop.value(QStringLiteral("description")).toString()),
+                 sqlText(loop.value(QStringLiteral("algorithm")).toString()))
+            .arg(loop.value(QStringLiteral("cycleMs")).toInt())
+            .arg(sqlText(loop.value(QStringLiteral("direction")).toString()),
+                 sqlText(loop.value(QStringLiteral("startupMode")).toString()),
+                 sqlText(jsonText(loop.value(QStringLiteral("pv")))),
+                 sqlText(jsonText(loop.value(QStringLiteral("sp")))),
+                 sqlText(jsonText(loop.value(QStringLiteral("out")))),
+                 sqlText(jsonText(loop.value(QStringLiteral("mode")))),
+                 sqlText(jsonText(loop.value(QStringLiteral("manualOutput")))),
+                 sqlText(jsonText(loop.value(QStringLiteral("statusOutput")))))
+            .arg(QString::number(loop.value(QStringLiteral("kp")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("ti")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("td")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("derivativeFilter")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("deadband")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("spMin")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("spMax")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("outMin")).toDouble(), 'g', 17))
+            .arg(QString::number(loop.value(QStringLiteral("outMax")).toDouble(), 'g', 17))
+            .arg(loop.value(QStringLiteral("pvTimeoutMs")).toInt())
+            .arg(sqlText(loop.value(QStringLiteral("failurePolicy")).toString()))
+            .arg(index);
+        if (!execute(sql, errorMessage)) return false;
+    }
+    return true;
+}
+}
+
+bool SourceProjectDataCompiler::compile(const QString &projectDataFilePath,
+                                        const QString &xdpFilePath,
+                                        QString *errorMessage)
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    SourceProjectDataDocument document;
+    if (!document.load(projectDataFilePath, errorMessage)) return false;
+    SourceProjectData projectData = document.data();
+    if (QFileInfo::exists(SimulationConfigStorage::filePath(projectDataFilePath))) {
+        if (!SimulationConfigStorage::load(
+                projectDataFilePath, &projectData.collectInfoSimulations, errorMessage)) {
+            return false;
+        }
+    }
+    document.setData(projectData);
+
+    SiteSettingsValueMap settings;
+    ModbusServerMappingList mappings;
+    QJsonArray globalTimers;
+    SiteSettingsRepository sourceRepository(projectDataFilePath);
+    if (!sourceRepository.load(&settings, errorMessage)
+        || !sourceRepository.loadModbusMappings(&mappings, errorMessage)
+        || !sourceRepository.loadGlobalTimers(
+            &globalTimers, nullptr, errorMessage)
+        || !SiteSettingsRepository(xdpFilePath).save(
+            settings, mappings, globalTimers, errorMessage)) {
+        return false;
+    }
+
+    if (!openDesignerSQLiteDatabase(xdpFilePath, false, errorMessage)) return false;
+    // End a transaction left by an interrupted caller before starting the
+    // single transaction used for this complete compiler pass.
+    g_designerSQLiteDatabase.commit();
+    if (!g_designerSQLiteDatabase.beginImmediate()) {
+        return fail(errorMessage, databaseError());
+    }
+
+    QJsonObject root = document.toJson();
+    root.insert(QStringLiteral("collectInfoSimulations"),
+                projectData.collectInfoSimulations);
+    bool success =
+                execute(
+                    QStringLiteral(
+                        "CREATE TABLE IF NOT EXISTS tn_source_project_data ("
+                        "section_name TEXT PRIMARY KEY,"
+                        "json_text TEXT NOT NULL,"
+                        "source_sha256 TEXT NOT NULL)"),
+                    errorMessage)
+                && execute(
+                    QStringLiteral("DELETE FROM tn_source_project_data"),
+                    errorMessage)
+                && insertSnapshot(
+                    QStringLiteral("settings"),
+                    root.value(QStringLiteral("settings")), errorMessage)
+                && insertSnapshot(
+                    QStringLiteral("history"),
+                    root.value(QStringLiteral("history")), errorMessage)
+                && insertSnapshot(
+                    QStringLiteral("events"),
+                    root.value(QStringLiteral("events")), errorMessage)
+                && insertSnapshot(
+                    QStringLiteral("recipes"),
+                    root.value(QStringLiteral("recipes")), errorMessage)
+                && insertSnapshot(
+                    QStringLiteral("collectInfoSimulations"),
+                    root.value(QStringLiteral("collectInfoSimulations")),
+                    errorMessage)
+                && insertSnapshot(
+                    QStringLiteral("pidLoops"),
+                    root.value(QStringLiteral("pidLoops")), errorMessage)
+                && compileHistory(
+                    root.value(QStringLiteral("history")).toObject(),
+                    errorMessage)
+                && compileOperationRecordConfiguration(
+                    root.value(QStringLiteral("settings")).toObject(),
+                    errorMessage)
+                && compileCollectInfoSimulations(
+                    root.value(QStringLiteral("collectInfoSimulations")).toArray(),
+                    errorMessage)
+                && compilePidLoops(
+                    root.value(QStringLiteral("pidLoops")).toArray(),
+                    errorMessage)
+                && insertSnapshot(QStringLiteral("commonFunctions"),
+                                  root.value(QStringLiteral("commonFunctions")), errorMessage)
+                && CommonFunctionStorage::save(projectData.commonFunctions, errorMessage);
+    if (success) {
+        success = g_designerSQLiteDatabase.commit();
+        if (!success) fail(errorMessage, databaseError());
+    } else {
+        g_designerSQLiteDatabase.rollback();
+    }
+    return success;
+}

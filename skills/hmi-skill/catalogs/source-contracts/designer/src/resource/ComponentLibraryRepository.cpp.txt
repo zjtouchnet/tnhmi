@@ -1,0 +1,682 @@
+#include "resource/ComponentLibraryRepository.h"
+
+#include "common/AppResourceHelper.h"
+#include "database/DesignerSQLiteDatabase.h"
+
+#pragma warning(push)
+#pragma warning(disable: 4828)
+#include "eutils_arm_v3.h"
+#pragma warning(pop)
+
+#include <QByteArray>
+#include <QFileInfo>
+#include <QTextCodec>
+
+namespace {
+
+QTextCodec *gbkCodec()
+{
+    static QTextCodec *codec = QTextCodec::codecForName("GBK");
+    return codec;
+}
+
+QString decodeGbkBytes(const QByteArray &bytes)
+{
+    if (bytes.isEmpty()) {
+        return QString();
+    }
+
+    QTextCodec *codec = gbkCodec();
+    return codec == nullptr ? QString::fromLocal8Bit(bytes) : codec->toUnicode(bytes);
+}
+
+QByteArray encodeGbkText(const QString &text)
+{
+    QTextCodec *codec = gbkCodec();
+    return codec == nullptr ? text.toLocal8Bit() : codec->fromUnicode(text);
+}
+
+QString decodeHexBlobText(const std::string &hexText)
+{
+    if (hexText.empty()) {
+        return QString();
+    }
+    return decodeGbkBytes(QByteArray::fromHex(QByteArray(hexText.data(), static_cast<int>(hexText.size()))));
+}
+
+QString fromStdStringLocal(const std::string &text)
+{
+    return QString::fromLocal8Bit(text.data(), static_cast<int>(text.size()));
+}
+
+std::string toStdStringLocal(const QString &text)
+{
+    const QByteArray bytes = text.toLocal8Bit();
+    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+}
+
+QString sqlQuoted(const QString &text)
+{
+    QString value = text;
+    value.replace(QLatin1Char('\''), QStringLiteral("''"));
+    return QStringLiteral("'") + value + QStringLiteral("'");
+}
+
+QString sqlGbkText(const QString &text)
+{
+    const QByteArray bytes = encodeGbkText(text);
+    return QStringLiteral("CAST(X'%1' AS TEXT)").arg(QString::fromLatin1(bytes.toHex().toUpper()));
+}
+
+QString sqliteError(CTNLuaSQLiteUtil &database)
+{
+    std::string message = database.lastError();
+    if (message.empty()) {
+        message = database.error();
+    }
+    return fromStdStringLocal(message);
+}
+
+bool openDatabase(CTNLuaSQLiteUtil &database,
+                  const QString &databasePath,
+                  bool readOnly,
+                  QString *errorMessage)
+{
+    Q_UNUSED(database);
+    return openDesignerSQLiteDatabase(databasePath, readOnly, errorMessage);
+}
+
+bool execSelect(CTNLuaSQLiteUtil &database,
+                const QString &sql,
+                CSelectHelp &help,
+                QString *errorMessage)
+{
+    std::string error;
+    const int result = database.select(toStdStringLocal(sql), "", help, error);
+    if (result >= 0) {
+        return true;
+    }
+
+    if (errorMessage != nullptr) {
+        if (!error.empty()) {
+            *errorMessage = fromStdStringLocal(error);
+        } else {
+            *errorMessage = sqliteError(database);
+        }
+    }
+    return false;
+}
+
+bool execSql(CTNLuaSQLiteUtil &database,
+             const QString &sql,
+             QString *errorMessage)
+{
+    if (database.execSQL(toStdStringLocal(sql), "")) {
+        return true;
+    }
+
+    if (errorMessage != nullptr) {
+        *errorMessage = sqliteError(database);
+    }
+    return false;
+}
+
+bool execScalarInt(CTNLuaSQLiteUtil &database,
+                   const QString &sql,
+                   int *value,
+                   QString *errorMessage)
+{
+    CSelectHelp help;
+    if (!execSelect(database, sql, help, errorMessage)) {
+        return false;
+    }
+    if (help.size() <= 0) {
+        if (value != nullptr) {
+            *value = 0;
+        }
+        return true;
+    }
+
+    if (value != nullptr) {
+        *value = help.valueInt(0, 0, 0);
+    }
+    return true;
+}
+
+int parseSortValue(const QString &text)
+{
+    bool ok = false;
+    int value = text.trimmed().toInt(&ok);
+    return ok ? value : 0;
+}
+
+ComponentLibraryFunctionRecord functionRecordFromHelp(CSelectHelp &help, int row)
+{
+    ComponentLibraryFunctionRecord record;
+    record.functionKey = fromStdStringLocal(help.valueString(row, "function_key"));
+    record.info = decodeHexBlobText(help.valueString(row, "info_hex"));
+    record.param = fromStdStringLocal(help.valueString(row, "param"));
+    record.subType = fromStdStringLocal(help.valueString(row, "sub_type"));
+    record.defaultValue = decodeHexBlobText(help.valueString(row, "default_v_hex"));
+    record.comFuncType = fromStdStringLocal(help.valueString(row, "com_func_type"));
+    record.fromType = fromStdStringLocal(help.valueString(row, "from_type"));
+    record.returnType = fromStdStringLocal(help.valueString(row, "return_value"));
+    record.script = decodeHexBlobText(help.valueString(row, "script_hex"));
+    record.failPolicy = fromStdStringLocal(help.valueString(row, "fail"));
+    record.returnMultiple = decodeHexBlobText(help.valueString(row, "return_mult_hex"));
+    record.tipMessage = decodeHexBlobText(help.valueString(row, "tip_msg_hex"));
+    return record;
+}
+
+}  // namespace
+
+QString ComponentLibraryRepository::defaultDatabasePath() const
+{
+    return AppResourceHelper::resolveIniDataPath(QStringLiteral("script_template.db"));
+}
+
+QVector<ComponentLibraryRootType> ComponentLibraryRepository::loadRootTypes(QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    QVector<ComponentLibraryRootType> records;
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return records;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, true, errorMessage)) {
+        return records;
+    }
+
+    CSelectHelp help;
+    if (!execSelect(database,
+                    QStringLiteral("SELECT com_func_type, hex(CAST(com_func_name AS BLOB)) AS com_func_name_hex "
+                                   "FROM ui_com_func_type ORDER BY com_func_type"),
+                    help,
+                    errorMessage)) {
+        return records;
+    }
+
+    int row = 0;
+    for (row = 0; row < help.size(); ++row) {
+        ComponentLibraryRootType record;
+        record.comFuncType = fromStdStringLocal(help.valueString(row, "com_func_type"));
+        record.name = decodeHexBlobText(help.valueString(row, "com_func_name_hex"));
+        records.push_back(record);
+    }
+    return records;
+}
+
+QVector<ComponentLibrarySubType> ComponentLibraryRepository::loadSubTypes(QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    QVector<ComponentLibrarySubType> records;
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return records;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, true, errorMessage)) {
+        return records;
+    }
+
+    CSelectHelp help;
+    if (!execSelect(database,
+                    QStringLiteral("SELECT sub_type, hex(CAST(sub_name AS BLOB)) AS sub_name_hex, "
+                                   "com_func_type, parent_sub_type, sort "
+                                   "FROM ui_com_func_sub_type "
+                                   "ORDER BY CAST(COALESCE(NULLIF(sort, ''), '0') AS INTEGER), sub_type"),
+                    help,
+                    errorMessage)) {
+        return records;
+    }
+
+    int row = 0;
+    for (row = 0; row < help.size(); ++row) {
+        ComponentLibrarySubType record;
+        record.subType = fromStdStringLocal(help.valueString(row, "sub_type"));
+        record.name = decodeHexBlobText(help.valueString(row, "sub_name_hex"));
+        record.comFuncType = fromStdStringLocal(help.valueString(row, "com_func_type"));
+        record.parentSubType = fromStdStringLocal(help.valueString(row, "parent_sub_type")).trimmed();
+        record.sortOrder = parseSortValue(fromStdStringLocal(help.valueString(row, "sort")));
+        records.push_back(record);
+    }
+    return records;
+}
+
+QVector<ComponentLibraryFunctionRecord> ComponentLibraryRepository::loadFunctions(const QString &comFuncType,
+                                                                                  const QString &subType,
+                                                                                  QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    QVector<ComponentLibraryFunctionRecord> records;
+    const QString trimmedComFuncType = comFuncType.trimmed();
+    if (trimmedComFuncType.isEmpty()) {
+        return records;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return records;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, true, errorMessage)) {
+        return records;
+    }
+
+    QString sql = QStringLiteral(
+        "SELECT [function] AS function_key, hex(CAST(info AS BLOB)) AS info_hex, param, sub_type, "
+        "hex(CAST(default_v AS BLOB)) AS default_v_hex, com_func_type, from_type, "
+        "[return] AS return_value, hex(CAST(script AS BLOB)) AS script_hex, fail, "
+        "hex(CAST(return_mult AS BLOB)) AS return_mult_hex, hex(CAST(tip_msg AS BLOB)) AS tip_msg_hex "
+        "FROM ui_com_func WHERE com_func_type = %1")
+        .arg(sqlQuoted(trimmedComFuncType));
+    if (!subType.trimmed().isEmpty()) {
+        sql += QStringLiteral(" AND sub_type = %1").arg(sqlQuoted(subType.trimmed()));
+    }
+    sql += QStringLiteral(" ORDER BY [function]");
+
+    CSelectHelp help;
+    if (!execSelect(database, sql, help, errorMessage)) {
+        return records;
+    }
+
+    int row = 0;
+    for (row = 0; row < help.size(); ++row) {
+        records.push_back(functionRecordFromHelp(help, row));
+    }
+    return records;
+}
+
+bool ComponentLibraryRepository::loadFunction(const QString &functionKey,
+                                              ComponentLibraryFunctionRecord *record,
+                                              QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedFunctionKey = functionKey.trimmed();
+    if (trimmedFunctionKey.isEmpty() || record == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Function key is empty.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, true, errorMessage)) {
+        return false;
+    }
+
+    const QString sql = QStringLiteral(
+        "SELECT [function] AS function_key, hex(CAST(info AS BLOB)) AS info_hex, param, sub_type, "
+        "hex(CAST(default_v AS BLOB)) AS default_v_hex, com_func_type, from_type, "
+        "[return] AS return_value, hex(CAST(script AS BLOB)) AS script_hex, fail, "
+        "hex(CAST(return_mult AS BLOB)) AS return_mult_hex, hex(CAST(tip_msg AS BLOB)) AS tip_msg_hex "
+        "FROM ui_com_func WHERE [function] = %1 LIMIT 1")
+        .arg(sqlQuoted(trimmedFunctionKey));
+
+    CSelectHelp help;
+    if (!execSelect(database, sql, help, errorMessage)) {
+        return false;
+    }
+    if (help.size() <= 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Function not found: %1").arg(trimmedFunctionKey);
+        }
+        return false;
+    }
+
+    *record = functionRecordFromHelp(help, 0);
+    return true;
+}
+
+bool ComponentLibraryRepository::saveRootType(const QString &originalComFuncType,
+                                              const ComponentLibraryRootType &record,
+                                              QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedOriginal = originalComFuncType.trimmed();
+    const QString trimmedType = record.comFuncType.trimmed();
+    if (trimmedType.isEmpty() || record.name.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Type key and name are required.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, false, errorMessage)) {
+        return false;
+    }
+    if (!database.begin()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = sqliteError(database);
+        }
+        return false;
+    }
+
+    bool success = false;
+    do {
+        QString sql;
+        if (trimmedOriginal.isEmpty()) {
+            sql = QStringLiteral("INSERT INTO ui_com_func_type (com_func_type, com_func_name) VALUES (%1, %2)")
+                      .arg(sqlQuoted(trimmedType), sqlGbkText(record.name));
+        } else {
+            sql = QStringLiteral("UPDATE ui_com_func_type SET com_func_type = %1, com_func_name = %2 WHERE com_func_type = %3")
+                      .arg(sqlQuoted(trimmedType), sqlGbkText(record.name), sqlQuoted(trimmedOriginal));
+        }
+        if (!execSql(database, sql, errorMessage)) {
+            break;
+        }
+
+        if (!trimmedOriginal.isEmpty() && trimmedOriginal != trimmedType) {
+            sql = QStringLiteral("UPDATE ui_com_func_sub_type SET com_func_type = %1 WHERE com_func_type = %2")
+                      .arg(sqlQuoted(trimmedType), sqlQuoted(trimmedOriginal));
+            if (!execSql(database, sql, errorMessage)) {
+                break;
+            }
+
+            sql = QStringLiteral("UPDATE ui_com_func SET com_func_type = %1 WHERE com_func_type = %2")
+                      .arg(sqlQuoted(trimmedType), sqlQuoted(trimmedOriginal));
+            if (!execSql(database, sql, errorMessage)) {
+                break;
+            }
+        }
+
+        success = true;
+    } while (false);
+
+    if (!success) {
+        database.rollback();
+        return false;
+    }
+    if (!database.commit()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = sqliteError(database);
+        }
+        database.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool ComponentLibraryRepository::saveSubType(const QString &originalSubType,
+                                             const ComponentLibrarySubType &record,
+                                             QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedOriginal = originalSubType.trimmed();
+    const QString trimmedSubType = record.subType.trimmed();
+    const QString trimmedComFuncType = record.comFuncType.trimmed();
+    if (trimmedSubType.isEmpty() || trimmedComFuncType.isEmpty() || record.name.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Subtype key, type and name are required.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, false, errorMessage)) {
+        return false;
+    }
+    if (!database.begin()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = sqliteError(database);
+        }
+        return false;
+    }
+
+    bool success = false;
+    do {
+        QString sql;
+        if (trimmedOriginal.isEmpty()) {
+            sql = QStringLiteral(
+                      "INSERT INTO ui_com_func_sub_type (sub_type, sub_name, com_func_type, parent_sub_type, sort) "
+                      "VALUES (%1, %2, %3, %4, %5)")
+                      .arg(sqlQuoted(trimmedSubType),
+                           sqlGbkText(record.name),
+                           sqlQuoted(trimmedComFuncType),
+                           sqlQuoted(record.parentSubType.trimmed()),
+                           sqlQuoted(QString::number(record.sortOrder)));
+        } else {
+            sql = QStringLiteral(
+                      "UPDATE ui_com_func_sub_type "
+                      "SET sub_type = %1, sub_name = %2, parent_sub_type = %3, sort = %4 "
+                      "WHERE sub_type = %5")
+                      .arg(sqlQuoted(trimmedSubType),
+                           sqlGbkText(record.name),
+                           sqlQuoted(record.parentSubType.trimmed()),
+                           sqlQuoted(QString::number(record.sortOrder)),
+                           sqlQuoted(trimmedOriginal));
+        }
+        if (!execSql(database, sql, errorMessage)) {
+            break;
+        }
+
+        if (!trimmedOriginal.isEmpty() && trimmedOriginal != trimmedSubType) {
+            sql = QStringLiteral("UPDATE ui_com_func_sub_type SET parent_sub_type = %1 WHERE parent_sub_type = %2")
+                      .arg(sqlQuoted(trimmedSubType), sqlQuoted(trimmedOriginal));
+            if (!execSql(database, sql, errorMessage)) {
+                break;
+            }
+
+            sql = QStringLiteral("UPDATE ui_com_func SET sub_type = %1 WHERE sub_type = %2")
+                      .arg(sqlQuoted(trimmedSubType), sqlQuoted(trimmedOriginal));
+            if (!execSql(database, sql, errorMessage)) {
+                break;
+            }
+        }
+
+        success = true;
+    } while (false);
+
+    if (!success) {
+        database.rollback();
+        return false;
+    }
+    if (!database.commit()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = sqliteError(database);
+        }
+        database.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool ComponentLibraryRepository::deleteRootType(const QString &comFuncType,
+                                                QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedComFuncType = comFuncType.trimmed();
+    if (trimmedComFuncType.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Type key is empty.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, false, errorMessage)) {
+        return false;
+    }
+
+    return execSql(database,
+                   QStringLiteral("DELETE FROM ui_com_func_type WHERE com_func_type = %1")
+                       .arg(sqlQuoted(trimmedComFuncType)),
+                   errorMessage);
+}
+
+bool ComponentLibraryRepository::deleteSubType(const QString &subType,
+                                               QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedSubType = subType.trimmed();
+    if (trimmedSubType.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Subtype key is empty.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, false, errorMessage)) {
+        return false;
+    }
+
+    return execSql(database,
+                   QStringLiteral("DELETE FROM ui_com_func_sub_type WHERE sub_type = %1")
+                       .arg(sqlQuoted(trimmedSubType)),
+                   errorMessage);
+}
+
+bool ComponentLibraryRepository::saveFunction(const QString &originalFunctionKey,
+                                              const ComponentLibraryFunctionRecord &record,
+                                              QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedOriginal = originalFunctionKey.trimmed();
+    const QString trimmedFunctionKey = record.functionKey.trimmed();
+    const QString trimmedComFuncType = record.comFuncType.trimmed();
+    if (trimmedFunctionKey.isEmpty() || trimmedComFuncType.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Function key and type are required.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, false, errorMessage)) {
+        return false;
+    }
+
+    QString sql;
+    if (trimmedOriginal.isEmpty()) {
+        sql = QStringLiteral(
+                  "INSERT INTO ui_com_func ([function], info, param, sub_type, default_v, com_func_type, from_type, [return], script, fail, return_mult, tip_msg) "
+                  "VALUES (%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12)")
+                  .arg(sqlQuoted(trimmedFunctionKey),
+                       sqlGbkText(record.info),
+                       sqlQuoted(record.param.trimmed()),
+                       sqlQuoted(record.subType.trimmed()),
+                       sqlGbkText(record.defaultValue),
+                       sqlQuoted(trimmedComFuncType),
+                       sqlQuoted(record.fromType.trimmed()),
+                       sqlQuoted(record.returnType.trimmed()),
+                       sqlGbkText(record.script),
+                       sqlQuoted(record.failPolicy.trimmed()),
+                       sqlGbkText(record.returnMultiple),
+                       sqlGbkText(record.tipMessage));
+    } else {
+        sql = QStringLiteral(
+                  "UPDATE ui_com_func "
+                  "SET [function] = %1, info = %2, param = %3, sub_type = %4, default_v = %5, com_func_type = %6, "
+                  "from_type = %7, [return] = %8, script = %9, fail = %10, return_mult = %11, tip_msg = %12 "
+                  "WHERE [function] = %13")
+                  .arg(sqlQuoted(trimmedFunctionKey),
+                       sqlGbkText(record.info),
+                       sqlQuoted(record.param.trimmed()),
+                       sqlQuoted(record.subType.trimmed()),
+                       sqlGbkText(record.defaultValue),
+                       sqlQuoted(trimmedComFuncType),
+                       sqlQuoted(record.fromType.trimmed()),
+                       sqlQuoted(record.returnType.trimmed()),
+                       sqlGbkText(record.script),
+                       sqlQuoted(record.failPolicy.trimmed()),
+                       sqlGbkText(record.returnMultiple),
+                       sqlGbkText(record.tipMessage),
+                       sqlQuoted(trimmedOriginal));
+    }
+
+    return execSql(database, sql, errorMessage);
+}
+
+bool ComponentLibraryRepository::deleteFunction(const QString &functionKey,
+                                                QString *errorMessage) const
+{
+    DesignerDatabaseOperationGuard databaseOperationGuard;
+    const QString trimmedFunctionKey = functionKey.trimmed();
+    if (trimmedFunctionKey.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Function key is empty.");
+        }
+        return false;
+    }
+
+    const QString databasePath = defaultDatabasePath();
+    if (!QFileInfo::exists(databasePath)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Component library database not found: %1").arg(databasePath);
+        }
+        return false;
+    }
+
+    CTNLuaSQLiteUtil &database = g_designerSQLiteDatabase;
+    if (!openDatabase(database, databasePath, false, errorMessage)) {
+        return false;
+    }
+
+    return execSql(database,
+                   QStringLiteral("DELETE FROM ui_com_func WHERE [function] = %1")
+                       .arg(sqlQuoted(trimmedFunctionKey)),
+                   errorMessage);
+}

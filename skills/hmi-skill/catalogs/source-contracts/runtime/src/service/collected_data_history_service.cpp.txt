@@ -1,0 +1,223 @@
+#include "service/collected_data_history_service.h"
+
+#include "database/project_db.h"
+#include "database/baselib_bridge.h"
+#include "database/sqlite_session.h"
+#include "document/runtime_project.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+namespace {
+QString setting(CProjectDb& db, const char* key, const QString& fallback) {
+    std::string value, error;
+    if (!db.loadSiteSetting(key, value, error)) return fallback;
+    const QString text = QString::fromStdString(value).trimmed();
+    return text.isEmpty() ? fallback : text;
+}
+QString escapeSql(const QString& value) { QString v=value; return v.replace("'", "''"); }
+}
+
+CCollectedDataHistoryService::CCollectedDataHistoryService(const CRuntimeProject& project)
+    : m_projectPath(QString::fromStdString(project.projectPath()))
+{
+    CProjectDb db;
+    const QString configured = db.open(project.projectPath()) ? setting(db, "data_save_directory", QStringLiteral("data")) : QStringLiteral("data");
+    m_dataDirectory = QDir::cleanPath(QDir::isRelativePath(configured)
+        ? QCoreApplication::applicationDirPath() + QLatin1Char('/') + configured : configured);
+
+    const RuntimeCollectedVariableRecordList& records = project.collectedVariableRecords();
+    for (const RuntimeCollectedVariableRecord& record : records)
+    {
+        const QString variableId = record.reportVariableId.trimmed();
+        const QString segment = record.segment.trimmed();
+        const QString address = record.address.trimmed();
+        if (!record.manuallyConfigured
+            || (record.reportCycleMs <= 0 && !record.changeReportEnabled)
+            || variableId.isEmpty() || segment.isEmpty() || address.isEmpty()
+            || m_segmentAddressByVariableId.contains(variableId))
+        {
+            continue;
+        }
+        m_segmentAddressByVariableId.insert(variableId, qMakePair(segment, address));
+    }
+}
+
+QString CCollectedDataHistoryService::dataDirectory() const { return m_dataDirectory; }
+
+QVector<CollectedDataHistoryRow> CCollectedDataHistoryService::query(
+    const QStringList& variableIds, const QDateTime& begin, const QDateTime& end,
+    int limit, int offset, int* totalRows, QString* errorMessage,
+    const std::atomic_bool* cancelRequested,
+    const std::function<void(int, int)>& progress) const
+{
+    QVector<CollectedDataHistoryRow> rows;
+    if (totalRows) *totalRows = 0;
+    if (errorMessage) errorMessage->clear();
+    if (variableIds.isEmpty() || !begin.isValid() || !end.isValid() || begin > end) return rows;
+    QStringList escaped; for (const QString& id : variableIds) escaped << QStringLiteral("'%1'").arg(escapeSql(id));
+    const QString where = QStringLiteral("var_id in (%1) and pick_time>='%2' and pick_time<='%3'")
+        .arg(escaped.join(','), begin.toString("yyyy-MM-dd HH:mm:ss.zzz"), end.toString("yyyy-MM-dd HH:mm:ss.zzz"));
+    const QDate first=begin.date(), last=end.date();
+    const int dayCount = first.daysTo(last) + 1;
+    int dayIndex = 0;
+    int remainingOffset = qMax(0, offset);
+    int remainingLimit = qMax(0, limit);
+    for (QDate day=last; day>=first; day=day.addDays(-1)) {
+        if (cancelRequested != NULL && cancelRequested->load()) break;
+        if (progress) progress(dayIndex++, dayCount);
+        const QString file=QDir(m_dataDirectory).filePath(QStringLiteral("dc_db_%1.db").arg(day.toString("yyyyMMdd")));
+        if (!QFileInfo::exists(file)) continue;
+        CSqliteSession session; if (!session.openReadonly(file.toUtf8().toStdString())) { if (errorMessage) *errorMessage=QString::fromStdString(session.lastError()); continue; }
+        CSelectHelp countHelp;
+        int fileRows = 0;
+        const int countResult = session.select(
+            QStringLiteral("select count(*) as total from dc_data where %1")
+                .arg(where).toUtf8().toStdString(), countHelp);
+        if (countResult < 0)
+        {
+            if (errorMessage) *errorMessage = QString::fromStdString(session.lastError());
+            return rows;
+        }
+        if (countHelp.size() > 0)
+        {
+            fileRows = countHelp.valueInt(0,"total");
+            if (totalRows) *totalRows += fileRows;
+        }
+        if (remainingLimit <= 0 || remainingOffset >= fileRows)
+        {
+            remainingOffset = qMax(0, remainingOffset - fileRows);
+            continue;
+        }
+        CSelectHelp help;
+        const int fileLimit = qMin(remainingLimit, fileRows - remainingOffset);
+        const QString sql=QStringLiteral(
+            "select var_id,var_name,pick_time,value from dc_data where %1 "
+            "order by pick_time desc limit %2 offset %3")
+            .arg(where).arg(fileLimit).arg(remainingOffset);
+        if (session.select(sql.toUtf8().toStdString(), help) < 0)
+        {
+            if (errorMessage) *errorMessage = QString::fromStdString(session.lastError());
+            return rows;
+        }
+        for (int i = 0; i < help.size(); ++i)
+        {
+            CollectedDataHistoryRow row;
+            row.variableId = QString::fromStdString(help.valueString(i, "var_id"));
+            row.variableName = QString::fromStdString(help.valueString(i, "var_name"));
+            const auto address = m_segmentAddressByVariableId.constFind(row.variableId);
+            if (address != m_segmentAddressByVariableId.constEnd())
+            {
+                row.segment = address.value().first;
+                row.address = address.value().second;
+            }
+            row.pickTime = QDateTime::fromString(
+                QString::fromStdString(help.valueString(i, "pick_time")),
+                "yyyy-MM-dd HH:mm:ss.zzz");
+            row.value = QString::fromStdString(help.valueString(i, "value"));
+            rows.push_back(row);
+        }
+        remainingLimit -= help.size();
+        remainingOffset = 0;
+    }
+    if (progress) progress(dayCount, dayCount);
+    return rows;
+}
+
+bool CCollectedDataHistoryService::visitRows(
+    const QStringList& variableIds, const QDateTime& begin, const QDateTime& end,
+    int batchSize,
+    const std::function<bool(const QVector<CollectedDataHistoryRow>&)>& visitor,
+    int* totalRows, QString* errorMessage,
+    const std::atomic_bool* cancelRequested,
+    const std::function<void(int, int)>& progress) const
+{
+    if (totalRows) *totalRows = 0;
+    if (errorMessage) errorMessage->clear();
+    if (variableIds.isEmpty() || !begin.isValid() || !end.isValid() || begin > end || !visitor)
+        return false;
+
+    QStringList escaped;
+    for (const QString& id : variableIds)
+        escaped << QStringLiteral("'%1'").arg(escapeSql(id));
+    const QString where = QStringLiteral("var_id in (%1) and pick_time>='%2' and pick_time<='%3'")
+        .arg(escaped.join(','), begin.toString("yyyy-MM-dd HH:mm:ss.zzz"),
+             end.toString("yyyy-MM-dd HH:mm:ss.zzz"));
+    const QDate first = begin.date();
+    const QDate last = end.date();
+    const int boundedBatchSize = qBound(100, batchSize, 5000);
+    int processedRows = 0;
+
+    for (QDate day = first; day <= last; day = day.addDays(1))
+    {
+        if (cancelRequested != NULL && cancelRequested->load())
+            return false;
+        const QString file = QDir(m_dataDirectory).filePath(
+            QStringLiteral("dc_db_%1.db").arg(day.toString("yyyyMMdd")));
+        if (!QFileInfo::exists(file))
+            continue;
+        CSqliteSession session;
+        if (!session.openReadonly(file.toUtf8().toStdString()))
+        {
+            if (errorMessage) *errorMessage = QString::fromStdString(session.lastError());
+            continue;
+        }
+        CSelectHelp countHelp;
+        int fileRows = 0;
+        const int countResult = session.select(
+            QStringLiteral("select count(*) as total from dc_data where %1")
+                .arg(where).toUtf8().toStdString(), countHelp);
+        if (countResult < 0)
+        {
+            if (errorMessage) *errorMessage = QString::fromStdString(session.lastError());
+            return false;
+        }
+        if (countHelp.size() > 0)
+        {
+            fileRows = countHelp.valueInt(0, "total");
+            if (totalRows) *totalRows += fileRows;
+        }
+        for (int fileOffset = 0; fileOffset < fileRows; fileOffset += boundedBatchSize)
+        {
+            if (cancelRequested != NULL && cancelRequested->load())
+                return false;
+            CSelectHelp help;
+            const QString sql = QStringLiteral(
+                "select var_id,var_name,pick_time,value from dc_data where %1 "
+                "order by pick_time limit %2 offset %3")
+                .arg(where).arg(boundedBatchSize).arg(fileOffset);
+            if (session.select(sql.toUtf8().toStdString(), help) < 0)
+            {
+                if (errorMessage) *errorMessage = QString::fromStdString(session.lastError());
+                return false;
+            }
+            QVector<CollectedDataHistoryRow> batch;
+            batch.reserve(help.size());
+            for (int rowIndex = 0; rowIndex < help.size(); ++rowIndex)
+            {
+                CollectedDataHistoryRow row;
+                row.variableId = QString::fromStdString(help.valueString(rowIndex, "var_id"));
+                row.variableName = QString::fromStdString(help.valueString(rowIndex, "var_name"));
+                const auto address = m_segmentAddressByVariableId.constFind(row.variableId);
+                if (address != m_segmentAddressByVariableId.constEnd())
+                {
+                    row.segment = address.value().first;
+                    row.address = address.value().second;
+                }
+                row.pickTime = QDateTime::fromString(
+                    QString::fromStdString(help.valueString(rowIndex, "pick_time")),
+                    "yyyy-MM-dd HH:mm:ss.zzz");
+                row.value = QString::fromStdString(help.valueString(rowIndex, "value"));
+                batch.push_back(row);
+            }
+            if (!batch.isEmpty() && !visitor(batch))
+                return false;
+            processedRows += batch.size();
+            if (progress)
+                progress(processedRows, totalRows == NULL ? 0 : *totalRows);
+        }
+    }
+    if (progress)
+        progress(processedRows, totalRows == NULL ? processedRows : *totalRows);
+    return cancelRequested == NULL || !cancelRequested->load();
+}

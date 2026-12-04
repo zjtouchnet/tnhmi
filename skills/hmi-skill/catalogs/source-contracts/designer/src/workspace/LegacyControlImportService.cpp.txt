@@ -1,0 +1,2705 @@
+#include "workspace/LegacyControlImportService.h"
+
+#include "editor/WidgetDefaults.h"
+
+#pragma warning(push)
+#pragma warning(disable: 4828)
+#include "eutils_arm_v3.h"
+#pragma warning(pop)
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QSet>
+#include <QTextCodec>
+#include <QtGlobal>
+
+namespace {
+
+QString value(const QHash<QString, QString> &properties, const char *key)
+{
+    return properties.value(QString::fromLatin1(key)).trimmed();
+}
+
+bool oldBool(const QString &text, bool fallback)
+{
+    const QString normalized = text.trimmed().toLower();
+    if (normalized == QStringLiteral("1") || normalized == QStringLiteral("true") || normalized == QStringLiteral("yes")) return true;
+    if (normalized == QStringLiteral("0") || normalized == QStringLiteral("false") || normalized == QStringLiteral("no")) return false;
+    return fallback;
+}
+
+QString oldColor(const QString &text)
+{
+    const QString normalized = text.trimmed();
+    if (normalized.startsWith(QLatin1Char('#'))) return normalized;
+    bool ok = false;
+    const uint color = normalized.toUInt(&ok, 0);
+    if (!ok || color == 0xffffffffU) return QString();
+    // An .xui file is not a raw MFC property bag.  Before the legacy
+    // designer writes it, CDiagramEditor::ConvertColorToQT converts every
+    // `color` and `brush` field from Windows COLORREF (0x00BBGGRR) into Qt
+    // RGB (0x00RRGGBB).  The old runtime converts those fields back on load.
+    // Reading the exported number as COLORREF here would swap red and blue a
+    // second time.  Keep the target's normal #RRGGBB representation; explicit
+    // transparent properties are written separately as #00000000.
+    return QStringLiteral("#%1%2%3")
+        .arg((color >> 16) & 0xff, 2, 16, QLatin1Char('0'))
+        .arg((color >> 8) & 0xff, 2, 16, QLatin1Char('0'))
+        .arg(color & 0xff, 2, 16, QLatin1Char('0')).toUpper();
+}
+
+QString oldNonZeroColor(const QString &text)
+{
+    bool ok = false;
+    if (text.trimmed().toUInt(&ok, 0) == 0U && ok) return QString();
+    return oldColor(text);
+}
+
+QString legacyText(const QByteArray &bytes)
+{
+    if (bytes.isEmpty()) return QString();
+    const QString utf8 = QString::fromUtf8(bytes);
+    if (!utf8.contains(QChar::ReplacementCharacter)) return utf8;
+
+    // XUI value tables were written by the old local-8-bit runtime.  Their
+    // Chinese captions are commonly GBK/GB18030, while newer projects use
+    // UTF-8.  Keep valid UTF-8 intact and only fall back when decoding proves
+    // invalid, so both project generations import correctly.
+    QTextCodec *codec = QTextCodec::codecForName("GB18030");
+    return codec != nullptr ? codec->toUnicode(bytes) : utf8;
+}
+
+std::string localByteString(const QString &text)
+{
+    const QByteArray bytes = text.toLocal8Bit();
+    return std::string(bytes.constData(), static_cast<size_t>(bytes.size()));
+}
+
+QString localString(const std::string &text)
+{
+    return QString::fromLocal8Bit(text.data(), static_cast<int>(text.size()));
+}
+
+QList<QByteArray> splitLegacyFields(const QByteArray &source, char separator)
+{
+    QList<QByteArray> fields;
+    int begin = 0;
+    while (begin <= source.size()) {
+        const int end = source.indexOf(separator, begin);
+        if (end < 0) {
+            fields.push_back(source.mid(begin));
+            break;
+        }
+        fields.push_back(source.mid(begin, end - begin));
+        begin = end + 1;
+    }
+    return fields;
+}
+
+bool decodeLegacyPictureMovie(const QString &encoded, QVariantList *states, int *intervalMs)
+{
+    if (states == nullptr || intervalMs == nullptr || encoded.trimmed().isEmpty()) {
+        return false;
+    }
+    states->clear();
+    CIntent intent;
+    intent.fromZstdString(localByteString(encoded));
+    CSelectHelp frames;
+    if (!intent.getHelp("pic_dyn", frames) || frames.size() <= 0) {
+        return false;
+    }
+    for (int index = 0; index < frames.size(); ++index) {
+        const QString source = localString(frames.valueString(index, "pic_path")).trimmed();
+        if (source.isEmpty()) {
+            continue;
+        }
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), QString::number(states->size()));
+        state.insert(QStringLiteral("imageSource"), source);
+        state.insert(QStringLiteral("isDefault"), states->isEmpty());
+        states->push_back(state);
+    }
+    if (states->isEmpty()) {
+        return false;
+    }
+    // CTNImage treats 100ms and every smaller/invalid value as 100ms.
+    const int legacyInterval = intent.getInt("loop_interval");
+    *intervalMs = legacyInterval <= 100 ? 100 : legacyInterval;
+    return true;
+}
+
+QString brushPrimaryColor(const QString &brush)
+{
+    const QStringList parts = brush.split(QChar(0x05));
+    return parts.size() > 1 ? oldColor(parts.at(1)) : QString();
+}
+
+QString legacyLineStyle(const QString &legacyStyle);
+
+QStringList legacyBrushParts(const QString &brush)
+{
+    return brush.split(QChar(0x05));
+}
+
+QVariantMap legacyBrushBorder(const QString &brush, const QString &fallbackColor = QString())
+{
+    const QStringList parts = legacyBrushParts(brush);
+    QVariantMap border;
+    const int width = parts.size() > 6 ? qMax(0, parts.at(6).toInt()) : 1;
+    const QString color = parts.size() > 8 ? oldColor(parts.at(8)) : fallbackColor;
+    border.insert(QStringLiteral("enabled"), width > 0);
+    border.insert(QStringLiteral("width"), width);
+    if (!color.isEmpty()) border.insert(QStringLiteral("color"), color);
+    if (parts.size() > 7) border.insert(QStringLiteral("lineStyle"), legacyLineStyle(parts.at(7)));
+    return border;
+}
+
+int legacyShapeCode(const QHash<QString, QString> &properties)
+{
+    const QString drawType = value(properties, "draw_type");
+    return (!drawType.isEmpty() && drawType != QStringLiteral("0"))
+        ? drawType.toInt()
+        : value(properties, "shape_type").toInt();
+}
+
+QString legacyShapeArrowSvg(int shapeCode, const QSizeF &size, const QHash<QString, QString> &properties)
+{
+    const qreal width = qMax<qreal>(1.0, size.width());
+    const qreal height = qMax<qreal>(1.0, size.height());
+    const qreal hQuarter = height / 4.0;
+    const qreal wQuarter = width / 4.0;
+    QStringList points;
+    switch (shapeCode) {
+    case 62: points = QStringList() << QStringLiteral("0,%1").arg(hQuarter) << QStringLiteral("%1,%2").arg(width - hQuarter * 2.0).arg(hQuarter) << QStringLiteral("%1,0").arg(width - hQuarter * 2.0) << QStringLiteral("%1,%2").arg(width).arg(height / 2.0) << QStringLiteral("%1,%2").arg(width - hQuarter * 2.0).arg(height) << QStringLiteral("%1,%2").arg(width - hQuarter * 2.0).arg(height - hQuarter) << QStringLiteral("0,%1").arg(height - hQuarter); break;
+    case 63: points = QStringList() << QStringLiteral("0,%1").arg(height / 2.0) << QStringLiteral("%1,0").arg(hQuarter * 2.0) << QStringLiteral("%1,%2").arg(hQuarter * 2.0).arg(hQuarter) << QStringLiteral("%1,%2").arg(width).arg(hQuarter) << QStringLiteral("%1,%2").arg(width).arg(height - hQuarter) << QStringLiteral("%1,%2").arg(hQuarter * 2.0).arg(height - hQuarter) << QStringLiteral("%1,%2").arg(hQuarter * 2.0).arg(height); break;
+    case 64: points = QStringList() << QStringLiteral("0,%1").arg(wQuarter * 2.0) << QStringLiteral("%1,0").arg(width / 2.0) << QStringLiteral("%1,%2").arg(width).arg(wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width - wQuarter).arg(wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width - wQuarter).arg(height) << QStringLiteral("%1,%2").arg(wQuarter).arg(height) << QStringLiteral("%1,%2").arg(wQuarter).arg(wQuarter * 2.0); break;
+    case 65: points = QStringList() << QStringLiteral("0,%1").arg(height - wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width / 2.0).arg(height) << QStringLiteral("%1,%2").arg(width).arg(height - wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width - wQuarter).arg(height - wQuarter * 2.0) << QStringLiteral("%1,0").arg(width - wQuarter) << QStringLiteral("%1,0").arg(wQuarter) << QStringLiteral("%1,%2").arg(wQuarter).arg(height - wQuarter * 2.0); break;
+    case 66: points = QStringList() << QStringLiteral("0,%1").arg(height / 2.0) << QStringLiteral("%1,0").arg(hQuarter * 2.0) << QStringLiteral("%1,%2").arg(hQuarter * 2.0).arg(hQuarter) << QStringLiteral("%1,%2").arg(width - hQuarter * 2.0).arg(hQuarter) << QStringLiteral("%1,0").arg(width - hQuarter * 2.0) << QStringLiteral("%1,%2").arg(width).arg(height / 2.0) << QStringLiteral("%1,%2").arg(width - hQuarter * 2.0).arg(height) << QStringLiteral("%1,%2").arg(width - hQuarter * 2.0).arg(height - hQuarter) << QStringLiteral("%1,%2").arg(hQuarter * 2.0).arg(height - hQuarter) << QStringLiteral("%1,%2").arg(hQuarter * 2.0).arg(height); break;
+    case 67: points = QStringList() << QStringLiteral("0,%1").arg(wQuarter * 2.0) << QStringLiteral("%1,0").arg(width / 2.0) << QStringLiteral("%1,%2").arg(width).arg(wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width - wQuarter).arg(wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width - wQuarter).arg(height - wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width).arg(height - wQuarter * 2.0) << QStringLiteral("%1,%2").arg(width / 2.0).arg(height) << QStringLiteral("0,%1").arg(height - wQuarter * 2.0) << QStringLiteral("%1,%2").arg(wQuarter).arg(height - wQuarter * 2.0) << QStringLiteral("%1,%2").arg(wQuarter).arg(wQuarter * 2.0); break;
+    default: return QString();
+    }
+    const QStringList brushParts = value(properties, "fl_brush").split(QChar(0x05));
+    const QString fill = brushParts.size() > 1 ? oldColor(brushParts.at(1)) : QStringLiteral("#D3D3D3");
+    const QString stroke = brushParts.size() > 8 ? oldColor(brushParts.at(8)) : QStringLiteral("#000000");
+    const int strokeWidth = brushParts.size() > 6 ? qMax(0, brushParts.at(6).toInt()) : 1;
+    const QString dashArray = brushParts.size() > 7 && legacyLineStyle(brushParts.at(7)) == QStringLiteral("dash") ? QStringLiteral(" stroke-dasharray=\"4 3\"")
+                            : brushParts.size() > 7 && legacyLineStyle(brushParts.at(7)) == QStringLiteral("dot") ? QStringLiteral(" stroke-dasharray=\"1 2\"")
+                            : QString();
+    return QStringLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %1 %2\"><polygon points=\"%3\" fill=\"%4\" stroke=\"%5\" stroke-width=\"%6\"%7/></svg>")
+        .arg(width, 0, 'f', 3).arg(height, 0, 'f', 3).arg(points.join(QLatin1Char(' ')), fill, stroke).arg(strokeWidth).arg(dashArray);
+}
+
+QVariantList legacySelectRows(const QString &encodedValue, bool base64Encoded,
+                              char fieldSeparator = '\x01', char lineSeparator = '\x02')
+{
+    QByteArray bytes = encodedValue.toLatin1();
+    if (base64Encoded) {
+        bytes = QByteArray::fromBase64(bytes);
+        if (bytes.isEmpty() && !encodedValue.trimmed().isEmpty()) return QVariantList();
+    }
+
+    const QList<QByteArray> lines = bytes.split(lineSeparator);
+    if (lines.isEmpty()) return QVariantList();
+    const QList<QByteArray> fields = lines.first().split(fieldSeparator);
+    if (fields.isEmpty()) return QVariantList();
+
+    QVariantList rows;
+    for (int rowIndex = 1; rowIndex < lines.size(); ++rowIndex) {
+        if (lines.at(rowIndex).isEmpty()) continue;
+        const QList<QByteArray> cells = lines.at(rowIndex).split(fieldSeparator);
+        QVariantMap row;
+        for (int fieldIndex = 0; fieldIndex < fields.size(); ++fieldIndex) {
+            const QString field = legacyText(fields.at(fieldIndex)).trimmed();
+            if (!field.isEmpty()) row.insert(field, legacyText(cells.value(fieldIndex)));
+        }
+        if (!row.isEmpty()) rows.push_back(row);
+    }
+    return rows;
+}
+
+QStringList legacySelectNames(const QVariantList &rows)
+{
+    QStringList names;
+    for (const QVariant &rowValue : rows) {
+        const QVariantMap row = rowValue.toMap();
+        const QString name = row.value(QStringLiteral("name"), row.value(QStringLiteral("text"))).toString();
+        if (!name.isEmpty()) names.push_back(name);
+    }
+    return names;
+}
+
+QString barcodeFormatForLegacySymbol(int symbol)
+{
+    static const QHash<int, QString> formats = {
+        {8, QStringLiteral("CODE39")}, {13, QStringLiteral("EAN13")},
+        {18, QStringLiteral("CODABAR")}, {20, QStringLiteral("CODE128")},
+        {34, QStringLiteral("UPC_A")}, {37, QStringLiteral("UPC_E")},
+        {55, QStringLiteral("PDF417")}, {56, QStringLiteral("PDF417")},
+        {58, QStringLiteral("QR_CODE")}, {71, QStringLiteral("DATA_MATRIX")},
+        {89, QStringLiteral("ITF14")}, {92, QStringLiteral("AZTEC")},
+        {97, QStringLiteral("MICRO_QR")}
+    };
+    return formats.value(symbol);
+}
+
+QString legacyLineStyle(const QString &legacyStyle)
+{
+    const QString style = legacyStyle.trimmed().toLower();
+    if (style == QStringLiteral("-------") || style == QStringLiteral("dash")) return QStringLiteral("dash");
+    if (style == QStringLiteral(".......") || style == QStringLiteral("dot")) return QStringLiteral("dot");
+    if (style == QStringLiteral("_._._._") || style == QStringLiteral("_.._.._") || style == QStringLiteral("dashdot")) return QStringLiteral("dashdot");
+    if (style == QStringLiteral("none") || style == QStringLiteral("0")) return QStringLiteral("none");
+    return QStringLiteral("solid");
+}
+
+QVariantMap legacyButtonPalette(const QString &legacyType)
+{
+    QString type = legacyType.trimmed();
+    if (type.startsWith(QStringLiteral("btn-"), Qt::CaseInsensitive)) {
+        // CTNButton itself deliberately maps all btn-* aliases to primaryPlain.
+        type = QStringLiteral("primaryPlain");
+    }
+    if (type.isEmpty()) type = QStringLiteral("primaryPlain");
+
+    const QString key = type.toLower();
+    QVariantMap palette;
+    const auto setPalette = [&palette](const QString &normalBackground, const QString &normalBorder,
+                                       const QString &normalText, const QString &hoverBackground,
+                                       const QString &pressedBackground, const QString &hoverText = QStringLiteral("#FFFFFF")) {
+        palette.insert(QStringLiteral("normalBackgroundColor"), normalBackground);
+        palette.insert(QStringLiteral("normalBorderColor"), normalBorder);
+        palette.insert(QStringLiteral("normalTextColor"), normalText);
+        palette.insert(QStringLiteral("hoverBackgroundColor"), hoverBackground);
+        palette.insert(QStringLiteral("hoverBorderColor"), hoverBackground);
+        palette.insert(QStringLiteral("hoverTextColor"), hoverText);
+        palette.insert(QStringLiteral("pressedBackgroundColor"), pressedBackground);
+        palette.insert(QStringLiteral("pressedBorderColor"), pressedBackground);
+        palette.insert(QStringLiteral("pressedTextColor"), hoverText);
+    };
+    // These values are the final selectors in ButtonClass.qss, after the
+    // file's earlier duplicate danger selectors have been overridden.
+    if (key == QStringLiteral("primary")) {
+        setPalette(QStringLiteral("#017AFE"), QStringLiteral("#017AFE"), QStringLiteral("#FFFFFF"),
+                   QStringLiteral("#2F8CFF"), QStringLiteral("#0168D8"));
+    } else if (key == QStringLiteral("primaryplain")) {
+        setPalette(QStringLiteral("#EAF3FF"), QStringLiteral("#A9CFFF"), QStringLiteral("#017AFE"),
+                   QStringLiteral("#017AFE"), QStringLiteral("#0168D8"));
+    } else if (key == QStringLiteral("success")) {
+        setPalette(QStringLiteral("#67C23A"), QStringLiteral("#67C23A"), QStringLiteral("#FFFFFF"),
+                   QStringLiteral("#85CE61"), QStringLiteral("#5DAF34"));
+    } else if (key == QStringLiteral("successplain")) {
+        setPalette(QStringLiteral("#F0F9EB"), QStringLiteral("#C2E7B0"), QStringLiteral("#67C23A"),
+                   QStringLiteral("#67C23A"), QStringLiteral("#5DAF34"));
+    } else if (key == QStringLiteral("info")) {
+        setPalette(QStringLiteral("#909399"), QStringLiteral("#909399"), QStringLiteral("#FFFFFF"),
+                   QStringLiteral("#A6A9AD"), QStringLiteral("#82848A"));
+    } else if (key == QStringLiteral("infoplain")) {
+        setPalette(QStringLiteral("#F4F4F5"), QStringLiteral("#D3D4D6"), QStringLiteral("#909399"),
+                   QStringLiteral("#909399"), QStringLiteral("#82848A"));
+    } else if (key == QStringLiteral("warning")) {
+        setPalette(QStringLiteral("#E6A23C"), QStringLiteral("#E6A23C"), QStringLiteral("#FFFFFF"),
+                   QStringLiteral("#EBB563"), QStringLiteral("#CF9236"));
+    } else if (key == QStringLiteral("warningplain")) {
+        setPalette(QStringLiteral("#FDF6EC"), QStringLiteral("#F5DAB1"), QStringLiteral("#E6A23C"),
+                   QStringLiteral("#E6A23C"), QStringLiteral("#CF9236"));
+    } else if (key == QStringLiteral("danger")) {
+        setPalette(QStringLiteral("#F56C6C"), QStringLiteral("#F56C6C"), QStringLiteral("#FFFFFF"),
+                   QStringLiteral("#F78989"), QStringLiteral("#DD6161"));
+    } else if (key == QStringLiteral("dangerplain")) {
+        setPalette(QStringLiteral("#FEF0F0"), QStringLiteral("#FBC4C4"), QStringLiteral("#F56C6C"),
+                   QStringLiteral("#F56C6C"), QStringLiteral("#DD6161"));
+    } else if (key == QStringLiteral("text")) {
+        setPalette(QStringLiteral("#00000000"), QStringLiteral("#00000000"), QStringLiteral("#409EFF"),
+                   QStringLiteral("#EDEDEC"), QStringLiteral("#EDEDEC"), QStringLiteral("#66B1FF"));
+        palette.insert(QStringLiteral("pressedTextColor"), QStringLiteral("#3A8EE6"));
+    }
+    return palette;
+}
+
+QString legacyDateDefaultOpenValue(const QString &caption)
+{
+    static const QHash<QString, QString> defaults = {
+        {QStringLiteral("0s"), QStringLiteral("todayStart")}, {QStringLiteral("0e"), QStringLiteral("todayEnd")},
+        {QStringLiteral("-1s"), QStringLiteral("yesterdayStart")}, {QStringLiteral("-1e"), QStringLiteral("yesterdayEnd")},
+        {QStringLiteral("-2s"), QStringLiteral("twoDaysAgoStart")}, {QStringLiteral("-2e"), QStringLiteral("twoDaysAgoEnd")},
+        {QStringLiteral("-3s"), QStringLiteral("threeDaysAgoStart")}, {QStringLiteral("-3e"), QStringLiteral("threeDaysAgoEnd")},
+        {QStringLiteral("-5s"), QStringLiteral("fiveDaysAgoStart")}, {QStringLiteral("-5e"), QStringLiteral("fiveDaysAgoEnd")},
+        {QStringLiteral("-7s"), QStringLiteral("sevenDaysAgoStart")}, {QStringLiteral("-7e"), QStringLiteral("sevenDaysAgoEnd")},
+        {QStringLiteral("30s"), QStringLiteral("monthStart")}, {QStringLiteral("30e"), QStringLiteral("monthEnd")},
+        {QStringLiteral("-30s"), QStringLiteral("lastMonthStart")}, {QStringLiteral("-30e"), QStringLiteral("lastMonthEnd")},
+        {QStringLiteral("-90s"), QStringLiteral("threeMonthsAgoStart")}, {QStringLiteral("-365s"), QStringLiteral("yearStart")}
+    };
+    return defaults.value(caption.trimmed().toLower());
+}
+
+QString legacyChartCommand(const QString &chartType)
+{
+    QString type = chartType.trimmed().toLower();
+    // CTNQTChartEx::normalizeChartType accepts the old custom-control names
+    // before selecting its concrete chart kind.
+    if (type == QStringLiteral("mfc_echart_line")) type = QStringLiteral("line");
+    else if (type == QStringLiteral("mfc_echart_bar")) type = QStringLiteral("bar");
+    else if (type == QStringLiteral("mfc_echart_pie")) type = QStringLiteral("pie");
+    else if (type == QStringLiteral("mfc_echart_area")) type = QStringLiteral("area");
+    static const QHash<QString, QString> commands = {
+        {QStringLiteral("curve"), QStringLiteral("line-chart")},
+        {QStringLiteral("line"), QStringLiteral("line-chart")},
+        {QStringLiteral("real_line"), QStringLiteral("historical-line-chart")},
+        {QStringLiteral("line_3d"), QStringLiteral("line3d-chart")},
+        {QStringLiteral("area"), QStringLiteral("area-chart")},
+        {QStringLiteral("bar"), QStringLiteral("column-chart")},
+        {QStringLiteral("bar_3d"), QStringLiteral("column3d-chart")},
+        {QStringLiteral("right_bar"), QStringLiteral("bar-chart")},
+        {QStringLiteral("right_bar_3d"), QStringLiteral("bar3d-chart")},
+        {QStringLiteral("pie"), QStringLiteral("pie-chart")},
+        {QStringLiteral("pie_3d"), QStringLiteral("pie3d-chart")},
+        {QStringLiteral("doughnut"), QStringLiteral("doughnut-chart")},
+        {QStringLiteral("doughnut_3d"), QStringLiteral("doughnut3d-chart")},
+        {QStringLiteral("pyramid"), QStringLiteral("pyramid-chart")},
+        {QStringLiteral("pyramid_3d"), QStringLiteral("pyramid3d-chart")},
+        {QStringLiteral("funnel"), QStringLiteral("funnel-chart")},
+        {QStringLiteral("funnel_3d"), QStringLiteral("funnel3d-chart")},
+        {QStringLiteral("bubble"), QStringLiteral("bubble-chart")},
+        {QStringLiteral("polar"), QStringLiteral("polar-chart")}
+    };
+    if (commands.contains(type)) return commands.value(type);
+    return QStringLiteral("line-chart");
+}
+
+QString legacyChartCurveType(const QString &legacyValue)
+{
+    switch (legacyValue.toInt()) {
+    case 0: return QStringLiteral("noLine");
+    case 1: return QStringLiteral("line");
+    case 2: return QStringLiteral("step");
+    case 3: return QStringLiteral("reversedStep");
+    default: return QString();
+    }
+}
+
+QString legacyChartLegendPosition(const QString &legacyValue)
+{
+    static const QHash<int, QString> positions = {
+        {1, QStringLiteral("top")}, {2, QStringLiteral("bottom")},
+        {3, QStringLiteral("left")}, {4, QStringLiteral("right")}, {5, QStringLiteral("right")}
+    };
+    return positions.value(legacyValue.toInt());
+}
+
+QString legacyGridFieldName(const QByteArray &rawName)
+{
+    const int marker = rawName.indexOf('\x07');
+    const QByteArray name = marker < 0 ? rawName : rawName.left(marker);
+    return legacyText(name).trimmed();
+}
+
+bool legacyGridData(const QString &encodedValue, QVariantList *rows, QVariantList *columns)
+{
+    if (rows == nullptr || columns == nullptr) return false;
+    const QByteArray bytes = QByteArray::fromBase64(encodedValue.toLatin1());
+    if (bytes.isEmpty() && !encodedValue.trimmed().isEmpty()) return false;
+    const QList<QByteArray> lines = bytes.split('\x02');
+    if (lines.isEmpty() || lines.first().isEmpty()) return false;
+
+    const QList<QByteArray> rawFields = lines.first().split('\x01');
+    QStringList fields;
+    for (int index = 0; index < rawFields.size(); ++index) {
+        QString field = legacyGridFieldName(rawFields.at(index));
+        if (field.isEmpty()) field = QStringLiteral("column_%1").arg(index + 1);
+        fields.push_back(field);
+        columns->push_back(QVariantMap{{QStringLiteral("field"), field},
+                                       {QStringLiteral("name"), field},
+                                       {QStringLiteral("width"), 120},
+                                       {QStringLiteral("align"), QStringLiteral("left")},
+                                       {QStringLiteral("visible"), true},
+                                       {QStringLiteral("editable"), true},
+                                       {QStringLiteral("type"), QStringLiteral("text")}});
+    }
+    for (int rowIndex = 1; rowIndex < lines.size(); ++rowIndex) {
+        if (lines.at(rowIndex).isEmpty()) continue;
+        const QList<QByteArray> rawCells = lines.at(rowIndex).split('\x01');
+        QVariantMap row;
+        for (int columnIndex = 0; columnIndex < fields.size(); ++columnIndex) {
+            const QByteArray rawValue = rawCells.value(columnIndex);
+            const int marker = rawValue.indexOf('\x07');
+            row.insert(fields.at(columnIndex), legacyText(marker < 0 ? rawValue : rawValue.left(marker)));
+        }
+        rows->push_back(row);
+    }
+    return true;
+}
+
+QVariantList legacyCustomGridColumns(const QString &encodedValue, qreal controlWidth)
+{
+    const QByteArray bytes = QByteArray::fromBase64(encodedValue.toLatin1());
+    const QList<QByteArray> lines = bytes.split('\x02');
+    if (bytes.isEmpty() || lines.size() < 2 || lines.at(0).isEmpty()) return QVariantList();
+    const QList<QByteArray> fields = lines.at(0).split('\x01');
+    const QList<QByteArray> offsets = lines.at(1).split('\x01');
+    QVariantList columns;
+    for (int index = 0; index < fields.size(); ++index) {
+        const QString field = legacyGridFieldName(fields.at(index));
+        if (field.isEmpty()) continue;
+        const int left = offsets.value(index).toInt();
+        const int nextLeft = index + 1 < offsets.size() ? offsets.at(index + 1).toInt() : qRound(controlWidth);
+        QVariantMap column;
+        column.insert(QStringLiteral("field"), field);
+        column.insert(QStringLiteral("name"), field);
+        column.insert(QStringLiteral("width"), qMax(1, (index + 1 < offsets.size() ? nextLeft - left - 15 : nextLeft - left)));
+        column.insert(QStringLiteral("align"), QStringLiteral("left"));
+        column.insert(QStringLiteral("visible"), true);
+        column.insert(QStringLiteral("editable"), false);
+        column.insert(QStringLiteral("type"), QStringLiteral("text"));
+        columns.push_back(column);
+    }
+    return columns;
+}
+
+bool hasValue(const QHash<QString, QString> &properties, const char *key)
+{
+    return !value(properties, key).isEmpty();
+}
+
+QString textAlignment(const QString &oldAlignment)
+{
+    const QString alignment = oldAlignment.trimmed().toLower();
+    if (alignment == QStringLiteral("0") || alignment == QStringLiteral("left")) return QStringLiteral("left");
+    if (alignment == QStringLiteral("1") || alignment == QStringLiteral("center")) return QStringLiteral("center");
+    if (alignment == QStringLiteral("2") || alignment == QStringLiteral("right")) return QStringLiteral("right");
+    // main_control_type.ini stores the user-facing Chinese values, and
+    // CTNLabel/CTNButton compare those values directly at runtime.
+    if (oldAlignment.contains(QChar(0x5DE6))) return QStringLiteral("left");
+    if (oldAlignment.contains(QChar(0x5C45)) || oldAlignment.contains(QChar(0x4E2D))) return QStringLiteral("center");
+    if (oldAlignment.contains(QChar(0x53F3))) return QStringLiteral("right");
+    return QString();
+}
+
+QString verticalTextAlignment(const QString &oldAlignment)
+{
+    const QString alignment = oldAlignment.trimmed().toLower();
+    if (alignment == QStringLiteral("0") || alignment == QStringLiteral("top")) return QStringLiteral("top");
+    if (alignment == QStringLiteral("1") || alignment == QStringLiteral("center") || alignment == QStringLiteral("middle")) return QStringLiteral("middle");
+    if (alignment == QStringLiteral("2") || alignment == QStringLiteral("bottom")) return QStringLiteral("bottom");
+    if (oldAlignment.contains(QChar(0x4E0A))) return QStringLiteral("top");
+    if (oldAlignment.contains(QChar(0x5C45)) || oldAlignment.contains(QChar(0x4E2D))) return QStringLiteral("middle");
+    if (oldAlignment.contains(QChar(0x4E0B))) return QStringLiteral("bottom");
+    return QString();
+}
+
+QString gaugeThemeForLegacyValue(const QString &legacyValue)
+{
+    // The old designer passes gauge_theme straight to BCG's enum: Blue,
+    // Silver, Gold, Black, White, Visual Manager.  The new runtime stores
+    // the same enum as a stable text value.
+    switch (legacyValue.toInt()) {
+    case 1: return QStringLiteral("silver");
+    case 2: return QStringLiteral("gold");
+    case 3: return QStringLiteral("black");
+    case 4: return QStringLiteral("white");
+    case 5: return QStringLiteral("visualmanager");
+    default: return QStringLiteral("blue");
+    }
+}
+
+QVariantMap textStyleFor(const WidgetRenderState &state, const QHash<QString, QString> &properties)
+{
+    QVariantMap style = state.props.value(QStringLiteral("textStyle")).toMap();
+    if (hasValue(properties, "f_name")) style.insert(QStringLiteral("family"), value(properties, "f_name"));
+    const QString type = state.widgetType;
+    const int legacyFontSize = value(properties, "f_size").toInt();
+    if (type == QStringLiteral("sci_edit")) {
+        // CTNSciEdit uses a point size only when f_size is positive.  Its
+        // no-value path explicitly falls back to a 14-pixel editor font.
+        style.insert(QStringLiteral("size"), legacyFontSize > 0 ? legacyFontSize : 14);
+        style.insert(QStringLiteral("unit"), legacyFontSize > 0 ? QStringLiteral("pt")
+                                                                : QStringLiteral("px"));
+    } else if (hasValue(properties, "f_size")) {
+        // Most legacy controls use CTNWndUtil::SetFont, which calls
+        // QFont::setPixelSize.  CTNSciEdit is the exception: its CreateFrom
+        // explicitly calls QFont::setPointSize.  Preserve each actual unit;
+        // treating all old fonts as points enlarges the regular controls on
+        // high-DPI desktops, while treating SciEdit as pixels shrinks it.
+        const bool fixedTwentyPixelDefault = type == QStringLiteral("label")
+            || type == QStringLiteral("button")
+            || type == QStringLiteral("checkbox")
+            || type == QStringLiteral("radiobutton")
+            || type == QStringLiteral("edit")
+            || type == QStringLiteral("mult_edit")
+            || type == QStringLiteral("date")
+            || type == QStringLiteral("pro_h")
+            || type == QStringLiteral("pro_v")
+            || type == QStringLiteral("prograss");
+        const int gaugeFontDefault = (type == QStringLiteral("circular-gauge")
+                                     || type == QStringLiteral("knob")) ? 12
+                                    : type == QStringLiteral("linear-gauge") ? 10 : 0;
+        // CTNComboBox/CTNListBox fall back to the application's 12px
+        // default font, whereas CTNToolbar's size calculation falls back to
+        // a 14px QToolButton font.  Both differ from the new designer's 9pt
+        // surface default and must stay physical pixels like the old runtime.
+        const int selectionFontDefault = (type == QStringLiteral("combobox")
+                                          || type == QStringLiteral("listbox")) ? 12 : 0;
+        const int toolbarFontDefault = type == QStringLiteral("toolbar") ? 14 : 0;
+        // CTNGroupBox normalizes an invalid f_size to 20px. CTNTab initially
+        // does the same, but then its QTabBar style sheet overrides an
+        // omitted/small f_size to 12px; preserve the final painted value.
+        const int groupFontDefault = type == QStringLiteral("group") ? 20 : 0;
+        const int tabFontDefault = type == QStringLiteral("tab") ? 12 : 0;
+        // CTNTree uses its own 12px fallback (rather than the application's
+        // point-sized default), so retain physical pixels on high-DPI hosts.
+        const int treeFontDefault = type == QStringLiteral("tree") ? 12 : 0;
+        style.insert(QStringLiteral("size"), (fixedTwentyPixelDefault || gaugeFontDefault > 0)
+                                               ? (legacyFontSize > 6 && legacyFontSize <= 90
+                                                  ? legacyFontSize
+                                                  : (fixedTwentyPixelDefault ? 20 : gaugeFontDefault))
+                                               : (legacyFontSize > 6 && legacyFontSize <= 90
+                                                  ? legacyFontSize
+                                                  : (selectionFontDefault > 0 ? selectionFontDefault
+                                                                             : toolbarFontDefault > 0 ? toolbarFontDefault
+                                                                                                      : groupFontDefault > 0 ? groupFontDefault
+                                                                                                                           : tabFontDefault > 0 ? tabFontDefault
+                                                                                                                                                : treeFontDefault > 0 ? treeFontDefault
+                                                                                                                                                                      : legacyFontSize)));
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("label")
+               || type == QStringLiteral("button")
+               || type == QStringLiteral("checkbox")
+               || type == QStringLiteral("radiobutton")
+               || type == QStringLiteral("edit")
+               || type == QStringLiteral("mult_edit")
+               || type == QStringLiteral("date")
+               || type == QStringLiteral("pro_h")
+               || type == QStringLiteral("pro_v")
+               || type == QStringLiteral("prograss")) {
+        // These CreateFrom paths all normalize an omitted/invalid f_size to
+        // 20 before calling CTNWndUtil::SetFont.
+        style.insert(QStringLiteral("size"), 20);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("circular-gauge") || type == QStringLiteral("knob")) {
+        // CTNMeter uses a 12px scale-label fallback.
+        style.insert(QStringLiteral("size"), 12);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("linear-gauge")) {
+        // CTNLineGauge uses a 10px label fallback.
+        style.insert(QStringLiteral("size"), 10);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("combobox") || type == QStringLiteral("listbox")) {
+        // Both old selection controls use qutil::defaultFontSize() when the
+        // record has no valid f_size.  TNApp initializes that value to 12.
+        style.insert(QStringLiteral("size"), 12);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("toolbar")) {
+        // CTNToolbar's auto-width calculation creates a 14px temporary
+        // QToolButton when f_size is absent.  Use that same font in the new
+        // toolbar so both visible text and measured primary-axis size agree.
+        style.insert(QStringLiteral("size"), 14);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("group")) {
+        style.insert(QStringLiteral("size"), 20);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("tab")) {
+        style.insert(QStringLiteral("size"), 12);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    } else if (type == QStringLiteral("tree")) {
+        style.insert(QStringLiteral("size"), 12);
+        style.insert(QStringLiteral("unit"), QStringLiteral("px"));
+    }
+    const QString color = oldColor(value(properties, "f_text_c"));
+    if (!color.isEmpty()) style.insert(QStringLiteral("color"), color);
+    if (hasValue(properties, "f_b")) style.insert(QStringLiteral("bold"), oldBool(value(properties, "f_b"), false));
+    if (hasValue(properties, "f_i")) style.insert(QStringLiteral("italic"), oldBool(value(properties, "f_i"), false));
+    if (hasValue(properties, "f_u")) style.insert(QStringLiteral("underline"), oldBool(value(properties, "f_u"), false));
+    if (hasValue(properties, "f_del")) style.insert(QStringLiteral("strikeOut"), oldBool(value(properties, "f_del"), false));
+    const QString alignment = textAlignment(value(properties, "f_align"));
+    if (!alignment.isEmpty()) style.insert(QStringLiteral("textAlign"), alignment);
+    const QString verticalAlignment = verticalTextAlignment(value(properties, "f_v_align"));
+    if (!verticalAlignment.isEmpty()) style.insert(QStringLiteral("verticalAlign"), verticalAlignment);
+    return style;
+}
+
+bool decodeLegacyPictureStateTable(const QString &encoded, QVariantList *states)
+{
+    if (states == nullptr || encoded.trimmed().isEmpty()) {
+        return false;
+    }
+
+    CSelectHelp table;
+    if (table.fromZstdString(localByteString(encoded.trimmed())) < 0 || table.size() <= 0) {
+        return false;
+    }
+
+    bool appended = false;
+    for (int index = 0; index < table.size(); ++index) {
+        const QString source = localString(table.valueString(index, "pic_path")).trimmed();
+        if (source.isEmpty()) {
+            continue;
+        }
+        QVariantMap imageState;
+        const QString stateValue = localString(table.valueString(index, "id")).trimmed();
+        imageState.insert(QStringLiteral("value"),
+                          stateValue.isEmpty() ? QString::number(index) : stateValue);
+        imageState.insert(QStringLiteral("imageSource"), source);
+        imageState.insert(QStringLiteral("isDefault"), states->isEmpty());
+        imageState.insert(QStringLiteral("useImage"),
+                          oldBool(localString(table.valueString(index, "set")), true));
+        const QString color = localString(table.valueString(index, "color")).trimmed();
+        if (!color.isEmpty()) {
+            imageState.insert(QStringLiteral("color"), color);
+        }
+        states->push_back(imageState);
+        appended = true;
+    }
+    return appended;
+}
+
+void setImage(const QHash<QString, QString> &properties, WidgetRenderState *state)
+{
+    if (state == nullptr) return;
+    // CTNImage accepts pic_full_path as a direct file load. Most XUI files
+    // use pic_path, but pages generated by the old designer can contain only
+    // a full path; without this fallback the imported picture is empty.
+    const QString imageSource = hasValue(properties, "pic_path")
+        ? value(properties, "pic_path")
+        : value(properties, "pic_full_path");
+    QVariantList imageStates;
+    if (!imageSource.isEmpty()) {
+        imageStates.push_back(QVariantMap{
+            {QStringLiteral("value"), QString()},
+            {QStringLiteral("imageSource"), imageSource},
+            {QStringLiteral("isDefault"), true},
+            {QStringLiteral("useImage"), true}
+        });
+        // Keep a direct source as well.  It is the legacy CTNPicture initial
+        // display contract and remains a safe renderer fallback if a state
+        // list is subsequently edited or removed.
+        state->props.insert(QStringLiteral("imageSource"), imageSource);
+    }
+    decodeLegacyPictureStateTable(value(properties, "pic_path_mult"), &imageStates);
+    if (imageStates.isEmpty()) return;
+    // CTNImage::CreateFrom forwards svg_color to SetValue, but SetValue has
+    // no svg_color branch.  Neither bitmap nor SVG rendering receives that
+    // serialized designer field, so do not turn it into a real target tint.
+    state->props.insert(QStringLiteral("imageStates"), imageStates);
+}
+
+QString normalizeLegacyPictureReference(const QString &pictureSource)
+{
+    const QString source = pictureSource.trimmed();
+    if (source.isEmpty()) return QString();
+
+    // Importing an XUI is a page conversion, not a resource migration.  Do
+    // not traverse the legacy project or probe the destination image library
+    // here: a missing resource must leave its control intact and must not
+    // make the UI-thread conversion depend on the number of old pictures.
+    // The current project resolves image resources by their file name, so
+    // normalize old virtual picture paths to that persisted reference.
+    const QString portable = QDir::fromNativeSeparators(source);
+    if (!QFileInfo(portable).isAbsolute()
+        && (portable.startsWith(QStringLiteral("picture/"), Qt::CaseInsensitive)
+            || portable.startsWith(QStringLiteral("hmi_sys_picture/"), Qt::CaseInsensitive)
+            || portable.startsWith(QStringLiteral("res/picture/"), Qt::CaseInsensitive))) {
+        const QString fileName = QFileInfo(portable).fileName().trimmed();
+        return fileName.isEmpty() ? source : fileName;
+    }
+    return source;
+}
+
+void normalizeLegacyImageSources(WidgetRenderState *state)
+{
+    if (state == nullptr) return;
+    QVariantList imageStates = state->props.value(QStringLiteral("imageStates")).toList();
+    bool changed = false;
+    for (int index = 0; index < imageStates.size(); ++index) {
+        QVariantMap imageState = imageStates.at(index).toMap();
+        const QString resolved = normalizeLegacyPictureReference(imageState.value(QStringLiteral("imageSource")).toString());
+        if (resolved.isEmpty() || resolved == imageState.value(QStringLiteral("imageSource")).toString()) continue;
+        imageState.insert(QStringLiteral("imageSource"), resolved);
+        imageStates[index] = imageState;
+        changed = true;
+    }
+    if (changed) state->props.insert(QStringLiteral("imageStates"), imageStates);
+
+    // CTNImage derives an _hov sibling path while loading pic_path, but no
+    // drawing/event path consumes m_sHovImage.  The serialized over_path is
+    // likewise ignored.  Do not make either field a real hover replacement
+    // in the new runtime: it would alter an old bitmap picture on mouse enter.
+
+    const QString gifSource = state->props.value(QStringLiteral("gifSource")).toString();
+    const QString resolvedGif = normalizeLegacyPictureReference(gifSource);
+    if (!resolvedGif.isEmpty() && resolvedGif != gifSource) {
+        state->props.insert(QStringLiteral("gifSource"), resolvedGif);
+    }
+
+    QVariantList buttons = state->props.value(QStringLiteral("buttons")).toList();
+    bool buttonsChanged = false;
+    for (int index = 0; index < buttons.size(); ++index) {
+        QVariantMap button = buttons.at(index).toMap();
+        const QString resolved = normalizeLegacyPictureReference(button.value(QStringLiteral("image")).toString());
+        if (resolved.isEmpty() || resolved == button.value(QStringLiteral("image")).toString()) continue;
+        button.insert(QStringLiteral("image"), resolved);
+        buttons[index] = button;
+        buttonsChanged = true;
+    }
+    if (buttonsChanged) state->props.insert(QStringLiteral("buttons"), buttons);
+
+}
+
+void normalizeImportedFitModes(QVariantMap *properties)
+{
+    if (properties == nullptr) {
+        return;
+    }
+    for (auto iterator = properties->begin(); iterator != properties->end(); ++iterator) {
+        if (iterator.key().compare(QStringLiteral("fitMode"), Qt::CaseInsensitive) == 0
+            && iterator.value().toString().trimmed().compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0) {
+            iterator.value() = QStringLiteral("contain");
+            continue;
+        }
+
+        // QString is convertible to QVariantList in Qt 6.  Using canConvert()
+        // here therefore turns every imported text value into a list of
+        // characters when the map is normalised (for example "#FFFFFF" becomes
+        // ["#", "F", ...]).  Recurse only into values that are already maps or
+        // lists in the imported property schema.
+        const int valueType = iterator.value().metaType().id();
+        if (valueType == QMetaType::QVariantMap) {
+            QVariantMap nested = iterator.value().toMap();
+            normalizeImportedFitModes(&nested);
+            iterator.value() = nested;
+        } else if (valueType == QMetaType::QVariantList) {
+            QVariantList nested = iterator.value().toList();
+            for (QVariant &entry : nested) {
+                if (entry.metaType().id() != QMetaType::QVariantMap) {
+                    continue;
+                }
+                QVariantMap nestedMap = entry.toMap();
+                normalizeImportedFitModes(&nestedMap);
+                entry = nestedMap;
+            }
+            iterator.value() = nested;
+        }
+    }
+}
+
+QVariantList legacyGridContextMenu(const QString &encoded)
+{
+    if (encoded.trimmed().isEmpty()) {
+        return QVariantList();
+    }
+
+    // CTNGridCtrl::CreateFrom decodes this exact CSelectHelp payload and
+    // passes menu_id, image, menu_name and function to its right-click menu.
+    // Keep the runtime contract, rather than treating this as a designer-only
+    // property.  The old runtime does not use parent_menu_id for grid menus,
+    // so deliberately keep the imported menu flat as it was at runtime.
+    CSelectHelp legacyMenu;
+    legacyMenu.fromString(cutil::zstdDecompressBase64(localByteString(encoded)));
+    QVariantList result;
+    for (int index = 0; index < legacyMenu.size(); ++index) {
+        const QString name = localString(legacyMenu.vs(index, "menu_name")).trimmed();
+        const QString id = localString(legacyMenu.vs(index, "menu_id")).trimmed();
+        if (name.isEmpty() || id == QStringLiteral("|")) {
+            // The old editor represents separators by menu_id="|".  CTNGridCtrl
+            // has no separator entry at runtime, so it never creates a usable
+            // script action for them.
+            continue;
+        }
+        QVariantMap entry;
+        entry.insert(QStringLiteral("id"), id);
+        entry.insert(QStringLiteral("name"), name);
+        const QString function = localString(legacyMenu.vs(index, "function")).trimmed();
+        if (!function.isEmpty()) {
+            entry.insert(QStringLiteral("function"), function);
+        }
+        const QString image = normalizeLegacyPictureReference(
+            localString(legacyMenu.vs(index, "image")));
+        if (!image.isEmpty()) {
+            entry.insert(QStringLiteral("image"), image);
+        }
+        result.push_back(entry);
+    }
+    return result;
+}
+
+QVariantMap borderFor(const WidgetRenderState &state, const QHash<QString, QString> &properties)
+{
+    QVariantMap border = state.props.value(QStringLiteral("border")).toMap();
+    if (hasValue(properties, "l_thin")) border.insert(QStringLiteral("width"), qMax(0, value(properties, "l_thin").toInt()));
+    const QString color = oldColor(value(properties, "l_c"));
+    if (!color.isEmpty()) border.insert(QStringLiteral("color"), color);
+    if (hasValue(properties, "l_thin")) border.insert(QStringLiteral("enabled"), value(properties, "l_thin").toInt() > 0);
+    return border;
+}
+
+void setFillColor(const QHash<QString, QString> &properties, WidgetRenderState *state)
+{
+    if (state == nullptr || oldBool(value(properties, "f_trans"), false)) return;
+    const QString color = oldColor(value(properties, "f_bk_c"));
+    if (color.isEmpty()) return;
+    QVariantMap fill = state->props.value(QStringLiteral("fill")).toMap();
+    if (!fill.isEmpty()) {
+        fill.insert(QStringLiteral("mode"), QStringLiteral("color"));
+        fill.insert(QStringLiteral("color"), color);
+        fill.insert(QStringLiteral("color2"), color);
+        state->props.insert(QStringLiteral("fill"), fill);
+    } else {
+        state->props.insert(QStringLiteral("backgroundColor"), color);
+    }
+}
+
+void setShapeFillColor(const QHash<QString, QString> &properties, WidgetRenderState *state)
+{
+    if (state == nullptr || oldBool(value(properties, "f_trans"), false)) return;
+    const QString color = oldColor(value(properties, "f_bk_c"));
+    if (color.isEmpty()) return;
+    QVariantMap fill = state->props.value(QStringLiteral("fill")).toMap();
+    fill.insert(QStringLiteral("mode"), QStringLiteral("color"));
+    fill.insert(QStringLiteral("color"), color);
+    fill.insert(QStringLiteral("color2"), color);
+    state->props.insert(QStringLiteral("fill"), fill);
+}
+
+void addUnconvertedPropertyWarnings(const QHash<QString, QString> &properties,
+                                    const QSet<QString> &handled,
+                                    QStringList *warnings)
+{
+    // The legacy XUI includes runtime-only layout and event fields.  They have no place in the
+    // new page schema, so do not surface a per-property warning after a normal page import.
+    Q_UNUSED(properties);
+    Q_UNUSED(handled);
+    Q_UNUSED(warnings);
+}
+
+void applyProperties(const QString &type, const QString &legacyType,
+                     const QHash<QString, QString> &properties,
+                     WidgetRenderState *state, QStringList *warnings)
+{
+    if (state == nullptr) return;
+    QSet<QString> handled = {QStringLiteral("cid"), QStringLiteral("key"), QStringLiteral("tab"), QStringLiteral("show"),
+                             QStringLiteral("disable"), QStringLiteral("opacity"), QStringLiteral("css"), QStringLiteral("zorder"),
+                             QStringLiteral("top_of"), QStringLiteral("top_of_m"), QStringLiteral("bottom_of"), QStringLiteral("bottom_of_m"),
+                             QStringLiteral("right_of"), QStringLiteral("right_of_m"), QStringLiteral("left_of"), QStringLiteral("left_of_m"),
+                             QStringLiteral("right_ext"), QStringLiteral("right_ext_m"), QStringLiteral("bottom_ext"), QStringLiteral("bottom_ext_m"),
+                             QStringLiteral("f_name"), QStringLiteral("f_size"), QStringLiteral("f_text_c"), QStringLiteral("f_b"),
+                             QStringLiteral("f_i"), QStringLiteral("f_u"), QStringLiteral("f_del"), QStringLiteral("f_align"),
+                             QStringLiteral("f_v_align"), QStringLiteral("my_prop")};
+    state->visible = oldBool(value(properties, "show"), true);
+    state->enabled = !oldBool(value(properties, "disable"), false);
+    if (hasValue(properties, "opacity")) {
+        state->props.insert(QStringLiteral("opacity"), qBound(0.0, value(properties, "opacity").toDouble(), 1.0));
+    }
+    static const char * const relativeLayoutKeys[] = {
+        "top_of", "top_of_m", "bottom_of", "bottom_of_m", "right_of", "right_of_m",
+        "left_of", "left_of_m", "right_ext", "right_ext_m", "bottom_ext", "bottom_ext_m"
+    };
+    for (const char *key : relativeLayoutKeys) {
+        if (hasValue(properties, key)) state->props.insert(QString::fromLatin1(key), value(properties, key));
+    }
+    const QVariantMap textStyle = textStyleFor(*state, properties);
+    if (!textStyle.isEmpty()) state->props.insert(QStringLiteral("textStyle"), textStyle);
+
+    if (type == QStringLiteral("label")) {
+        // Older XUI files commonly leave the label alignment fields empty.
+        // In that form the legacy pages use the centred presentation, so do
+        // not inherit the new QLabel's left-aligned default.  Keep an
+        // explicitly supplied horizontal/vertical value intact; only fill
+        // the omitted axis with the legacy empty-field convention.
+        QVariantMap labelStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+        if (!labelStyle.contains(QStringLiteral("textAlign"))) {
+            labelStyle.insert(QStringLiteral("textAlign"), QStringLiteral("center"));
+        }
+        if (!labelStyle.contains(QStringLiteral("verticalAlign"))) {
+            labelStyle.insert(QStringLiteral("verticalAlign"), QStringLiteral("middle"));
+        }
+        // CTNLabel forwards an omitted f_text_c as numeric zero to its
+        // palette, i.e. the legacy default is black rather than the new
+        // designer surface's charcoal text.
+        if (!hasValue(properties, "f_text_c")) {
+            labelStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+        }
+        state->props.insert(QStringLiteral("textStyle"), labelStyle);
+        // A newly-created label carries the designer's placeholder caption
+        // ("文本标签").  CTNLabel has no such fallback: an absent or empty
+        // caption paints no text.  Always overwrite the target default so a
+        // legacy decorative label remains genuinely blank when appropriate.
+        state->props.insert(QStringLiteral("text"), value(properties, "caption"));
+        // CTNLabel treats a zero/omitted opacity as the normal opaque state.
+        // Its CreateFrom path explicitly promotes values near zero to 1.0.
+        if (hasValue(properties, "opacity") && value(properties, "opacity").toDouble() <= 0.000009) {
+            state->props.insert(QStringLiteral("opacity"), 1.0);
+        }
+        if (hasValue(properties, "f_trans")) handled.insert(QStringLiteral("f_trans"));
+        if (hasValue(properties, "f_bk_c")) handled.insert(QStringLiteral("f_bk_c"));
+        if (!oldBool(value(properties, "f_trans"), false)) setFillColor(properties, state);
+        if (oldBool(value(properties, "is_number"), false)) {
+            // Preserve CTNLabel's actual (including reversed legacy fields) range
+            // contract instead of treating the numeric state as a normal caption.
+            state->props.remove(QStringLiteral("text"));
+            state->props.insert(QStringLiteral("numericEnabled"), true);
+            if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value").toDouble());
+            if (hasValue(properties, "range_end")) state->props.insert(QStringLiteral("numericMin"), value(properties, "range_end").toDouble());
+            if (hasValue(properties, "range_start")) state->props.insert(QStringLiteral("numericMax"), value(properties, "range_start").toDouble());
+            const QString normalColor = oldColor(value(properties, "normal_color"));
+            const QString warningColor = oldColor(value(properties, "warn_color"));
+            if (!normalColor.isEmpty()) state->props.insert(QStringLiteral("numericNormalColor"), normalColor);
+            if (!warningColor.isEmpty()) state->props.insert(QStringLiteral("numericWarnColor"), warningColor);
+            if (hasValue(properties, "point_size")) state->props.insert(QStringLiteral("numericPrecision"), qMax(0, value(properties, "point_size").toInt()));
+        }
+        // CTNLabel::CreateFrom reads only gif_movie.  f_gif_movie is a later
+        // SetValue command and is not an initial XUI appearance field.
+        const QString gifPath = value(properties, "gif_movie");
+        if (!gifPath.trimmed().isEmpty()) state->props.insert(QStringLiteral("gifSource"), gifPath);
+        handled.unite({QStringLiteral("is_number"), QStringLiteral("value"), QStringLiteral("range_start"),
+                       QStringLiteral("range_end"), QStringLiteral("normal_color"), QStringLiteral("warn_color"),
+                       QStringLiteral("point_size"), QStringLiteral("gif_movie"), QStringLiteral("f_gif_movie"),
+                       QStringLiteral("text_sel_range"), QStringLiteral("f_text_sel_range"),
+                       QStringLiteral("accept_drops")});
+    } else if (type == QStringLiteral("edit") || type == QStringLiteral("mult_edit")
+               || type == QStringLiteral("sci_edit")) {
+        if (type == QStringLiteral("edit") || type == QStringLiteral("mult_edit")) {
+            // CTNEdit has alignment support in its legacy property editor, but
+            // its CreateFrom implementation leaves the corresponding
+            // setAlignment block disabled (#if 0).  It therefore uses the
+            // native QLineEdit default: left + vertically centred.  Applying
+            // f_align/f_v_align to the new Edit changes actual old-runtime
+            // behaviour, so discard those designer-only alignment fields for
+            // this control only.
+            QVariantMap editTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+            editTextStyle.remove(QStringLiteral("textAlign"));
+            editTextStyle.remove(QStringLiteral("verticalAlign"));
+            // CTNEdit applies QColor(0) when f_text_c is absent.
+            if (!hasValue(properties, "f_text_c")) {
+                editTextStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+            }
+            state->props.insert(QStringLiteral("textStyle"), editTextStyle);
+        }
+        if (hasValue(properties, "caption")) {
+            state->props.insert(QStringLiteral("value"), value(properties, "caption"));
+            state->props.insert(QStringLiteral("defaultValue"), value(properties, "caption"));
+        }
+        if (hasValue(properties, "hint")) state->props.insert(QStringLiteral("placeholder"), value(properties, "hint"));
+        if (hasValue(properties, "is_readonly")) {
+            const bool readOnly = oldBool(value(properties, "is_readonly"), false);
+            state->props.insert(QStringLiteral("readOnly"), readOnly);
+            state->readOnly = readOnly;
+        }
+        // mult_edit uses the same designer/import contract as edit.  Its only
+        // distinction is the default multi-line presentation.
+        if (type == QStringLiteral("mult_edit")) {
+            state->props.insert(QStringLiteral("multiline"), true);
+        }
+        if (type == QStringLiteral("sci_edit") && hasValue(properties, "lang")) {
+            state->props.insert(QStringLiteral("language"), value(properties, "lang"));
+        }
+        if (type == QStringLiteral("edit") || type == QStringLiteral("mult_edit")) {
+            const bool isFile = oldBool(value(properties, "is_file"), false);
+            const bool isFolder = oldBool(value(properties, "is_folder"), false);
+            const bool isSearch = oldBool(value(properties, "is_search"), false);
+            if (isFile) state->props.insert(QStringLiteral("contentType"), QStringLiteral("file"));
+            else if (isFolder) state->props.insert(QStringLiteral("contentType"), QStringLiteral("directory"));
+            // CTNEdit creates the same search affordance for is_search, file
+            // and folder fields.  Keep the explicit search flag too so the
+            // runtime selects the search glyph for a plain-text field.
+            if (isSearch) state->props.insert(QStringLiteral("showSearchIcon"), true);
+            if (isFile || isFolder || isSearch) {
+                state->props.insert(QStringLiteral("showRightIcon"), true);
+                state->props.insert(QStringLiteral("legacySearchIcon"), true);
+            }
+            // CTNEdit passes file_ext directly to its open-file dialog. Keep
+            // that selection constraint instead of allowing every file type.
+            if (isFile && hasValue(properties, "file_ext"))
+                state->props.insert(QStringLiteral("fileFilter"), value(properties, "file_ext"));
+            if (oldBool(value(properties, "is_pass"), false)) state->props.insert(QStringLiteral("inputMode"), QStringLiteral("password"));
+            // CTNEdit::CreateFrom renders a red required marker inside the
+            // right edge when is_must=1.  It is an affordance only (the old
+            // runtime does not add a validator), so keep it as a dedicated
+            // legacy visual flag rather than inventing new validation rules.
+            if (oldBool(value(properties, "is_must"), false))
+                state->props.insert(QStringLiteral("legacyRequiredMarker"), true);
+            // CTNEdit never consumes is_number.  Do not turn that designer-only
+            // field into a new integer validator.
+            // input_max is supported by CTNEdit::SetValue, but CreateFrom
+            // never calls that setter.  It is therefore not an initial XUI
+            // constraint and must not become a new-runtime validator/limit.
+            // The imported Edit contract deliberately has only the two
+            // legacy visual forms used by real pages: edit_stype=0 is the
+            // bottom underline and every other/omitted value is a complete
+            // QLineEdit frame.  Some old XUI records retain no_frame=1 from
+            // the designer property sheet, but mapping that stale flag to a
+            // third, borderless target style makes the input disappear.  Do
+            // not create that unsupported visual state during import.
+            const bool underline = hasValue(properties, "edit_stype")
+                && value(properties, "edit_stype").toInt() == 0;
+            state->props.insert(QStringLiteral("showBorder"), !underline);
+            state->props.insert(QStringLiteral("borderStyle"), underline ? QStringLiteral("underline")
+                                                                           : QStringLiteral("frame"));
+
+            // CTNEdit never reads f_bk_c or l_c.  These generic legacy
+            // fields must not turn an imported input into a colored block.
+            state->props.insert(QStringLiteral("backgroundColor"), QStringLiteral("#00000000"));
+        }
+        handled.unite({QStringLiteral("caption"), QStringLiteral("hint"), QStringLiteral("is_readonly"), QStringLiteral("is_mult"),
+                       QStringLiteral("is_file"), QStringLiteral("is_folder"), QStringLiteral("file_ext"), QStringLiteral("no_frame"), QStringLiteral("edit_stype"),
+                       QStringLiteral("input_max"),
+                       QStringLiteral("is_search"), QStringLiteral("is_pass"), QStringLiteral("is_number"), QStringLiteral("f_bk_c"), QStringLiteral("l_c"),
+                       QStringLiteral("lang"), QStringLiteral("show_linenum"), QStringLiteral("margin_width"),
+                       QStringLiteral("not_utf8"), QStringLiteral("is_soft_kb"), QStringLiteral("disable_draw_focus"),
+                       QStringLiteral("is_must"), QStringLiteral("enable_seq"), QStringLiteral("enable_stdout"),
+                       QStringLiteral("value_changed")});
+    } else if (type == QStringLiteral("button")) {
+        if (hasValue(properties, "caption")) state->props.insert(QStringLiteral("text"), value(properties, "caption"));
+        if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value"));
+        // CTNButton::SetButtonType has three display modes, not a boolean:
+        // 1 = text under the icon, 2 = text beside the icon, 0 = icon only.
+        // is_h_pic subsequently forces the horizontal layout for a captioned
+        // button.  Keep that distinction in the new image-position contract.
+        // Only a non-empty show_text value is an explicit display-mode
+        // override.  Many real XUI files retain the column but leave it
+        // empty; CTNButton then keeps its TextUnderIcon construction default.
+        // Treating that empty cell as numeric zero hides caption-only buttons
+        // such as the numeric keypad in meida_assembling_qc_process.xui.
+        const int showTextMode = hasValue(properties, "show_text")
+            ? value(properties, "show_text").toInt() : 1;
+        // CTNButton forces ToolButtonIconOnly after CreateFrom when its
+        // caption is empty, regardless of show_text/default constructor
+        // state.  This is common for legacy toolbar-like picture buttons.
+        const bool hasCaption = !value(properties, "caption").isEmpty();
+        state->props.insert(QStringLiteral("hideText"), (showTextMode != 1 && showTextMode != 2) || !hasCaption);
+        if (showTextMode == 1) {
+            state->props.insert(QStringLiteral("imagePosition"), QStringLiteral("top"));
+        } else if (showTextMode == 2) {
+            state->props.insert(QStringLiteral("imagePosition"), QStringLiteral("left"));
+        }
+        if (oldBool(value(properties, "is_h_pic"), false)
+            && !value(properties, "caption").isEmpty()) {
+            state->props.insert(QStringLiteral("hideText"), false);
+            state->props.insert(QStringLiteral("imagePosition"), QStringLiteral("left"));
+        }
+        const bool hasPicture = !value(properties, "pic_path").trimmed().isEmpty();
+        const int legacyPictureWidth = value(properties, "pic_w").toInt();
+        if (hasPicture && legacyPictureWidth > 0) {
+            // CTNButton only tests pic_w, then applies the serialized pair
+            // directly to QToolButton::setIconSize.  Keep it physical; it is
+            // not a DPI-scaled logical size.
+            state->props.insert(QStringLiteral("imageWidth"), legacyPictureWidth);
+            state->props.insert(QStringLiteral("imageHeight"), qMax(1, value(properties, "pic_h").toInt()));
+        } else if (hasPicture) {
+            // Without an explicit icon size CTNButton uses its control bounds
+            // (and reserves 20 physical pixels for TextUnderIcon).  The old
+            // importer substituted 20x20 here, visibly shrinking pictures.
+            state->props.insert(QStringLiteral("imageWidth"), qMax(1, qRound(state->size.width())));
+            state->props.insert(QStringLiteral("imageHeight"), qMax(1, qRound(state->size.height())
+                - (showTextMode == 1 ? 20 : 0)));
+        }
+        // CTNButton::SetValue applies tips directly to QToolButton's tooltip.
+        if (hasValue(properties, "tips") && !value(properties, "tips").trimmed().isEmpty())
+            state->props.insert(QStringLiteral("toolTip"), value(properties, "tips"));
+        setImage(properties, state);
+        // CTNButton only paints fl_brush/f_bk_c/l_c when is_normal is explicitly
+        // false.  With the default/missing value it delegates to Qt's native button,
+        // so copying the designer's default brush would change its appearance.
+        const bool customPaint = hasValue(properties, "is_normal")
+            && !oldBool(value(properties, "is_normal"), true);
+        if (customPaint) {
+            setFillColor(properties, state);
+            const QString legacyBrush = value(properties, "fl_brush");
+            const QString brushColor = brushPrimaryColor(legacyBrush);
+            if (!brushColor.isEmpty()) state->props.insert(QStringLiteral("backgroundColor"), brushColor);
+            // CTNButton custom-paints CEasyFillType parsed from fl_brush.
+            // l_c is retained in the generic property map but is not the
+            // rendered pen after that brush has been loaded.
+            const QVariantMap brushBorder = legacyBrushBorder(legacyBrush, oldColor(value(properties, "l_c")));
+            const QString border = brushBorder.value(QStringLiteral("color")).toString();
+            if (!border.isEmpty()) state->props.insert(QStringLiteral("borderColor"), border);
+            state->props.insert(QStringLiteral("borderWidth"), brushBorder.value(QStringLiteral("width"), 1).toInt());
+            state->props.insert(QStringLiteral("borderLineStyle"), brushBorder.value(QStringLiteral("lineStyle"), QStringLiteral("solid")).toString());
+            if (hasValue(properties, "fl_brush") || hasValue(properties, "f_bk_c") || hasValue(properties, "l_c"))
+                state->props.insert(QStringLiteral("themeType"), QStringLiteral("none"));
+        } else if (!oldBool(value(properties, "no_auto_type"), false)
+                   && !value(properties, "pic_path").trimmed().isEmpty()) {
+            // CTNButton first applies button_type and then, by default, forces
+            // every picture button to Qt's text type.  no_auto_type=1 is the
+            // only opt-out.  Preserve that precedence instead of retaining a
+            // themed button the old runtime never displayed.
+            state->props.insert(QStringLiteral("themeType"), QStringLiteral("none"));
+            state->props.insert(QStringLiteral("legacyButtonPalette"), legacyButtonPalette(QStringLiteral("text")));
+        } else {
+            // The legacy ButtonClass.qss has distinct *Plain rules.  Preserve
+            // the resolved palette rather than collapsing (for example)
+            // dangerPlain into the red solid danger theme.
+            QVariantMap palette = legacyButtonPalette(value(properties, "button_type"));
+            if (!palette.isEmpty()) {
+                state->props.insert(QStringLiteral("themeType"), QStringLiteral("none"));
+                state->props.insert(QStringLiteral("legacyButtonPalette"), palette);
+                state->props.insert(QStringLiteral("backgroundColor"), palette.value(QStringLiteral("normalBackgroundColor")));
+                state->props.insert(QStringLiteral("borderColor"), palette.value(QStringLiteral("normalBorderColor")));
+                QVariantMap buttonTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+                buttonTextStyle.insert(QStringLiteral("color"), palette.value(QStringLiteral("normalTextColor")));
+                state->props.insert(QStringLiteral("textStyle"), buttonTextStyle);
+            }
+        }
+        if (!customPaint) {
+            // CTNButton's default QSS radius is 6px.  l_round_n swaps only
+            // that selector for the medium 3px radius.
+            state->props.insert(QStringLiteral("borderRadius"),
+                                value(properties, "l_round_n").toInt() > 0 ? 3 : 6);
+        }
+        // CTNButton never calls QWidget::setWindowOpacity.  Its only opacity
+        // reads are used while rasterising an SVG icon, so a normal imported
+        // button must not inherit the generic widget opacity.  Likewise,
+        // f_text_c is only painted by CTNButton's custom (is_normal=0) branch;
+        // native buttons keep the QToolButton palette.
+        state->props.remove(QStringLiteral("opacity"));
+        if (!customPaint && !state->props.contains(QStringLiteral("legacyButtonPalette"))) {
+            QVariantMap nativeButtonTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+            nativeButtonTextStyle.remove(QStringLiteral("color"));
+            state->props.insert(QStringLiteral("textStyle"), nativeButtonTextStyle);
+        } else if (customPaint) {
+            // The custom CTNButton branch draws QPen(atol(f_text_c)); an
+            // omitted colour is therefore black, not the target's charcoal
+            // base-surface colour.
+            QVariantMap customButtonTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+            if (!hasValue(properties, "f_text_c")) {
+                customButtonTextStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+            }
+            state->props.insert(QStringLiteral("textStyle"), customButtonTextStyle);
+        }
+        handled.unite({QStringLiteral("caption"), QStringLiteral("value"), QStringLiteral("tips"), QStringLiteral("show_text"), QStringLiteral("pic_path"),
+                       QStringLiteral("pic_w"), QStringLiteral("pic_h"),
+                       QStringLiteral("button_type"), QStringLiteral("no_auto_type"), QStringLiteral("is_h_pic"),
+                       QStringLiteral("pic_x"), QStringLiteral("pic_y"), QStringLiteral("size"), QStringLiteral("is_color"),
+                       QStringLiteral("f_bk_c"), QStringLiteral("f_trans"), QStringLiteral("fl_brush"), QStringLiteral("fl_brush_focus"),
+                       QStringLiteral("l_c"), QStringLiteral("l_thin"), QStringLiteral("is_flat"), QStringLiteral("l_round_n"),
+                       QStringLiteral("is_normal"), QStringLiteral("f_style"), QStringLiteral("g_style"), QStringLiteral("g_c_1"), QStringLiteral("g_c_2")});
+    } else if (type == QStringLiteral("checkbox") || type == QStringLiteral("radiobutton")) {
+        if (hasValue(properties, "caption")) state->props.insert(QStringLiteral("text"), value(properties, "caption"));
+        if (hasValue(properties, "is_check")) state->props.insert(QStringLiteral("value"), oldBool(value(properties, "is_check"), false));
+        // CTNCheckBox paints a square of min(controlHeight, f_size * 1.2)
+        // from x=1 and starts text five pixels later. CTNRadioButton is
+        // different: its stylesheet fixes the circle to the full control
+        // height and otherwise keeps Qt's native caption spacing. Store the
+        // resolved physical metric so the new runtime does not substitute a
+        // DPI/theme-dependent native indicator for imported controls.
+        QVariantMap binaryTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+        // CTNCheckBox::SetValue stores f_text_c, but paintEvent creates a
+        // default QPen and never assigns m_iTitleTextColor.  It also clears
+        // the font's bold flag immediately before drawing the caption.  Do
+        // not turn those inactive designer fields into visible target text
+        // formatting. CTNRadioButton is a native QRadioButton and retains
+        // the font flags applied in CreateFrom.
+        binaryTextStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+        if (type == QStringLiteral("checkbox")) {
+            binaryTextStyle.insert(QStringLiteral("bold"), false);
+        }
+        state->props.insert(QStringLiteral("textStyle"), binaryTextStyle);
+        const qreal fontPixels = binaryTextStyle.value(QStringLiteral("size"), 20).toDouble();
+        const bool radioButton = type == QStringLiteral("radiobutton");
+        const int indicatorSize = qMax(1, qRound(radioButton
+            ? state->size.height()
+            : qMin(state->size.height(), fontPixels * 1.2)));
+        state->props.insert(QStringLiteral("legacyCompactIndicator"), true);
+        state->props.insert(QStringLiteral("legacyIndicatorSize"), indicatorSize);
+        if (radioButton) {
+            state->props.insert(QStringLiteral("legacyNativeIndicatorSpacing"), true);
+        } else {
+            state->props.insert(QStringLiteral("legacyIndicatorSpacing"), 5);
+        }
+        if (hasValue(properties, "readonly")) {
+            const bool readOnly = oldBool(value(properties, "readonly"), false);
+            state->props.insert(QStringLiteral("readOnly"), readOnly);
+            state->readOnly = readOnly;
+        }
+        // CTNCheckBox receives is_enable from old XUI records, but its
+        // CreateFrom/SetValue implementation never consumes that key.  The
+        // only interactive guard is readonly (m_bEnable).  Do not turn this
+        // designer-only field into QWidget::setEnabled(false), otherwise an
+        // imported checkbox behaves differently from the old running page.
+        // The legacy page builder only reads check_group while it creates
+        // CTNRadioButton instances.  CTNCheckBox has the same designer field,
+        // but its old runtime never consumes it, so importing it for a checkbox
+        // would incorrectly turn independent checks into an exclusive group.
+        if (type == QStringLiteral("radiobutton") && hasValue(properties, "check_group"))
+            state->props.insert(QStringLiteral("buttonGroup"), value(properties, "check_group"));
+        handled.unite({QStringLiteral("caption"), QStringLiteral("is_check"), QStringLiteral("check_group"),
+                       QStringLiteral("readonly"), QStringLiteral("is_enable"), QStringLiteral("is_color"),
+                       QStringLiteral("is_check_x"), QStringLiteral("show_rect"), QStringLiteral("pic_path"),
+                       QStringLiteral("show_text"), QStringLiteral("click"), QStringLiteral("item_height"),
+                       QStringLiteral("add_all"), QStringLiteral("l_round_n"), QStringLiteral("fl_brush"),
+                       QStringLiteral("fl_brush_focus"), QStringLiteral("f_bk_c"), QStringLiteral("f_no_bk_c"),
+                       QStringLiteral("f_trans")});
+    } else if (type == QStringLiteral("combobox") || type == QStringLiteral("listbox")) {
+        // These controls' CreateFrom paths only install the font.  They do
+        // not consume f_text_c, and their native palette uses black text.
+        QVariantMap selectionTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+        selectionTextStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+        state->props.insert(QStringLiteral("textStyle"), selectionTextStyle);
+        QVariantList rows;
+        if (hasValue(properties, "value")) {
+            const bool comboBox = type == QStringLiteral("combobox");
+            rows = legacySelectRows(value(properties, "value"), comboBox,
+                                    comboBox ? '\x01' : '\x05', comboBox ? '\x02' : '\x06');
+            if (!rows.isEmpty()) {
+                // The legacy value field is an option table, not the current
+                // selection.  Keep each id/name row in items so the new runtime
+                // can render the legacy display name and return the legacy id.
+                state->props.insert(QStringLiteral("items"), rows);
+            }
+        }
+        if (type == QStringLiteral("combobox")) {
+            if (hasValue(properties, "is_mult")) {
+                state->props.insert(QStringLiteral("multiSelect"), oldBool(value(properties, "is_mult"), false));
+            }
+            // QComboBox selects the first ordinary item as it is populated;
+            // CTNComboBox's checklist variant deliberately starts empty.
+            if (!state->props.value(QStringLiteral("multiSelect")).toBool() && !rows.isEmpty()) {
+                state->props.insert(QStringLiteral("selectedIndex"), 0);
+            }
+            if (hasValue(properties, "is_input_search")) {
+                const int searchMode = value(properties, "is_input_search").toInt();
+                // CTNComboBox::CreateFrom records is_input_search, but it
+                // does not call SetReadOnly(false); a static imported combo
+                // therefore remains the native non-editable drop-down until
+                // legacy code later supplies dynamic help data.  Do not turn
+                // this metadata into an immediately editable target field.
+                state->props.insert(QStringLiteral("editable"), false);
+                // Retain the intended autocomplete/custom distinction for a
+                // later runtime data-source activation.
+                state->props.insert(QStringLiteral("inputSearchMode"),
+                                    searchMode == 2 ? QStringLiteral("custom")
+                                    : searchMode == 1 ? QStringLiteral("suggest")
+                                                      : QStringLiteral("none"));
+            }
+            // CTNComboBox accepts an item_height override only above 10.  For
+            // absent, zero and small values its actual runtime keeps the native
+            // 17-pixel default; preserve that behaviour instead of making tiny
+            // legacy values into visible new-system row heights.
+            const int itemHeight = value(properties, "item_height").toInt();
+            state->props.insert(QStringLiteral("itemHeight"), itemHeight > 10 ? itemHeight : 17);
+        } else {
+            // CTNListBox::AddString hard-codes a 25-pixel item size and does
+            // not select a row while loading its value table.  Its .ini has an
+            // is_mult entry, but CTNListBox::CreateFrom/SetValue never reads
+            // it, so importing it as an active new multi-select mode would
+            // change legacy behaviour.
+            state->props.insert(QStringLiteral("itemHeight"), 25);
+            state->props.insert(QStringLiteral("selectedIndex"), -1);
+        }
+        handled.unite({QStringLiteral("value"), QStringLiteral("is_input_search"), QStringLiteral("item_height")});
+        if (type == QStringLiteral("combobox")) {
+            handled.insert(QStringLiteral("is_mult"));
+        }
+    } else if (type == QStringLiteral("grid")) {
+        if (hasValue(properties, "grid_data")) {
+            QVariantList rows;
+            QVariantList columns;
+            if (legacyGridData(value(properties, "grid_data"), &rows, &columns)) {
+                state->props.insert(QStringLiteral("columns"), columns);
+                state->props.insert(QStringLiteral("value"), rows);
+                // CTNGridCtrl::AddCol deliberately ignores its supplied width,
+                // so a static XUI grid uses QHeaderView's native section size.
+                // Keep this marker for the new runtime/preview instead of
+                // inventing 120px widths from the new control default.
+                state->props.insert(QStringLiteral("legacyNativeColumnWidths"), true);
+            }
+        }
+        const QVariantList contextMenu = legacyGridContextMenu(value(properties, "grid_menu"));
+        if (!contextMenu.isEmpty()) {
+            state->props.insert(QStringLiteral("contextMenu"), contextMenu);
+        }
+        // Old CTNGridCtrl's page construction calls enable_status_bar,
+        // enable_edit, enable_header, sel_mode, sel_mult, ex_column and
+        // grid_data.  The
+        // similarly named disable_*, auto_size, col_h, header_f_* and brush
+        // fields are designer metadata or commented-out old runtime code; do
+        // not turn them into active behaviour in an imported new page.
+        // The enable_status_bar branch in CTNGridCtrl::SetValue is commented
+        // out and its constructor initializes m_statusEnabled to false.  A
+        // saved value therefore does not create an old runtime status bar.
+        // Keep the imported grid closed instead of enabling a new feature.
+        state->props.insert(QStringLiteral("showStatusBar"), false);
+        state->props.insert(QStringLiteral("allowMultiSelect"), oldBool(value(properties, "sel_mult"), false));
+        state->props.insert(QStringLiteral("headerVisible"), oldBool(value(properties, "enable_header"), true));
+        // checkMyStyle() shows the vertical sequence header unless enable_seq
+        // is explicitly "0".  The newer grid has an unrelated default, so
+        // preserve the old page rule instead of leaving it implicit.
+        state->props.insert(QStringLiteral("showRowNumber"), oldBool(value(properties, "enable_seq"), true));
+        // CTNGridCtrl::CreateFrom always sends ex_column to SetValue.  The old
+        // default is therefore no column swapping, whereas the new control's
+        // default is enabled.  Preserve the old default explicitly.
+        state->props.insert(QStringLiteral("allowSwapColumnPosition"), oldBool(value(properties, "ex_column"), false));
+        // CTNGridCtrl forwards enable_edit directly to QAbstractItemView's
+        // enum; an absent value is zero (NoEditTriggers).  sel_mode's empty
+        // branch selects complete rows.
+        state->props.insert(QStringLiteral("editMode"), value(properties, "enable_edit").trimmed());
+        // enable_click_sort is intentionally a no-op in CTNGridCtrl::SetValue.
+        // Its native header therefore has no sort indicator, unlike the new
+        // grid's default interactive/sort-arrow appearance.
+        state->props.insert(QStringLiteral("headerSortable"), false);
+        const QString legacySelectionMode = value(properties, "sel_mode");
+        const int mode = legacySelectionMode.toInt();
+        state->props.insert(QStringLiteral("selectionBehavior"), legacySelectionMode.isEmpty() || mode == 1
+            ? QStringLiteral("SelectRows")
+            : mode == 2 ? QStringLiteral("SelectColumns") : QStringLiteral("SelectItems"));
+        // A static CTNGridCtrl does not read the serialized header_f_* / brush
+        // fields.  Its actual appearance comes from checkMyStyle(): a 25px
+        // light-gray header and a white, dark-text grid.  The target defaults
+        // are intentionally different, so write the legacy base style instead
+        // of inheriting a dark or theme-dependent header.
+        QVariantMap bodyStyle = textStyleFor(*state, properties);
+        // checkMyStyle()/setMyStyle(3) replace the generic widget foreground
+        // and bold flag with id_grid_ft_color/#1F2329 and id_grid_ft_b/0.
+        // f_i/f_u and f_size remain part of the inherited QTableWidget font,
+        // but f_text_c/f_b are not the final static-grid appearance.
+        bodyStyle.insert(QStringLiteral("color"), QStringLiteral("#1F2329"));
+        bodyStyle.insert(QStringLiteral("bold"), false);
+        if (!bodyStyle.contains(QStringLiteral("backgroundColor"))) {
+            bodyStyle.insert(QStringLiteral("backgroundColor"), QStringLiteral("#FFFFFF"));
+        }
+        state->props.insert(QStringLiteral("bodyTextStyle"), bodyStyle);
+        QVariantMap headerStyle;
+        headerStyle.insert(QStringLiteral("size"), 12);
+        headerStyle.insert(QStringLiteral("unit"), QStringLiteral("px"));
+        headerStyle.insert(QStringLiteral("color"), QStringLiteral("#4E5969"));
+        headerStyle.insert(QStringLiteral("backgroundColor"), QStringLiteral("#F5F7FA"));
+        headerStyle.insert(QStringLiteral("textAlign"), QStringLiteral("left"));
+        headerStyle.insert(QStringLiteral("bold"), false);
+        state->props.insert(QStringLiteral("headerTextStyle"), headerStyle);
+        // header_height/head_height are inactive designer fields, but row_h
+        // is later consumed by checkMyStyle() as id_grid_row_height and then
+        // applied through verticalHeader()->setDefaultSectionSize().
+        state->props.insert(QStringLiteral("headerHeight"), 25);
+        const int legacyRowHeight = value(properties, "row_h").toInt();
+        if (legacyRowHeight > 0) {
+            state->props.insert(QStringLiteral("rowHeight"), legacyRowHeight);
+        }
+        // CTNGridCtrl::checkMyStyle()/setMyStyle(3) supply these fixed base
+        // colours when no saved user grid style is attached.  Store them as a
+        // dedicated imported palette so both designer preview and the new
+        // runtime retain the old table's alternating rows, selection, grid
+        // lines and outer frame instead of inheriting the new theme.
+        state->props.insert(QStringLiteral("legacyGridPalette"), QVariantMap{
+            {QStringLiteral("gridLineColor"), QStringLiteral("#EEF1F5")},
+            {QStringLiteral("borderColor"), QStringLiteral("#E0DDDC")},
+            {QStringLiteral("alternateBackgroundColor"), QStringLiteral("#FAFBFD")},
+            {QStringLiteral("selectionBackgroundColor"), QStringLiteral("#EAF3FF")}
+        });
+        handled.unite({QStringLiteral("enable_status_bar"), QStringLiteral("enable_header"), QStringLiteral("sel_mult"),
+                       QStringLiteral("ex_column"), QStringLiteral("sel_mode"), QStringLiteral("enable_edit"),
+                       QStringLiteral("grid_data"), QStringLiteral("grid_column_code"),
+                       QStringLiteral("column_alias"), QStringLiteral("grid_menu"), QStringLiteral("grid_style"),
+                       QStringLiteral("grid_dc"), QStringLiteral("row_h"), QStringLiteral("col_h"),
+                       QStringLiteral("auto_size"), QStringLiteral("enable_seq"), QStringLiteral("disable_enter"),
+                       QStringLiteral("disable_header"), QStringLiteral("disable_row_header"), QStringLiteral("disable_switch"),
+                       QStringLiteral("enable_drag"), QStringLiteral("enable_edit_menu"), QStringLiteral("enable_right_menu"),
+                       QStringLiteral("header_unshow_grid_line"), QStringLiteral("header_height"), QStringLiteral("head_height"),
+                       QStringLiteral("fl_brush"), QStringLiteral("fl_header_brush"), QStringLiteral("header_f_size"),
+                       QStringLiteral("header_f_b"), QStringLiteral("header_f_i"), QStringLiteral("header_f_u"),
+                       QStringLiteral("header_f_del"), QStringLiteral("header_f_text_color"), QStringLiteral("header_bk_color")});
+    } else if (type == QStringLiteral("gant")) {
+        // Legacy CTNGantt stores row_height; the dedicated gant control consumes it as rowHeight.
+        if (hasValue(properties, "row_height")) {
+            state->props.insert(QStringLiteral("rowHeight"), qMax(20, value(properties, "row_height").toInt()));
+        }
+        handled.unite({QStringLiteral("row_height"), QStringLiteral("task_height"), QStringLiteral("task_width"),
+                       QStringLiteral("time_accuracy"), QStringLiteral("allowed_drag_horizontal"), QStringLiteral("allowed_drag_vertical"),
+                       QStringLiteral("mult_sel_model"), QStringLiteral("mult_cell_auto_equal"), QStringLiteral("pos_mode"),
+                       QStringLiteral("split_hour"), QStringLiteral("col_width"), QStringLiteral("eqpt_col_width"),
+                       QStringLiteral("task_dont_work_height"), QStringLiteral("pic_path"), QStringLiteral("right_menu_click")});
+    } else if (type == QStringLiteral("ui_list")) {
+        // The old ui_list repeats the page selected by ui_code.  It is not a
+        // listbox option table, so preserve the row-template page identity.
+        if (hasValue(properties, "ui_code")) state->props.insert(QStringLiteral("templateUiCode"), value(properties, "ui_code"));
+        // CPaneList reserves title_h pixels in m_pPaneBaseTitle.  When that
+        // height is positive it loads ui_title_code into the title area; the
+        // serialized title text itself is not read by CreateFrom.
+        state->props.insert(QStringLiteral("title"), QString());
+        // CPaneList starts at four rows and only applies h_count when it is
+        // positive.  A serialized 0 must therefore remain four, not become
+        // the target control's one-row fallback.
+        const int legacyRowCount = value(properties, "h_count").toInt();
+        state->props.insert(QStringLiteral("pageSize"), legacyRowCount > 0 ? legacyRowCount : 4);
+        // CPaneList does not consume min_h.  Its actual row height is the
+        // available body height divided by h_count, so never turn this editor
+        // field into a fixed imported row height.
+        state->props.insert(QStringLiteral("legacyRowSizing"), true);
+        // title_h defaults to zero in CPaneList.  Write it even when absent,
+        // otherwise the new control's own title-height default leaks in.
+        const int legacyTitleHeight = qMax(0, value(properties, "title_h").toInt());
+        state->props.insert(QStringLiteral("titleHeight"), legacyTitleHeight);
+        state->props.insert(QStringLiteral("titleTemplateUiCode"),
+                            legacyTitleHeight > 0 ? value(properties, "ui_title_code") : QString());
+        if (hasValue(properties, "is_next_pre")) state->props.insert(QStringLiteral("showPager"), oldBool(value(properties, "is_next_pre"), false));
+        const QString background = brushPrimaryColor(value(properties, "fl_brush"));
+        if (!background.isEmpty()) state->props.insert(QStringLiteral("backgroundColor"), background);
+        const QString selectionBackground = brushPrimaryColor(value(properties, "fl_brush_sel"));
+        if (!selectionBackground.isEmpty()) state->props.insert(QStringLiteral("selectionBackgroundColor"), selectionBackground);
+        const QString titleBackground = brushPrimaryColor(value(properties, "fl_brush_title"));
+        if (!titleBackground.isEmpty()) state->props.insert(QStringLiteral("titleBackgroundColor"), titleBackground);
+        // is_main, min_h and fl_brush_title_focus occur in the old designer
+        // INI but are not consumed by CPaneList's construction/data path.
+        handled.unite({QStringLiteral("ui_code"), QStringLiteral("ui_title_code"), QStringLiteral("title"),
+                       QStringLiteral("h_count"), QStringLiteral("min_h"), QStringLiteral("title_h"),
+                       QStringLiteral("is_next_pre"), QStringLiteral("is_main"), QStringLiteral("focus_type"),
+                       QStringLiteral("fl_brush"), QStringLiteral("fl_brush_focus"), QStringLiteral("fl_brush_title"),
+                       QStringLiteral("fl_brush_sel"), QStringLiteral("l_round_n")});
+    } else if (type == QStringLiteral("list_view")) {
+        if (hasValue(properties, "ui_code")) {
+            state->props.insert(QStringLiteral("templateUiCode"), value(properties, "ui_code"));
+        }
+        const int columns = qMax(0, value(properties, "cols").toInt());
+        if (columns > 0) {
+            state->props.insert(QStringLiteral("layoutMode"), QStringLiteral("fixed"));
+            state->props.insert(QStringLiteral("columnCount"), columns);
+        } else if (oldBool(value(properties, "is_grid"), false)) {
+            state->props.insert(QStringLiteral("layoutMode"), QStringLiteral("auto"));
+        } else {
+            state->props.insert(QStringLiteral("layoutMode"), QStringLiteral("single"));
+        }
+        state->props.insert(QStringLiteral("showPager"), true);
+        handled.unite({QStringLiteral("ui_code"), QStringLiteral("header_ui_code"),
+                       QStringLiteral("row_header_ui_code"), QStringLiteral("is_grid"),
+                       QStringLiteral("cols"), QStringLiteral("is_max_w"),
+                       QStringLiteral("comm_ui_w"), QStringLiteral("comm_ui_h"),
+                       QStringLiteral("slip_size"), QStringLiteral("header_h"),
+                       QStringLiteral("col_header_h"), QStringLiteral("row_header_w"),
+                       QStringLiteral("fl_brush"), QStringLiteral("fl_brush_sel"),
+                       QStringLiteral("fl_brush_focus"), QStringLiteral("enable_move")});
+    } else if (type == QStringLiteral("tree")) {
+        // CTNTree normalizes an absent or too-small f_size to 12px before
+        // applying its font.  It does not inherit the designer's generic
+        // tree font size, so make that legacy fallback explicit.
+        QVariantMap treeStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+        const int legacyTreeFontSize = value(properties, "f_size").toInt();
+        treeStyle.insert(QStringLiteral("size"), legacyTreeFontSize < 8 ? 12 : legacyTreeFontSize);
+        treeStyle.insert(QStringLiteral("unit"), QStringLiteral("px"));
+        // CTNTree::CreateFrom only passes f_size/f_b/f_i/f_u to SetFont.
+        // Unlike labels and edits it never reads f_text_c, so an exported
+        // designer colour must not override the native tree foreground.
+        treeStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+        state->props.insert(QStringLiteral("textStyle"), treeStyle);
+        // CTNTree treats only the literal value "1" as enabled; an empty
+        // serialized show_ico field keeps its constructor default (no icon).
+        // CTNTree::CreateFrom invokes SetValue for these keys even when an
+        // older XUI record omitted them.  Its defaults are therefore part of
+        // the legacy runtime contract: icons/checkboxes/collapse are off,
+        // while the search row is on.  The new tree defaults differ, so write
+        // every value explicitly instead of depending on new-control defaults.
+        state->props.insert(QStringLiteral("showIcons"), oldBool(value(properties, "show_ico"), false));
+        state->props.insert(QStringLiteral("showBox"), oldBool(value(properties, "show_checkbox"), false));
+        // CTNTree inherits QTreeWidget's default root decoration behavior.
+        // show_ico controls only item icons; it does not suppress the tree's
+        // hierarchy arrows/lines.  Keep that independent visual contract.
+        state->props.insert(QStringLiteral("showLines"), true);
+        state->props.insert(QStringLiteral("autoExpand"), oldBool(value(properties, "expandAll"), false));
+        state->props.insert(QStringLiteral("showSearchRow"), oldBool(value(properties, "show_search_box"), true));
+        // The legacy spelling is show_hearder. CTNTree::SetValue uses it
+        // to call setHeaderHidden(false), so preserve the actual visual state.
+        state->props.insert(QStringLiteral("showHeader"), oldBool(value(properties, "show_hearder"), false));
+        // CTNTree builds its normal right-click entries from grid_menu and
+        // invokes each row's Lua function.  Reuse the shared decoder so menu
+        // captions, images and functions remain identical to legacy grids.
+        const QVariantList contextMenu = legacyGridContextMenu(value(properties, "grid_menu"));
+        if (!contextMenu.isEmpty()) {
+            state->props.insert(QStringLiteral("contextMenu"), contextMenu);
+        }
+        // The legacy tree's fl_brush is framework chrome. Carrying it into the
+        // new tree paints the entire control (often solid blue); imported
+        // trees intentionally remain transparent.
+        state->props.insert(QStringLiteral("backgroundColor"), QStringLiteral("#00000000"));
+        handled.unite({QStringLiteral("show_ico"), QStringLiteral("show_checkbox"), QStringLiteral("expandAll"),
+                       QStringLiteral("show_search_box"), QStringLiteral("fl_brush"), QStringLiteral("show_hearder"),
+                       QStringLiteral("vertical_size"), QStringLiteral("tree_column_code"), QStringLiteral("default_data"),
+                       QStringLiteral("grid_menu")});
+    } else if (type == QStringLiteral("toolbar")) {
+        if (hasValue(properties, "value")) {
+            const QVariantList buttons = legacySelectRows(value(properties, "value"), true);
+            if (!buttons.isEmpty()) {
+                QStringList items;
+                for (const QVariant &buttonValue : buttons) {
+                    const QString name = buttonValue.toMap().value(QStringLiteral("name")).toString();
+                    if (!name.isEmpty()) items.push_back(name);
+                }
+                state->props.insert(QStringLiteral("buttons"), buttons);
+                state->props.insert(QStringLiteral("items"), items);
+            }
+        }
+        // CTNToolbar::reloadButtons treats icon_w/icon_h as one size pair:
+        // if either dimension is absent or non-positive, it calls SetValue
+        // with 16 for both pic_w and pic_h.  Its auto-width helper has a
+        // different internal fallback, but that does not control the icon
+        // painted by the actual child button.
+        const int legacyIconWidth = value(properties, "icon_w").toInt();
+        const int legacyIconHeight = value(properties, "icon_h").toInt();
+        const bool hasLegacyIconPair = legacyIconWidth > 0 && legacyIconHeight > 0;
+        const int iconWidth = hasLegacyIconPair ? legacyIconWidth : 16;
+        const int iconHeight = hasLegacyIconPair ? legacyIconHeight : 16;
+        state->props.insert(QStringLiteral("iconWidth"), iconWidth);
+        state->props.insert(QStringLiteral("iconHeight"), iconHeight);
+        // CTNToolbar stores fl_brush and toggles m_bNeedFill for its parent
+        // window layout, but it never paints that brush itself.  Importing
+        // it as the new toolbar's real background creates an opaque band the
+        // legacy runtime never showed.  Old toolbars are always transparent.
+        state->props.insert(QStringLiteral("backgroundColor"), QStringLiteral("#00000000"));
+        // CTNToolbar sets m_bHorizontal=false for is_v=1 before laying out every
+        // item, which is a real QToolBar orientation rather than merely geometry.
+        if (hasValue(properties, "is_v")) {
+            state->props.insert(QStringLiteral("orientation"),
+                                oldBool(value(properties, "is_v"), false) ? QStringLiteral("vertical")
+                                                                            : QStringLiteral("horizontal"));
+        }
+        if (hasValue(properties, "show_h_line")) {
+            state->props.insert(QStringLiteral("showBoundaryLine"), oldBool(value(properties, "show_h_line"), false));
+        }
+        // CTNToolbar forwards an empty show_text as 0 to CTNButton, i.e. an
+        // icon-only item. Write this default explicitly because the new
+        // toolbar otherwise defaults to showing text.
+        const int showText = value(properties, "show_text").toInt();
+        state->props.insert(QStringLiteral("showText"), showText != 0);
+        if (showText != 0) state->props.insert(QStringLiteral("imagePosition"), showText == 1 ? QStringLiteral("top") : QStringLiteral("left"));
+        handled.unite({QStringLiteral("value"), QStringLiteral("icon_h"), QStringLiteral("icon_w"), QStringLiteral("show_text"),
+                       QStringLiteral("is_main_wnd"), QStringLiteral("one_w"), QStringLiteral("one_h"), QStringLiteral("is_v"),
+                       QStringLiteral("align_bottom"), QStringLiteral("b_count"), QStringLiteral("show_h_line"),
+                       QStringLiteral("auto_raise"), QStringLiteral("enable_check"), QStringLiteral("fl_brush"), QStringLiteral("fl_brush_focus")});
+    } else if (type == QStringLiteral("dock")) {
+        // CTNDock is a horizontal Mac-style icon dock, not a tab container.
+        // Mark the imported instance explicitly so the new runtime can retain
+        // that behavior without changing newly-created Dock controls.
+        state->props.insert(QStringLiteral("legacyMacDock"), true);
+        if (hasValue(properties, "value")) {
+            const QVariantList buttons = legacySelectRows(value(properties, "value"), true);
+            if (!buttons.isEmpty()) {
+                QStringList panes;
+                for (const QVariant &buttonValue : buttons) {
+                    const QString name = buttonValue.toMap().value(QStringLiteral("name")).toString();
+                    if (!name.isEmpty()) panes.push_back(name);
+                }
+                state->props.insert(QStringLiteral("buttons"), buttons);
+                state->props.insert(QStringLiteral("panes"), panes);
+            }
+        }
+        if (hasValue(properties, "show_text")) state->props.insert(QStringLiteral("showText"), oldBool(value(properties, "show_text"), true));
+        if (hasValue(properties, "mac_style")) state->props.insert(QStringLiteral("dockHoverScaleEnabled"), oldBool(value(properties, "mac_style"), true));
+        if (hasValue(properties, "icon_size")) state->props.insert(QStringLiteral("dockIconSize"), qMax(1, value(properties, "icon_size").toInt()));
+        if (hasValue(properties, "icon_scale")) state->props.insert(QStringLiteral("dockIconScale"), qMax(1.0, value(properties, "icon_scale").toDouble()));
+        if (hasValue(properties, "icon_spacing")) state->props.insert(QStringLiteral("dockIconSpacing"), qMax(0, value(properties, "icon_spacing").toInt()));
+        if (hasValue(properties, "jump_interval")) state->props.insert(QStringLiteral("dockJumpIntervalMs"), qMax(0, value(properties, "jump_interval").toInt()));
+        if (hasValue(properties, "jump_maxcount")) state->props.insert(QStringLiteral("dockJumpCount"), qMax(0, value(properties, "jump_maxcount").toInt()));
+        QVariantMap dockMargins;
+        if (hasValue(properties, "dock_left")) dockMargins.insert(QStringLiteral("left"), qMax(0, value(properties, "dock_left").toInt()));
+        if (hasValue(properties, "dock_top")) dockMargins.insert(QStringLiteral("top"), qMax(0, value(properties, "dock_top").toInt()));
+        if (hasValue(properties, "dock_right")) dockMargins.insert(QStringLiteral("right"), qMax(0, value(properties, "dock_right").toInt()));
+        if (hasValue(properties, "dock_bottom")) dockMargins.insert(QStringLiteral("bottom"), qMax(0, value(properties, "dock_bottom").toInt()));
+        if (!dockMargins.isEmpty()) state->props.insert(QStringLiteral("dockMargins"), dockMargins);
+        handled.unite({QStringLiteral("value"), QStringLiteral("show_text"), QStringLiteral("mac_style"), QStringLiteral("icon_size"),
+                       QStringLiteral("icon_scale"), QStringLiteral("icon_spacing"), QStringLiteral("jump_interval"), QStringLiteral("jump_maxcount"),
+                       QStringLiteral("dock_left"), QStringLiteral("dock_right"), QStringLiteral("dock_top"), QStringLiteral("dock_bottom")});
+    } else if (type == QStringLiteral("group")) {
+        if (hasValue(properties, "caption")) state->props.insert(QStringLiteral("text"), value(properties, "caption"));
+        QVariantMap groupTextStyle = state->props.value(QStringLiteral("textStyle")).toMap();
+        // CTNGroupBox leaves the caption in the native Windows palette.
+        // Persist its black default rather than inheriting the new charcoal
+        // surface text when the XUI has no explicit colour.
+        groupTextStyle.insert(QStringLiteral("color"), QStringLiteral("#000000"));
+        state->props.insert(QStringLiteral("textStyle"), groupTextStyle);
+        handled.unite({QStringLiteral("caption"), QStringLiteral("left_pos"), QStringLiteral("f_bk_c")});
+    } else if (type == QStringLiteral("frame")) {
+        // CTNFrame paints fl_brush itself unless is_normal=1.  Unlike buttons,
+        // its constructor defaults to custom painting when the key is absent.
+        if (!oldBool(value(properties, "is_normal"), false)) {
+            const QString fillColor = brushPrimaryColor(value(properties, "fl_brush"));
+            if (!fillColor.isEmpty()) state->props.insert(QStringLiteral("backgroundColor"), fillColor);
+            const QVariantMap border = legacyBrushBorder(value(properties, "fl_brush"));
+            const QString borderColor = border.value(QStringLiteral("color")).toString();
+            if (!borderColor.isEmpty()) state->props.insert(QStringLiteral("borderColor"), borderColor);
+        }
+        handled.unite({QStringLiteral("ui_path"), QStringLiteral("ui_code"), QStringLiteral("fl_brush"),
+                       QStringLiteral("fl_brush_focus"), QStringLiteral("fl_brush_sel"), QStringLiteral("sel_type"),
+                       QStringLiteral("is_main"), QStringLiteral("is_normal"), QStringLiteral("l_round_n")});
+    } else if (type == QStringLiteral("picture") || type == QStringLiteral("svg")) {
+        setImage(properties, state);
+        if (type == QStringLiteral("svg") && hasValue(properties, "svg_cont")) state->props.insert(QStringLiteral("svg_cont"), value(properties, "svg_cont"));
+        const int resize = value(properties, "resize").toInt();
+        if (type == QStringLiteral("picture")) {
+            // CTNImage uses resize=1 for IgnoreAspectRatio and resize=2 for
+            // left/top KeepAspectRatio.  The new page contract must never
+            // retain the legacy original-size "none" mode: both legacy
+            // original/auto values and a missing resize become the normal
+            // proportional-fit mode in the new system.
+            state->props.insert(QStringLiteral("fitMode"), hasValue(properties, "resize")
+                                                                  ? (resize == 1 ? QStringLiteral("stretch")
+                                                                     : resize == 2 ? QStringLiteral("contain-top-left")
+                                                                                   : QStringLiteral("contain"))
+                                                                  : QStringLiteral("contain"));
+        } else {
+            // CTNSvg derives from QSvgWidget and never reads legacy resize.
+            // QSvgWidget renders the document into its widget rectangle, so
+            // preserve the actual stretch behavior instead of importing a
+            // CTNImage fit mode into the unrelated SVG control.
+            state->props.insert(QStringLiteral("fitMode"), QStringLiteral("stretch"));
+        }
+        // Neither CTNImage nor CTNSvg consumes the serialized angle key. Do
+        // not turn it into the new runtime's real rotation property.
+        // CTNImage's legacy enable_flash starts a 200 ms visible/hidden timer during
+        // CreateFrom().  This is the current runtime's auto-play blink contract.
+        if (type == QStringLiteral("picture") && oldBool(value(properties, "enable_flash"), false)) {
+            QVariantMap blinkParams;
+            blinkParams.insert(QStringLiteral("playMode"), QStringLiteral("auto"));
+            blinkParams.insert(QStringLiteral("intervalMs"), 200);
+            QVariantMap blink;
+            blink.insert(QStringLiteral("enabled"), true);
+            blink.insert(QStringLiteral("params"), blinkParams);
+            state->props.insert(QStringLiteral("animations"), QVariantMap{{QStringLiteral("blink"), blink}});
+        }
+        if (type == QStringLiteral("picture") && oldBool(value(properties, "auto_movie"), false)) {
+            // CTNImage starts a picture-state movie when auto_movie is on.
+            // dyn_var contains the actual pic_dyn frame table and interval;
+            // make those frames the target picture states so the new runtime
+            // rotates the same resources in the same order.
+            QVariantList movieStates;
+            int movieIntervalMs = 100;
+            if (decodeLegacyPictureMovie(value(properties, "dyn_var"), &movieStates, &movieIntervalMs)) {
+                state->props.insert(QStringLiteral("imageStates"), movieStates);
+            }
+            state->props.insert(QStringLiteral("eanble_movie"), true);
+            state->props.insert(QStringLiteral("refresh_time"), movieIntervalMs);
+        }
+        // CTNImage draws a plain black grid after its picture whenever
+        // enable_grid is on.  grid_row/grid_col default to 5/4 in the old
+        // constructor when the XUI omits them.
+        if (type == QStringLiteral("picture") && oldBool(value(properties, "enable_grid"), false)) {
+            const int rows = value(properties, "grid_row").toInt();
+            const int columns = value(properties, "grid_col").toInt();
+            state->props.insert(QStringLiteral("legacyGridEnabled"), true);
+            state->props.insert(QStringLiteral("legacyGridRows"), rows > 0 ? rows : 5);
+            state->props.insert(QStringLiteral("legacyGridColumns"), columns > 0 ? columns : 4);
+        }
+        handled.unite({QStringLiteral("pic_path"), QStringLiteral("pic_full_path"), QStringLiteral("over_path"), QStringLiteral("resize"), QStringLiteral("angle"),
+                       QStringLiteral("fill_color"), QStringLiteral("svg_color"), QStringLiteral("enable_flash"), QStringLiteral("auto_movie"),
+                       QStringLiteral("dyn_var"), QStringLiteral("enable_process"), QStringLiteral("enable_grid"), QStringLiteral("grid_row"), QStringLiteral("grid_col"), QStringLiteral("click"), QStringLiteral("animate"),
+                       QStringLiteral("svg_cont"), QStringLiteral("svg_path"), QStringLiteral("auto_play"),
+                       QStringLiteral("start"), QStringLiteral("stop")});
+    } else if (type == QStringLiteral("spliter")) {
+        // CTNSpliter is_h=1 moves a vertical bar and resizes left/right widgets;
+        // QSplitter names that geometry Horizontal.  is_h=0 uses top/bottom widgets
+        // and therefore maps to a Vertical QSplitter.
+        const bool leftRightSplit = oldBool(value(properties, "is_h"), false);
+        const bool vertical = !leftRightSplit;
+        state->props.insert(QStringLiteral("orientation"), vertical ? QStringLiteral("vertical") : QStringLiteral("horizontal"));
+        // CTNSpliter::reCalcSize iterates over all five target slots.  Keep
+        // the fifth pair too; silently truncating it makes the corresponding
+        // old page controls stop resizing when the imported divider moves.
+        for (int index = 1; index <= 5; ++index) {
+            const QString firstLegacyKey = QStringLiteral("%1_%2").arg(leftRightSplit ? QStringLiteral("left") : QStringLiteral("top"))
+                .arg(index);
+            const QString secondLegacyKey = QStringLiteral("%1_%2").arg(leftRightSplit ? QStringLiteral("right") : QStringLiteral("bottom"))
+                .arg(index);
+            const QString firstTargetKey = QStringLiteral("%1%2").arg(leftRightSplit ? QStringLiteral("left") : QStringLiteral("top"))
+                .arg(index);
+            const QString secondTargetKey = QStringLiteral("%1%2").arg(leftRightSplit ? QStringLiteral("right") : QStringLiteral("bottom"))
+                .arg(index);
+            if (hasValue(properties, firstLegacyKey.toLatin1().constData())) state->props.insert(firstTargetKey, properties.value(firstLegacyKey));
+            if (hasValue(properties, secondLegacyKey.toLatin1().constData())) state->props.insert(secondTargetKey, properties.value(secondLegacyKey));
+            handled.insert(firstLegacyKey);
+            handled.insert(secondLegacyKey);
+        }
+        handled.insert(QStringLiteral("is_h"));
+    } else if (type == QStringLiteral("tab")) {
+        // CTNTab installs a fixed visual contract after it has loaded XUI:
+        // 12px fallback font, 60x25 tabs, 8px inter-tab margin and the
+        // #E6E6E6/#F5F5F5 palette. Preserve it only for imported controls so
+        // newly designed tabs retain the new-system appearance.
+        state->props.insert(QStringLiteral("legacyTabStyle"), true);
+        // CTNTab::SetValue only consumes show_tab_bar from the serialized
+        // control state; the caption is not a tab entry definition.
+        if (hasValue(properties, "show_tab_bar")) {
+            state->props.insert(QStringLiteral("showTabBar"), oldBool(value(properties, "show_tab_bar"), true));
+        }
+        handled.unite({QStringLiteral("caption"), QStringLiteral("show_tab_bar")});
+    } else if (type == QStringLiteral("line") || type == QStringLiteral("rect") || type == QStringLiteral("ellipse") || type == QStringLiteral("circle") || type == QStringLiteral("shape")) {
+        QVariantMap border = borderFor(*state, properties);
+        const QString legacyBrush = value(properties, "fl_brush");
+        const QString brushColor = brushPrimaryColor(legacyBrush);
+        if (hasValue(properties, "fl_brush")) {
+            // CTNBaseRect (and the other custom-painted vector controls) do
+            // not use l_c/l_thin after fl_brush has been applied.  Its brush
+            // carries the final pen colour, width and style as well as the
+            // fill.  Keeping the target default border here was particularly
+            // visible on imported rectangles.
+            border = legacyBrushBorder(legacyBrush, border.value(QStringLiteral("color")).toString());
+        } else if (!brushColor.isEmpty() && !hasValue(properties, "l_c")) {
+            border.insert(QStringLiteral("color"), brushColor);
+        }
+        if (hasValue(properties, "l_style")) border.insert(QStringLiteral("lineStyle"), legacyLineStyle(value(properties, "l_style")));
+        state->props.insert(QStringLiteral("border"), border);
+        setShapeFillColor(properties, state);
+        if (!brushColor.isEmpty() && type != QStringLiteral("line")) {
+            QVariantMap fill = state->props.value(QStringLiteral("fill")).toMap();
+            fill.insert(QStringLiteral("mode"), QStringLiteral("color"));
+            fill.insert(QStringLiteral("color"), brushColor);
+            fill.insert(QStringLiteral("color2"), brushColor);
+            state->props.insert(QStringLiteral("fill"), fill);
+        }
+        if (hasValue(properties, "caption")) state->props.insert(QStringLiteral("shapeText"), value(properties, "caption"));
+        if (hasValue(properties, "angle")) state->props.insert(QStringLiteral("rotationAngle"), value(properties, "angle").toDouble());
+        // CTNBaseRect passes l_round_n directly to CEasyDrawObject's
+        // addRoundedRect call. It is a real pixel radius (zero means a
+        // square rectangle), not merely an old designer decoration field.
+        if (type == QStringLiteral("rect")) {
+            state->props.insert(QStringLiteral("borderRadius"), qMax(0, value(properties, "l_round_n").toInt()));
+        }
+        // CTNEllipse only enters its CEasyFillType paint branch when
+        // is_normal is zero. With is_normal=1 it leaves the QWidget
+        // transparent; importing fl_brush into a normal ellipse would add a
+        // coloured shape that was absent from the old running page.
+        if (type == QStringLiteral("ellipse") && oldBool(value(properties, "is_normal"), false)) {
+            state->props.insert(QStringLiteral("legacyNoCustomPaint"), true);
+        }
+        if (type == QStringLiteral("line")) {
+            if (hasValue(properties, "l_s_cap")) state->props.insert(QStringLiteral("startArrow"), oldBool(value(properties, "l_s_cap"), false) ? QStringLiteral("arrow") : QStringLiteral("none"));
+            if (hasValue(properties, "l_e_cap")) state->props.insert(QStringLiteral("endArrow"), oldBool(value(properties, "l_e_cap"), false) ? QStringLiteral("arrow") : QStringLiteral("none"));
+            if (hasValue(properties, "start_arrow_shape")) state->props.insert(QStringLiteral("startArrow"), value(properties, "start_arrow_shape").toInt() == 0 ? QStringLiteral("none") : QStringLiteral("arrow"));
+            if (hasValue(properties, "end_arrow_shape")) state->props.insert(QStringLiteral("endArrow"), value(properties, "end_arrow_shape").toInt() == 0 ? QStringLiteral("none") : QStringLiteral("arrow"));
+        }
+        handled.unite({QStringLiteral("l_thin"), QStringLiteral("l_c"), QStringLiteral("l_style"), QStringLiteral("fl_brush"), QStringLiteral("f_bk_c"), QStringLiteral("f_trans"),
+                       QStringLiteral("caption"), QStringLiteral("angle"), QStringLiteral("l_s_cap"), QStringLiteral("l_e_cap"),
+                       QStringLiteral("start_arrow_shape"), QStringLiteral("end_arrow_shape"), QStringLiteral("arrow_thin"),
+                       QStringLiteral("start_arrow_width"), QStringLiteral("start_arrow_len"), QStringLiteral("end_arrow_width"), QStringLiteral("end_arrow_len"),
+                       QStringLiteral("shape_type"), QStringLiteral("draw_type"), QStringLiteral("size"), QStringLiteral("l_round_n"),
+                       QStringLiteral("is_normal")});
+    } else if (type == QStringLiteral("date")) {
+        if (hasValue(properties, "caption")) {
+            const QString caption = value(properties, "caption");
+            const QString defaultOpenValue = legacyDateDefaultOpenValue(caption);
+            if (!defaultOpenValue.isEmpty()) state->props.insert(QStringLiteral("defaultOpenValue"), defaultOpenValue);
+            // CTNDateTimeEdit deliberately skips caption during SetValue and
+            // only interprets the known relative-date tokens in
+            // SetUIDefault().  A normal designer caption therefore leaves the
+            // current system date/time intact; it is not a literal date value.
+        }
+        if (hasValue(properties, "date_option")) {
+            const int option = value(properties, "date_option").toInt();
+            state->props.insert(QStringLiteral("type"), option == 2 ? QStringLiteral("time") : option == 1 ? QStringLiteral("datetime") : QStringLiteral("date"));
+            // Keep the legacy CTNDateTimeEdit format verbatim.  Its runtime
+            // uses lowercase "hh" for the time and datetime modes; changing
+            // that token during import changes the saved display contract.
+            state->props.insert(QStringLiteral("displayFormat"), option == 2 ? QStringLiteral("hh:mm:ss") : option == 1 ? QStringLiteral("yyyy-MM-dd hh:mm:ss") : QStringLiteral("yyyy-MM-dd"));
+        }
+        handled.unite({QStringLiteral("caption"), QStringLiteral("date_option"), QStringLiteral("has_checkbox"), QStringLiteral("has_spin"), QStringLiteral("l_thin"), QStringLiteral("fl_brush")});
+    } else if (type == QStringLiteral("web") || type == QStringLiteral("pdf") || type == QStringLiteral("cad")) {
+        // These three legacy widgets use different source keys at runtime:
+        // CTNWeb loads url, CTNPDFView opens full_path, and CTNCAD opens
+        // caption.  Do not fall through to a generic caption/url rule.
+        const QString source = type == QStringLiteral("web")
+            ? value(properties, "url")
+            : type == QStringLiteral("pdf")
+                ? value(properties, "full_path")
+                : value(properties, "caption");
+        if (!source.isEmpty()) {
+            state->props.insert(QStringLiteral("source"), source);
+            state->props.insert(type == QStringLiteral("pdf") ? QStringLiteral("filePath") : QStringLiteral("address"), source);
+        }
+        handled.unite({QStringLiteral("url"), QStringLiteral("full_path"), QStringLiteral("path"), QStringLiteral("caption"),
+                       QStringLiteral("show_toolbar"), QStringLiteral("show_resize"), QStringLiteral("size_2_widget")});
+    } else if (type == QStringLiteral("slider")) {
+        // The legacy slider property page and its runtime contract expose only
+        // min/max/step/value (plus the generic click event handled above).
+        // These names are already the native runtime slider contract, so keep
+        // their values without inferring unsupported orientation or styling.
+        if (hasValue(properties, "min")) state->props.insert(QStringLiteral("min"), value(properties, "min").toInt());
+        if (hasValue(properties, "max")) state->props.insert(QStringLiteral("max"), value(properties, "max").toInt());
+        if (hasValue(properties, "step")) state->props.insert(QStringLiteral("step"), value(properties, "step").toInt());
+        if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value").toInt());
+        handled.unite({QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("step"), QStringLiteral("value")});
+    } else if (type == QStringLiteral("pro_h") || type == QStringLiteral("pro_v")
+               || type == QStringLiteral("prograss")) {
+        if (type == QStringLiteral("pro_v")) {
+            state->props.insert(QStringLiteral("orientation"), QStringLiteral("vertical"));
+        } else {
+            state->props.insert(QStringLiteral("orientation"), QStringLiteral("horizontal"));
+        }
+        if (hasValue(properties, "min_v")) state->props.insert(QStringLiteral("min"), value(properties, "min_v").toDouble());
+        if (hasValue(properties, "max_v")) state->props.insert(QStringLiteral("max"), value(properties, "max_v").toDouble());
+        if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value").toDouble());
+        if (hasValue(properties, "show_text")) state->props.insert(QStringLiteral("textVisible"), oldBool(value(properties, "show_text"), true));
+        if (hasValue(properties, "format")) state->props.insert(QStringLiteral("format"), value(properties, "format"));
+        // CTNProcessBar::SetValue only uses value/show_text/min_v/max_v/format.
+        // Its color and brush fields remain stored in the legacy map but do not
+        // alter the QProgressBar, so importing them as new visual overrides
+        // would invent a look that the legacy page never rendered.
+        handled.unite({QStringLiteral("min_v"), QStringLiteral("max_v"),
+                       QStringLiteral("value"), QStringLiteral("show_text"), QStringLiteral("f_value_c"), QStringLiteral("fl_brush"),
+                       QStringLiteral("f_bk_c"), QStringLiteral("border_color"), QStringLiteral("l_thin"), QStringLiteral("is_h"),
+                       QStringLiteral("format")});
+    } else if (type == QStringLiteral("thermo")) {
+        state->props.insert(QStringLiteral("orientation"), oldBool(value(properties, "is_h"), false)
+                            ? QStringLiteral("horizontal") : QStringLiteral("vertical"));
+        if (hasValue(properties, "min")) state->props.insert(QStringLiteral("minimum"), value(properties, "min").toDouble());
+        if (hasValue(properties, "max")) state->props.insert(QStringLiteral("maximum"), value(properties, "max").toDouble());
+        if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value").toDouble());
+        handled.unite({QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("value"),
+                       QStringLiteral("radius"), QStringLiteral("is_h"), QStringLiteral("fl_brush")});
+    } else if (type == QStringLiteral("pipe")
+               && (legacyType == QStringLiteral("pipeh") || legacyType == QStringLiteral("pipev"))) {
+        // pipeh/pipev are two directions of the current pipe component.  That
+        // component has a dedicated legacy-pipe rendering contract; use it so
+        // every field consumed by CTNPipe::paintEvent survives the migration.
+        state->props.insert(QStringLiteral("legacyPipe"), true);
+        state->props.insert(QStringLiteral("orientation"),
+                            legacyType == QStringLiteral("pipev") ? QStringLiteral("vertical")
+                                                                    : QStringLiteral("horizontal"));
+        state->props.insert(QStringLiteral("pipe.rotation.orientation"),
+                            legacyType == QStringLiteral("pipev") ? 1 : 0); // Down / Right
+        if (hasValue(properties, "pipe_thickness")) {
+            state->props.insert(QStringLiteral("wallThickness"), qMax(0, value(properties, "pipe_thickness").toInt()));
+        }
+        if (hasValue(properties, "water_angle")) state->props.insert(QStringLiteral("waterAngle"), value(properties, "water_angle").toInt());
+        if (hasValue(properties, "water_width")) state->props.insert(QStringLiteral("waterWidth"), qMax(1, value(properties, "water_width").toInt()));
+        if (hasValue(properties, "water_interval")) state->props.insert(QStringLiteral("waterInterval"), qMax(1, value(properties, "water_interval").toInt()));
+        if (hasValue(properties, "move_split")) state->props.insert(QStringLiteral("flowIntervalMs"), value(properties, "move_split").toInt());
+        if (hasValue(properties, "move_speed")) state->props.insert(QStringLiteral("flowStep"), value(properties, "move_speed").toInt());
+        const bool moveEnabled = oldBool(value(properties, "is_move"), false)
+            && value(properties, "move_split").toInt() > 0;
+        state->props.insert(QStringLiteral("flowEnabled"), moveEnabled);
+        if (hasValue(properties, "is_move")) state->props.insert(QStringLiteral("pipe.enable_flow"), moveEnabled);
+        if (hasValue(properties, "move_direction")) {
+            state->props.insert(QStringLiteral("pipe.flow_direction"),
+                                oldBool(value(properties, "move_direction"), true) ? 1 : -1);
+            state->props.insert(QStringLiteral("flowForward"), oldBool(value(properties, "move_direction"), true));
+        }
+        if (hasValue(properties, "move_speed")) state->props.insert(QStringLiteral("pipe.flow_speed"), value(properties, "move_speed").toDouble());
+        if (hasValue(properties, "show_joint")) state->props.insert(QStringLiteral("jointPosition"), qBound(0, value(properties, "show_joint").toInt(), 2));
+        if (hasValue(properties, "joint_type")) state->props.insert(QStringLiteral("jointConvex"), oldBool(value(properties, "joint_type"), false));
+        const QString fillColor = brushPrimaryColor(value(properties, "fl_brush"));
+        if (!fillColor.isEmpty()) {
+            state->props.insert(QStringLiteral("pipe.outer_wall_color"), fillColor);
+            state->props.insert(QStringLiteral("bodyColor"), fillColor);
+        }
+        const QVariantMap brushBorder = legacyBrushBorder(value(properties, "fl_brush"));
+        const QString bodyBorder = brushBorder.value(QStringLiteral("color")).toString();
+        if (!bodyBorder.isEmpty()) state->props.insert(QStringLiteral("bodyBorderColor"), bodyBorder);
+        state->props.insert(QStringLiteral("bodyBorderWidth"), brushBorder.value(QStringLiteral("width"), 0).toInt());
+        const QString water = oldColor(value(properties, "f_bk_c"));
+        if (!water.isEmpty()) {
+            state->props.insert(QStringLiteral("pipe.fluid_color_override"), water);
+            state->props.insert(QStringLiteral("waterColor"), water);
+        }
+        const QString waterBorder = oldColor(value(properties, "border_color"));
+        if (!waterBorder.isEmpty()) state->props.insert(QStringLiteral("waterBorderColor"), waterBorder);
+        handled.unite({QStringLiteral("pipe_thickness"), QStringLiteral("fl_brush"), QStringLiteral("f_bk_c"), QStringLiteral("border_color"),
+                       QStringLiteral("water_angle"), QStringLiteral("water_width"), QStringLiteral("water_interval"), QStringLiteral("is_move"),
+                       QStringLiteral("move_direction"), QStringLiteral("move_split"), QStringLiteral("move_speed"), QStringLiteral("show_joint"),
+                       QStringLiteral("joint_type")});
+    } else if (type == QStringLiteral("chart")) {
+        QString chartType = value(properties, "chart_type");
+        // CTNQTChartEx falls back to echart_type before it considers the
+        // custom-control name.  Many older pages serialize only this field.
+        if (chartType.isEmpty()) chartType = value(properties, "echart_type");
+        if (chartType.isEmpty()) {
+            const QString controlType = value(properties, "control_type").toLower();
+            if (controlType == QStringLiteral("mfc_echart_line")) chartType = QStringLiteral("line");
+            else if (controlType == QStringLiteral("mfc_echart_bar")) chartType = QStringLiteral("bar");
+            else if (controlType == QStringLiteral("mfc_echart_pie")) chartType = QStringLiteral("pie");
+            else if (controlType == QStringLiteral("mfc_echart_area")) chartType = QStringLiteral("area");
+            else if (!controlType.isEmpty()) chartType = QStringLiteral("line");
+        }
+        if (!chartType.isEmpty()) state->props.insert(QStringLiteral("bcg.commandKey"), legacyChartCommand(chartType));
+        if (hasValue(properties, "show_legend")) state->props.insert(QStringLiteral("legend.enabled"), oldBool(value(properties, "show_legend"), true));
+        if (hasValue(properties, "legend_pos") && value(properties, "legend_pos").toInt() == 0)
+            state->props.insert(QStringLiteral("legend.enabled"), false);
+        const QString legendPosition = legacyChartLegendPosition(value(properties, "legend_pos"));
+        if (!legendPosition.isEmpty()) state->props.insert(QStringLiteral("legend.position"), legendPosition);
+        if (hasValue(properties, "show_x_axis")) state->props.insert(QStringLiteral("xAxis.visible"), oldBool(value(properties, "show_x_axis"), true));
+        if (hasValue(properties, "show_y_axis")) state->props.insert(QStringLiteral("yAxis.visible"), oldBool(value(properties, "show_y_axis"), true));
+        if (hasValue(properties, "show_x_grid_lines")) state->props.insert(QStringLiteral("xAxis.gridVisible"), oldBool(value(properties, "show_x_grid_lines"), true));
+        if (hasValue(properties, "show_y_grid_lines")) state->props.insert(QStringLiteral("yAxis.gridVisible"), oldBool(value(properties, "show_y_grid_lines"), true));
+        if (hasValue(properties, "show_grid_lines")) state->props.insert(QStringLiteral("yAxis.gridVisible"), oldBool(value(properties, "show_grid_lines"), true));
+        if (hasValue(properties, "show_mark")) state->props.insert(QStringLiteral("markerVisible"), oldBool(value(properties, "show_mark"), true));
+        if (hasValue(properties, "mark_size")) state->props.insert(QStringLiteral("markerSize"), value(properties, "mark_size").toInt());
+        if (hasValue(properties, "mark_shape")) {
+            const int markShape = value(properties, "mark_shape").toInt();
+            if (markShape == 2) state->props.insert(QStringLiteral("markerShape"), QStringLiteral("circle"));
+            else if (markShape == 3) state->props.insert(QStringLiteral("markerShape"), QStringLiteral("rectangle"));
+        }
+        const QString curveType = legacyChartCurveType(value(properties, "curve_type"));
+        if (!curveType.isEmpty()) state->props.insert(QStringLiteral("curveType"), curveType);
+        if (hasValue(properties, "l_thin")) state->props.insert(QStringLiteral("lineWidth"), value(properties, "l_thin").toDouble());
+        if (hasValue(properties, "l_style")) state->props.insert(QStringLiteral("lineDashStyle"), legacyLineStyle(value(properties, "l_style")));
+        if (hasValue(properties, "show_data_label")) state->props.insert(QStringLiteral("label.visible"), oldBool(value(properties, "show_data_label"), false));
+        if (hasValue(properties, "data_label_angle")) state->props.insert(QStringLiteral("label.angle"), value(properties, "data_label_angle").toDouble());
+        if (hasValue(properties, "theme_style")) state->props.insert(QStringLiteral("themeStyle"), value(properties, "theme_style").toInt());
+        if (hasValue(properties, "theme_opacity")) {
+            // CTNQTChartEx stores this particular field as a percentage,
+            // whereas the late chart-line variants already store a 0..1
+            // alpha.  The new BCG chart contract is always 0..1.
+            const double legacyOpacity = value(properties, "theme_opacity").toDouble();
+            state->props.insert(QStringLiteral("themeOpacity"),
+                                legacyOpacity > 1.0 ? legacyOpacity / 100.0 : legacyOpacity);
+        }
+        if (hasValue(properties, "x_max_count")) state->props.insert(QStringLiteral("maxPointCount"), value(properties, "x_max_count").toInt());
+        if (hasValue(properties, "chart_sub_type")) state->props.insert(QStringLiteral("chart.sub_type"), value(properties, "chart_sub_type"));
+        if (hasValue(properties, "his_count")) state->props.insert(QStringLiteral("historyDepth"), value(properties, "his_count").toInt());
+        if (hasValue(properties, "show_data_table")) state->props.insert(QStringLiteral("showDataTable"), oldBool(value(properties, "show_data_table"), false));
+        if (hasValue(properties, "data_legend_keys")) state->props.insert(QStringLiteral("dataTable.legendKeys"), oldBool(value(properties, "data_legend_keys"), false));
+        if (hasValue(properties, "animal_enable") && !oldBool(value(properties, "animal_enable"), true))
+            state->props.insert(QStringLiteral("animationStyle"), QStringLiteral("none"));
+        if (hasValue(properties, "animal_time")) state->props.insert(QStringLiteral("animationTimeMs"), qMax(0, value(properties, "animal_time").toInt()) * 1000);
+        if (hasValue(properties, "title")) state->props.insert(QStringLiteral("title.text"), value(properties, "title"));
+        if (hasValue(properties, "x_axis_name") && oldBool(value(properties, "show_x_axis_name"), false)) state->props.insert(QStringLiteral("axis.x.name"), value(properties, "x_axis_name"));
+        if (hasValue(properties, "y_axis_name") && oldBool(value(properties, "show_y_axis_name"), false)) state->props.insert(QStringLiteral("axis.y.name"), value(properties, "y_axis_name"));
+        const QString background = brushPrimaryColor(value(properties, "fl_brush"));
+        if (!background.isEmpty()) state->props.insert(QStringLiteral("backgroundColor"), background);
+        handled.unite({QStringLiteral("chart_type"), QStringLiteral("echart_type"), QStringLiteral("show_legend"), QStringLiteral("show_x_axis"), QStringLiteral("show_y_axis"),
+                       QStringLiteral("show_x_grid_lines"), QStringLiteral("show_y_grid_lines"), QStringLiteral("show_grid_lines"),
+                       QStringLiteral("show_x_axis_name"), QStringLiteral("show_y_axis_name"), QStringLiteral("show_mark"),
+                       QStringLiteral("mark_size"), QStringLiteral("mark_shape"), QStringLiteral("curve_type"), QStringLiteral("l_thin"),
+                       QStringLiteral("l_style"), QStringLiteral("show_data_label"), QStringLiteral("data_label_angle"),
+                       QStringLiteral("theme_style"), QStringLiteral("theme_opacity"), QStringLiteral("legend_pos"),
+                       QStringLiteral("x_max_count"), QStringLiteral("x_max_show_count"), QStringLiteral("chart_sub_type"),
+                       QStringLiteral("his_count"), QStringLiteral("enable_his"), QStringLiteral("show_data_table"),
+                       QStringLiteral("data_legend_keys"), QStringLiteral("animal_enable"), QStringLiteral("animal_time"),
+                       QStringLiteral("animal_type"), QStringLiteral("animal_style"), QStringLiteral("title"), QStringLiteral("x_axis_name"),
+                       QStringLiteral("y_axis_name"), QStringLiteral("fl_brush"), QStringLiteral("value"),
+                       QStringLiteral("control_type")});
+    } else if (type == QStringLiteral("time-gauge")) {
+        // This remains the new system's dedicated time-gauge control.  It is
+        // not selected by the legacy ui_line_gauge importer.
+        if (hasValue(properties, "range_start")) state->props.insert(QStringLiteral("minimum"), value(properties, "range_start").toDouble());
+        if (hasValue(properties, "range_end")) state->props.insert(QStringLiteral("maximum"), value(properties, "range_end").toDouble());
+        if (hasValue(properties, "m_step")) state->props.insert(QStringLiteral("majorStep"), qMax(1, value(properties, "m_step").toInt()));
+        if (hasValue(properties, "s_step")) state->props.insert(QStringLiteral("minorStep"), qMax(1, value(properties, "s_step").toInt()));
+        if (hasValue(properties, "frame_size")) state->props.insert(QStringLiteral("frameWidth"), qMax(0, value(properties, "frame_size").toInt()));
+        handled.unite({QStringLiteral("caption"), QStringLiteral("value"), QStringLiteral("range_start"), QStringLiteral("range_end"),
+                       QStringLiteral("m_step"), QStringLiteral("s_step"), QStringLiteral("frame_size"), QStringLiteral("is_v"),
+                       QStringLiteral("is_g"), QStringLiteral("gauge_theme"), QStringLiteral("tick_mark_m_size"), QStringLiteral("tick_mark_s_size"),
+                       QStringLiteral("f_c_0"), QStringLiteral("f_c_0_start"), QStringLiteral("f_c_0_end"), QStringLiteral("f_c_1"),
+                       QStringLiteral("f_c_1_start"), QStringLiteral("f_c_1_end"), QStringLiteral("f_c_2"), QStringLiteral("f_c_2_start"),
+                       QStringLiteral("f_c_2_end"), QStringLiteral("f_c_3"), QStringLiteral("f_c_3_start"), QStringLiteral("f_c_3_end"),
+                       QStringLiteral("f_c_4"), QStringLiteral("f_c_4_start"), QStringLiteral("f_c_4_end"), QStringLiteral("f_c_5")});
+    } else if (type == QStringLiteral("circular-gauge") || type == QStringLiteral("linear-gauge")
+               || type == QStringLiteral("knob")) {
+        state->props.insert(QStringLiteral("bcg.commandKey"), type);
+        state->props.insert(QStringLiteral("bcg.kind"), QStringLiteral("gauge"));
+        if (hasValue(properties, "gauge_theme")) state->props.insert(QStringLiteral("theme"), gaugeThemeForLegacyValue(value(properties, "gauge_theme")));
+        if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value").toDouble());
+        if (hasValue(properties, "range_start")) state->props.insert(QStringLiteral("minValue"), value(properties, "range_start").toDouble());
+        if (hasValue(properties, "range_end")) state->props.insert(QStringLiteral("maxValue"), value(properties, "range_end").toDouble());
+        if (hasValue(properties, "min")) state->props.insert(QStringLiteral("minValue"), value(properties, "min").toDouble());
+        if (hasValue(properties, "max")) state->props.insert(QStringLiteral("maxValue"), value(properties, "max").toDouble());
+        if (hasValue(properties, "frame_size")) state->props.insert(QStringLiteral("frameSize"), value(properties, "frame_size").toDouble());
+        if (hasValue(properties, "s_step")) state->props.insert(QStringLiteral("step"), value(properties, "s_step").toDouble());
+        if (hasValue(properties, "m_step")) state->props.insert(QStringLiteral("majorTickStep"), value(properties, "m_step").toDouble());
+        if (hasValue(properties, "tick_mark_s_size")) state->props.insert(QStringLiteral("minorTickMarkSize"), value(properties, "tick_mark_s_size").toDouble());
+        if (hasValue(properties, "tick_mark_m_size")) state->props.insert(QStringLiteral("majorTickMarkSize"), value(properties, "tick_mark_m_size").toDouble());
+        // Legacy BCG gauge drawing fixes the major tick style to a circle;
+        // it leaves the minor style at the control default.
+        state->props.insert(QStringLiteral("majorTickMarkStyle"), QStringLiteral("circle"));
+        QVariantList coloredRanges;
+        for (int index = 0; index < 5; ++index) {
+            const QString suffix = QString::number(index);
+            const QString color = oldColor(value(properties, QStringLiteral("f_c_%1").arg(suffix).toLatin1().constData()));
+            const QString start = value(properties, QStringLiteral("f_c_%1_start").arg(suffix).toLatin1().constData());
+            const QString end = value(properties, QStringLiteral("f_c_%1_end").arg(suffix).toLatin1().constData());
+            // CTNMeter stores every range independently; a range is drawable only
+            // once its color and both value bounds have been serialized.
+            if (!color.isEmpty() && !start.isEmpty() && !end.isEmpty()) {
+                QVariantMap range{{QStringLiteral("start"), start.toDouble()},
+                                  {QStringLiteral("end"), end.toDouble()},
+                                  {QStringLiteral("color"), color}};
+                // The legacy BCG circular gauge uses a vertical gradient from
+                // the preceding range colour for every range after the first.
+                // Keep that explicitly in the new range contract rather than
+                // silently flattening a configured gradient.
+                if (type == QStringLiteral("circular-gauge") && index > 0
+                    && oldBool(value(properties, "is_g"), false)) {
+                    const QString previousColor = oldColor(value(properties,
+                        QStringLiteral("f_c_%1").arg(index - 1).toLatin1().constData()));
+                    if (!previousColor.isEmpty()) {
+                        range.insert(QStringLiteral("gradientStartColor"), previousColor);
+                    }
+                }
+                coloredRanges.push_back(range);
+            }
+        }
+        if (!coloredRanges.isEmpty()) state->props.insert(QStringLiteral("coloredRanges"), coloredRanges);
+        const QString pointerColor = oldColor(value(properties, "f_c_5"));
+        if (!pointerColor.isEmpty()) state->props.insert(QStringLiteral("pointerColor"), pointerColor);
+        const QString gaugeTextColor = oldColor(value(properties, "f_text_c"));
+        if (!gaugeTextColor.isEmpty()) state->props.insert(QStringLiteral("gaugeTextColor"), gaugeTextColor);
+        if (type == QStringLiteral("circular-gauge")) {
+            if (hasValue(properties, "angle_start")) state->props.insert(QStringLiteral("startAngle"), value(properties, "angle_start").toDouble());
+            if (hasValue(properties, "angle_end")) state->props.insert(QStringLiteral("finishAngle"), value(properties, "angle_end").toDouble());
+            if (hasValue(properties, "cap_size")) state->props.insert(QStringLiteral("capSize"), value(properties, "cap_size").toDouble());
+            if (hasValue(properties, "point_size")) {
+                // CTNMeter renders its primary value with this many decimals.
+                state->props.insert(QStringLiteral("textLabelFormat"),
+                                    QStringLiteral("%.%1f").arg(qMax(0, value(properties, "point_size").toInt())));
+            }
+            // CGDIChartEntity::Draw_Gauge creates this numeric sub-gauge only
+            // when num_size is positive.  Keep it separate from the main
+            // gauge value: the legacy runtime renders num_value as a fixed
+            // indicator above the circular dial.
+            if (hasValue(properties, "num_size") && value(properties, "num_size").toInt() > 0) {
+                QVariantMap numericIndicator{{QStringLiteral("cells"), value(properties, "num_size").toInt()}};
+                if (hasValue(properties, "num_value")) {
+                    numericIndicator.insert(QStringLiteral("value"), value(properties, "num_value").toDouble());
+                }
+                state->props.insert(QStringLiteral("legacyNumericIndicator"), numericIndicator);
+            }
+        } else if (type == QStringLiteral("knob")) {
+            // CBoundGauge normalizes a knob from its dedicated property map.
+            // Populate it as well as the common gauge fields so the imported
+            // range is not overwritten by empty knob defaults at runtime.
+            QVariantMap knob;
+            if (hasValue(properties, "range_start")) knob.insert(QStringLiteral("min"), value(properties, "range_start").toDouble());
+            if (hasValue(properties, "range_end")) knob.insert(QStringLiteral("max"), value(properties, "range_end").toDouble());
+            if (hasValue(properties, "value")) knob.insert(QStringLiteral("value"), value(properties, "value").toDouble());
+            if (hasValue(properties, "s_step")) knob.insert(QStringLiteral("step"), qMax(0.0001, value(properties, "s_step").toDouble()));
+            state->props.insert(QStringLiteral("knob"), knob);
+            if (hasValue(properties, "angle_start")) state->props.insert(QStringLiteral("startAngle"), value(properties, "angle_start").toDouble());
+            if (hasValue(properties, "angle_end")) state->props.insert(QStringLiteral("finishAngle"), value(properties, "angle_end").toDouble());
+            if (hasValue(properties, "cap_size")) state->props.insert(QStringLiteral("capSize"), value(properties, "cap_size").toDouble());
+        } else if (type == QStringLiteral("linear-gauge") && hasValue(properties, "is_v")) {
+            state->props.insert(QStringLiteral("orientation"), oldBool(value(properties, "is_v"), false)
+                                ? QStringLiteral("vertical") : QStringLiteral("horizontal"));
+        }
+        handled.unite({QStringLiteral("value"), QStringLiteral("range_start"), QStringLiteral("range_end"),
+                       QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("frame_size"),
+                       QStringLiteral("s_step"), QStringLiteral("m_step"), QStringLiteral("tick_mark_s_size"),
+                       QStringLiteral("tick_mark_m_size"), QStringLiteral("angle_start"), QStringLiteral("angle_end"),
+                       QStringLiteral("cap_size"), QStringLiteral("is_v"), QStringLiteral("gauge_theme"),
+                       QStringLiteral("is_g"), QStringLiteral("caption"), QStringLiteral("f_c_0"),
+                       QStringLiteral("f_c_0_start"), QStringLiteral("f_c_0_end"), QStringLiteral("f_c_1"),
+                       QStringLiteral("f_c_1_start"), QStringLiteral("f_c_1_end"), QStringLiteral("f_c_2"),
+                       QStringLiteral("f_c_2_start"), QStringLiteral("f_c_2_end"), QStringLiteral("f_c_3"),
+                       QStringLiteral("f_c_3_start"), QStringLiteral("f_c_3_end"), QStringLiteral("f_c_4"),
+                       QStringLiteral("f_c_4_start"), QStringLiteral("f_c_4_end"), QStringLiteral("f_c_5"),
+                       QStringLiteral("num_size"), QStringLiteral("num_value"), QStringLiteral("point_size"),
+                       QStringLiteral("f_size_value"), QStringLiteral("f_size_value_caption"),
+                       QStringLiteral("style"), QStringLiteral("f_label_rotation")});
+    } else if (type == QStringLiteral("barcode")) {
+        if (hasValue(properties, "caption")) {
+            state->props.insert(QStringLiteral("content"), value(properties, "caption"));
+            state->props.insert(QStringLiteral("barcodeValue"), value(properties, "caption"));
+        }
+        const QString format = barcodeFormatForLegacySymbol(value(properties, "code_type").toInt());
+        if (!format.isEmpty()) state->props.insert(QStringLiteral("barcodeDetailType"), format);
+        if (hasValue(properties, "show_text")) state->props.insert(QStringLiteral("showText"), oldBool(value(properties, "show_text"), true));
+        handled.unite({QStringLiteral("caption"), QStringLiteral("code_type"), QStringLiteral("show_text")});
+    } else if (type == QStringLiteral("lcd")) {
+        // CTNLCDNumber derives directly from QLCDNumber.  Its constructor and
+        // SetValue only change the foreground for f_text_c; f_bk_c and
+        // fl_brush are stored but never applied.  Mark imported LCD controls
+        // so the preview/runtime retain QLCDNumber's native default palette.
+        state->props.insert(QStringLiteral("legacyNativeLcdPalette"), true);
+        state->props.remove(QStringLiteral("backgroundColor"));
+        if (hasValue(properties, "caption")) {
+            state->props.insert(QStringLiteral("value"), value(properties, "caption"));
+            state->props.insert(QStringLiteral("text"), value(properties, "caption"));
+        }
+        if (hasValue(properties, "total_size")) state->props.insert(QStringLiteral("segments"), qMax(1, value(properties, "total_size").toInt()));
+        if (hasValue(properties, "style")) {
+            const int legacyStyle = value(properties, "style").toInt();
+            state->props.insert(QStringLiteral("segmentStyle"), legacyStyle == 0 ? QStringLiteral("outline")
+                : legacyStyle == 2 ? QStringLiteral("flat") : QStringLiteral("filled"));
+        }
+        // CTNLCDNumber's historical key is intentionally misspelled "moud".
+        // It is consumed by SetValue and changes QLCDNumber's numeric base;
+        // do not replace it with the unrelated designer-only "mode" field.
+        if (hasValue(properties, "moud")) {
+            const int legacyMode = value(properties, "moud").toInt();
+            state->props.insert(QStringLiteral("displayMode"), legacyMode == 0 ? QStringLiteral("hex")
+                : legacyMode == 2 ? QStringLiteral("oct")
+                : legacyMode == 3 ? QStringLiteral("bin") : QStringLiteral("dec"));
+        }
+        handled.unite({QStringLiteral("caption"), QStringLiteral("f_bk_c"), QStringLiteral("fl_brush"),
+                       QStringLiteral("is_classic"), QStringLiteral("point_size"), QStringLiteral("total_size"),
+                       QStringLiteral("sep_width"), QStringLiteral("show_sign"), QStringLiteral("show_dot"),
+                       QStringLiteral("show_zeros"), QStringLiteral("style"), QStringLiteral("moud"),
+                       QStringLiteral("mode"), QStringLiteral("f_trans")});
+    } else if (type == QStringLiteral("line_wait")) {
+        if (hasValue(properties, "min")) state->props.insert(QStringLiteral("min"), value(properties, "min").toDouble());
+        if (hasValue(properties, "max")) state->props.insert(QStringLiteral("max"), value(properties, "max").toDouble());
+        if (hasValue(properties, "value")) state->props.insert(QStringLiteral("value"), value(properties, "value").toInt());
+        const QString highlight = brushPrimaryColor(value(properties, "fl_brush"));
+        if (!highlight.isEmpty()) state->props.insert(QStringLiteral("highlightColor"), highlight);
+        handled.unite({QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("value"),
+                       QStringLiteral("only_start_show"), QStringLiteral("mode"), QStringLiteral("fl_brush")});
+    } else if (type == QStringLiteral("switch")) {
+        // CTNSwitch::SetValue accepts both state and value.  Some old XUI
+        // files serialize only state, so retain the same value-first fallback
+        // order instead of silently resetting the imported switch to false.
+        if (hasValue(properties, "value") || hasValue(properties, "state")) {
+            state->props.insert(QStringLiteral("value"), oldBool(hasValue(properties, "value")
+                ? value(properties, "value") : value(properties, "state"), false));
+        }
+        // CTNSwitch always paints ON/OFF in its track, and has separate text
+        // and thumb colours for both states.  These are active paint fields in
+        // the legacy runtime, not merely designer metadata.
+        state->props.insert(QStringLiteral("onText"), QStringLiteral("ON"));
+        state->props.insert(QStringLiteral("offText"), QStringLiteral("OFF"));
+        const QString onColor = oldColor(value(properties, "fill_on_c0"));
+        const QString offColor = oldColor(value(properties, "fill_off_c0"));
+        const QString onTextColor = oldColor(value(properties, "fill_on_c1"));
+        const QString offTextColor = oldColor(value(properties, "fill_off_c1"));
+        const QString onThumbColor = oldColor(value(properties, "fill_thumb_c0"));
+        const QString offThumbColor = oldColor(value(properties, "fill_thumb_c1"));
+        if (!onColor.isEmpty()) state->props.insert(QStringLiteral("onColor"), onColor);
+        if (!offColor.isEmpty()) state->props.insert(QStringLiteral("offColor"), offColor);
+        if (!onTextColor.isEmpty()) state->props.insert(QStringLiteral("onTextColor"), onTextColor);
+        if (!offTextColor.isEmpty()) state->props.insert(QStringLiteral("offTextColor"), offTextColor);
+        if (!onThumbColor.isEmpty()) state->props.insert(QStringLiteral("onThumbColor"), onThumbColor);
+        if (!offThumbColor.isEmpty()) state->props.insert(QStringLiteral("offThumbColor"), offThumbColor);
+        handled.unite({QStringLiteral("value"), QStringLiteral("state"), QStringLiteral("style"), QStringLiteral("is_v"),
+                       QStringLiteral("fill_on_c0"), QStringLiteral("fill_on_c1"), QStringLiteral("fill_off_c0"),
+                       QStringLiteral("fill_off_c1"), QStringLiteral("fill_thumb_c0"), QStringLiteral("fill_thumb_c1")});
+    }
+    addUnconvertedPropertyWarnings(properties, handled, warnings);
+}
+
+QString targetType(const QString &type, const QString &subtype)
+{
+    const QString source = subtype.trimmed().isEmpty() ? type.trimmed().toLower() : subtype.trimmed().toLower();
+    static const QHash<QString, QString> map = {
+        {QStringLiteral("label"), QStringLiteral("label")}, {QStringLiteral("edit"), QStringLiteral("edit")},
+        {QStringLiteral("sci_edit"), QStringLiteral("sci_edit")}, {QStringLiteral("syntax_edit"), QStringLiteral("sci_edit")},
+        {QStringLiteral("mult_edit"), QStringLiteral("mult_edit")}, {QStringLiteral("button"), QStringLiteral("button")},
+        {QStringLiteral("checkbox"), QStringLiteral("checkbox")}, {QStringLiteral("ui_checkbox"), QStringLiteral("checkbox")},
+        {QStringLiteral("radio"), QStringLiteral("radiobutton")},
+        {QStringLiteral("radiobutton"), QStringLiteral("radiobutton")}, {QStringLiteral("combobox"), QStringLiteral("combobox")},
+        {QStringLiteral("listbox"), QStringLiteral("listbox")}, {QStringLiteral("grid"), QStringLiteral("grid")},
+        {QStringLiteral("custom_grid"), QStringLiteral("grid")}, {QStringLiteral("ui_list"), QStringLiteral("ui_list")},
+        {QStringLiteral("list_view"), QStringLiteral("list_view")},
+        {QStringLiteral("tree"), QStringLiteral("tree")}, {QStringLiteral("picture"), QStringLiteral("picture")},
+        {QStringLiteral("custom_control"), QStringLiteral("chart")},
+        {QStringLiteral("toolbar"), QStringLiteral("toolbar")}, {QStringLiteral("dock"), QStringLiteral("dock")}, {QStringLiteral("tab"), QStringLiteral("tab")},
+        {QStringLiteral("spliter"), QStringLiteral("spliter")}, {QStringLiteral("line"), QStringLiteral("line")},
+        {QStringLiteral("arrow"), QStringLiteral("line")}, {QStringLiteral("line_h"), QStringLiteral("line")},
+        {QStringLiteral("line_v"), QStringLiteral("line")}, {QStringLiteral("rect"), QStringLiteral("rect")},
+        {QStringLiteral("line_connect"), QStringLiteral("line")},
+        {QStringLiteral("ellipse"), QStringLiteral("ellipse")}, {QStringLiteral("eclipse"), QStringLiteral("ellipse")}, {QStringLiteral("circle"), QStringLiteral("circle")},
+        {QStringLiteral("shape"), QStringLiteral("shape")}, {QStringLiteral("group"), QStringLiteral("group")}, {QStringLiteral("frame"), QStringLiteral("frame")},
+        {QStringLiteral("date"), QStringLiteral("date")}, {QStringLiteral("calendar"), QStringLiteral("calendar")},
+        {QStringLiteral("web"), QStringLiteral("web")}, {QStringLiteral("pdf"), QStringLiteral("pdf")}, {QStringLiteral("svg"), QStringLiteral("svg")},
+        {QStringLiteral("cad"), QStringLiteral("cad")}, {QStringLiteral("gif"), QStringLiteral("picture")},
+        {QStringLiteral("slider"), QStringLiteral("slider")}, {QStringLiteral("prograss"), QStringLiteral("prograss")}, {QStringLiteral("pro_h"), QStringLiteral("pro_h")},
+        {QStringLiteral("pro_v"), QStringLiteral("pro_v")}, {QStringLiteral("pipeh"), QStringLiteral("pipe")},
+        {QStringLiteral("pipev"), QStringLiteral("pipe")}, {QStringLiteral("barcode"), QStringLiteral("barcode")},
+        {QStringLiteral("lcd"), QStringLiteral("lcd")}, {QStringLiteral("gant"), QStringLiteral("gant")},
+        {QStringLiteral("chart"), QStringLiteral("chart")}, {QStringLiteral("chart_bar"), QStringLiteral("chart")}, {QStringLiteral("chart_line"), QStringLiteral("chart")},
+        {QStringLiteral("mfc_chart"), QStringLiteral("chart")}, {QStringLiteral("webchart"), QStringLiteral("chart")},
+        {QStringLiteral("gauge"), QStringLiteral("circular-gauge")}, {QStringLiteral("ui_gauge"), QStringLiteral("circular-gauge")}, {QStringLiteral("webgauge"), QStringLiteral("circular-gauge")}, {QStringLiteral("ui_knob"), QStringLiteral("knob")},
+        {QStringLiteral("ui_line_gauge"), QStringLiteral("linear-gauge")},
+        {QStringLiteral("line_wait"), QStringLiteral("line_wait")},
+        {QStringLiteral("switch"), QStringLiteral("switch")}
+    };
+    return map.value(source);
+}
+
+bool isDeliberatelySkippedLegacyType(const QString &type, const QString &subtype)
+{
+    const QString source = subtype.trimmed().isEmpty() ? type.trimmed().toLower()
+                                                        : subtype.trimmed().toLower();
+    // These controls were explicitly excluded from the legacy import scope.
+    return source == QStringLiteral("mult_picture")
+        || source == QStringLiteral("picture_text")
+        || source == QStringLiteral("gant_bcg")
+        || source == QStringLiteral("map_view")
+        // ui_wnd is the legacy runtime's internal row/page host.  It is not a
+        // designer control and must not surface as either an imported control
+        // or an "unsupported" warning.  The serialized type "ui" is the
+        // same gdi_ui host alias (see CTNControlLayOut's gdi_ui -> ui_wnd
+        // factory path), so it must follow the same explicit exclusion.
+        || source == QStringLiteral("ui_wnd")
+        || source == QStringLiteral("ui")
+        // my_prop is a property-editor helper record, not a runtime control.
+        || source == QStringLiteral("my_prop")
+        // ui_eqpt is intentionally out of the new designer's import scope.
+        // It is neither represented nor reported as a conversion failure.
+        || source == QStringLiteral("ui_eqpt")
+        // script and orm are legacy helper records, not visible runtime
+        // controls.  Their data is not a page widget and must be ignored
+        // silently during XUI import.
+        || source == QStringLiteral("script")
+        || source == QStringLiteral("orm");
+}
+
+bool isLegacyControlSubtype(const QByteArray &value)
+{
+    // In an XUI header column 8 is optional: standard records put the concrete
+    // control subtype here (for example, button/label), while several legacy
+    // controls put their first property here (for example,
+    // custom_control/control_type).  It must not be inferred from whether the
+    // field happens to be a common property name.
+    static const QSet<QByteArray> controlTypes = {
+        "label", "edit", "mult_edit", "sci_edit", "syntax_edit", "button",
+        "checkbox", "ui_checkbox", "radio", "radiobutton", "combobox", "listbox",
+        "grid", "custom_grid", "ui_list", "list_view", "tree", "picture",
+        "mult_picture", "picture_text", "toolbar", "dock", "tab", "spliter",
+        "line", "arrow", "line_h", "line_v", "rect", "line_connect", "ellipse",
+        "eclipse", "circle", "shape", "group", "frame", "ui_wnd", "ui",
+        "date", "calendar", "web", "pdf", "svg", "cad", "gif", "slider", "prograss",
+        "pro_h", "pro_v", "pipeh", "pipev", "barcode", "lcd", "gant", "gant_bcg",
+        "chart", "chart_bar", "chart_line", "mfc_chart", "webchart", "gauge",
+        "ui_gauge", "webgauge", "ui_line_gauge", "thermo", "line_wait", "switch",
+        "ui_eqpt", "9_paint", "custom_control", "grid_report", "cell", "xui",
+        "player", "cv_player", "map_view", "dialog", "dialog_uilist", "rotate_widget",
+        "tn_paint", "base_widget", "orm", "script", "layout_row", "layout_v"
+    };
+    return controlTypes.contains(value.trimmed().toLower());
+}
+
+bool isXuiColumnHeader(const QList<QByteArray> &columns)
+{
+    // A real legacy XUI begins with this nine-column schema row.  It is not a
+    // control record: treating column 8 ("type") as a control type yields the
+    // misleading "<no cid> (type)" warning seen on otherwise valid imports.
+    static const QList<QByteArray> header = {
+        "group", "subgroup", "x", "y", "cx", "cy", "id", "type", "other"
+    };
+    if (columns.size() != header.size()) return false;
+    for (int index = 0; index < header.size(); ++index) {
+        if (columns.at(index).trimmed().toLower() != header.at(index)) return false;
+    }
+    return true;
+}
+
+QHash<QString, QString> propertiesForSegment(const QList<QByteArray> &parts, QString *type, QString *subtype,
+                                              qreal *x, qreal *y, qreal *width, qreal *height)
+{
+    if (parts.isEmpty()) return {};
+    const QList<QByteArray> columns = splitLegacyFields(parts.first(), '\x01');
+    if (columns.size() < 9) return {};
+    const bool hasSubtype = isLegacyControlSubtype(columns.at(8));
+    const int propertyStart = hasSubtype ? 9 : 8;
+    QList<QByteArray> propertyNames;
+    for (int i = propertyStart; i < columns.size(); ++i) propertyNames.push_back(columns.at(i));
+
+    QList<QByteArray> values;
+    bool readingValues = false;
+    for (int i = 1; i < parts.size(); ++i) {
+        QByteArray part = parts.at(i);
+        if (!readingValues) {
+            if (!part.startsWith('\x04')) {
+                propertyNames.push_back(part);
+                continue;
+            }
+            readingValues = true;
+            part.remove(0, 1);
+        }
+        values.push_back(part);
+    }
+    QHash<QString, QString> result;
+    for (int i = 0; i < propertyNames.size(); ++i) {
+        result.insert(QString::fromLocal8Bit(propertyNames.at(i)), QString::fromLocal8Bit(values.value(i)));
+    }
+    if (type != nullptr) *type = QString::fromLocal8Bit(columns.at(7));
+    if (subtype != nullptr) *subtype = hasSubtype ? QString::fromLocal8Bit(columns.at(8)) : QString();
+    if (x != nullptr) *x = QString::fromLatin1(columns.at(2)).toDouble();
+    if (y != nullptr) *y = QString::fromLatin1(columns.at(3)).toDouble();
+    const qreal right = QString::fromLatin1(columns.at(4)).toDouble();
+    const qreal bottom = QString::fromLatin1(columns.at(5)).toDouble();
+    if (width != nullptr) *width = right - QString::fromLatin1(columns.at(2)).toDouble();
+    if (height != nullptr) *height = bottom - QString::fromLatin1(columns.at(3)).toDouble();
+    return result;
+}
+
+QString rawLegacyProperty(const QByteArray &rawRecord, const QByteArray &propertyName)
+{
+    const QList<QByteArray> parts = splitLegacyFields(rawRecord, '\x03');
+    if (parts.isEmpty()) return QString();
+    const QList<QByteArray> columns = splitLegacyFields(parts.first(), '\x01');
+    if (columns.size() < 9) return QString();
+    const int propertyStart = isLegacyControlSubtype(columns.at(8)) ? 9 : 8;
+    QList<QByteArray> names;
+    for (int index = propertyStart; index < columns.size(); ++index) names.push_back(columns.at(index));
+    QList<QByteArray> values;
+    bool readingValues = false;
+    for (int index = 1; index < parts.size(); ++index) {
+        QByteArray part = parts.at(index);
+        if (!readingValues) {
+            if (!part.startsWith('\x04')) {
+                names.push_back(part);
+                continue;
+            }
+            readingValues = true;
+            part.remove(0, 1);
+        }
+        values.push_back(part);
+    }
+    for (int index = 0; index < names.size(); ++index) {
+        if (names.at(index) == propertyName) return QString::fromLocal8Bit(values.value(index));
+    }
+    return QString();
+}
+
+QString rawLegacyPictureFileName(const QByteArray &rawRecord)
+{
+    static const QList<QByteArray> suffixes = {".svg", ".png", ".jpg", ".jpeg", ".bmp", ".gif"};
+    const QByteArray lowered = rawRecord.toLower();
+    for (const QByteArray &suffix : suffixes) {
+        const int suffixAt = lowered.indexOf(suffix);
+        if (suffixAt < 0) continue;
+        int begin = suffixAt;
+        while (begin > 0 && static_cast<unsigned char>(rawRecord.at(begin - 1)) > 4) --begin;
+        const QByteArray candidate = rawRecord.mid(begin, suffixAt + suffix.size() - begin).trimmed();
+        if (!candidate.isEmpty()) return QFileInfo(QString::fromLocal8Bit(candidate)).fileName();
+    }
+    return QString();
+}
+
+int luaBlockDelta(const QString &line)
+{
+    const QString code = line.section(QStringLiteral("--"), 0, 0).trimmed();
+    if (code.isEmpty()) return 0;
+    if (QRegularExpression(QStringLiteral("^(?:local\\s+)?function\\s+")).match(code).hasMatch()) return 1;
+    if (QRegularExpression(QStringLiteral("^(?:if|for|while)\\b.*\\b(?:then|do)\\s*$")).match(code).hasMatch()) return 1;
+    if (QRegularExpression(QStringLiteral("^repeat\\b")).match(code).hasMatch()) return 1;
+    if (QRegularExpression(QStringLiteral("^do\\s*$")).match(code).hasMatch()) return 1;
+    if (QRegularExpression(QStringLiteral("^until\\b")).match(code).hasMatch()) return -1;
+    if (QRegularExpression(QStringLiteral("^end\\s*(?:--.*)?$")).match(code).hasMatch()) return -1;
+    return 0;
+}
+
+QString luaFunction(const QStringList &lines, const QString &name)
+{
+    const QRegularExpression declaration(QStringLiteral("^\\s*(?:local\\s+)?function\\s+")
+                                         + QRegularExpression::escape(name) + QStringLiteral("\\s*\\("));
+    for (int start = 0; start < lines.size(); ++start) {
+        if (!declaration.match(lines.at(start)).hasMatch()) continue;
+        int depth = 0;
+        for (int end = start; end < lines.size(); ++end) {
+            depth += luaBlockDelta(lines.at(end));
+            if (end > start && depth == 0) return lines.mid(start, end - start + 1).join('\n');
+        }
+        return QString();
+    }
+    return QString();
+}
+
+QString safeLuaIdentifier(const QString &value)
+{
+    QString result = value;
+    result.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_]")), QStringLiteral("_"));
+    if (result.isEmpty() || result.at(0).isDigit()) result.prepend(QStringLiteral("legacy_"));
+    return result;
+}
+
+} // namespace
+
+bool LegacyControlImportService::readSource(const QString &xuiPath, LegacyControlImportSource *source, QString *errorMessage)
+{
+    if (source == nullptr) return false;
+    *source = {};
+    QFile file(xuiPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("Unable to read the selected XUI file.");
+        return false;
+    }
+    const QByteArray content = file.readAll();
+    if (content.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("The selected XUI file is empty.");
+        return false;
+    }
+    source->xuiPath = xuiPath;
+    const QFileInfo xuiInfo(xuiPath);
+    const QString luaPath = xuiInfo.dir().filePath(xuiInfo.completeBaseName() + QStringLiteral(".lua"));
+    if (QFileInfo::exists(luaPath)) {
+        QFile luaFile(luaPath);
+        if (luaFile.open(QIODevice::ReadOnly)) source->luaText = QString::fromLocal8Bit(luaFile.readAll());
+        source->luaPath = luaPath;
+        if (source->luaText.isEmpty()) source->warnings.push_back(QStringLiteral("The same-name Lua file is empty or could not be read."));
+    }
+    const QList<QByteArray> records = splitLegacyFields(content, '\x02');
+    QSet<QString> importedWidgetIds;
+    for (const QByteArray &rawRecord : records) {
+        const QList<QByteArray> parts = splitLegacyFields(rawRecord, '\x03');
+        const QList<QByteArray> columns = parts.isEmpty() ? QList<QByteArray>() : splitLegacyFields(parts.first(), '\x01');
+        if (isXuiColumnHeader(columns)) continue;
+        QString oldType;
+        QString oldSubtype;
+        qreal x = 0.0, y = 0.0, width = 0.0, height = 0.0;
+        QHash<QString, QString> oldProps = propertiesForSegment(parts, &oldType, &oldSubtype, &x, &y, &width, &height);
+        if (columns.size() >= 7 && QString::fromLatin1(columns.at(6)) == QStringLiteral("graph_id")) {
+            // CTNControlLayOut::LoadFromString and GetUISize use graph_id's
+            // cx/cy directly as the virtual page width/height. Unlike an
+            // ordinary control record, they are not right/bottom coordinates.
+            const qreal pageWidth = QString::fromLatin1(columns.at(4)).toDouble();
+            const qreal pageHeight = QString::fromLatin1(columns.at(5)).toDouble();
+            if (pageWidth > 0.0 && pageHeight > 0.0) source->pageSize = QSizeF(pageWidth, pageHeight);
+            // ui_code is the old runtime page identity.  Embedded controls
+            // such as ui_list use it to load their child template page.
+            const QString legacyUiCode = value(oldProps, "ui_code");
+            if (!legacyUiCode.isEmpty()) source->legacyUiCode = legacyUiCode;
+            // graph_id is page metadata.  Its eighth column is the page name,
+            // not a widget type, and the old runtime never creates a widget
+            // for it.
+            continue;
+        }
+        QString type = targetType(oldType, oldSubtype);
+        if (type == QStringLiteral("picture")) {
+            // Real field XUI records can contain a trailing empty value column.
+            // Recover image fields from the raw record itself, so the picture
+            // payload is never shifted by a generic property-map alignment.
+            for (const QByteArray &name : {QByteArray("pic_path"), QByteArray("pic_full_path"), QByteArray("pic_path_mult")}) {
+                const QString rawValue = rawLegacyProperty(rawRecord, name);
+                if (!rawValue.isEmpty()) oldProps.insert(QString::fromLatin1(name), rawValue);
+            }
+            if (value(oldProps, "pic_path").isEmpty()) {
+                const QString recoveredFileName = rawLegacyPictureFileName(rawRecord);
+                if (!recoveredFileName.isEmpty()) oldProps.insert(QStringLiteral("pic_path"), recoveredFileName);
+            }
+        }
+        const int shapeCode = type == QStringLiteral("shape") ? legacyShapeCode(oldProps) : 0;
+        if (type == QStringLiteral("shape")) {
+            const QString shapeType = value(oldProps, "shape_type").trimmed().toLower();
+            const QString drawType = value(oldProps, "draw_type").trimmed().toLower();
+            const QString effectiveShapeType = (!drawType.isEmpty() && drawType != QStringLiteral("0"))
+                ? drawType
+                : shapeType;
+            // CTNShape defaults to line_h.  Its SetValue also treats an empty
+            // shape_type and the legacy numeric value 1 as line_h.
+            if (effectiveShapeType.isEmpty() || effectiveShapeType == QStringLiteral("line_h")
+                || effectiveShapeType == QStringLiteral("1") || effectiveShapeType == QStringLiteral("line_v")) {
+                type = QStringLiteral("line");
+            } else if (shapeCode >= 62 && shapeCode <= 67) {
+                // The current runtime's generic shape is a picture placeholder.  Preserve
+                // the six actually-drawn CTNShape polygon variants as editable new SVG.
+                type = QStringLiteral("svg");
+            }
+        }
+        QString sourceId = value(oldProps, "cid");
+        if (type.isEmpty()) {
+            if (!isDeliberatelySkippedLegacyType(oldType, oldSubtype)) {
+                const QString legacyType = oldSubtype.trimmed().isEmpty() ? oldType : oldSubtype;
+                source->warnings.push_back(QStringLiteral("%1 (%2): legacy control type is not supported and was skipped.")
+                                           .arg(sourceId.isEmpty() ? QStringLiteral("<no cid>") : sourceId, legacyType));
+            }
+            continue;
+        }
+
+        // Decorative controls in real legacy XUI files, especially CTNLabel,
+        // are frequently serialized without cid. The old runtime still
+        // creates and paints them; dropping the record makes form captions
+        // disappear. They cannot be referenced by legacy Lua, so a stable
+        // per-import synthetic id is sufficient.
+        if (sourceId.isEmpty()) {
+            sourceId = QStringLiteral("legacy_%1_%2")
+                .arg(type)
+                .arg(source->controls.size() + 1);
+        }
+
+        // Legacy pages may contain more than one visible control with the
+        // same cid.  The old layout creates both QWidget instances, but the
+        // new editor indexes page items by widgetId; retaining that duplicate
+        // makes the later control replace the earlier one on open/reload.
+        // Preserve the first cid for legacy script compatibility and give
+        // every subsequent visual duplicate a deterministic unique ID.
+        const QString originalSourceId = sourceId;
+        int duplicateIndex = 2;
+        while (importedWidgetIds.contains(sourceId)) {
+            sourceId = QStringLiteral("%1_%2").arg(originalSourceId).arg(duplicateIndex++);
+        }
+        importedWidgetIds.insert(sourceId);
+
+        WidgetRenderState state = makeDefaultWidgetState(type);
+        state.widgetId = sourceId;
+        state.displayName = sourceId;
+        state.size = QSizeF(qMax<qreal>(1.0, width), qMax<qreal>(1.0, height));
+        QStringList warnings;
+        const QString legacyType = oldSubtype.trimmed().isEmpty()
+            ? oldType.trimmed().toLower()
+            : oldSubtype.trimmed().toLower();
+        applyProperties(type, legacyType, oldProps, &state, &warnings);
+        if (state.widgetType == QStringLiteral("picture")) {
+            // XUI stores the picture filename in its original record. Preserve
+            // that short filename directly; the project image library resolves
+            // it after the import copies/uses the image resource.
+            const QString legacyFileName = rawLegacyPictureFileName(rawRecord);
+            if (!legacyFileName.isEmpty()) {
+                state.props.insert(QStringLiteral("imageSource"), legacyFileName);
+                if (state.props.value(QStringLiteral("imageStates")).toList().isEmpty()) {
+                    state.props.insert(QStringLiteral("imageStates"), QVariantList{
+                        QVariantMap{{QStringLiteral("value"), QString()},
+                                    {QStringLiteral("imageSource"), legacyFileName},
+                                    {QStringLiteral("isDefault"), true},
+                                    {QStringLiteral("useImage"), true}}
+                    });
+                }
+            }
+        }
+        if (type == QStringLiteral("line")) {
+            // A legacy line record stores two endpoints in x/y/cx/cy, unlike
+            // ordinary controls which store left/top/right/bottom.  CTNControlLayOut
+            // normalizes those endpoints for the widget rectangle but CTNArrow keeps
+            // their original direction in m_rect for paintEvent.  Preserve both
+            // pieces in the new normalized geometry instead of accepting the new
+            // line control's generic diagonal default.
+            const qreal legacyEndX = QString::fromLatin1(columns.value(4)).toDouble();
+            const qreal legacyEndY = QString::fromLatin1(columns.value(5)).toDouble();
+            const qreal left = qMin(x, legacyEndX);
+            const qreal top = qMin(y, legacyEndY);
+            state.size = QSizeF(qMax<qreal>(1.0, qAbs(legacyEndX - x)),
+                                qMax<qreal>(1.0, qAbs(legacyEndY - y)));
+
+            QVariantMap geometry;
+            const QString normalizedOldType = oldType.trimmed().toLower();
+            const QString legacyShapeType = value(oldProps, "draw_type").trimmed().isEmpty()
+                || value(oldProps, "draw_type").trimmed() == QStringLiteral("0")
+                ? value(oldProps, "shape_type").trimmed().toLower()
+                : value(oldProps, "draw_type").trimmed().toLower();
+            const bool horizontal = normalizedOldType == QStringLiteral("line_h")
+                || (normalizedOldType == QStringLiteral("shape")
+                    && (legacyShapeType.isEmpty() || legacyShapeType == QStringLiteral("1")
+                        || legacyShapeType == QStringLiteral("line_h")));
+            const bool vertical = normalizedOldType == QStringLiteral("line_v")
+                || (normalizedOldType == QStringLiteral("shape")
+                    && legacyShapeType == QStringLiteral("line_v"));
+            if (horizontal) {
+                geometry.insert(QStringLiteral("startX"), 0.0);
+                geometry.insert(QStringLiteral("startY"), 0.0);
+                geometry.insert(QStringLiteral("endX"), 1.0);
+                geometry.insert(QStringLiteral("endY"), 0.0);
+            } else if (vertical) {
+                geometry.insert(QStringLiteral("startX"), 0.0);
+                geometry.insert(QStringLiteral("startY"), 0.0);
+                geometry.insert(QStringLiteral("endX"), 0.0);
+                geometry.insert(QStringLiteral("endY"), 1.0);
+            } else {
+                geometry.insert(QStringLiteral("startX"), legacyEndX >= x ? 0.0 : 1.0);
+                geometry.insert(QStringLiteral("startY"), legacyEndY >= y ? 0.0 : 1.0);
+                geometry.insert(QStringLiteral("endX"), legacyEndX >= x ? 1.0 : 0.0);
+                geometry.insert(QStringLiteral("endY"), legacyEndY >= y ? 1.0 : 0.0);
+            }
+            state.props.insert(QStringLiteral("geometry"), geometry);
+            x = left;
+            y = top;
+        }
+        if (oldType.trimmed().compare(QStringLiteral("custom_grid"), Qt::CaseInsensitive) == 0
+            && type == QStringLiteral("grid")) {
+            const QVariantList customColumns = legacyCustomGridColumns(value(oldProps, "grid_data"), state.size.width());
+            if (!customColumns.isEmpty()) state.props.insert(QStringLiteral("columns"), customColumns);
+            state.props.remove(QStringLiteral("value"));
+            state.props.insert(QStringLiteral("disableColumnHeader"), true);
+            state.props.insert(QStringLiteral("disableRowHeader"), true);
+            state.props.insert(QStringLiteral("showRowNumber"), false);
+        }
+        if (oldType.trimmed().compare(QStringLiteral("shape"), Qt::CaseInsensitive) == 0) {
+            // CTNShape only draws the brush geometry.  caption, angle and arrow caps
+            // are not consumed by the old runtime, so they must not become new behavior.
+            state.props.remove(QStringLiteral("shapeText"));
+            state.props.remove(QStringLiteral("rotationAngle"));
+            state.props.remove(QStringLiteral("startArrow"));
+            state.props.remove(QStringLiteral("endArrow"));
+            if (type == QStringLiteral("line")) {
+                QVariantMap border = legacyBrushBorder(value(oldProps, "fl_brush"), QStringLiteral("#DEE2E6"));
+                // CTNShape hard-codes both horizontal and vertical separator color.
+                border.insert(QStringLiteral("color"), QStringLiteral("#DEE2E6"));
+                border.insert(QStringLiteral("width"), qMax(1, border.value(QStringLiteral("width"), 1).toInt()));
+                border.insert(QStringLiteral("enabled"), true);
+                state.props.insert(QStringLiteral("border"), border);
+            }
+        } else if (oldType.trimmed().compare(QStringLiteral("rect"), Qt::CaseInsensitive) == 0) {
+            // CTNBaseRect paints only its brush/fill.  Its historical caption and
+            // angle members are not consumed by paintEvent, so importing them would
+            // add text and rotation which the original page never displayed.
+            state.props.remove(QStringLiteral("shapeText"));
+            state.props.remove(QStringLiteral("rotationAngle"));
+        } else if (oldType.trimmed().compare(QStringLiteral("arrow"), Qt::CaseInsensitive) == 0
+                   && type == QStringLiteral("line")) {
+            // CTNArrow ignores its similarly named l_* editor fields at runtime and
+            // draws with fl_brush's fill/pen width/style.
+            const QString fillColor = brushPrimaryColor(value(oldProps, "fl_brush"));
+            state.props.insert(QStringLiteral("border"), legacyBrushBorder(value(oldProps, "fl_brush"), fillColor));
+            if (value(oldProps, "start_arrow_len").toInt() > 0) state.props.insert(QStringLiteral("startArrow"), QStringLiteral("arrow"));
+            if (value(oldProps, "end_arrow_len").toInt() > 0) state.props.insert(QStringLiteral("endArrow"), QStringLiteral("arrow"));
+        }
+        if (oldType.trimmed().compare(QStringLiteral("gif"), Qt::CaseInsensitive) == 0
+            && type == QStringLiteral("picture")) {
+            // CTNGif owns a QMovie rather than using CTNImage.  Preserve both
+            // that distinction and its explicit auto_play gate: a legacy GIF
+            // only starts during CreateFrom when auto_play is non-zero.
+            state.props.insert(QStringLiteral("legacyGif"), true);
+            state.props.insert(QStringLiteral("legacyGifAutoPlay"),
+                               oldBool(value(oldProps, "auto_play"), false));
+            state.props.insert(QStringLiteral("fitMode"), QStringLiteral("stretch"));
+        }
+        if (shapeCode >= 62 && shapeCode <= 67 && type == QStringLiteral("svg")) {
+            state.props.insert(QStringLiteral("svg_cont"), legacyShapeArrowSvg(shapeCode, state.size, oldProps));
+            state.props.insert(QStringLiteral("fitMode"), QStringLiteral("stretch"));
+        }
+        normalizeLegacyImageSources(&state);
+        normalizeImportedFitModes(&state.props);
+        // Some historical XUI variants omit resize entirely (and dynamic
+        // picture-state data can replace the initial image list).  Never
+        // persist an empty fit mode for a picture: target rendering treats an
+        // empty mode as original size, which is not the desired import
+        // fallback.  Explicit legacy modes, including GIF stretch, remain
+        // untouched.
+        if (type == QStringLiteral("picture")
+            && state.props.value(QStringLiteral("fitMode")).toString().trimmed().isEmpty()) {
+            state.props.insert(QStringLiteral("fitMode"), QStringLiteral("contain"));
+        }
+        normalizeWidgetRuntimeState(state);
+
+        LegacyControlImportItem item;
+        item.sourceId = sourceId;
+        item.sourceType = oldType + (oldSubtype.isEmpty() ? QString() : QStringLiteral("/") + oldSubtype);
+        item.record.state = state;
+        item.record.position = QPointF(x, y);
+        item.record.zValue = value(oldProps, "zorder").toDouble();
+        item.warnings = warnings;
+        for (const QString &warning : warnings) {
+            source->warnings.push_back(QStringLiteral("%1 (%2): %3").arg(sourceId, type, warning));
+        }
+        source->controls.push_back(item);
+    }
+    if (source->controls.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = QStringLiteral("No supported controls were found in the selected XUI file.");
+        return false;
+    }
+    return true;
+}
+
+QString LegacyControlImportService::buildImportedLua(const QString &sourceLua,
+                                                      const QHash<QString, QString> &sourceToTargetIds,
+                                                      const QString &functionPrefix,
+                                                      QStringList *warnings)
+{
+    if (sourceLua.trimmed().isEmpty() || sourceToTargetIds.isEmpty()) return QString();
+    const QStringList sourceLines = sourceLua.split('\n');
+    QStringList importedFunctions;
+    QStringList registrations;
+    QSet<QString> importedNames;
+    const QRegularExpression eventPattern(QStringLiteral("^\\s*ui:(set(?:Click|DoubleClick|SelChange|ValueChange)Event)\\s*\\(\\s*['\\\"]([^'\\\"]+)['\\\"]\\s*,\\s*['\\\"]([A-Za-z_][A-Za-z0-9_]*)['\\\"]\\s*\\)"));
+    for (const QString &line : sourceLines) {
+        const QRegularExpressionMatch match = eventPattern.match(line);
+        if (!match.hasMatch() || !sourceToTargetIds.contains(match.captured(2))) continue;
+        const QString oldFunctionName = match.captured(3);
+        const QString functionText = luaFunction(sourceLines, oldFunctionName);
+        if (functionText.isEmpty()) {
+            if (warnings != nullptr) warnings->push_back(QStringLiteral("Skipped event %1: callback %2 was not a standalone Lua function.")
+                                                        .arg(match.captured(2), oldFunctionName));
+            continue;
+        }
+        const QString newFunctionName = safeLuaIdentifier(functionPrefix + oldFunctionName);
+        if (!importedNames.contains(newFunctionName)) {
+            QString rewrittenFunction = functionText;
+            rewrittenFunction.replace(QRegularExpression(QStringLiteral("(function\\s+")
+                                                         + QRegularExpression::escape(oldFunctionName) + QStringLiteral(")(\\s*\\()")),
+                                      QStringLiteral("\\1") + newFunctionName + QStringLiteral("\\2"));
+            for (auto it = sourceToTargetIds.cbegin(); it != sourceToTargetIds.cend(); ++it) {
+                rewrittenFunction.replace(QStringLiteral("'") + it.key() + QStringLiteral("'"), QStringLiteral("'") + it.value() + QStringLiteral("'"));
+                rewrittenFunction.replace(QStringLiteral("\"") + it.key() + QStringLiteral("\""), QStringLiteral("\"") + it.value() + QStringLiteral("\""));
+            }
+            importedFunctions.push_back(rewrittenFunction);
+            importedNames.insert(newFunctionName);
+        }
+        registrations.push_back(QStringLiteral("ui:%1('%2', '%3')").arg(match.captured(1), sourceToTargetIds.value(match.captured(2)), newFunctionName));
+    }
+    if (registrations.isEmpty() && warnings != nullptr) warnings->push_back(QStringLiteral("No importable Lua events were found for the selected controls."));
+    if (registrations.isEmpty()) return QString();
+    if (warnings != nullptr) warnings->push_back(QStringLiteral("Imported callbacks are isolated and renamed. Review dependencies on source-page globals or helper functions."));
+    return QStringLiteral("\n-- Imported legacy control callbacks\n") + importedFunctions.join(QStringLiteral("\n\n"))
+        + QStringLiteral("\n\n-- Imported legacy control event registrations\n") + registrations.join('\n') + QStringLiteral("\n");
+}

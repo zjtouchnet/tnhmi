@@ -1,0 +1,1561 @@
+#include "editor/lua/LuaApiCatalog.h"
+#include "editor/lua/LuaHelpContentCatalog.h"
+
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QRegularExpression>
+
+#include <algorithm>
+#include <limits>
+
+namespace {
+struct LuaApiRawEntry {
+    const char *owner;
+    const char *name;
+    const char *signature;
+    const char *returnType;
+    int kind;
+    const char *source;
+    const char *registration;
+};
+
+const LuaApiRawEntry kLuaApiEntries[] = {
+#include "editor/lua/LuaApiCatalogData.inc"
+};
+
+constexpr int kVariableKind = 1;
+constexpr int kConstantKind = 2;
+constexpr int kTypeKind = 3;
+constexpr int kObjectKind = 4;
+constexpr int kModuleKind = 5;
+
+bool isInternalCompletionName(const QString &name)
+{
+    const QString normalized = name.trimmed().toLower();
+    return normalized == QStringLiteral("new")
+        || normalized == QStringLiteral("new_local")
+        || normalized == QStringLiteral("delete")
+        || normalized.startsWith(QLatin1Char('.'))
+        || normalized.startsWith(QStringLiteral("__"));
+}
+
+bool isHiddenUserOwner(const QString &owner)
+{
+    static const QSet<QString> hidden{
+        QStringLiteral("csqliteutil"),
+        QStringLiteral("ctneasyhelpcache"),
+        QStringLiteral("ctneasyitentcache"),
+        QStringLiteral("ctneasystringcache"),
+        QStringLiteral("ctnflow"),
+        QStringLiteral("ctnflowfuncnode"),
+        QStringLiteral("ctnflownode"),
+        QStringLiteral("ctnluaapidoc"),
+        QStringLiteral("ctnluadouble"),
+        QStringLiteral("ctnluaint"),
+        QStringLiteral("ctnluamodbus"),
+        QStringLiteral("ctnluasqlitepool"),
+        QStringLiteral("ctnorminfo"),
+        QStringLiteral("ctnos"),
+        QStringLiteral("ctnsqlitepoolmgr"),
+        QStringLiteral("ctnsqlitexdbutil"),
+        QStringLiteral("ctnsqlupdate"),
+        QStringLiteral("ctnstringsequence"),
+        QStringLiteral("ctnsyncdb")};
+    return hidden.contains(owner.trimmed().toLower());
+}
+
+bool isHiddenUserEntry(const QString &owner, const QString &name, int kind)
+{
+    return isHiddenUserOwner(owner)
+        || (owner.isEmpty() && kind == kTypeKind && isHiddenUserOwner(name));
+}
+
+QString apiId(const QString &owner, const QString &name)
+{
+    return (owner.isEmpty() ? QStringLiteral("global") : owner) + QLatin1Char('.') + name;
+}
+
+bool isApprovalRisk(const QString &risk)
+{
+    return risk == QStringLiteral("database_write")
+        || risk == QStringLiteral("file_write")
+        || risk == QStringLiteral("network_access")
+        || risk == QStringLiteral("process_execution")
+        || risk == QStringLiteral("credential_or_security");
+}
+
+bool hasReviewedExample(const QString &owner, const QString &name)
+{
+    const QString key = owner.toLower() + QLatin1Char('.') + name.toLower();
+    static const QSet<QString> reviewed{
+        QStringLiteral("cuiluautil.addboxstring"),
+        QStringLiteral("cuiluautil.callfunc"),
+        QStringLiteral("cuiluautil.dialogok"),
+        QStringLiteral("cuiluautil.execortip"),
+        QStringLiteral("cuiluautil.getgrid"),
+        QStringLiteral("cuiluautil.read"),
+        QStringLiteral("cuiluautil.readbyid"),
+        QStringLiteral("cuiluautil.selectortip"),
+        QStringLiteral("cuiluautil.write"),
+        QStringLiteral("cuiluautil.writebyid"),
+        QStringLiteral("cluagridutil.addhelp"),
+        QStringLiteral("cluagridutil.getselectedortip"),
+        QStringLiteral("cluagridutil.sethelp"),
+        QStringLiteral("cselecthelp.addfieldmult"),
+        QStringLiteral("cselecthelp.addstringline2"),
+        QStringLiteral("cselecthelp.addstringline3"),
+        QStringLiteral("cluachartutil.setwnd"),
+        QStringLiteral("cluachartutil.sethelp")};
+    return reviewed.contains(key);
+}
+
+QString sanitizedLua(const QString &script)
+{
+    QString result = script;
+    enum class State { Code, SingleQuote, DoubleQuote, LineComment, LongText };
+    State state = State::Code;
+    bool escaped = false;
+    for (qsizetype index = 0; index < script.size(); ++index) {
+        const QChar current = script.at(index);
+        const QChar next = index + 1 < script.size() ? script.at(index + 1) : QChar();
+        if (state == State::Code) {
+            if (current == QLatin1Char('-') && next == QLatin1Char('-')) {
+                result[index] = QLatin1Char(' ');
+                result[index + 1] = QLatin1Char(' ');
+                ++index;
+                if (index + 2 < script.size()
+                    && script.at(index + 1) == QLatin1Char('[')
+                    && script.at(index + 2) == QLatin1Char('[')) {
+                    state = State::LongText;
+                } else {
+                    state = State::LineComment;
+                }
+            } else if (current == QLatin1Char('\'')) {
+                result[index] = QLatin1Char(' ');
+                state = State::SingleQuote;
+                escaped = false;
+            } else if (current == QLatin1Char('"')) {
+                result[index] = QLatin1Char(' ');
+                state = State::DoubleQuote;
+                escaped = false;
+            } else if (current == QLatin1Char('[') && next == QLatin1Char('[')) {
+                result[index] = QLatin1Char(' ');
+                result[index + 1] = QLatin1Char(' ');
+                ++index;
+                state = State::LongText;
+            }
+            continue;
+        }
+        if (state == State::LineComment) {
+            if (current == QLatin1Char('\n') || current == QLatin1Char('\r')) {
+                state = State::Code;
+            } else {
+                result[index] = QLatin1Char(' ');
+            }
+            continue;
+        }
+        result[index] = QLatin1Char(' ');
+        if (state == State::LongText) {
+            if (current == QLatin1Char(']') && next == QLatin1Char(']')) {
+                result[index + 1] = QLatin1Char(' ');
+                ++index;
+                state = State::Code;
+            }
+            continue;
+        }
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (current == QLatin1Char('\\')) {
+            escaped = true;
+            continue;
+        }
+        if ((state == State::SingleQuote && current == QLatin1Char('\''))
+            || (state == State::DoubleQuote && current == QLatin1Char('"'))) {
+            state = State::Code;
+        }
+    }
+    return result;
+}
+
+struct LuaScriptSymbols
+{
+    QStringList names;
+    QHash<QString, QString> types;
+};
+
+LuaScriptSymbols scriptSymbols(const QString &script,
+                               const LuaCapabilityCatalogV2 &catalog)
+{
+    LuaScriptSymbols result;
+    const QString sanitized = sanitizedLua(script);
+    static const QRegularExpression assignment(
+        QStringLiteral(R"((?:^|[;\r\n])\s*(?:local\s+)?([A-Za-z_]\w*)\s*=\s*([^;\r\n]*))"));
+    static const QRegularExpression callValue(
+        QStringLiteral(R"(^\s*([A-Za-z_]\w*)(?:\s*[:.]\s*([A-Za-z_]\w*))?\s*\()"));
+
+    auto matches = assignment.globalMatch(sanitized);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        const QString variable = match.captured(1);
+        if (!result.names.contains(variable)) result.names.append(variable);
+
+        const QRegularExpressionMatch value = callValue.match(match.captured(2));
+        if (!value.hasMatch()) {
+            result.types.remove(variable);
+            continue;
+        }
+
+        const QString source = value.captured(1);
+        QString type;
+        if (value.captured(2).isEmpty()) {
+            type = catalog.resolveOwnerType(source);
+        } else {
+            const QString sourceType = result.types.value(
+                source, catalog.resolveOwnerType(source));
+            type = catalog.returnType(sourceType, value.captured(2));
+        }
+        if (!type.isEmpty() && !catalog.complete(type, QString(), 1).isEmpty())
+            result.types.insert(variable, type);
+        else
+            result.types.remove(variable);
+    }
+    return result;
+}
+
+QStringList splitTopLevel(const QString &text)
+{
+    QStringList result;
+    int parentheses = 0;
+    int brackets = 0;
+    int braces = 0;
+    bool singleQuoted = false;
+    bool doubleQuoted = false;
+    bool escaped = false;
+    qsizetype start = 0;
+    for (qsizetype index = 0; index < text.size(); ++index) {
+        const QChar current = text.at(index);
+        if (singleQuoted || doubleQuoted) {
+            if (escaped) escaped = false;
+            else if (current == QLatin1Char('\\')) escaped = true;
+            else if ((singleQuoted && current == QLatin1Char('\''))
+                     || (doubleQuoted && current == QLatin1Char('"'))) {
+                singleQuoted = false;
+                doubleQuoted = false;
+            }
+            continue;
+        }
+        if (current == QLatin1Char('\'')) singleQuoted = true;
+        else if (current == QLatin1Char('"')) doubleQuoted = true;
+        else if (current == QLatin1Char('(')) ++parentheses;
+        else if (current == QLatin1Char(')')) --parentheses;
+        else if (current == QLatin1Char('[')) ++brackets;
+        else if (current == QLatin1Char(']')) --brackets;
+        else if (current == QLatin1Char('{')) ++braces;
+        else if (current == QLatin1Char('}')) --braces;
+        else if (current == QLatin1Char(',') && parentheses == 0
+                 && brackets == 0 && braces == 0) {
+            result.append(text.mid(start, index - start).trimmed());
+            start = index + 1;
+        }
+    }
+    const QString tail = text.mid(start).trimmed();
+    if (!tail.isEmpty() || !result.isEmpty()) result.append(tail);
+    return result;
+}
+
+qsizetype matchingCallEnd(const QString &sanitized, qsizetype openingParenthesis)
+{
+    int depth = 0;
+    for (qsizetype index = openingParenthesis; index < sanitized.size(); ++index) {
+        if (sanitized.at(index) == QLatin1Char('(')) ++depth;
+        else if (sanitized.at(index) == QLatin1Char(')') && --depth == 0)
+            return index;
+    }
+    return -1;
+}
+
+struct SignatureArity
+{
+    int minimum = 0;
+    int maximum = 0;
+    bool variadic = false;
+    QStringList parameterTypes;
+};
+
+struct DocumentedParameter
+{
+    QString declaration;
+    QString name;
+    QString type;
+    QString defaultValue;
+    bool required = true;
+    bool variadic = false;
+};
+
+QVector<DocumentedParameter> documentedParameters(const QString &signature)
+{
+    QVector<DocumentedParameter> result;
+    const qsizetype opening = signature.indexOf(QLatin1Char('('));
+    const qsizetype closing = signature.lastIndexOf(QLatin1Char(')'));
+    if (opening < 0 || closing <= opening) return result;
+    const QStringList parameters = splitTopLevel(
+        signature.mid(opening + 1, closing - opening - 1));
+    for (const QString &rawParameter : parameters) {
+        const QString declaration = rawParameter.trimmed();
+        if (declaration.isEmpty()) continue;
+        if (declaration == QStringLiteral("...")) {
+            result.append(DocumentedParameter{declaration, QStringLiteral("values"),
+                QStringLiteral("any"), QString(), false, true});
+            continue;
+        }
+        const qsizetype colon = declaration.indexOf(QLatin1Char(':'));
+        const QString left = (colon < 0 ? declaration : declaration.left(colon)).trimmed();
+        QString right = (colon < 0 ? QStringLiteral("any") : declaration.mid(colon + 1)).trimmed();
+        const qsizetype equals = right.indexOf(QLatin1Char('='));
+        const QString type = (equals < 0 ? right : right.left(equals)).trimmed();
+        const QString defaultValue = equals < 0 ? QString() : right.mid(equals + 1).trimmed();
+        result.append(DocumentedParameter{declaration, left, type, defaultValue,
+            equals < 0, false});
+    }
+    return result;
+}
+
+QString parameterExample(const DocumentedParameter &parameter)
+{
+    if (parameter.variadic) return QStringLiteral("value1, value2");
+    if (!parameter.defaultValue.isEmpty()) return parameter.defaultValue;
+    const QString name = parameter.name.toLower();
+    if (name == QStringLiteral("mapping"))
+        return QStringLiteral("'cm1=code,edit1=name'");
+    if (name == QStringLiteral("cids"))
+        return QStringLiteral("'save_btn,cancel_btn'");
+    if (name == QStringLiteral("accept") || name == QStringLiteral("baccept"))
+        return QStringLiteral("true");
+    if (name == QStringLiteral("message") || name == QStringLiteral("emptymessage"))
+        return QStringLiteral("'没有符合条件的数据'");
+    if (name == QStringLiteral("sql"))
+        return QStringLiteral("'SELECT code, name FROM demo_table WHERE code = ?'");
+    if (name == QStringLiteral("param"))
+        return QStringLiteral("cutil:toParam1('A001')");
+    if (name == QStringLiteral("prefix"))
+        return QStringLiteral("'操作失败：'");
+    const QString type = parameter.type.toLower();
+    if (type.contains(QStringLiteral("string"))) {
+        if (name.contains(QStringLiteral("cid"))) return QStringLiteral("'cm1'");
+        if (name.endsWith(QStringLiteral("id"))) return QStringLiteral("'A001'");
+        if (name.contains(QStringLiteral("field"))) return QStringLiteral("'code'");
+        if (name.contains(QStringLiteral("title"))) return QStringLiteral("'示例标题'");
+        if (name.contains(QStringLiteral("command")) || name == QStringLiteral("cmd"))
+            return QStringLiteral("'health_check'");
+        if (name.contains(QStringLiteral("name"))) return QStringLiteral("'示例名称'");
+        if (name.contains(QStringLiteral("value")) || name == QStringLiteral("v"))
+            return QStringLiteral("'示例值'");
+        if (name.contains(QStringLiteral("json"))) return QStringLiteral("'{}'");
+        if (name.contains(QStringLiteral("path")) || name.contains(QStringLiteral("file")))
+            return QStringLiteral("'path/to/file'");
+        return QStringLiteral("'示例内容'");
+    }
+    if (type.contains(QStringLiteral("bool"))) return QStringLiteral("false");
+    if (type.contains(QStringLiteral("number")) || type.contains(QStringLiteral("int"))
+        || type.contains(QStringLiteral("double")) || type.contains(QStringLiteral("float")))
+        return QStringLiteral("0");
+    if (type == QStringLiteral("table")) return QStringLiteral("{}");
+    if (type.contains(QStringLiteral("function"))) return QStringLiteral("function() end");
+    if (type == QStringLiteral("any") || type.contains(QStringLiteral("variant")))
+        return QStringLiteral("'示例值'");
+    if (!parameter.type.isEmpty() && QRegularExpression(
+            QStringLiteral("^[A-Za-z_]\\w*$")).match(parameter.type).hasMatch())
+        return parameter.type + QStringLiteral("()");
+    return QStringLiteral("nil");
+}
+
+QString parameterDescription(const DocumentedParameter &parameter)
+{
+    if (parameter.variadic)
+        return QStringLiteral("Additional values accepted by this published variadic overload.");
+    const QString name = parameter.name.toLower();
+    if (name.contains(QStringLiteral("cid"))) return QStringLiteral("Control ID on the current page.");
+    if (name == QStringLiteral("row") || name.startsWith(QStringLiteral("irow")))
+        return QStringLiteral("Zero-based table row index unless the control documentation states otherwise.");
+    if (name == QStringLiteral("col") || name.startsWith(QStringLiteral("icol"))
+        || name.contains(QStringLiteral("column")))
+        return QStringLiteral("Zero-based table column index or column definition value, as indicated by the parameter type.");
+    if (name.contains(QStringLiteral("field")))
+        return QStringLiteral("Published field name; it must match the data/control field definition.");
+    if (name.contains(QStringLiteral("help")))
+        return QStringLiteral("CSelectHelp dataset whose field order and row values must match the target API contract.");
+    if (name.contains(QStringLiteral("json")))
+        return QStringLiteral("JSON text in the exact schema accepted by this runtime API.");
+    if (name.contains(QStringLiteral("enable")) || name.contains(QStringLiteral("visible")))
+        return QStringLiteral("Enables or disables the requested behavior.");
+    if (name.contains(QStringLiteral("count")) || name.contains(QStringLiteral("size")))
+        return QStringLiteral("Requested item count or size.");
+    if (name.contains(QStringLiteral("value")) || name == QStringLiteral("v")
+        || name.startsWith(QStringLiteral("sv")))
+        return QStringLiteral("Value to pass to the published runtime function.");
+    return QStringLiteral("Argument '%1' with published type %2.")
+        .arg(parameter.name, parameter.type.isEmpty() ? QStringLiteral("any") : parameter.type);
+}
+
+SignatureArity signatureArity(const QString &signature)
+{
+    SignatureArity result;
+    const qsizetype opening = signature.indexOf(QLatin1Char('('));
+    const qsizetype closing = signature.lastIndexOf(QLatin1Char(')'));
+    if (opening < 0 || closing < opening) return result;
+    const QStringList parameters = splitTopLevel(
+        signature.mid(opening + 1, closing - opening - 1));
+    for (const QString &parameter : parameters) {
+        if (parameter.trimmed() == QStringLiteral("...")) {
+            result.variadic = true;
+            result.maximum = -1;
+            continue;
+        }
+        ++result.maximum;
+        if (!parameter.contains(QLatin1Char('='))) ++result.minimum;
+        const qsizetype colon = parameter.indexOf(QLatin1Char(':'));
+        result.parameterTypes.append(colon < 0 ? QString()
+            : parameter.mid(colon + 1).section(QLatin1Char('='), 0, 0).trimmed());
+    }
+    return result;
+}
+
+bool acceptsArgumentCount(const SignatureArity &arity, int count)
+{
+    return count >= arity.minimum
+        && (arity.variadic || arity.maximum < 0 || count <= arity.maximum);
+}
+
+QString obviousLuaType(const QString &argument)
+{
+    const QString value = argument.trimmed();
+    if ((value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\'')))
+        || (value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"')))
+        || (value.startsWith(QStringLiteral("[[")) && value.endsWith(QStringLiteral("]]"))))
+        return QStringLiteral("string");
+    if (value == QStringLiteral("true") || value == QStringLiteral("false"))
+        return QStringLiteral("boolean");
+    if (value == QStringLiteral("nil")) return QStringLiteral("nil");
+    static const QRegularExpression number(
+        QStringLiteral(R"(^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$)"));
+    if (number.match(value).hasMatch()) return QStringLiteral("number");
+    if (value.startsWith(QLatin1Char('{')) && value.endsWith(QLatin1Char('}')))
+        return QStringLiteral("table");
+    return {};
+}
+
+bool obviousTypeCompatible(const QString &expected, const QString &actual)
+{
+    if (expected.isEmpty() || actual.isEmpty() || actual == QStringLiteral("nil")) return true;
+    const QString normalized = expected.trimmed().toLower();
+    if (normalized == QStringLiteral("any") || normalized == QStringLiteral("variant")) return true;
+    if (normalized == actual) return true;
+    return normalized.contains(QLatin1Char('|'))
+        && normalized.split(QLatin1Char('|')).contains(actual);
+}
+}
+
+const LuaCapabilityCatalogV2 &LuaCapabilityCatalogV2::instance()
+{
+    static const LuaCapabilityCatalogV2 catalog;
+    return catalog;
+}
+
+LuaCapabilityCatalogV2::LuaCapabilityCatalogV2()
+{
+    const int rawCount = int(sizeof(kLuaApiEntries) / sizeof(kLuaApiEntries[0]));
+    m_entries.reserve(rawCount);
+    QByteArray versionMaterial;
+    for (const LuaApiRawEntry &raw : kLuaApiEntries) {
+        Entry entry{QString::fromLatin1(raw.owner), QString::fromLatin1(raw.name),
+                    QString::fromLatin1(raw.signature), QString::fromLatin1(raw.returnType),
+                    QString::fromLatin1(raw.source), QString::fromLatin1(raw.registration), raw.kind};
+        m_entries.push_back(entry);
+        versionMaterial += entry.owner.toUtf8() + '\0' + entry.name.toUtf8() + '\0'
+            + entry.signature.toUtf8() + '\0' + entry.returnType.toUtf8() + '\0'
+            + entry.source.toUtf8() + '\0' + entry.registration.toUtf8() + '\n';
+        if (entry.owner.isEmpty()
+            && (entry.kind == kTypeKind || entry.kind == kObjectKind || entry.kind == kModuleKind)) {
+            m_globalTypes.insert(normalizedKey(entry.name), entry.returnType);
+            if (entry.kind == kObjectKind && !entry.returnType.isEmpty()) {
+                const QString existing = m_preferredGlobals.value(normalizedKey(entry.returnType));
+                if (existing.isEmpty() || entry.name.size() < existing.size())
+                    m_preferredGlobals.insert(normalizedKey(entry.returnType), entry.name);
+            }
+        }
+    }
+    int begin = 0;
+    while (begin < m_entries.size()) {
+        const QString ownerKey = normalizedKey(m_entries.at(begin).owner);
+        int end = begin + 1;
+        while (end < m_entries.size() && normalizedKey(m_entries.at(end).owner) == ownerKey) ++end;
+        m_ownerRanges.insert(ownerKey, Range{begin, end - begin});
+        int callableBegin = begin;
+        while (callableBegin < end) {
+            const QString nameKey = normalizedKey(m_entries.at(callableBegin).name);
+            int callableEnd = callableBegin + 1;
+            while (callableEnd < end
+                   && normalizedKey(m_entries.at(callableEnd).name) == nameKey) ++callableEnd;
+            m_callableRanges.insert(callableKey(ownerKey, nameKey),
+                                    Range{callableBegin, callableEnd - callableBegin});
+            callableBegin = callableEnd;
+        }
+        begin = end;
+    }
+    m_searchAliases.insert(QStringLiteral("showtip"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("showmessage"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("toast"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("notification"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("\u63d0\u793a"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("\u63d0\u793a\u6d88\u606f"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("\u5f39\u51fa\u63d0\u793a"), QStringLiteral("tip"));
+    m_searchAliases.insert(QStringLiteral("milestone"), QStringLiteral("CLuaTimelineUtil"));
+    m_searchAliases.insert(QStringLiteral("mileston"), QStringLiteral("CLuaTimelineUtil"));
+    m_searchAliases.insert(QStringLiteral("\u91cc\u7a0b\u7891"), QStringLiteral("CLuaTimelineUtil"));
+    m_searchAliases.insert(QStringLiteral("state_timeline"), QStringLiteral("CLuaTimelineUtil"));
+    m_searchAliases.insert(QStringLiteral("event_timeline"), QStringLiteral("CLuaTimelineUtil"));
+    m_searchAliases.insert(QStringLiteral("timeline"), QStringLiteral("CLuaTimelineUtil"));
+    // Search vocabulary only: the returned callable remains the real ui:set API.
+    m_searchAliases.insert(QStringLiteral("settext"), QStringLiteral("CUILuaUtil.set"));
+    m_searchAliases.insert(QStringLiteral("set text"), QStringLiteral("CUILuaUtil.set"));
+    m_searchAliases.insert(QStringLiteral("设置文本"), QStringLiteral("CUILuaUtil.set"));
+    m_searchAliases.insert(QStringLiteral("修改文本"), QStringLiteral("CUILuaUtil.set"));
+    versionMaterial += QByteArrayLiteral("search-control-text-v1=CUILuaUtil.set\n");
+    versionMaterial += QByteArrayLiteral(
+        "search-aliases-v2:milestone,mileston,\xE9\x87\x8C\xE7\xA8\x8B\xE7\xA2\x91,"
+        "state_timeline,event_timeline,timeline=CLuaTimelineUtil\n");
+    m_catalogVersion = QStringLiteral("lua-cap-v2-") + QString::fromLatin1(
+        QCryptographicHash::hash(versionMaterial, QCryptographicHash::Sha256).toHex());
+}
+
+QString LuaCapabilityCatalogV2::normalizedKey(const QString &value)
+{
+    return value.trimmed().toLower();
+}
+
+QString LuaCapabilityCatalogV2::callableKey(const QString &owner, const QString &name)
+{
+    return owner + QChar(0x1f) + name;
+}
+
+const LuaCapabilityCatalogV2::Range *LuaCapabilityCatalogV2::ownerRange(const QString &owner) const
+{
+    const auto it = m_ownerRanges.constFind(normalizedKey(owner));
+    return it == m_ownerRanges.constEnd() ? nullptr : &it.value();
+}
+
+QString LuaCapabilityCatalogV2::resolveOwnerType(const QString &owner) const
+{
+    const QString trimmed = owner.trimmed();
+    const QString key = normalizedKey(trimmed);
+    const auto global = m_globalTypes.constFind(key);
+    if (global != m_globalTypes.constEnd()) return *global;
+    const auto alias = m_commonAliases.constFind(key);
+    if (alias != m_commonAliases.constEnd()) return *alias;
+    const Range *range = ownerRange(key);
+    return range && range->count > 0 ? m_entries.at(range->begin).owner : trimmed;
+}
+
+QStringList LuaCapabilityCatalogV2::complete(const QString &owner, const QString &prefix, int limit) const
+{
+    QStringList result;
+    const QString resolvedOwner = resolveOwnerType(owner);
+    if (isHiddenUserOwner(resolvedOwner)) return result;
+    const Range *range = ownerRange(resolvedOwner);
+    if (!range || limit <= 0) return result;
+    QString previous;
+    for (int index = range->begin; index < range->begin + range->count && result.size() < limit; ++index) {
+        const QString &name = m_entries.at(index).name;
+        if (!isPublishedForAuthoring(m_entries.at(index))
+            || !name.startsWith(prefix, Qt::CaseInsensitive) || isInternalCompletionName(name)
+            || name.compare(previous, Qt::CaseInsensitive) == 0) continue;
+        result.push_back(name);
+        previous = name;
+    }
+    return result;
+}
+
+QStringList LuaCapabilityCatalogV2::callTips(const QString &owner, const QString &name) const
+{
+    QStringList result;
+    if (isInternalCompletionName(name)) return result;
+    const QString resolvedOwner = resolveOwnerType(owner);
+    if (isHiddenUserOwner(resolvedOwner)) return result;
+    const auto it = m_callableRanges.constFind(callableKey(normalizedKey(resolvedOwner), normalizedKey(name)));
+    if (it == m_callableRanges.constEnd()) return result;
+    for (int index = it->begin; index < it->begin + it->count; ++index) {
+        const Entry &entry = m_entries.at(index);
+        if (!isPublishedForAuthoring(entry)) continue;
+        QString tip = entry.signature;
+        if (!entry.returnType.isEmpty()) tip += QStringLiteral(" -> ") + entry.returnType;
+        if (!result.contains(tip)) result.push_back(tip);
+    }
+    return result;
+}
+
+QString LuaCapabilityCatalogV2::returnType(const QString &owner, const QString &name) const
+{
+    if (isInternalCompletionName(name)) return {};
+    const QString resolvedOwner = resolveOwnerType(owner);
+    if (isHiddenUserOwner(resolvedOwner)) return {};
+    const auto it = m_callableRanges.constFind(callableKey(normalizedKey(resolvedOwner), normalizedKey(name)));
+    return it == m_callableRanges.constEnd() || it->count <= 0
+        ? QString() : m_entries.at(it->begin).returnType;
+}
+
+QString LuaCapabilityCatalogV2::riskFor(const Entry &entry) const
+{
+    const QString owner = entry.owner.toLower();
+    const QString name = entry.name.toLower();
+    if (owner.contains(QStringLiteral("file")) || owner == QStringLiteral("io") || owner == QStringLiteral("os")) {
+        if (name.contains(QStringLiteral("write")) || name.contains(QStringLiteral("save"))
+            || name == QStringLiteral("remove") || name == QStringLiteral("rename")) return QStringLiteral("file_write");
+        if (name == QStringLiteral("execute") || name == QStringLiteral("popen")) return QStringLiteral("process_execution");
+        return QStringLiteral("file_read");
+    }
+    if (name == QStringLiteral("runproc") || name.contains(QStringLiteral("execcmd")))
+        return QStringLiteral("process_execution");
+    if (owner.contains(QStringLiteral("tcp")) || owner.contains(QStringLiteral("ftp"))
+        || owner.contains(QStringLiteral("http")) || owner.contains(QStringLiteral("redis"))
+        || owner.contains(QStringLiteral("modbus")) || owner == QStringLiteral("serial"))
+        return QStringLiteral("network_access");
+    if (owner.contains(QStringLiteral("sqlite")) || owner.contains(QStringLiteral("ice"))
+        || owner.contains(QStringLiteral("sql"))) {
+        if (name.startsWith(QStringLiteral("select")) || name.startsWith(QStringLiteral("get"))
+            || name.startsWith(QStringLiteral("query"))) return QStringLiteral("database_read");
+        return QStringLiteral("database_write");
+    }
+    if (owner.contains(QStringLiteral("lua")) || owner.contains(QStringLiteral("ui"))
+        || owner.contains(QStringLiteral("wnd")))
+        return name.startsWith(QStringLiteral("get")) || name.startsWith(QStringLiteral("is"))
+            ? QStringLiteral("project_read") : QStringLiteral("thread_or_gui");
+    return QStringLiteral("pure");
+}
+
+QJsonObject LuaCapabilityCatalogV2::entryJson(const Entry &entry) const
+{
+    const QString risk = riskFor(entry);
+    const bool signatureComplete = entry.kind == kTypeKind
+        || entry.kind == kObjectKind || entry.kind == kModuleKind
+        || entry.signature.trimmed() != entry.name + QStringLiteral("(...)")
+        || !entry.returnType.trimmed().isEmpty();
+    const QByteArray material = (entry.owner + QChar(0) + entry.name + QChar(0)
+        + entry.signature + QChar(0) + entry.returnType + QChar(0) + entry.source).toUtf8();
+    return {{QStringLiteral("apiId"), apiId(entry.owner, entry.name)},
+            {QStringLiteral("owner"), entry.owner}, {QStringLiteral("name"), entry.name},
+            {QStringLiteral("signature"), entry.signature},
+            {QStringLiteral("signatureComplete"), signatureComplete},
+            {QStringLiteral("description"), descriptionFor(entry)},
+            {QStringLiteral("parameters"), parameterDocumentation(entry)},
+            {QStringLiteral("returnType"), entry.returnType},
+            {QStringLiteral("returns"), QJsonObject{
+                 {QStringLiteral("type"), entry.returnType.isEmpty()
+                      ? QStringLiteral("unknown") : entry.returnType},
+                 {QStringLiteral("description"), entry.returnType.isEmpty()
+                      ? QStringLiteral("The published binding does not declare a return type.")
+                      : entry.returnType == QStringLiteral("nil")
+                          ? QStringLiteral("No Lua value is returned.")
+                          : QStringLiteral("Returns the published %1 result.").arg(entry.returnType)}}},
+            {QStringLiteral("kind"), entry.kind}, {QStringLiteral("source"), entry.source},
+            {QStringLiteral("registration"), entry.registration},
+            {QStringLiteral("risk"), risk},
+            {QStringLiteral("recommendedForNewScripts"), isPublishedForAuthoring(entry)},
+            {QStringLiteral("requiresUserApproval"), isApprovalRisk(risk)},
+            {QStringLiteral("threadAffinity"), risk == QStringLiteral("thread_or_gui")
+                 ? QStringLiteral("gui") : QStringLiteral("any")},
+            {QStringLiteral("exampleCall"), exampleCall(entry)},
+            {QStringLiteral("exampleQuality"), hasReviewedExample(entry.owner, entry.name)
+                 ? QStringLiteral("reviewed") : QStringLiteral("generated_internal")},
+            {QStringLiteral("workflow"), workflowFor(entry)},
+            {QStringLiteral("deprecated"), false}, {QStringLiteral("runtimeSupported"), true},
+            {QStringLiteral("sourceHash"), QString::fromLatin1(QCryptographicHash::hash(material, QCryptographicHash::Sha256).toHex())}};
+}
+
+QString LuaCapabilityCatalogV2::exampleCall(const Entry &entry) const
+{
+    if (entry.kind == kVariableKind || entry.kind == kConstantKind)
+        return QStringLiteral("local value = %1\nprint(value)").arg(entry.name);
+    if (entry.kind == kTypeKind)
+        return QStringLiteral("local object = %1()\nprint(object)").arg(entry.name);
+    if (entry.kind == kObjectKind || entry.kind == kModuleKind)
+        return QStringLiteral("local object = %1\nprint(object)").arg(entry.name);
+    QStringList arguments;
+    for (const DocumentedParameter &parameter : documentedParameters(entry.signature))
+        arguments.append(parameterExample(parameter));
+    const QString call = entry.name + QLatin1Char('(') + arguments.join(QStringLiteral(", "))
+        + QLatin1Char(')');
+    if (entry.owner.isEmpty()) return call;
+    if (entry.owner == QStringLiteral("CLuaGridUtil")
+        && entry.name == QStringLiteral("getSelectedOrTip"))
+        return QStringLiteral("local grid = ui:getGrid('gd1')\nlocal selected = CSelectHelp()\nif not grid:getSelectedOrTip(selected, 'Please select one row') then return end");
+    if (entry.owner == QStringLiteral("CUILuaUtil")
+        && entry.name == QStringLiteral("setFromHelp"))
+        return QStringLiteral("local help = CSelectHelp()\n-- help is filled by db:select(...)\nui:setFromHelp(help, 0, 'nameEdit=name,codeEdit=code')");
+    if (entry.owner == QStringLiteral("CUILuaUtil")
+        && entry.name == QStringLiteral("setClickEventMany"))
+        return QStringLiteral(
+            "function on_action_clicked()\n"
+            "    print('操作按钮被点击')\n"
+            "end\n"
+            "local count = ui:setClickEventMany('cm1,cm2', 'on_action_clicked')\n"
+            "if count ~= 2 then\n"
+            "    ui:warn('点击事件绑定失败，成功绑定数量：' .. tostring(count))\n"
+            "    return\n"
+            "end");
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("selectOrTip"))
+        return QStringLiteral("local rows = CSelectHelp()\nlocal sql = 'SELECT code, name FROM demo_table WHERE code = ?'\nlocal count = ui:selectOrTip(sql, cutil:toParam1('A001'), rows, '没有符合条件的数据')\nif count == nil then return end");
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("execOrTip"))
+        return QStringLiteral("local sql = 'UPDATE demo_table SET name = ? WHERE code = ?'\nif not ui:execOrTip(sql, cutil:toParam2('示例名称', 'A001'), '保存失败：') then return end");
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("callFunc"))
+        return QStringLiteral("function refreshPage()\n    print('refreshPage called')\nend\n\nui:callFunc('refreshPage')");
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("addBoxString"))
+        return QStringLiteral("ui:addBoxString('cm1', '1', '运行', -1)\nui:addBoxString('cm1', '0', '停止', -1)");
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("command")) {
+        return QStringLiteral(
+            "-- 旧 ICE 服务接口；新项目仅在确实对接该服务时使用\n"
+            "local host = ui:get('server_host')\n"
+            "local port = tonumber(ui:get('server_port'))\n"
+            "local output = CIntent()\n"
+            "local result = ui:command(host, port, 'health_check', '', output)\n"
+            "if result < 0 then\n"
+            "    ui:tip('远程调用失败：' .. ui:luaError())\n"
+            "    return\n"
+            "end\n"
+            "print(output:toPrintString())");
+    }
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("commandStr")) {
+        return QStringLiteral(
+            "-- 旧 ICE 服务接口；主机和端口来自页面配置\n"
+            "local host = ui:get('server_host')\n"
+            "local port = tonumber(ui:get('server_port'))\n"
+            "local output = CTNString()\n"
+            "local result = ui:commandStr(host, port, 'health_check', '', output)\n"
+            "if result < 0 then\n"
+            "    ui:tip('远程调用失败：' .. ui:luaError())\n"
+            "    return\n"
+            "end\n"
+            "print(output:get())");
+    }
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("execCmdStr")) {
+        return QStringLiteral(
+            "-- 旧 ICE 数据库命令接口；命令名和 SQL 编号必须由服务端提供\n"
+            "local host = ui:get('server_host')\n"
+            "local port = tonumber(ui:get('server_port'))\n"
+            "local output = CTNString()\n"
+            "local result = ui:execCmdStr(host, port, 'query_data', 'demo.query', '', output)\n"
+            "if result < 0 then\n"
+            "    ui:tip('远程查询失败：' .. ui:luaError())\n"
+            "    return\n"
+            "end\n"
+            "print(output:get())");
+    }
+    if (entry.owner == QStringLiteral("CUILuaUtil") && entry.name == QStringLiteral("dialogOK"))
+        return QStringLiteral("local output = CIntent()\nui:execDialog('form1', 'Edit', input, output)\nif not ui:dialogOK(output) then return end");
+    if (entry.owner == QStringLiteral("CLuaGridUtil"))
+        return QStringLiteral("local grid = ui:getGrid('grid1')\ngrid:%1").arg(call);
+    if (entry.owner == QStringLiteral("CLuaTreeUtil"))
+        return QStringLiteral("local tree = ui:getTree('tree1')\ntree:%1").arg(call);
+    if (entry.owner == QStringLiteral("CLuaListViewUtil"))
+        return QStringLiteral("local view = ui:getListView('list1')\nview:%1").arg(call);
+    if (entry.owner == QStringLiteral("CLuaChartUtil")) {
+        if (entry.name == QStringLiteral("setWnd"))
+            return QStringLiteral(
+                "local chart = CLuaChartUtil()\n"
+                "if not chart:setWnd(ui:getDialogName(), 'chart1') then\n"
+                "    ui:tip(chart:lastError())\n"
+                "    return\n"
+                "end");
+        return QStringLiteral(
+            "local chart = CLuaChartUtil()\n"
+            "if not chart:setWnd(ui:getDialogName(), 'chart1') then\n"
+            "    ui:tip(chart:lastError())\n"
+            "    return\n"
+            "end\n"
+            "chart:%1").arg(call);
+    }
+    if (entry.owner == QStringLiteral("CLuaTimelineUtil")) {
+        if (entry.name == QStringLiteral("setWnd"))
+            return QStringLiteral(
+                "local timeline = CLuaTimelineUtil()\n"
+                "if not timeline:setWnd(ui:getDialogName(), 'timeline1') then\n"
+                "    ui:tip(timeline:lastError())\n"
+                "    return\n"
+                "end");
+        return QStringLiteral(
+            "local timeline = CLuaTimelineUtil()\n"
+            "if not timeline:setWnd(ui:getDialogName(), 'timeline1') then\n"
+            "    ui:tip(timeline:lastError())\n"
+            "    return\n"
+            "end\n"
+            "timeline:%1").arg(call);
+    }
+    if (entry.owner == QStringLiteral("CLuaUIListUtil"))
+        return QStringLiteral(
+            "local list = CLuaUIListUtil()\n"
+            "list:setWnd(ui:getDialogName(), 'list1')\n"
+            "list:%1").arg(call);
+    const QString global = m_preferredGlobals.value(normalizedKey(entry.owner));
+    if (!global.isEmpty()) return global + QLatin1Char(':') + call;
+    return QStringLiteral("local object = %1()\nobject:%2").arg(entry.owner, call);
+}
+
+QJsonArray LuaCapabilityCatalogV2::parameterDocumentation(const Entry &entry) const
+{
+    QJsonArray result;
+    int position = 0;
+    for (const DocumentedParameter &parameter : documentedParameters(entry.signature)) {
+        result.append(QJsonObject{
+            {QStringLiteral("position"), position++},
+            {QStringLiteral("name"), parameter.name},
+            {QStringLiteral("type"), parameter.type.isEmpty()
+                 ? QStringLiteral("any") : parameter.type},
+            {QStringLiteral("required"), parameter.required},
+            {QStringLiteral("variadic"), parameter.variadic},
+            {QStringLiteral("default"), parameter.defaultValue},
+            {QStringLiteral("description"), parameterDescription(parameter)},
+            {QStringLiteral("example"), parameterExample(parameter)}});
+    }
+    return result;
+}
+
+QString LuaCapabilityCatalogV2::descriptionFor(const Entry &entry) const
+{
+    const QString id = apiId(entry.owner, entry.name);
+    const QString owner = entry.owner.toLower();
+    const QString name = entry.name.toLower();
+    if (entry.kind == kTypeKind) return QStringLiteral("Published Lua type %1.").arg(entry.name);
+    if (entry.kind == kObjectKind) return QStringLiteral("Published runtime object %1.").arg(entry.name);
+    if (entry.kind == kModuleKind) return QStringLiteral("Published Lua module %1.").arg(entry.name);
+    if ((owner == QStringLiteral("cuiluautil") && name == QStringLiteral("gridaddrow"))
+        || (owner == QStringLiteral("cluagridutil") && name == QStringLiteral("addrow"))) {
+        return QStringLiteral("Appends blank row storage to a grid. It does not place computed values into cells; use CSelectHelp with gridSetHelp/setHelp for a complete dataset, or call gridSet/setValue after adding each row.");
+    }
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("gridsethelp"))
+        return QStringLiteral("Replaces the grid dataset from CSelectHelp (recommended) or from the documented JSON representation. CSelectHelp fields define column keys and each added string line defines one complete row.");
+    if (owner == QStringLiteral("cluagridutil") && name == QStringLiteral("sethelp"))
+        return QStringLiteral("Replaces the bound grid dataset from CSelectHelp (recommended) or from the documented JSON representation.");
+    if (owner == QStringLiteral("cluagridutil") && name == QStringLiteral("addhelp"))
+        return QStringLiteral("Adds a CSelectHelp dataset to the bound grid. When the grid has no rows, it clears the old grid structure and initializes fields and rows from CSelectHelp. When rows already exist, field names and order must match exactly; otherwise addHelp returns false, shows ui:tip that the columns are inconsistent, and does not append.");
+    if (owner == QStringLiteral("cluagridutil") && name == QStringLiteral("getselectedortip"))
+        return QStringLiteral("Reads selected grid rows into CSelectHelp. Returns true when at least one row is selected; otherwise shows the supplied ui:tip message and returns false.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("setfromhelp"))
+        return QStringLiteral("Assigns one CSelectHelp row to multiple page controls using a comma-separated controlId=fieldName mapping. It validates the row, every field, and every control before writing, and rolls back earlier values if a control rejects its value.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("setclickeventmany"))
+        return QStringLiteral("Registers one Lua click handler for a comma-separated list of control IDs after validating every control. Duplicate IDs are ignored; the return value is the number registered, or 0 on validation failure.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("getlistview"))
+        return QStringLiteral("Returns a CLuaListViewUtil already bound to the current page control, or nil when the ID is not a ListView.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("gettree"))
+        return QStringLiteral("Returns a CLuaTreeUtil already bound to the current page tree control, or nil when the ID is not a tree.");
+    if (owner == QStringLiteral("cutil") && QRegularExpression(QStringLiteral("^toparam(?:[1-9]|10)$")).match(name).hasMatch())
+        return QStringLiteral("Builds the database parameter string directly from exactly the numbered count of values, preserving argument order. No CParamString variable is required.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("selectortip"))
+        return QStringLiteral("Runs db:select with a CSelectHelp output. Database errors are shown with ui:tip and return nil; successful queries return the row count, with an optional message for zero rows.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("execortip"))
+        return QStringLiteral("Runs db:execSQL and returns true on success. On failure it shows the optional prefix plus db:error() with ui:tip and returns false.");
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("dialogok"))
+        return QStringLiteral("Returns true only when the dialog output CIntent contains numeric code 1. Missing, non-numeric, and every other code value return false.");
+    if (owner == QStringLiteral("cselecthelp") && name == QStringLiteral("addfieldmult"))
+        return QStringLiteral("Defines multiple ordered dataset fields from one comma-separated field list. Add fields before rows; every row must supply values in the same order.");
+    if (owner == QStringLiteral("cselecthelp") && name.startsWith(QStringLiteral("addstringline")))
+        return QStringLiteral("Appends one complete string row to CSelectHelp. The numbered suffix is the exact value count, and it must match the dataset field count.");
+    if (owner == QStringLiteral("cluauilistutil") || owner == QStringLiteral("clualistviewutil")) {
+        if (name == QStringLiteral("sethelp"))
+            return QStringLiteral("Replaces all list rows using a CSelectHelp dataset; field names become row keys.");
+        if (name == QStringLiteral("addhelp"))
+            return QStringLiteral("Appends all rows from a CSelectHelp dataset to the existing list rows.");
+    }
+    if (owner == QStringLiteral("cluatreeutil") && name == QStringLiteral("sethelp"))
+        return QStringLiteral("Replaces tree data from a CSelectHelp dataset using the tree control's published field contract.");
+    if (owner == QStringLiteral("cluachartutil") && name.contains(QStringLiteral("help")))
+        return QStringLiteral("Loads chart series data from CSelectHelp. Field parameters select the x/y/category values and every optional series parameter is documented below.");
+    QString action = QStringLiteral("Calls");
+    if (name.startsWith(QStringLiteral("get")) || name.startsWith(QStringLiteral("is"))
+        || name.startsWith(QStringLiteral("has"))) action = QStringLiteral("Reads through");
+    else if (name.startsWith(QStringLiteral("set"))) action = QStringLiteral("Updates through");
+    else if (name.startsWith(QStringLiteral("add")) || name.startsWith(QStringLiteral("insert")))
+        action = QStringLiteral("Adds data through");
+    else if (name.startsWith(QStringLiteral("delete")) || name.startsWith(QStringLiteral("remove"))
+             || name.startsWith(QStringLiteral("clear"))) action = QStringLiteral("Removes data through");
+    return QStringLiteral("%1 the runtime-published %2 API. Use the exact signature, parameter types, defaults, and example supplied by this catalog; do not substitute an invented alias.")
+        .arg(action, id);
+}
+
+QJsonObject LuaCapabilityCatalogV2::workflowFor(const Entry &entry) const
+{
+    const QString owner = entry.owner.toLower();
+    const QString name = entry.name.toLower();
+    if (owner == QStringLiteral("cutil")
+        && QRegularExpression(QStringLiteral("^toparam(?:[1-9]|10)$")).match(name).hasMatch()) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("database-parameters")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("Choose getN so N exactly equals the number of SQL parameters."),
+                 QStringLiteral("Pass values in the same order as the SQL placeholders."),
+                 QStringLiteral("Call cutil:toParamN(...) directly inside db:select, db:execSQL, ui:selectOrTip, or ui:execOrTip; do not create a CParamString variable.")}},
+            {QStringLiteral("completeExample"), QStringLiteral(
+                 "local help = CSelectHelp()\n"
+                 "local count = ui:selectOrTip(sql, cutil:toParam3(code, startTime, endTime), help, 'No data')\n"
+                 "if count == nil then return end")}};
+    }
+    if (owner == QStringLiteral("cuiluautil")
+        && (name == QStringLiteral("selectortip") || name == QStringLiteral("execortip"))) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("database-with-error-tip")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("Build parameters inline with cutil:toParam1 through cutil:toParam10; pass an empty string only when the SQL has no parameters."),
+                 QStringLiteral("selectOrTip returns nil on database failure and a numeric row count on success."),
+                 QStringLiteral("execOrTip returns false on failure and already shows db:error() through ui:tip."),
+                 QStringLiteral("Do not show db:error() a second time after these helpers return failure.")}}};
+    }
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("setfromhelp")) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("help-to-controls")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("Fill CSelectHelp first and verify the selected row index."),
+                 QStringLiteral("Write mappings as controlId=fieldName pairs separated by commas."),
+                 QStringLiteral("Check the boolean return and stop when validation fails; ui:luaError() contains the contract error.")}}};
+    }
+    if (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("dialogok")) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("dialog-output")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("The child dialog reports success with ui:setIt('code', '1') and then calls ui:closeDialog(true)."),
+                 QStringLiteral("Use code as the only dialog result field: 1 means success, while zero and negative values mean failure."),
+                 QStringLiteral("The parent checks the returned CIntent with ui:dialogOK(output); do not use ReturnValue or return_code aliases.")}},
+            {QStringLiteral("completeExample"), QStringLiteral(
+                 "-- child dialog\n"
+                 "ui:setIt('code', '1')\n"
+                 "ui:closeDialog(true)\n\n"
+                 "-- parent dialog\n"
+                 "local output = CIntent()\n"
+                 "ui:execDialog('form1', 'Edit', input, output)\n"
+                 "if not ui:dialogOK(output) then return end")}};
+    }
+    const bool gridApi = owner == QStringLiteral("cluagridutil")
+        || (owner == QStringLiteral("cuiluautil") && name == QStringLiteral("getgrid"));
+    if (gridApi) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("grid-data")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("Obtain CLuaGridUtil with ui:getGrid(controlId); do not use the legacy ui:grid* convenience functions for new scripts."),
+                 QStringLiteral("For new rows, create CSelectHelp and call grid:addHelp(help). An empty grid is reinitialized from the CSelectHelp fields; a non-empty grid appends rows."),
+                 QStringLiteral("When a non-empty grid's fields or field order differ from CSelectHelp, addHelp returns false, shows a ui:tip column-mismatch message, and leaves existing data unchanged."),
+                 QStringLiteral("For complete replacement, create CSelectHelp and call grid:setHelp(help)."),
+                 QStringLiteral("For deletion, call grid:deleteRow(row), grid:deleteCurRow(), or grid:deleteAllRow()."),
+                 QStringLiteral("The addStringLineN suffix and argument count must equal the CSelectHelp field count."),
+                 QStringLiteral("Use zero-based row and column indexes for the current Qt runtime grid APIs.")}},
+            {QStringLiteral("completeExamples"), QJsonArray{
+                 QJsonObject{{QStringLiteral("title"), QStringLiteral("Append populated random rows using CSelectHelp")},
+                     {QStringLiteral("code"), QStringLiteral(
+                         "local grid = ui:getGrid('gd1')\n"
+                         "local help = CSelectHelp()\n"
+                         "help:addFieldMult('id,value,status')\n"
+                         "for i = 1, 8 do\n"
+                         "    help:addStringLine3(\n"
+                         "        tostring(math.random(100, 999)),\n"
+                         "        string.format('%.2f', math.random(1, 1000) / 10),\n"
+                         "        math.random(0, 1) == 1 and '是' or '否')\n"
+                         "end\n"
+                         "grid:addHelp(help)")}},
+                 QJsonObject{{QStringLiteral("title"), QStringLiteral("Replace all rows using CSelectHelp")},
+                     {QStringLiteral("code"), QStringLiteral(
+                         "local grid = ui:getGrid('gd1')\n"
+                         "local help = CSelectHelp()\n"
+                         "help:addFieldMult('id,value,status')\n"
+                         "help:addStringLine3('A001', '42.5', '正常')\n"
+                         "grid:setHelp(help)")}},
+                 QJsonObject{{QStringLiteral("title"), QStringLiteral("Delete the selected row")},
+                     {QStringLiteral("code"), QStringLiteral(
+                         "local grid = ui:getGrid('gd1')\n"
+                         "grid:deleteCurRow()")}},
+                 QJsonObject{{QStringLiteral("title"), QStringLiteral("Read all rows into CSelectHelp")},
+                     {QStringLiteral("code"), QStringLiteral(
+                         "local grid = ui:getGrid('gd1')\n"
+                         "local result = CSelectHelp()\n"
+                         "grid:GetValue(result)")}}}}};
+    }
+    if (owner == QStringLiteral("cluachartutil")) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("chart-control")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("CLuaChartUtil is not a global variable. Construct it directly with CLuaChartUtil()."),
+                 QStringLiteral("Bind the object to the current page chart with setWnd before every data or appearance call."),
+                 QStringLiteral("Stop when setWnd fails and read lastError immediately."),
+                 QStringLiteral("Build chart rows with CSelectHelp, then call setHelp with explicit field names.")}},
+            {QStringLiteral("completeExample"), QStringLiteral(
+                 "local chart = CLuaChartUtil()\n"
+                 "if not chart:setWnd(ui:getDialogName(), 'chart1') then\n"
+                 "    ui:tip(chart:lastError())\n"
+                 "    return\n"
+                 "end\n\n"
+                 "local rows = CSelectHelp()\n"
+                 "rows:addFieldMult('x,y')\n"
+                 "rows:addStringLine2('1', '12.5')\n"
+                 "rows:addStringLine2('2', '18.0')\n"
+                 "if not chart:setHelp(rows, '运行趋势', 'x', 'y', 'line', '', true) then\n"
+                 "    ui:tip(chart:lastError())\n"
+                 "end")}};
+    }
+    if (owner == QStringLiteral("cluatimelineutil")) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("timeline-control")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("Construct CLuaTimelineUtil and bind it with setWnd before setting data."),
+                 QStringLiteral("For state_timeline use fields lane,start,end,state,color."),
+                 QStringLiteral("For event_timeline use fields title,start,end,content,color."),
+                 QStringLiteral("For mileston use fields title,content,color; rows are evenly spaced and do not use time."),
+                 QStringLiteral("Times accept ISO text, yyyy-MM-dd HH:mm:ss text, or millisecond timestamps."),
+                 QStringLiteral("setOption/getOption/setOptions support every General-page property shared by both controls."),
+                 QStringLiteral("State-only options: showLaneLabels,laneHeaderWidth,laneHeight,rowBackgroundColor,showStateText,showDuration,mergeAdjacent,showLegend,legendPosition."),
+                 QStringLiteral("Event-only options: orientation,layout,visualStyle,lineColor,lineWidth,nodeSize,itemWidth,itemHeight,showTime,showTitle,showContent,showDuration,wrapContent,cardBackgroundColor,cardBorderColor,cardRadius."),
+                 QStringLiteral("Common options: backgroundColor,borderColor,borderWidth,textColor,secondaryTextColor,fontSize,showAxis,showGrid,axisColor,gridColor,timeFormat,rangeMode,rangeStart,rangeEnd,showNow,nowColor,scrollEnabled,zoomEnabled,tooltipEnabled,selectionEnabled,maxVisibleItems.")}},
+            {QStringLiteral("completeExample"), QStringLiteral(
+                 "local timeline = CLuaTimelineUtil()\n"
+                 "if not timeline:setWnd(ui:getDialogName(), 'timeline1') then\n"
+                 "    ui:tip(timeline:lastError())\n"
+                 "    return\n"
+                 "end\n\n"
+                 "local rows = CSelectHelp()\n"
+                 "rows:addFieldMult('title,start,end,content,color')\n"
+                 "rows:addStringLine5('Startup', '2026-08-08 08:00:00', '2026-08-08 08:05:00', 'Production line started', '#1677FF')\n"
+                 "timeline:setHelp(rows)\n"
+                 "timeline:setOption('visualStyle', 'cards')\n"
+                 "timeline:setOption('showNow', 'true')")}};
+    }
+    const bool datasetApi = owner == QStringLiteral("cselecthelp")
+        || owner == QStringLiteral("cluauilistutil")
+        || owner == QStringLiteral("clualistviewutil")
+        || owner == QStringLiteral("cluatreeutil");
+    if (datasetApi) {
+        return QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("cselecthelp-dataset")},
+            {QStringLiteral("rules"), QJsonArray{
+                 QStringLiteral("Call addField/addFieldMult before adding rows."),
+                 QStringLiteral("Keep field order stable and provide exactly one value per field."),
+                 QStringLiteral("Use addStringLine1 through addStringLine14 when all row values are strings; the suffix is the exact column count."),
+                 QStringLiteral("Pass the completed CSelectHelp to the target control's setHelp/addHelp API.")}},
+            {QStringLiteral("completeExample"), QStringLiteral(
+                 "local help = CSelectHelp()\n"
+                 "help:addFieldMult('code,name,state')\n"
+                 "help:addStringLine3('A001', '设备一', '运行')\n"
+                 "help:addStringLine3('A002', '设备二', '停止')")}};
+    }
+    return QJsonObject();
+}
+
+QJsonArray LuaCapabilityCatalogV2::callableJson(const QString &owner, const QString &name) const
+{
+    QJsonArray result;
+    const QString resolvedOwner = resolveOwnerType(owner);
+    if (isHiddenUserOwner(resolvedOwner)) return result;
+    const auto it = m_callableRanges.constFind(callableKey(normalizedKey(resolvedOwner), normalizedKey(name)));
+    if (it == m_callableRanges.constEnd()) return result;
+    for (int i = it->begin; i < it->begin + it->count; ++i) result.append(entryJson(m_entries.at(i)));
+    return result;
+}
+
+bool LuaCapabilityCatalogV2::isPublishedForAuthoring(const Entry &entry) const
+{
+    if (isInternalCompletionName(entry.name)
+        || isHiddenUserEntry(entry.owner, entry.name, entry.kind)) return false;
+    if (entry.owner.compare(QStringLiteral("CLuaGridUtil"), Qt::CaseInsensitive) == 0) {
+        static const QSet<QString> compatibilityGridMethods{
+            QStringLiteral("fromselecthelp"), QStringLiteral("setgrid"),
+            QStringLiteral("setgridbyframecid"), QStringLiteral("setgridvalue"),
+            QStringLiteral("setgridvaluebyidx")};
+        if (compatibilityGridMethods.contains(entry.name.toLower())) return false;
+    }
+    if (entry.owner.compare(QStringLiteral("CUILuaUtil"), Qt::CaseInsensitive) == 0
+        && entry.name.startsWith(QStringLiteral("grid"), Qt::CaseInsensitive)) return false;
+    if (entry.owner.compare(QStringLiteral("CParamString"), Qt::CaseInsensitive) == 0
+        && QRegularExpression(QStringLiteral("^get[1-5]$"), QRegularExpression::CaseInsensitiveOption)
+               .match(entry.name).hasMatch()) return false;
+    return true;
+}
+
+QJsonArray LuaCapabilityCatalogV2::authoringCallableJson(const QString &owner,
+                                                         const QString &name) const
+{
+    QJsonArray result;
+    const auto it = m_callableRanges.constFind(callableKey(
+        normalizedKey(resolveOwnerType(owner)), normalizedKey(name)));
+    if (it == m_callableRanges.constEnd()) return result;
+    for (int i = it->begin; i < it->begin + it->count; ++i) {
+        const Entry &entry = m_entries.at(i);
+        if (isPublishedForAuthoring(entry)) result.append(entryJson(entry));
+    }
+    return result;
+}
+
+QJsonObject LuaCapabilityCatalogV2::resolve(const QJsonObject &request) const
+{
+    const QString operation = request.value(QStringLiteral("operation")).toString(QStringLiteral("search")).toLower();
+    const QString owner = request.value(QStringLiteral("owner")).toString();
+    const QString name = request.value(QStringLiteral("name")).toString();
+    const QString requestedQuery = request.value(QStringLiteral("query")).toString().trimmed();
+    QString query = requestedQuery.isEmpty() ? name.trimmed() : requestedQuery;
+    const QString risk = request.value(QStringLiteral("risk")).toString();
+    const bool includeCompatibility = request.value(
+        QStringLiteral("includeCompatibility")).toBool(false);
+    const int maximumLimit = (operation == QStringLiteral("list_owner")
+                              || operation == QStringLiteral("list_globals")) ? 5000 : 50;
+    const int limit = qBound(1, request.value(QStringLiteral("limit")).toInt(10), maximumLimit);
+    QJsonArray matches;
+    QJsonObject diagnostics;
+    bool aliasApplied = false;
+    QString errorCode;
+    if (operation == QStringLiteral("get")) {
+        if (!isInternalCompletionName(name))
+            matches = includeCompatibility ? callableJson(owner, name)
+                                           : authoringCallableJson(owner, name);
+    } else if (operation == QStringLiteral("resolve_global")) {
+        const QString type = resolveOwnerType(query.isEmpty() ? owner : query);
+        if (!type.isEmpty() && ownerRange(type))
+            matches.append(QJsonObject{{QStringLiteral("globalName"), query.isEmpty() ? owner : query},
+                                       {QStringLiteral("owner"), type}});
+    } else if (operation == QStringLiteral("list_owners")) {
+        QStringList owners;
+        for (auto it = m_ownerRanges.constBegin(); it != m_ownerRanges.constEnd(); ++it) {
+            if (it.value().count <= 0) continue;
+            const QString entryOwner = m_entries.at(it.value().begin).owner;
+            if (!entryOwner.isEmpty() && !isHiddenUserOwner(entryOwner)) owners.append(entryOwner);
+        }
+        std::sort(owners.begin(), owners.end(), [](const QString &left, const QString &right) {
+            return left.compare(right, Qt::CaseInsensitive) < 0;
+        });
+        for (const QString &entryOwner : owners) {
+            const Range *range = ownerRange(entryOwner);
+            if (range == nullptr) continue;
+            QSet<QString> names;
+            int recommendedCount = 0;
+            for (int index = range->begin; index < range->begin + range->count; ++index) {
+                const Entry &entry = m_entries.at(index);
+                if (isInternalCompletionName(entry.name)) continue;
+                names.insert(normalizedKey(entry.name));
+                if (isPublishedForAuthoring(entry)) ++recommendedCount;
+            }
+            matches.append(QJsonObject{
+                {QStringLiteral("owner"), entryOwner},
+                {QStringLiteral("globalName"),
+                 m_preferredGlobals.value(normalizedKey(entryOwner))},
+                {QStringLiteral("functionCount"), names.size()},
+                {QStringLiteral("overloadCount"), range->count},
+                {QStringLiteral("recommendedCount"), recommendedCount}});
+        }
+    } else if (operation == QStringLiteral("list_globals")) {
+        static const QSet<QString> publishedGlobalObjects{
+            QStringLiteral("db"), QStringLiteral("cutil"),
+            QStringLiteral("ui"), QStringLiteral("ldb")};
+        const Range *range = ownerRange(QString());
+        if (range != nullptr) {
+            for (int index = range->begin;
+                 index < range->begin + range->count && matches.size() < limit; ++index) {
+                const Entry &entry = m_entries.at(index);
+                if (isInternalCompletionName(entry.name)) continue;
+                if (!includeCompatibility && !isPublishedForAuthoring(entry)) continue;
+                if (entry.kind != 0
+                    && !(entry.kind == kObjectKind
+                         && publishedGlobalObjects.contains(entry.name.toLower()))) continue;
+                matches.append(entryJson(entry));
+            }
+        }
+    } else if (operation == QStringLiteral("get_owner")) {
+        const QString resolvedOwner = resolveOwnerType(owner.isEmpty() ? query : owner);
+        const Range *range = ownerRange(resolvedOwner);
+        if (!isHiddenUserOwner(resolvedOwner) && range != nullptr && range->count > 0) {
+            QSet<QString> names;
+            for (int index = range->begin; index < range->begin + range->count; ++index)
+                if (!isInternalCompletionName(m_entries.at(index).name))
+                    names.insert(normalizedKey(m_entries.at(index).name));
+            matches.append(QJsonObject{
+                {QStringLiteral("owner"), m_entries.at(range->begin).owner},
+                {QStringLiteral("globalName"),
+                 m_preferredGlobals.value(normalizedKey(resolvedOwner))},
+                {QStringLiteral("functionCount"), names.size()}});
+        }
+    } else if (operation == QStringLiteral("catalog_diagnostics")) {
+        int indexedEntryCount = 0;
+        int exampleEntryCount = 0;
+        int documentedEntryCount = 0;
+        int callableEntryCount = 0;
+        int parameterCount = 0;
+        int documentedParameterCount = 0;
+        int incompleteSignatureCount = 0;
+        int issueCount = 0;
+        QJsonArray issues;
+        for (const Entry &entry : m_entries) {
+            const bool indexed = m_callableRanges.contains(callableKey(
+                normalizedKey(entry.owner), normalizedKey(entry.name)));
+            const bool hasExample = !exampleCall(entry).trimmed().isEmpty();
+            const bool hasDescription = !descriptionFor(entry).trimmed().isEmpty();
+            const bool callable = entry.signature.contains(QLatin1Char('('));
+            const bool signatureComplete = entry.signature.trimmed()
+                    != entry.name + QStringLiteral("(...)")
+                || !entry.returnType.trimmed().isEmpty();
+            const QJsonArray parameters = parameterDocumentation(entry);
+            bool parametersDocumented = true;
+            for (const QJsonValue &value : parameters) {
+                ++parameterCount;
+                const QJsonObject parameter = value.toObject();
+                const bool documented = !parameter.value(QStringLiteral("name")).toString().isEmpty()
+                    && !parameter.value(QStringLiteral("type")).toString().isEmpty()
+                    && !parameter.value(QStringLiteral("description")).toString().isEmpty()
+                    && !parameter.value(QStringLiteral("example")).toString().isEmpty();
+                if (documented) ++documentedParameterCount;
+                else parametersDocumented = false;
+            }
+            if (indexed) ++indexedEntryCount;
+            if (hasExample) ++exampleEntryCount;
+            if (hasDescription) ++documentedEntryCount;
+            if (callable) ++callableEntryCount;
+            if (callable && !signatureComplete) ++incompleteSignatureCount;
+            if (!indexed || !hasExample || !hasDescription || !parametersDocumented) {
+                ++issueCount;
+                if (issues.size() < 50) {
+                    issues.append(QJsonObject{
+                        {QStringLiteral("apiId"), apiId(entry.owner, entry.name)},
+                        {QStringLiteral("indexed"), indexed},
+                        {QStringLiteral("hasExample"), hasExample},
+                        {QStringLiteral("hasDescription"), hasDescription},
+                        {QStringLiteral("parametersDocumented"), parametersDocumented}});
+                }
+            }
+        }
+        diagnostics = QJsonObject{
+            {QStringLiteral("indexedEntryCount"), indexedEntryCount},
+            {QStringLiteral("exampleEntryCount"), exampleEntryCount},
+            {QStringLiteral("documentedEntryCount"), documentedEntryCount},
+            {QStringLiteral("callableEntryCount"), callableEntryCount},
+            {QStringLiteral("parameterCount"), parameterCount},
+            {QStringLiteral("documentedParameterCount"), documentedParameterCount},
+            {QStringLiteral("incompleteSignatureCount"), incompleteSignatureCount},
+            {QStringLiteral("issueCount"), issueCount},
+            {QStringLiteral("issues"), issues}};
+    } else if (operation == QStringLiteral("search")
+               || operation == QStringLiteral("list_owner")
+               || operation == QStringLiteral("list_risky")) {
+        const bool explicitOwner = request.contains(QStringLiteral("owner"));
+        const QString resolvedOwner = owner.isEmpty() ? QString() : resolveOwnerType(owner);
+        struct RankedMatch { int score = 0; int index = 0; };
+        const auto collect = [&](const QString &term) {
+            QVector<RankedMatch> ranked;
+            const QString normalizedTerm = term.trimmed();
+            if (isHiddenUserOwner(normalizedTerm)) return ranked;
+            if (operation == QStringLiteral("search") && normalizedTerm.isEmpty()
+                && resolvedOwner.isEmpty() && risk.isEmpty()) return ranked;
+            for (int index = 0; index < m_entries.size(); ++index) {
+                const Entry &entry = m_entries.at(index);
+                if (isInternalCompletionName(entry.name)
+                    || isHiddenUserEntry(entry.owner, entry.name, entry.kind)) continue;
+                if (!includeCompatibility && !isPublishedForAuthoring(entry)) continue;
+                if ((operation == QStringLiteral("list_owner") && explicitOwner)
+                    ? entry.owner.compare(resolvedOwner, Qt::CaseInsensitive) != 0
+                    : (!resolvedOwner.isEmpty()
+                       && entry.owner.compare(resolvedOwner, Qt::CaseInsensitive) != 0)) continue;
+                const QString entryRisk = riskFor(entry);
+                if (!risk.isEmpty() && entryRisk.compare(risk, Qt::CaseInsensitive) != 0) continue;
+                if (operation == QStringLiteral("list_risky") && !isApprovalRisk(entryRisk)) continue;
+                int score = 100;
+                if (!normalizedTerm.isEmpty()) {
+                    const QString id = apiId(entry.owner, entry.name);
+                    if (entry.name.compare(normalizedTerm, Qt::CaseInsensitive) == 0) score = 0;
+                    else if (id.compare(normalizedTerm, Qt::CaseInsensitive) == 0) score = 1;
+                    else if (entry.name.startsWith(normalizedTerm, Qt::CaseInsensitive)) score = 10;
+                    else if (entry.name.contains(normalizedTerm, Qt::CaseInsensitive)) score = 20;
+                    else if (entry.owner.compare(normalizedTerm, Qt::CaseInsensitive) == 0) score = 30;
+                    else if (entry.owner.contains(normalizedTerm, Qt::CaseInsensitive)) score = 40;
+                    else if (entry.signature.contains(normalizedTerm, Qt::CaseInsensitive)) score = 50;
+                    else continue;
+                }
+                ranked.append(RankedMatch{score, index});
+            }
+            std::stable_sort(ranked.begin(), ranked.end(), [](const RankedMatch &left,
+                                                               const RankedMatch &right) {
+                return left.score < right.score;
+            });
+            return ranked;
+        };
+        QVector<RankedMatch> ranked = collect(query);
+        if ((ranked.isEmpty() || ranked.first().score > 1)
+            && operation == QStringLiteral("search")) {
+            const QString normalizedQuery = normalizedKey(query);
+            QString alias = m_searchAliases.value(normalizedQuery);
+            if (alias.isEmpty() && ranked.isEmpty()) {
+                for (auto it = m_searchAliases.constBegin();
+                     it != m_searchAliases.constEnd(); ++it) {
+                    if (normalizedQuery.contains(it.key())) {
+                        alias = it.value();
+                        break;
+                    }
+                }
+            }
+            if (!alias.isEmpty()) {
+                query = alias;
+                aliasApplied = true;
+                ranked = collect(query);
+            }
+        }
+        for (int index = 0; index < ranked.size() && matches.size() < limit; ++index) {
+            QJsonObject match = entryJson(m_entries.at(ranked.at(index).index));
+            match.insert(QStringLiteral("exactNameMatch"), ranked.at(index).score <= 1 && !aliasApplied);
+            matches.append(match);
+        }
+    } else {
+        errorCode = QStringLiteral("unsupported_operation");
+    }
+    return {{QStringLiteral("schemaVersion"), QStringLiteral("lua-capability-v2")},
+            {QStringLiteral("catalogVersion"), m_catalogVersion},
+            {QStringLiteral("operation"), operation}, {QStringLiteral("matches"), matches},
+            {QStringLiteral("requestedQuery"), requestedQuery.isEmpty() ? name.trimmed() : requestedQuery},
+            {QStringLiteral("resolvedQuery"), query},
+            {QStringLiteral("aliasApplied"), aliasApplied},
+            {QStringLiteral("matchCount"), matches.size()},
+            {QStringLiteral("noMatch"), matches.isEmpty() && errorCode.isEmpty()
+                && operation != QStringLiteral("catalog_diagnostics")},
+            {QStringLiteral("errorCode"), errorCode},
+            {QStringLiteral("diagnostics"), diagnostics},
+            {QStringLiteral("entryCount"), m_entries.size()},
+            {QStringLiteral("ownerCount"), ownerCount()}};
+}
+
+QJsonObject LuaCapabilityCatalogV2::validateScript(const QString &script, bool formalDelivery,
+                                                   const QSet<QString> &riskApprovals) const
+{
+    QJsonArray diagnostics;
+    QJsonArray usedApis;
+    QHash<QString, QString> variables;
+    const QString sanitized = sanitizedLua(script);
+    QSet<QString> scriptFunctions;
+    static const QRegularExpression functionDeclaration(
+        QStringLiteral(R"(\b(?:local\s+)?function\s+([A-Za-z_]\w*)\s*\()"));
+    auto functionIt = functionDeclaration.globalMatch(sanitized);
+    while (functionIt.hasNext()) scriptFunctions.insert(functionIt.next().captured(1));
+    const QRegularExpression assignment(QStringLiteral(R"((?:local\s+)?([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\()"));
+    auto assignmentIt = assignment.globalMatch(sanitized);
+    while (assignmentIt.hasNext()) {
+        const auto match = assignmentIt.next();
+        const QString type = resolveOwnerType(match.captured(2));
+        if (ownerRange(type)) variables.insert(match.captured(1), type);
+    }
+    QSet<QString> seen;
+    const auto validateCall = [&](const QString &displayOwner, const QString &name,
+                                  qsizetype callStart,
+                                  qsizetype openingParenthesis,
+                                  QJsonArray entries) {
+        const qsizetype closingParenthesis = matchingCallEnd(
+            sanitized, openingParenthesis);
+        if (closingParenthesis < 0) return;
+        const QStringList arguments = splitTopLevel(script.mid(
+            openingParenthesis + 1,
+            closingParenthesis - openingParenthesis - 1));
+        if (entries.isEmpty()) {
+            diagnostics.append(QJsonObject{{QStringLiteral("severity"), QStringLiteral("error")},
+                {QStringLiteral("code"), QStringLiteral("lua_unknown_api")},
+                {QStringLiteral("message"), QStringLiteral("Unknown published Lua API: %1%2%3")
+                     .arg(displayOwner, displayOwner.isEmpty() ? QString() : QStringLiteral("."), name)}});
+            return;
+        }
+        QJsonObject selected;
+        QStringList availableSignatures;
+        int bestMismatchCount = std::numeric_limits<int>::max();
+        QList<QPair<int, QString>> selectedTypeMismatches;
+        for (const QJsonValue &entryValue : entries) {
+            const QJsonObject entry = entryValue.toObject();
+            const QString signature = entry.value(QStringLiteral("signature")).toString();
+            availableSignatures.append(signature);
+            const SignatureArity arity = signatureArity(signature);
+            if (!acceptsArgumentCount(arity, arguments.size())) continue;
+            QList<QPair<int, QString>> mismatches;
+            const int checked = qMin(arguments.size(), arity.parameterTypes.size());
+            for (int index = 0; index < checked; ++index) {
+                const QString actual = obviousLuaType(arguments.at(index));
+                if (!obviousTypeCompatible(arity.parameterTypes.at(index), actual))
+                    mismatches.append({index, arity.parameterTypes.at(index)});
+            }
+            if (mismatches.size() < bestMismatchCount) {
+                bestMismatchCount = mismatches.size();
+                selected = entry;
+                selectedTypeMismatches = mismatches;
+            }
+        }
+        if (selected.isEmpty()) {
+            diagnostics.append(QJsonObject{{QStringLiteral("severity"), QStringLiteral("error")},
+                {QStringLiteral("code"), QStringLiteral("lua_no_matching_overload")},
+                {QStringLiteral("argumentCount"), arguments.size()},
+                {QStringLiteral("availableSignatures"), QJsonArray::fromStringList(availableSignatures)},
+                {QStringLiteral("message"), QStringLiteral("No published overload of %1%2%3 accepts %4 arguments.")
+                     .arg(displayOwner, displayOwner.isEmpty() ? QString() : QStringLiteral("."), name)
+                     .arg(arguments.size())}});
+            return;
+        }
+        for (const auto &mismatch : selectedTypeMismatches) {
+            diagnostics.append(QJsonObject{{QStringLiteral("severity"), QStringLiteral("error")},
+                {QStringLiteral("code"), QStringLiteral("lua_argument_type_mismatch")},
+                {QStringLiteral("argumentIndex"), mismatch.first + 1},
+                {QStringLiteral("expectedType"), mismatch.second},
+                {QStringLiteral("actualType"), obviousLuaType(arguments.at(mismatch.first))},
+                {QStringLiteral("message"), QStringLiteral("Argument %1 of %2%3%4 is not compatible with %5.")
+                     .arg(mismatch.first + 1).arg(displayOwner,
+                         displayOwner.isEmpty() ? QString() : QStringLiteral("."), name,
+                         mismatch.second)}});
+        }
+        const QString id = selected.value(QStringLiteral("apiId")).toString();
+        if (!seen.contains(id)) { usedApis.append(selected); seen.insert(id); }
+        const QString risk = selected.value(QStringLiteral("risk")).toString();
+        if (isApprovalRisk(risk) && !riskApprovals.contains(risk)
+            && !riskApprovals.contains(id)) {
+            diagnostics.append(QJsonObject{{QStringLiteral("severity"), QStringLiteral("error")},
+                {QStringLiteral("code"), QStringLiteral("lua_risk_approval_required")},
+                {QStringLiteral("apiId"), id}, {QStringLiteral("risk"), risk},
+                {QStringLiteral("message"), QStringLiteral("Explicit approval is required for %1.").arg(risk)}});
+        }
+        const QString returnType = selected.value(QStringLiteral("returnType")).toString();
+        if (!returnType.isEmpty() && returnType != QStringLiteral("nil")
+            && ownerRange(returnType)) {
+            const qsizetype lineStart = sanitized.lastIndexOf(QLatin1Char('\n'), callStart) + 1;
+            const QString prefix = sanitized.mid(lineStart, callStart - lineStart);
+            static const QRegularExpression assignedVariable(
+                QStringLiteral(R"((?:local\s+)?([A-Za-z_]\w*)\s*=\s*$)"));
+            const QRegularExpressionMatch assigned = assignedVariable.match(prefix);
+            if (assigned.hasMatch()) variables.insert(assigned.captured(1), returnType);
+        }
+    };
+
+    const QRegularExpression call(QStringLiteral(R"(([A-Za-z_]\w*)\s*[:.]\s*([A-Za-z_]\w*)\s*\()"));
+    auto callIt = call.globalMatch(sanitized);
+    while (callIt.hasNext()) {
+        const auto match = callIt.next();
+        const QString token = match.captured(1);
+        const QString owner = variables.value(token, resolveOwnerType(token));
+        const QString name = match.captured(2);
+        validateCall(token, name, match.capturedStart(0),
+                     match.capturedEnd(0) - 1, callableJson(owner, name));
+    }
+
+    const QRegularExpression globalCall(QStringLiteral(R"(([A-Za-z_]\w*)\s*\()"));
+    auto globalIt = globalCall.globalMatch(sanitized);
+    const QSet<QString> languageForms{
+        QStringLiteral("if"), QStringLiteral("for"), QStringLiteral("while"),
+        QStringLiteral("function"), QStringLiteral("elseif"), QStringLiteral("return")};
+    while (globalIt.hasNext()) {
+        const QRegularExpressionMatch match = globalIt.next();
+        qsizetype previous = match.capturedStart(0) - 1;
+        while (previous >= 0 && sanitized.at(previous).isSpace()
+               && sanitized.at(previous) != QLatin1Char('\n')) --previous;
+        if (previous >= 0 && (sanitized.at(previous) == QLatin1Char('.')
+                             || sanitized.at(previous) == QLatin1Char(':'))) continue;
+        const QString name = match.captured(1);
+        if (languageForms.contains(name)) continue;
+        if (scriptFunctions.contains(name)) continue;
+        const QString precedingWord = sanitized.left(match.capturedStart(0))
+                                         .trimmed().section(QRegularExpression(QStringLiteral("\\s+")), -1);
+        if (precedingWord == QStringLiteral("function")) continue;
+        QJsonArray entries = callableJson(QString(), name);
+        const QString constructedType = resolveOwnerType(name);
+        if (entries.isEmpty() && ownerRange(constructedType)) {
+            entries = callableJson(constructedType, QStringLiteral(".call"));
+            if (entries.isEmpty()) entries = callableJson(constructedType, QStringLiteral("new"));
+        }
+        validateCall(QString(), name, match.capturedStart(0),
+                     match.capturedEnd(0) - 1, entries);
+    }
+    static const QRegularExpression dynamicCall(QStringLiteral(R"((_G\s*\[|[A-Za-z_]\w*\s*\[[^\]]+\]\s*\())"));
+    if (dynamicCall.match(script).hasMatch()) {
+        diagnostics.append(QJsonObject{{QStringLiteral("severity"), formalDelivery ? QStringLiteral("error") : QStringLiteral("warning")},
+            {QStringLiteral("code"), QStringLiteral("lua_dynamic_call_unresolved")},
+            {QStringLiteral("message"), QStringLiteral("Dynamic Lua calls cannot be resolved against the published API catalog.")}});
+    }
+    int errors = 0;
+    for (const QJsonValue &value : diagnostics)
+        if (value.toObject().value(QStringLiteral("severity")) == QStringLiteral("error")) ++errors;
+    return {{QStringLiteral("schemaVersion"), QStringLiteral("lua-validation-v2")},
+            {QStringLiteral("catalogVersion"), m_catalogVersion},
+            {QStringLiteral("passed"), errors == 0}, {QStringLiteral("errorCount"), errors},
+            {QStringLiteral("diagnostics"), diagnostics}, {QStringLiteral("usedApis"), usedApis}};
+}
+
+QString LuaCapabilityCatalogV2::catalogVersion() const { return m_catalogVersion; }
+int LuaCapabilityCatalogV2::entryCount() const { return m_entries.size(); }
+int LuaCapabilityCatalogV2::ownerCount() const
+{
+    int count = 0;
+    for (auto it = m_ownerRanges.constBegin(); it != m_ownerRanges.constEnd(); ++it) {
+        if (it.value().count <= 0) continue;
+        const QString owner = m_entries.at(it.value().begin).owner;
+        if (!owner.isEmpty() && !isHiddenUserOwner(owner)) ++count;
+    }
+    return count;
+}
+
+const LuaApiCatalog &LuaApiCatalog::instance() { static const LuaApiCatalog value; return value; }
+QStringList LuaApiCatalog::queryCompletions(const QString &owner, const QString &prefix, int limit)
+{ return LuaCapabilityCatalogV2::instance().complete(owner, prefix, limit); }
+QStringList LuaApiCatalog::queryScriptCompletions(const QString &script,
+                                                  const QString &owner,
+                                                  const QString &prefix,
+                                                  int limit)
+{
+    const LuaCapabilityCatalogV2 &catalog = LuaCapabilityCatalogV2::instance();
+    const LuaScriptSymbols symbols = scriptSymbols(script, catalog);
+    if (!owner.isEmpty())
+        return catalog.complete(symbols.types.value(owner, owner), prefix, limit);
+
+    QStringList result;
+    for (const QString &name : symbols.names) {
+        if (result.size() >= limit) break;
+        if (name.startsWith(prefix, Qt::CaseInsensitive) && !result.contains(name))
+            result.append(name);
+    }
+    const QStringList globals = catalog.complete(QString(), prefix, limit - result.size());
+    for (const QString &name : globals)
+        if (!result.contains(name)) result.append(name);
+    return result;
+}
+QStringList LuaApiCatalog::queryCallTips(const QString &owner, const QString &name)
+{ return LuaCapabilityCatalogV2::instance().callTips(owner, name); }
+QStringList LuaApiCatalog::queryScriptCallTips(const QString &script,
+                                               const QString &owner,
+                                               const QString &name)
+{
+    const LuaCapabilityCatalogV2 &catalog = LuaCapabilityCatalogV2::instance();
+    const LuaScriptSymbols symbols = scriptSymbols(script, catalog);
+    return catalog.callTips(symbols.types.value(owner, owner), name);
+}
+QString LuaApiCatalog::queryScriptOwnerType(const QString &script,
+                                            const QString &owner)
+{
+    const LuaCapabilityCatalogV2 &catalog = LuaCapabilityCatalogV2::instance();
+    const LuaScriptSymbols symbols = scriptSymbols(script, catalog);
+    return symbols.types.value(owner, catalog.resolveOwnerType(owner));
+}
+QString LuaApiCatalog::queryReturnType(const QString &owner, const QString &name)
+{ return LuaCapabilityCatalogV2::instance().returnType(owner, name); }
+QStringList LuaApiCatalog::complete(const QString &owner, const QString &prefix, int limit) const
+{ return LuaCapabilityCatalogV2::instance().complete(owner, prefix, limit); }
+QStringList LuaApiCatalog::callTips(const QString &owner, const QString &name) const
+{ return LuaCapabilityCatalogV2::instance().callTips(owner, name); }
+QString LuaApiCatalog::resolveOwnerType(const QString &owner) const
+{ return LuaCapabilityCatalogV2::instance().resolveOwnerType(owner); }
+QString LuaApiCatalog::returnType(const QString &owner, const QString &name) const
+{ return LuaCapabilityCatalogV2::instance().returnType(owner, name); }
+QJsonObject LuaApiCatalog::resolve(const QJsonObject &request) const
+{
+    QJsonObject response = LuaCapabilityCatalogV2::instance().resolve(request);
+    const LuaHelpContentCatalog &content = LuaHelpContentCatalog::instance();
+    if (!content.apiExamplesV2Complete()) return response;
+    QJsonArray enriched;
+    for (const QJsonValue &value : response.value(QStringLiteral("matches")).toArray()) {
+        QJsonObject match = value.toObject();
+        const QJsonObject example = content.apiExample(
+            match.value(QStringLiteral("apiId")).toString(),
+            match.value(QStringLiteral("signature")).toString());
+        if (!example.isEmpty()) match.insert(QStringLiteral("example"), example);
+        enriched.append(match);
+    }
+    response.insert(QStringLiteral("matches"), enriched);
+    return response;
+}
+int LuaApiCatalog::entryCount() const { return LuaCapabilityCatalogV2::instance().entryCount(); }
+int LuaApiCatalog::ownerCount() const { return LuaCapabilityCatalogV2::instance().ownerCount(); }

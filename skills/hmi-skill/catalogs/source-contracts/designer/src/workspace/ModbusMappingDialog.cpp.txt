@@ -1,0 +1,495 @@
+#include "workspace/ModbusMappingDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "device/DevicePluginCatalogService.h"
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DeviceDefinition.h"
+#include "document/ProjectDocument.h"
+#include "workspace/BindingSegmentUtils.h"
+
+#include <QAbstractItemView>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QVBoxLayout>
+
+namespace {
+
+enum Column
+{
+    EnabledColumn,
+    ModeColumn,
+    AccessColumn,
+    AreaColumn,
+    StartColumn,
+    StationColumn,
+    DeviceColumn,
+    SegmentColumn,
+    AddressColumn,
+    SizeColumn,
+    ByteSwapColumn,
+    WordSwapColumn,
+    ColumnCount
+};
+
+void configureTableCombo(QComboBox *combo)
+{
+    combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    combo->view()->setTextElideMode(Qt::ElideNone);
+}
+
+void ensureEditorColumnWidth(QTableWidget *table, int column, QWidget *editor)
+{
+    if (table == nullptr || editor == nullptr) return;
+    const int requiredWidth = qMax(table->horizontalHeader()->sectionSizeHint(column),
+                                   editor->sizeHint().width() + UiScale::px(4, table));
+    table->setColumnWidth(column, qMax(table->columnWidth(column), requiredWidth));
+}
+
+QComboBox *makeCombo(QWidget *parent,
+                     const QList<QPair<QString, QString>> &items,
+                     const QString &value)
+{
+    auto *combo = new QComboBox(parent);
+    for (const auto &item : items) {
+        combo->addItem(item.second, item.first);
+    }
+    const int index = combo->findData(value);
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+    configureTableCombo(combo);
+    return combo;
+}
+
+QWidget *makeCenteredCheckBox(QWidget *parent, bool checked)
+{
+    auto *host = new QWidget(parent);
+    auto *layout = new QHBoxLayout(host);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setAlignment(Qt::AlignCenter);
+    auto *checkBox = new QCheckBox(host);
+    checkBox->setChecked(checked);
+    layout->addWidget(checkBox);
+    return host;
+}
+
+bool checkedCell(const QTableWidget *table, int row, int column)
+{
+    QWidget *host = table->cellWidget(row, column);
+    const QCheckBox *checkBox = host == nullptr ? nullptr : host->findChild<QCheckBox *>();
+    return checkBox != nullptr && checkBox->isChecked();
+}
+
+QString deviceLabel(const DeviceDefinition *device)
+{
+    if (device == nullptr) return QString();
+    const QString displayName = device->displayName().trimmed();
+    return displayName.isEmpty() ? device->deviceId() : displayName;
+}
+
+QStringList deviceSegments(ProjectDocument *projectDocument, const QString &deviceId)
+{
+    if (deviceId.isEmpty() || deviceId == QStringLiteral("0")) {
+        return {QStringLiteral("LB"), QStringLiteral("LW_Bit"),
+                QStringLiteral("RW_Bit"), QStringLiteral("LW"),
+                QStringLiteral("RW")};
+    }
+    if (projectDocument == nullptr || projectDocument->acquisitionDocument() == nullptr) {
+        return {};
+    }
+    DeviceDefinition *device = projectDocument->acquisitionDocument()->findDevice(deviceId);
+    if (device == nullptr) return {};
+    DevicePluginCatalogService catalog;
+    QString error;
+    QStringList segments;
+    for (const DeviceInterfaceSegment &segment : catalog.loadSegmentsForDevice(*device, &error)) {
+        const QString name = bindingSegmentName(segment).trimmed();
+        if (!name.isEmpty()) segments.append(name);
+    }
+    return segments;
+}
+
+int deviceSegmentUnitBytes(ProjectDocument *projectDocument,
+                           const QString &deviceId,
+                           const QString &segmentName)
+{
+    if (deviceId.isEmpty() || deviceId == QStringLiteral("0")) {
+        const QString normalized = segmentName.trimmed().toUpper();
+        return normalized == QStringLiteral("LB")
+                || normalized == QStringLiteral("LW_BIT")
+                || normalized == QStringLiteral("RW_BIT")
+            ? 1 : 2;
+    }
+    if (projectDocument == nullptr || projectDocument->acquisitionDocument() == nullptr) {
+        return 2;
+    }
+    DeviceDefinition *device = projectDocument->acquisitionDocument()->findDevice(deviceId);
+    if (device == nullptr) return 2;
+    DevicePluginCatalogService catalog;
+    QString error;
+    for (const DeviceInterfaceSegment &segment : catalog.loadSegmentsForDevice(*device, &error)) {
+        if (bindingSegmentName(segment).compare(segmentName, Qt::CaseInsensitive) != 0) continue;
+        const QString unit = segment.bitWord.trimmed().toUpper();
+        if (unit == QStringLiteral("BIT") || unit == QStringLiteral("BYTE")
+            || unit == QStringLiteral("STRING")) return 1;
+        if (unit == QStringLiteral("DW") || unit == QStringLiteral("DW(FLOAT)")
+            || unit == QStringLiteral("DB") || unit == QStringLiteral("D")) return 4;
+        if (unit == QStringLiteral("QW") || unit == QStringLiteral("LW")) return 8;
+        return 2;
+    }
+    return 2;
+}
+
+bool validateLocalMappingTarget(const ModbusServerMapping &mapping)
+{
+    if (!mapping.targetDeviceId.isEmpty()
+        && mapping.targetDeviceId != QStringLiteral("0")) {
+        return true;
+    }
+    const QString segment = mapping.targetSegment.trimmed().toUpper();
+    const bool bitMode = mapping.addressMode == QStringLiteral("bit");
+    if (bitMode && segment == QStringLiteral("LB")) {
+        bool ok = false;
+        const qlonglong start = mapping.targetAddress.toLongLong(&ok);
+        return ok && start >= 0
+            && start + mapping.size - 1 <= 1048575;
+    }
+    if (bitMode
+        && (segment == QStringLiteral("LW_BIT")
+            || segment == QStringLiteral("RW_BIT"))) {
+        const QStringList parts = mapping.targetAddress.split(QLatin1Char('.'));
+        if (parts.size() != 2) return false;
+        bool wordOk = false;
+        bool bitOk = false;
+        const qlonglong word = parts.at(0).toLongLong(&wordOk);
+        const qlonglong bit = parts.at(1).toLongLong(&bitOk);
+        if (!wordOk || !bitOk || word < 0 || bit < 0 || bit > 15) return false;
+        const qlonglong linearStart = word * 16 + bit;
+        return linearStart + mapping.size - 1 < 524288LL * 16;
+    }
+    if (!bitMode
+        && (segment == QStringLiteral("LW")
+            || segment == QStringLiteral("RW"))) {
+        bool ok = false;
+        const qlonglong start = mapping.targetAddress.toLongLong(&ok);
+        return ok && start >= 0
+            && start + mapping.size - 1 <= 524287;
+    }
+    return false;
+}
+
+}  // namespace
+
+ModbusMappingDialog::ModbusMappingDialog(const ModbusServerMappingList &mappings,
+                                         ProjectDocument *projectDocument,
+                                         QWidget *parent)
+    : QDialog(parent)
+    , m_projectDocument(projectDocument)
+{
+    setWindowTitle(trs("Modbus Address Mapping"));
+    resize(UiScale::size(1120, 520, this));
+
+    auto *mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                                   UiScale::px(8, this), UiScale::px(8, this));
+    mainLayout->setSpacing(UiScale::px(6, this));
+
+    m_table = new QTableWidget(this);
+    m_table->setColumnCount(ColumnCount);
+    m_table->setHorizontalHeaderLabels({
+        trs("Enable"), trs("Mode"), trs("Access"), trs("Area"), trs("Modbus Start"),
+        trs("Station"), trs("Target PLC"), trs("Segment"), trs("Target Address"),
+        trs("Size"), trs("Byte Swap"), trs("Word Swap")
+    });
+    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_table->setAlternatingRowColors(false);
+    m_table->verticalHeader()->setVisible(false);
+    m_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    QHeaderView *header = m_table->horizontalHeader();
+    header->setStretchLastSection(false);
+    header->setSectionResizeMode(QHeaderView::Fixed);
+    // Keep every mapping field fully visible at the dialog's default width.
+    // The prior ResizeToContents + two Stretch columns pushed the rightmost
+    // swap options beyond the visible table area.
+    const auto setColumnWidth = [this](Column column, int width) {
+        m_table->setColumnWidth(column, UiScale::px(width, m_table));
+    };
+    setColumnWidth(EnabledColumn, 56);
+    setColumnWidth(ModeColumn, 68);
+    setColumnWidth(AccessColumn, 76);
+    setColumnWidth(AreaColumn, 58);
+    setColumnWidth(StartColumn, 110);
+    setColumnWidth(StationColumn, 68);
+    setColumnWidth(DeviceColumn, 200);
+    setColumnWidth(SegmentColumn, 88);
+    setColumnWidth(AddressColumn, 122);
+    setColumnWidth(SizeColumn, 70);
+    setColumnWidth(ByteSwapColumn, 86);
+    setColumnWidth(WordSwapColumn, 86);
+    mainLayout->addWidget(m_table, 1);
+
+    auto *commandLayout = new QHBoxLayout();
+    commandLayout->setSpacing(UiScale::px(6, this));
+    auto *addButton = new QPushButton(trs("Add"), this);
+    auto *removeButton = new QPushButton(trs("Delete"), this);
+    auto *upButton = new QPushButton(trs("Move Up"), this);
+    auto *downButton = new QPushButton(trs("Move Down"), this);
+    commandLayout->addWidget(addButton);
+    commandLayout->addWidget(removeButton);
+    commandLayout->addWidget(upButton);
+    commandLayout->addWidget(downButton);
+    commandLayout->addStretch(1);
+    mainLayout->addLayout(commandLayout);
+
+    auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    buttonBox->button(QDialogButtonBox::Ok)->setText(trs("OK"));
+    buttonBox->button(QDialogButtonBox::Cancel)->setText(trs("Cancel"));
+    mainLayout->addWidget(buttonBox);
+
+    connect(addButton, &QPushButton::clicked, this, [this]() { addMapping(); });
+    connect(removeButton, &QPushButton::clicked, this, &ModbusMappingDialog::removeSelectedMapping);
+    connect(upButton, &QPushButton::clicked, this, [this]() { moveSelectedMapping(-1); });
+    connect(downButton, &QPushButton::clicked, this, [this]() { moveSelectedMapping(1); });
+    connect(buttonBox, &QDialogButtonBox::accepted, this, &ModbusMappingDialog::accept);
+    connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    for (const ModbusServerMapping &mapping : mappings) {
+        addMapping(mapping);
+    }
+}
+
+void ModbusMappingDialog::addMapping(const ModbusServerMapping &mapping)
+{
+    const int row = m_table->rowCount();
+    m_table->insertRow(row);
+    m_table->setCellWidget(row, EnabledColumn, makeCenteredCheckBox(m_table, mapping.enabled));
+    auto *modeCombo = makeCombo(m_table,
+        {{QStringLiteral("bit"), trs("Bit")}, {QStringLiteral("word"), trs("Word")}},
+        mapping.addressMode);
+    m_table->setCellWidget(row, ModeColumn, modeCombo);
+    auto *accessCombo = makeCombo(m_table,
+        {{QStringLiteral("r"), trs("Read")}, {QStringLiteral("w"), trs("Write")},
+         {QStringLiteral("rw"), trs("Read/Write")}}, mapping.accessMode);
+    m_table->setCellWidget(row, AccessColumn, accessCombo);
+    auto *areaCombo = makeCombo(m_table,
+        {{QStringLiteral("0x"), QStringLiteral("0x")}, {QStringLiteral("1x"), QStringLiteral("1x")},
+         {QStringLiteral("3x"), QStringLiteral("3x")}, {QStringLiteral("4x"), QStringLiteral("4x")},
+        }, mapping.modbusArea);
+    m_table->setCellWidget(row, AreaColumn, areaCombo);
+    connect(areaCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [areaCombo, modeCombo, accessCombo](int) {
+        const QString area = areaCombo->currentData().toString();
+        modeCombo->setCurrentIndex(modeCombo->findData(
+            area == QStringLiteral("0x") || area == QStringLiteral("1x")
+                ? QStringLiteral("bit") : QStringLiteral("word")));
+        if (area == QStringLiteral("1x") || area == QStringLiteral("3x")) {
+            accessCombo->setCurrentIndex(accessCombo->findData(QStringLiteral("r")));
+        }
+    });
+
+    auto makeSpin = [this](int minimum, int maximum, int value) {
+        auto *spin = new QSpinBox(m_table);
+        spin->setRange(minimum, maximum);
+        spin->setValue(value);
+        return spin;
+    };
+    m_table->setCellWidget(row, StartColumn, makeSpin(1, 65535, mapping.modbusStart));
+    m_table->setCellWidget(row, StationColumn, makeSpin(0, 247, mapping.serverStation));
+
+    auto *deviceCombo = new QComboBox(m_table);
+    deviceCombo->addItem(trs("Local HMI"), QStringLiteral("0"));
+    if (m_projectDocument != nullptr && m_projectDocument->acquisitionDocument() != nullptr) {
+        for (AcquisitionLocation *location : m_projectDocument->acquisitionDocument()->locations()) {
+            if (location == nullptr) continue;
+            for (DeviceDefinition *device : location->devices()) {
+                if (device == nullptr || device->deviceId().trimmed().isEmpty()) continue;
+                deviceCombo->addItem(deviceLabel(device), device->deviceId().trimmed());
+            }
+        }
+    }
+    int deviceIndex = deviceCombo->findData(mapping.targetDeviceId);
+    if (deviceIndex < 0 && !mapping.targetDeviceId.isEmpty()) {
+        deviceCombo->addItem(mapping.targetDeviceId, mapping.targetDeviceId);
+        deviceIndex = deviceCombo->count() - 1;
+    }
+    deviceCombo->setCurrentIndex(deviceIndex >= 0 ? deviceIndex : 0);
+    configureTableCombo(deviceCombo);
+    m_table->setCellWidget(row, DeviceColumn, deviceCombo);
+
+    auto *segmentCombo = new QComboBox(m_table);
+    const auto reloadSegments = [this, deviceCombo, segmentCombo](const QString &selectedSegment) {
+        segmentCombo->clear();
+        const QStringList segments =
+            deviceSegments(m_projectDocument, deviceCombo->currentData().toString());
+        segmentCombo->addItems(segments);
+        int segmentIndex = segmentCombo->findText(selectedSegment, Qt::MatchFixedString);
+        const bool localHmi = deviceCombo->currentData().toString().isEmpty()
+            || deviceCombo->currentData().toString() == QStringLiteral("0");
+        if (segmentIndex < 0 && !selectedSegment.isEmpty() && !localHmi) {
+            segmentCombo->addItem(selectedSegment);
+            segmentIndex = segmentCombo->count() - 1;
+        }
+        segmentCombo->setCurrentIndex(segmentIndex >= 0 ? segmentIndex : 0);
+    };
+    reloadSegments(mapping.targetSegment);
+    configureTableCombo(segmentCombo);
+    connect(deviceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this, reloadSegments, segmentCombo](int) {
+                reloadSegments(QString());
+                ensureEditorColumnWidth(m_table, SegmentColumn, segmentCombo);
+            });
+    m_table->setCellWidget(row, SegmentColumn, segmentCombo);
+    auto *addressEdit = new QLineEdit(mapping.targetAddress, m_table);
+    m_table->setCellWidget(row, AddressColumn, addressEdit);
+    m_table->setCellWidget(row, SizeColumn, makeSpin(1, 65535, mapping.size));
+    m_table->setCellWidget(row, ByteSwapColumn, makeCenteredCheckBox(m_table, mapping.byteSwap));
+    m_table->setCellWidget(row, WordSwapColumn, makeCenteredCheckBox(m_table, mapping.wordSwap));
+    for (int column = 0; column < ColumnCount; ++column) {
+        ensureEditorColumnWidth(m_table, column, m_table->cellWidget(row, column));
+    }
+    m_table->setCurrentCell(row, EnabledColumn);
+}
+
+void ModbusMappingDialog::removeSelectedMapping()
+{
+    const int row = m_table->currentRow();
+    if (row >= 0) {
+        m_table->removeRow(row);
+    }
+}
+
+void ModbusMappingDialog::moveSelectedMapping(int delta)
+{
+    const int row = m_table->currentRow();
+    const int targetRow = row + delta;
+    if (row < 0 || targetRow < 0 || targetRow >= m_table->rowCount()) {
+        return;
+    }
+    ModbusServerMappingList values = mappings();
+    values.swapItemsAt(row, targetRow);
+    m_table->setRowCount(0);
+    for (const ModbusServerMapping &mapping : values) {
+        addMapping(mapping);
+    }
+    m_table->setCurrentCell(targetRow, EnabledColumn);
+}
+
+ModbusServerMapping ModbusMappingDialog::mappingAt(int row) const
+{
+    ModbusServerMapping mapping;
+    mapping.mappingId = row + 1;
+    mapping.sortOrder = row;
+    mapping.enabled = checkedCell(m_table, row, EnabledColumn);
+    mapping.addressMode = qobject_cast<QComboBox *>(m_table->cellWidget(row, ModeColumn))
+                              ->currentData().toString();
+    mapping.accessMode = qobject_cast<QComboBox *>(m_table->cellWidget(row, AccessColumn))
+                             ->currentData().toString();
+    mapping.modbusArea = qobject_cast<QComboBox *>(m_table->cellWidget(row, AreaColumn))
+                             ->currentData().toString();
+    mapping.modbusStart = qobject_cast<QSpinBox *>(m_table->cellWidget(row, StartColumn))->value();
+    mapping.serverStation = qobject_cast<QSpinBox *>(m_table->cellWidget(row, StationColumn))->value();
+    mapping.targetDeviceId = qobject_cast<QComboBox *>(m_table->cellWidget(row, DeviceColumn))
+                                 ->currentData().toString().trimmed();
+    mapping.targetSegment = qobject_cast<QComboBox *>(m_table->cellWidget(row, SegmentColumn))
+                                ->currentText().trimmed();
+    mapping.targetAddress = qobject_cast<QLineEdit *>(m_table->cellWidget(row, AddressColumn))
+                                ->text().trimmed();
+    mapping.targetUnitBytes = deviceSegmentUnitBytes(
+        m_projectDocument, mapping.targetDeviceId, mapping.targetSegment);
+    mapping.size = qobject_cast<QSpinBox *>(m_table->cellWidget(row, SizeColumn))->value();
+    mapping.byteSwap = checkedCell(m_table, row, ByteSwapColumn);
+    mapping.wordSwap = checkedCell(m_table, row, WordSwapColumn);
+    return mapping;
+}
+
+ModbusServerMappingList ModbusMappingDialog::mappings() const
+{
+    ModbusServerMappingList values;
+    values.reserve(m_table->rowCount());
+    for (int row = 0; row < m_table->rowCount(); ++row) {
+        values.append(mappingAt(row));
+    }
+    return values;
+}
+
+bool ModbusMappingDialog::validateMappings(QString *errorMessage) const
+{
+    const ModbusServerMappingList values = mappings();
+    for (int index = 0; index < values.size(); ++index) {
+        const ModbusServerMapping &mapping = values.at(index);
+        if (!mapping.enabled) {
+            continue;
+        }
+        if (mapping.targetSegment.isEmpty() || mapping.targetAddress.isEmpty()) {
+            *errorMessage = trs("Mapping row %1 requires a target segment and address.").arg(index + 1);
+            return false;
+        }
+        const bool bitArea = mapping.modbusArea == QStringLiteral("0x")
+            || mapping.modbusArea == QStringLiteral("1x");
+        if ((bitArea && mapping.addressMode != QStringLiteral("bit"))
+            || (!bitArea && mapping.addressMode != QStringLiteral("word"))) {
+            *errorMessage = trs("Mapping row %1 has an address mode that does not match its Modbus area.")
+                                .arg(index + 1);
+            return false;
+        }
+        if ((mapping.addressMode == QStringLiteral("bit") && mapping.targetUnitBytes != 1)
+            || (mapping.addressMode == QStringLiteral("word") && mapping.targetUnitBytes == 1)) {
+            *errorMessage = trs("Mapping row %1 has a target segment that does not match its address mode.")
+                                .arg(index + 1);
+            return false;
+        }
+        if (!validateLocalMappingTarget(mapping)) {
+            *errorMessage = trs("Mapping row %1 has an unsupported or out-of-range Local HMI target.")
+                                .arg(index + 1);
+            return false;
+        }
+        if ((mapping.modbusArea == QStringLiteral("1x")
+             || mapping.modbusArea == QStringLiteral("3x"))
+            && mapping.accessMode != QStringLiteral("r")) {
+            *errorMessage = trs("Mapping row %1 uses a read-only Modbus area.").arg(index + 1);
+            return false;
+        }
+        if (mapping.wordSwap && (mapping.size % 2) != 0) {
+            *errorMessage = trs("Mapping row %1 must have an even size when word swap is enabled.")
+                                .arg(index + 1);
+            return false;
+        }
+        const int end = mapping.modbusStart + mapping.size - 1;
+        if (end > 65535) {
+            *errorMessage = trs("Mapping row %1 exceeds Modbus address 65535.").arg(index + 1);
+            return false;
+        }
+        for (int otherIndex = index + 1; otherIndex < values.size(); ++otherIndex) {
+            const ModbusServerMapping &other = values.at(otherIndex);
+            if (!other.enabled || mapping.serverStation != other.serverStation
+                || mapping.modbusArea != other.modbusArea) {
+                continue;
+            }
+            const int otherEnd = other.modbusStart + other.size - 1;
+            if (mapping.modbusStart <= otherEnd && other.modbusStart <= end) {
+                *errorMessage = trs("Mapping rows %1 and %2 overlap.").arg(index + 1).arg(otherIndex + 1);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void ModbusMappingDialog::accept()
+{
+    QString errorMessage;
+    if (!validateMappings(&errorMessage)) {
+        QMessageBox::warning(this, windowTitle(), errorMessage);
+        return;
+    }
+    QDialog::accept();
+}

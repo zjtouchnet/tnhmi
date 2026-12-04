@@ -1,0 +1,315 @@
+#include "workspace/ExampleProjectPackageService.h"
+
+#include "document/PageDocument.h"
+#include "document/SourceProjectStorage.h"
+#include "print/DesignerPrintController.h"
+
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QTemporaryDir>
+#include <QUuid>
+#include <QtMath>
+
+namespace {
+
+ExampleProjectPackageResult failure(const QString &message)
+{
+    ExampleProjectPackageResult result;
+    result.errorMessage = message;
+    return result;
+}
+
+bool isInsideDirectory(const QString &path, const QString &directory)
+{
+    const QString normalizedPath =
+        QDir::fromNativeSeparators(QFileInfo(path).absoluteFilePath());
+    QString normalizedDirectory =
+        QDir::fromNativeSeparators(QFileInfo(directory).absoluteFilePath());
+    if (!normalizedDirectory.endsWith(QLatin1Char('/'))) {
+        normalizedDirectory.append(QLatin1Char('/'));
+    }
+    return normalizedPath.compare(normalizedDirectory.left(normalizedDirectory.size() - 1),
+                                  Qt::CaseInsensitive) == 0
+        || normalizedPath.startsWith(normalizedDirectory, Qt::CaseInsensitive);
+}
+
+bool saveImage(const QImage &image, const QString &filePath, QString *errorMessage)
+{
+    QSaveFile output(filePath);
+    if (!output.open(QIODevice::WriteOnly)
+        || !image.save(&output, "PNG")
+        || !output.commit()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = output.errorString().isEmpty()
+                ? QStringLiteral("Cannot save the example preview image.")
+                : output.errorString();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool removeTransientDatabaseFiles(const QString &projectDirectory,
+                                  QString *errorMessage)
+{
+    QDirIterator iterator(projectDirectory,
+                          QDir::Files | QDir::NoDotAndDotDot,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+        const QString filePath = iterator.next();
+        const QString fileName = QFileInfo(filePath).fileName();
+        if (!fileName.endsWith(QStringLiteral("-wal"), Qt::CaseInsensitive)
+            && !fileName.endsWith(QStringLiteral("-shm"), Qt::CaseInsensitive)
+            && !fileName.endsWith(QStringLiteral("-journal"), Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!QFile::remove(filePath)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Cannot remove a transient database file: %1")
+                                    .arg(filePath);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool createZipArchive(const QString &sourceDirectory,
+                      const QString &zipFilePath,
+                      QString *errorMessage)
+{
+    QProcess process;
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("TN_HMI_EXAMPLE_SOURCE"),
+                       QDir::toNativeSeparators(sourceDirectory));
+    environment.insert(QStringLiteral("TN_HMI_EXAMPLE_ZIP"),
+                       QDir::toNativeSeparators(zipFilePath));
+    process.setProcessEnvironment(environment);
+    process.setProgram(QStringLiteral("powershell.exe"));
+    process.setArguments({
+        QStringLiteral("-NoLogo"),
+        QStringLiteral("-NoProfile"),
+        QStringLiteral("-NonInteractive"),
+        QStringLiteral("-ExecutionPolicy"),
+        QStringLiteral("Bypass"),
+        QStringLiteral("-Command"),
+        QStringLiteral(
+            "$ErrorActionPreference='Stop'; "
+            "Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+            "[IO.Compression.ZipFile]::CreateFromDirectory("
+            "$env:TN_HMI_EXAMPLE_SOURCE,$env:TN_HMI_EXAMPLE_ZIP,"
+            "[IO.Compression.CompressionLevel]::Optimal,$true)")
+    });
+    process.start();
+    if (!process.waitForStarted(5000)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Cannot start the system ZIP service: %1")
+                                .arg(process.errorString());
+        }
+        return false;
+    }
+    if (!process.waitForFinished(120000)) {
+        process.kill();
+        process.waitForFinished(3000);
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Creating the ZIP package timed out.");
+        }
+        return false;
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0
+        || !QFileInfo(zipFilePath).isFile()) {
+        QString detail = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+        if (detail.isEmpty()) {
+            detail = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
+        }
+        if (errorMessage != nullptr) {
+            *errorMessage = detail.isEmpty()
+                ? QStringLiteral("The system ZIP service failed.")
+                : detail;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool publishPair(const QString &sourcePng,
+                 const QString &sourceZip,
+                 const QString &targetPng,
+                 const QString &targetZip,
+                 QString *errorMessage)
+{
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QDir targetDirectory(QFileInfo(targetPng).absolutePath());
+    const QString stagedPng = targetDirectory.filePath(
+        QStringLiteral(".%1.%2.png.tmp")
+            .arg(QFileInfo(targetPng).completeBaseName(), token));
+    const QString stagedZip = targetDirectory.filePath(
+        QStringLiteral(".%1.%2.zip.tmp")
+            .arg(QFileInfo(targetZip).completeBaseName(), token));
+    const QString backupPng = targetPng + QStringLiteral(".") + token
+        + QStringLiteral(".backup");
+    const QString backupZip = targetZip + QStringLiteral(".") + token
+        + QStringLiteral(".backup");
+
+    const auto cleanupStaged = [&]() {
+        QFile::remove(stagedPng);
+        QFile::remove(stagedZip);
+    };
+    if (!QFile::copy(sourcePng, stagedPng) || !QFile::copy(sourceZip, stagedZip)) {
+        cleanupStaged();
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Cannot stage the generated package in the output directory.");
+        }
+        return false;
+    }
+
+    const bool hadPng = QFileInfo::exists(targetPng);
+    const bool hadZip = QFileInfo::exists(targetZip);
+    if ((hadPng && !QFile::rename(targetPng, backupPng))
+        || (hadZip && !QFile::rename(targetZip, backupZip))) {
+        if (QFileInfo::exists(backupPng)) QFile::rename(backupPng, targetPng);
+        if (QFileInfo::exists(backupZip)) QFile::rename(backupZip, targetZip);
+        cleanupStaged();
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Cannot replace the existing example package files.");
+        }
+        return false;
+    }
+
+    const bool pngPublished = QFile::rename(stagedPng, targetPng);
+    const bool zipPublished = pngPublished && QFile::rename(stagedZip, targetZip);
+    if (!pngPublished || !zipPublished) {
+        QFile::remove(targetPng);
+        QFile::remove(targetZip);
+        if (hadPng) QFile::rename(backupPng, targetPng);
+        if (hadZip) QFile::rename(backupZip, targetZip);
+        cleanupStaged();
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Cannot publish both example package files.");
+        }
+        return false;
+    }
+
+    QFile::remove(backupPng);
+    QFile::remove(backupZip);
+    return true;
+}
+
+} // namespace
+
+bool ExampleProjectPackageService::isValidExampleName(const QString &name)
+{
+    const QString trimmedName = name.trimmed();
+    static const QRegularExpression invalidCharacters(
+        QStringLiteral(R"([<>:"/\\|?*\x00-\x1F])"));
+    static const QRegularExpression reservedNames(
+        QStringLiteral(R"(^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return !trimmedName.isEmpty()
+        && trimmedName != QStringLiteral(".")
+        && trimmedName != QStringLiteral("..")
+        && !trimmedName.endsWith(QLatin1Char('.'))
+        && !trimmedName.endsWith(QLatin1Char(' '))
+        && !invalidCharacters.match(trimmedName).hasMatch()
+        && !reservedNames.match(trimmedName).hasMatch();
+}
+
+ExampleProjectPackageResult ExampleProjectPackageService::createPackage(
+    const QString &sourceManifestFilePath,
+    const QString &exampleName,
+    const QString &outputDirectory,
+    const PageDocument &homePage)
+{
+    const QString normalizedName = exampleName.trimmed();
+    const QFileInfo sourceInfo(sourceManifestFilePath);
+    if (!sourceInfo.isFile()) {
+        return failure(QStringLiteral("The source project manifest does not exist."));
+    }
+    if (!isValidExampleName(normalizedName)) {
+        return failure(QStringLiteral("The example project name is invalid."));
+    }
+
+    const QString normalizedOutput =
+        QDir::cleanPath(QFileInfo(outputDirectory).absoluteFilePath());
+    if (normalizedOutput.trimmed().isEmpty()
+        || (!QDir(normalizedOutput).exists() && !QDir().mkpath(normalizedOutput))) {
+        return failure(QStringLiteral("Cannot create the output directory."));
+    }
+    if (isInsideDirectory(normalizedOutput, sourceInfo.absolutePath())) {
+        return failure(QStringLiteral(
+            "The output directory cannot be inside the current project directory."));
+    }
+
+    QTemporaryDir temporaryDirectory(
+        QDir(QDir::tempPath()).filePath(QStringLiteral("touchnet-example-XXXXXX")));
+    if (!temporaryDirectory.isValid()) {
+        return failure(QStringLiteral("Cannot create a temporary package directory."));
+    }
+
+    const QString clonedProjectDirectory =
+        QDir(temporaryDirectory.path()).filePath(normalizedName);
+    const QString clonedManifestPath =
+        QDir(clonedProjectDirectory).filePath(sourceInfo.fileName());
+    QString errorMessage;
+    if (!SourceProjectStorage::cloneProject(sourceInfo.absoluteFilePath(),
+                                            clonedManifestPath,
+                                            &errorMessage)) {
+        return failure(errorMessage);
+    }
+    if (!removeTransientDatabaseFiles(clonedProjectDirectory, &errorMessage)) {
+        return failure(errorMessage);
+    }
+
+    QSize imageSize(qCeil(homePage.pageSize().width()),
+                    qCeil(homePage.pageSize().height()));
+    if (!imageSize.isValid() || imageSize.isEmpty()) {
+        return failure(QStringLiteral("The home page size is invalid."));
+    }
+    constexpr int kMaximumImageExtent = 4096;
+    if (imageSize.width() > kMaximumImageExtent
+        || imageSize.height() > kMaximumImageExtent) {
+        imageSize.scale(QSize(kMaximumImageExtent, kMaximumImageExtent),
+                        Qt::KeepAspectRatio);
+    }
+    const QImage image =
+        DesignerPrintController::renderPageImage(homePage, imageSize, &errorMessage);
+    if (image.isNull() || !errorMessage.isEmpty()) {
+        return failure(errorMessage.isEmpty()
+                           ? QStringLiteral("The home page rendered an empty image.")
+                           : errorMessage);
+    }
+
+    const QString generatedPng =
+        QDir(temporaryDirectory.path()).filePath(QStringLiteral("preview.png"));
+    const QString generatedZip =
+        QDir(temporaryDirectory.path()).filePath(QStringLiteral("package.zip"));
+    if (!saveImage(image, generatedPng, &errorMessage)
+        || !createZipArchive(clonedProjectDirectory, generatedZip, &errorMessage)) {
+        return failure(errorMessage);
+    }
+
+    const QString targetPng =
+        QDir(normalizedOutput).filePath(normalizedName + QStringLiteral(".png"));
+    const QString targetZip =
+        QDir(normalizedOutput).filePath(normalizedName + QStringLiteral(".zip"));
+    if (!publishPair(generatedPng,
+                     generatedZip,
+                     targetPng,
+                     targetZip,
+                     &errorMessage)) {
+        return failure(errorMessage);
+    }
+
+    ExampleProjectPackageResult result;
+    result.success = true;
+    result.pngFilePath = QFileInfo(targetPng).absoluteFilePath();
+    result.zipFilePath = QFileInfo(targetZip).absoluteFilePath();
+    return result;
+}

@@ -1,0 +1,781 @@
+#include "editor/shapes/ShapeOoxmlPresetGeometry.h"
+
+#include "editor/shapes/ShapeGeometryUtils.h"
+
+#include <QHash>
+#include <QStringList>
+#include <QtGlobal>
+#include <iterator>
+
+namespace {
+
+enum class CommandType {
+    MoveTo,
+    LineTo,
+    CubicBezTo,
+    Close
+};
+
+struct FormulaDef
+{
+    const char *name;
+    const char *expr;
+};
+
+struct PathCommandDef
+{
+    CommandType type;
+    const char *x;
+    const char *y;
+    const char *x2 = nullptr;
+    const char *y2 = nullptr;
+    const char *x3 = nullptr;
+    const char *y3 = nullptr;
+};
+
+struct PathDef
+{
+    qreal viewWidth = 0.0;
+    qreal viewHeight = 0.0;
+    const PathCommandDef *commands = nullptr;
+    int commandCount = 0;
+};
+
+struct PresetSpec
+{
+    const char *name;
+    const FormulaDef *formulas = nullptr;
+    int formulaCount = 0;
+    const PathDef *paths = nullptr;
+    int pathCount = 0;
+};
+
+qreal resolveToken(const QString &token,
+                   QHash<QString, qreal> &values,
+                   const QHash<QString, QString> &formulas,
+                   int depth = 0);
+
+bool isNumberToken(const QString &token)
+{
+    bool ok = false;
+    token.toDouble(&ok);
+    return ok;
+}
+
+qreal resolveFormula(const QString &expr,
+                     QHash<QString, qreal> &values,
+                     const QHash<QString, QString> &formulas,
+                     int depth)
+{
+    if (depth > 32) {
+        return 0.0;
+    }
+
+    const QStringList parts = expr.split(QChar(' '), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) {
+        return 0.0;
+    }
+
+    const QString op = parts.first();
+    if (op == QStringLiteral("val") && parts.size() >= 2) {
+        return resolveToken(parts.at(1), values, formulas, depth + 1);
+    }
+    if (op == QStringLiteral("*/") && parts.size() >= 4) {
+        const qreal divisor = resolveToken(parts.at(3), values, formulas, depth + 1);
+        if (qFuzzyIsNull(divisor)) {
+            return 0.0;
+        }
+        return resolveToken(parts.at(1), values, formulas, depth + 1)
+            * resolveToken(parts.at(2), values, formulas, depth + 1)
+            / divisor;
+    }
+    if (op == QStringLiteral("+-") && parts.size() >= 4) {
+        return resolveToken(parts.at(1), values, formulas, depth + 1)
+            + resolveToken(parts.at(2), values, formulas, depth + 1)
+            - resolveToken(parts.at(3), values, formulas, depth + 1);
+    }
+    if (op == QStringLiteral("pin") && parts.size() >= 4) {
+        const qreal minimum = resolveToken(parts.at(1), values, formulas, depth + 1);
+        const qreal value = resolveToken(parts.at(2), values, formulas, depth + 1);
+        const qreal maximum = resolveToken(parts.at(3), values, formulas, depth + 1);
+        return qBound(minimum, value, maximum);
+    }
+    if (op == QStringLiteral("min") && parts.size() >= 3) {
+        return qMin(resolveToken(parts.at(1), values, formulas, depth + 1),
+                    resolveToken(parts.at(2), values, formulas, depth + 1));
+    }
+    if (op == QStringLiteral("max") && parts.size() >= 3) {
+        return qMax(resolveToken(parts.at(1), values, formulas, depth + 1),
+                    resolveToken(parts.at(2), values, formulas, depth + 1));
+    }
+    if (op == QStringLiteral("abs") && parts.size() >= 2) {
+        return qAbs(resolveToken(parts.at(1), values, formulas, depth + 1));
+    }
+    if (op == QStringLiteral("?:") && parts.size() >= 4) {
+        const qreal condition = resolveToken(parts.at(1), values, formulas, depth + 1);
+        return condition > 0.0
+            ? resolveToken(parts.at(2), values, formulas, depth + 1)
+            : resolveToken(parts.at(3), values, formulas, depth + 1);
+    }
+
+    return resolveToken(op, values, formulas, depth + 1);
+}
+
+qreal resolveToken(const QString &token,
+                   QHash<QString, qreal> &values,
+                   const QHash<QString, QString> &formulas,
+                   int depth)
+{
+    if (token.isEmpty()) {
+        return 0.0;
+    }
+
+    if (isNumberToken(token)) {
+        return token.toDouble();
+    }
+    if (values.contains(token)) {
+        return values.value(token);
+    }
+    if (formulas.contains(token)) {
+        const qreal value = resolveFormula(formulas.value(token), values, formulas, depth + 1);
+        values.insert(token, value);
+        return value;
+    }
+    return 0.0;
+}
+
+QPointF resolvePoint(const QRectF &rect,
+                     const PathDef &pathDef,
+                     const PathCommandDef &command,
+                     QHash<QString, qreal> &values,
+                     const QHash<QString, QString> &formulas)
+{
+    auto resolveAxis = [&](const char *raw, bool horizontal) -> qreal {
+        const QString token = QString::fromLatin1(raw ? raw : "");
+        if (token.isEmpty()) {
+            return horizontal ? rect.left() : rect.top();
+        }
+
+        if (isNumberToken(token) && pathDef.viewWidth > 0.0 && pathDef.viewHeight > 0.0) {
+            const qreal local = token.toDouble();
+            if (horizontal) {
+                return rect.left() + rect.width() * local / pathDef.viewWidth;
+            }
+            return rect.top() + rect.height() * local / pathDef.viewHeight;
+        }
+
+        return resolveToken(token, values, formulas);
+    };
+
+    return QPointF(resolveAxis(command.x, true), resolveAxis(command.y, false));
+}
+
+void seedBaseValues(QHash<QString, qreal> &values, const QRectF &rect)
+{
+    values.insert(QStringLiteral("l"), rect.left());
+    values.insert(QStringLiteral("t"), rect.top());
+    values.insert(QStringLiteral("r"), rect.right());
+    values.insert(QStringLiteral("b"), rect.bottom());
+    values.insert(QStringLiteral("w"), rect.width());
+    values.insert(QStringLiteral("h"), rect.height());
+    values.insert(QStringLiteral("hc"), rect.center().x());
+    values.insert(QStringLiteral("vc"), rect.center().y());
+    values.insert(QStringLiteral("wd2"), rect.width() / 2.0);
+    values.insert(QStringLiteral("hd2"), rect.height() / 2.0);
+    values.insert(QStringLiteral("wd4"), rect.width() / 4.0);
+    values.insert(QStringLiteral("hd4"), rect.height() / 4.0);
+    values.insert(QStringLiteral("wd5"), rect.width() / 5.0);
+    values.insert(QStringLiteral("hd5"), rect.height() / 5.0);
+    values.insert(QStringLiteral("wd6"), rect.width() / 6.0);
+    values.insert(QStringLiteral("hd6"), rect.height() / 6.0);
+    values.insert(QStringLiteral("wd8"), rect.width() / 8.0);
+    values.insert(QStringLiteral("hd8"), rect.height() / 8.0);
+    values.insert(QStringLiteral("wd10"), rect.width() / 10.0);
+    values.insert(QStringLiteral("hd10"), rect.height() / 10.0);
+    values.insert(QStringLiteral("ss"), qMin(rect.width(), rect.height()));
+    values.insert(QStringLiteral("ls"), qMax(rect.width(), rect.height()));
+}
+
+void seedPresetAdjustments(QHash<QString, qreal> &values,
+                           const QString &presetName,
+                           const QVariantMap &props)
+{
+    using namespace ShapeGeometryUtils;
+
+    if (presetName == QStringLiteral("rightArrow")
+        || presetName == QStringLiteral("leftRightArrow")
+        || presetName == QStringLiteral("notchedRightArrow")) {
+        const qreal shaftRatio = adjustmentValue(props, QStringLiteral("shaftRatio"), 0.42);
+        const qreal headRatio = adjustmentValue(props, QStringLiteral("headRatio"), 0.34);
+        values.insert(QStringLiteral("adj1"), qBound<qreal>(0.0, shaftRatio * 100000.0, 100000.0));
+        values.insert(QStringLiteral("adj2"), qBound<qreal>(0.0, headRatio * 100000.0, 100000.0));
+    } else if (presetName == QStringLiteral("quadArrow")) {
+        values.insert(QStringLiteral("adj1"), 22500.0);
+        values.insert(QStringLiteral("adj2"), 22500.0);
+        values.insert(QStringLiteral("adj3"), 22500.0);
+    } else if (presetName == QStringLiteral("wedgeRectCallout")) {
+        const QString direction = props.value(QStringLiteral("shapeDirection")).toString().trimmed().toLower();
+        qreal adj1 = 0.0;
+        qreal adj2 = 62500.0;
+        if (direction == QStringLiteral("up")) {
+            adj1 = 0.0;
+            adj2 = -62500.0;
+        } else if (direction == QStringLiteral("left")) {
+            adj1 = -62500.0;
+            adj2 = 0.0;
+        } else if (direction == QStringLiteral("right")) {
+            adj1 = 62500.0;
+            adj2 = 0.0;
+        }
+        values.insert(QStringLiteral("adj1"), adj1);
+        values.insert(QStringLiteral("adj2"), adj2);
+    }
+}
+
+QPainterPath buildPresetPath(const PresetSpec &spec,
+                             const QRectF &rect,
+                             const QVariantMap &props)
+{
+    QHash<QString, qreal> values;
+    seedBaseValues(values, rect);
+    seedPresetAdjustments(values, QString::fromLatin1(spec.name), props);
+
+    QHash<QString, QString> formulas;
+    for (int i = 0; i < spec.formulaCount; ++i) {
+        const FormulaDef &formula = spec.formulas[i];
+        formulas.insert(QString::fromLatin1(formula.name), QString::fromLatin1(formula.expr));
+    }
+
+    QPainterPath path;
+    for (int pathIndex = 0; pathIndex < spec.pathCount; ++pathIndex) {
+        const PathDef &pathDef = spec.paths[pathIndex];
+        for (int commandIndex = 0; commandIndex < pathDef.commandCount; ++commandIndex) {
+            const PathCommandDef &command = pathDef.commands[commandIndex];
+            switch (command.type) {
+            case CommandType::MoveTo:
+                path.moveTo(resolvePoint(rect, pathDef, command, values, formulas));
+                break;
+            case CommandType::LineTo:
+                path.lineTo(resolvePoint(rect, pathDef, command, values, formulas));
+                break;
+            case CommandType::CubicBezTo: {
+                const PathCommandDef control1{CommandType::MoveTo, command.x, command.y};
+                const PathCommandDef control2{CommandType::MoveTo, command.x2, command.y2};
+                const PathCommandDef endPoint{CommandType::MoveTo, command.x3, command.y3};
+                path.cubicTo(resolvePoint(rect, pathDef, control1, values, formulas),
+                             resolvePoint(rect, pathDef, control2, values, formulas),
+                             resolvePoint(rect, pathDef, endPoint, values, formulas));
+                break;
+            }
+            case CommandType::Close:
+                path.closeSubpath();
+                break;
+            }
+        }
+    }
+
+    return path;
+}
+
+constexpr PathCommandDef kRightArrowCommands[] = {
+    {CommandType::MoveTo, "l", "y1"},
+    {CommandType::LineTo, "x1", "y1"},
+    {CommandType::LineTo, "x1", "t"},
+    {CommandType::LineTo, "r", "vc"},
+    {CommandType::LineTo, "x1", "b"},
+    {CommandType::LineTo, "x1", "y2"},
+    {CommandType::LineTo, "l", "y2"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr FormulaDef kRightArrowFormulas[] = {
+    {"maxAdj2", "*/ 100000 w ss"},
+    {"a1", "pin 0 adj1 100000"},
+    {"a2", "pin 0 adj2 maxAdj2"},
+    {"dx1", "*/ ss a2 100000"},
+    {"x1", "+- r 0 dx1"},
+    {"dy1", "*/ h a1 200000"},
+    {"y1", "+- vc 0 dy1"},
+    {"y2", "+- vc dy1 0"},
+    {"dx2", "*/ y1 dx1 hd2"},
+    {"x2", "+- x1 dx2 0"},
+};
+
+constexpr PathDef kRightArrowPaths[] = {
+    {0.0, 0.0, kRightArrowCommands, int(std::size(kRightArrowCommands))}
+};
+
+constexpr PathCommandDef kLeftRightArrowCommands[] = {
+    {CommandType::MoveTo, "l", "vc"},
+    {CommandType::LineTo, "x2", "t"},
+    {CommandType::LineTo, "x2", "y1"},
+    {CommandType::LineTo, "x3", "y1"},
+    {CommandType::LineTo, "x3", "t"},
+    {CommandType::LineTo, "r", "vc"},
+    {CommandType::LineTo, "x3", "b"},
+    {CommandType::LineTo, "x3", "y2"},
+    {CommandType::LineTo, "x2", "y2"},
+    {CommandType::LineTo, "x2", "b"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr FormulaDef kLeftRightArrowFormulas[] = {
+    {"maxAdj2", "*/ 50000 w ss"},
+    {"a1", "pin 0 adj1 100000"},
+    {"a2", "pin 0 adj2 maxAdj2"},
+    {"x2", "*/ ss a2 100000"},
+    {"x3", "+- r 0 x2"},
+    {"dy", "*/ h a1 200000"},
+    {"y1", "+- vc 0 dy"},
+    {"y2", "+- vc dy 0"},
+    {"dx1", "*/ y1 x2 hd2"},
+    {"x1", "+- x2 0 dx1"},
+    {"x4", "+- x3 dx1 0"},
+};
+
+constexpr PathDef kLeftRightArrowPaths[] = {
+    {0.0, 0.0, kLeftRightArrowCommands, int(std::size(kLeftRightArrowCommands))}
+};
+
+constexpr PathCommandDef kNotchedRightArrowCommands[] = {
+    {CommandType::MoveTo, "l", "y1"},
+    {CommandType::LineTo, "x2", "y1"},
+    {CommandType::LineTo, "x2", "t"},
+    {CommandType::LineTo, "r", "vc"},
+    {CommandType::LineTo, "x2", "b"},
+    {CommandType::LineTo, "x2", "y2"},
+    {CommandType::LineTo, "l", "y2"},
+    {CommandType::LineTo, "x1", "vc"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr FormulaDef kNotchedRightArrowFormulas[] = {
+    {"maxAdj2", "*/ 100000 w ss"},
+    {"a1", "pin 0 adj1 100000"},
+    {"a2", "pin 0 adj2 maxAdj2"},
+    {"dx2", "*/ ss a2 100000"},
+    {"x2", "+- r 0 dx2"},
+    {"dy1", "*/ h a1 200000"},
+    {"y1", "+- vc 0 dy1"},
+    {"y2", "+- vc dy1 0"},
+    {"x1", "*/ dy1 dx2 hd2"},
+    {"x3", "+- r 0 x1"},
+};
+
+constexpr PathDef kNotchedRightArrowPaths[] = {
+    {0.0, 0.0, kNotchedRightArrowCommands, int(std::size(kNotchedRightArrowCommands))}
+};
+
+constexpr PathCommandDef kFlowManualInputCommands[] = {
+    {CommandType::MoveTo, "0", "1"},
+    {CommandType::LineTo, "5", "0"},
+    {CommandType::LineTo, "5", "5"},
+    {CommandType::LineTo, "0", "5"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowManualInputPaths[] = {
+    {5.0, 5.0, kFlowManualInputCommands, int(std::size(kFlowManualInputCommands))}
+};
+
+constexpr PathCommandDef kFlowOffpageConnectorCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "10", "0"},
+    {CommandType::LineTo, "10", "8"},
+    {CommandType::LineTo, "5", "10"},
+    {CommandType::LineTo, "0", "8"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowOffpageConnectorPaths[] = {
+    {10.0, 10.0, kFlowOffpageConnectorCommands, int(std::size(kFlowOffpageConnectorCommands))}
+};
+
+constexpr PathCommandDef kFlowPreparationCommands[] = {
+    {CommandType::MoveTo, "0", "5"},
+    {CommandType::LineTo, "2", "0"},
+    {CommandType::LineTo, "8", "0"},
+    {CommandType::LineTo, "10", "5"},
+    {CommandType::LineTo, "8", "10"},
+    {CommandType::LineTo, "2", "10"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowPreparationPaths[] = {
+    {10.0, 10.0, kFlowPreparationCommands, int(std::size(kFlowPreparationCommands))}
+};
+
+constexpr PathCommandDef kFlowProcessCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "1", "0"},
+    {CommandType::LineTo, "1", "1"},
+    {CommandType::LineTo, "0", "1"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowProcessPaths[] = {
+    {1.0, 1.0, kFlowProcessCommands, int(std::size(kFlowProcessCommands))}
+};
+
+constexpr PathCommandDef kDiamondCommands[] = {
+    {CommandType::MoveTo, "5", "0"},
+    {CommandType::LineTo, "10", "5"},
+    {CommandType::LineTo, "5", "10"},
+    {CommandType::LineTo, "0", "5"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kDiamondPaths[] = {
+    {10.0, 10.0, kDiamondCommands, int(std::size(kDiamondCommands))}
+};
+
+constexpr PathCommandDef kParallelogramCommands[] = {
+    {CommandType::MoveTo, "2", "0"},
+    {CommandType::LineTo, "10", "0"},
+    {CommandType::LineTo, "8", "10"},
+    {CommandType::LineTo, "0", "10"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kParallelogramPaths[] = {
+    {10.0, 10.0, kParallelogramCommands, int(std::size(kParallelogramCommands))}
+};
+
+constexpr PathCommandDef kTrapezoidCommands[] = {
+    {CommandType::MoveTo, "2", "0"},
+    {CommandType::LineTo, "8", "0"},
+    {CommandType::LineTo, "10", "10"},
+    {CommandType::LineTo, "0", "10"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kTrapezoidPaths[] = {
+    {10.0, 10.0, kTrapezoidCommands, int(std::size(kTrapezoidCommands))}
+};
+
+constexpr PathCommandDef kHexagonCommands[] = {
+    {CommandType::MoveTo, "2.5", "0"},
+    {CommandType::LineTo, "7.5", "0"},
+    {CommandType::LineTo, "10", "5"},
+    {CommandType::LineTo, "7.5", "10"},
+    {CommandType::LineTo, "2.5", "10"},
+    {CommandType::LineTo, "0", "5"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kHexagonPaths[] = {
+    {10.0, 10.0, kHexagonCommands, int(std::size(kHexagonCommands))}
+};
+
+constexpr PathCommandDef kPentagonCommands[] = {
+    {CommandType::MoveTo, "5", "0"},
+    {CommandType::LineTo, "10", "3.8"},
+    {CommandType::LineTo, "8.2", "10"},
+    {CommandType::LineTo, "1.8", "10"},
+    {CommandType::LineTo, "0", "3.8"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kPentagonPaths[] = {
+    {10.0, 10.0, kPentagonCommands, int(std::size(kPentagonCommands))}
+};
+
+constexpr PathCommandDef kOctagonCommands[] = {
+    {CommandType::MoveTo, "3", "0"},
+    {CommandType::LineTo, "7", "0"},
+    {CommandType::LineTo, "10", "3"},
+    {CommandType::LineTo, "10", "7"},
+    {CommandType::LineTo, "7", "10"},
+    {CommandType::LineTo, "3", "10"},
+    {CommandType::LineTo, "0", "7"},
+    {CommandType::LineTo, "0", "3"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kOctagonPaths[] = {
+    {10.0, 10.0, kOctagonCommands, int(std::size(kOctagonCommands))}
+};
+
+constexpr FormulaDef kQuadArrowFormulas[] = {
+    {"a2", "pin 0 adj2 50000"},
+    {"maxAdj1", "*/ a2 2 1"},
+    {"a1", "pin 0 adj1 maxAdj1"},
+    {"q1", "+- 100000 0 maxAdj1"},
+    {"maxAdj3", "*/ q1 1 2"},
+    {"a3", "pin 0 adj3 maxAdj3"},
+    {"x1", "*/ ss a3 100000"},
+    {"dx2", "*/ ss a2 100000"},
+    {"x2", "+- hc 0 dx2"},
+    {"x5", "+- hc dx2 0"},
+    {"dx3", "*/ ss a1 200000"},
+    {"x3", "+- hc 0 dx3"},
+    {"x4", "+- hc dx3 0"},
+    {"x6", "+- r 0 x1"},
+    {"y2", "+- vc 0 dx2"},
+    {"y5", "+- vc dx2 0"},
+    {"y3", "+- vc 0 dx3"},
+    {"y4", "+- vc dx3 0"},
+    {"y6", "+- b 0 x1"},
+    {"il", "*/ dx3 x1 dx2"},
+    {"ir", "+- r 0 il"},
+};
+
+constexpr PathCommandDef kQuadArrowCommands[] = {
+    {CommandType::MoveTo, "l", "vc"},
+    {CommandType::LineTo, "x1", "y2"},
+    {CommandType::LineTo, "x1", "y3"},
+    {CommandType::LineTo, "x3", "y3"},
+    {CommandType::LineTo, "x3", "x1"},
+    {CommandType::LineTo, "x2", "x1"},
+    {CommandType::LineTo, "hc", "t"},
+    {CommandType::LineTo, "x5", "x1"},
+    {CommandType::LineTo, "x4", "x1"},
+    {CommandType::LineTo, "x4", "y3"},
+    {CommandType::LineTo, "x6", "y3"},
+    {CommandType::LineTo, "x6", "y2"},
+    {CommandType::LineTo, "r", "vc"},
+    {CommandType::LineTo, "x6", "y5"},
+    {CommandType::LineTo, "x6", "y4"},
+    {CommandType::LineTo, "x4", "y4"},
+    {CommandType::LineTo, "x4", "y6"},
+    {CommandType::LineTo, "x5", "y6"},
+    {CommandType::LineTo, "hc", "b"},
+    {CommandType::LineTo, "x2", "y6"},
+    {CommandType::LineTo, "x3", "y6"},
+    {CommandType::LineTo, "x3", "y4"},
+    {CommandType::LineTo, "x1", "y4"},
+    {CommandType::LineTo, "x1", "y5"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kQuadArrowPaths[] = {
+    {0.0, 0.0, kQuadArrowCommands, int(std::size(kQuadArrowCommands))}
+};
+
+constexpr FormulaDef kWedgeRectCalloutFormulas[] = {
+    {"dxPos", "*/ w adj1 100000"},
+    {"dyPos", "*/ h adj2 100000"},
+    {"xPos", "+- hc dxPos 0"},
+    {"yPos", "+- vc dyPos 0"},
+    {"dx", "+- xPos 0 hc"},
+    {"dy", "+- yPos 0 vc"},
+    {"dq", "*/ dxPos h w"},
+    {"ady", "abs dyPos"},
+    {"adq", "abs dq"},
+    {"dz", "+- ady 0 adq"},
+    {"xg1", "?: dxPos 7 2"},
+    {"xg2", "?: dxPos 10 5"},
+    {"x1", "*/ w xg1 12"},
+    {"x2", "*/ w xg2 12"},
+    {"yg1", "?: dyPos 7 2"},
+    {"yg2", "?: dyPos 10 5"},
+    {"y1", "*/ h yg1 12"},
+    {"y2", "*/ h yg2 12"},
+    {"t1", "?: dxPos l xPos"},
+    {"xl", "?: dz l t1"},
+    {"t2", "?: dyPos x1 xPos"},
+    {"xt", "?: dz t2 x1"},
+    {"t3", "?: dxPos xPos r"},
+    {"xr", "?: dz r t3"},
+    {"t4", "?: dyPos xPos x1"},
+    {"xb", "?: dz t4 x1"},
+    {"t5", "?: dxPos y1 yPos"},
+    {"yl", "?: dz y1 t5"},
+    {"t6", "?: dyPos t yPos"},
+    {"yt", "?: dz t6 t"},
+    {"t7", "?: dxPos yPos y1"},
+    {"yr", "?: dz y1 t7"},
+    {"t8", "?: dyPos yPos b"},
+    {"yb", "?: dz t8 b"},
+};
+
+constexpr PathCommandDef kWedgeRectCalloutCommands[] = {
+    {CommandType::MoveTo, "l", "t"},
+    {CommandType::LineTo, "x1", "t"},
+    {CommandType::LineTo, "xt", "yt"},
+    {CommandType::LineTo, "x2", "t"},
+    {CommandType::LineTo, "r", "t"},
+    {CommandType::LineTo, "r", "y1"},
+    {CommandType::LineTo, "xr", "yr"},
+    {CommandType::LineTo, "r", "y2"},
+    {CommandType::LineTo, "r", "b"},
+    {CommandType::LineTo, "x2", "b"},
+    {CommandType::LineTo, "xb", "yb"},
+    {CommandType::LineTo, "x1", "b"},
+    {CommandType::LineTo, "l", "b"},
+    {CommandType::LineTo, "l", "y2"},
+    {CommandType::LineTo, "xl", "yl"},
+    {CommandType::LineTo, "l", "y1"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kWedgeRectCalloutPaths[] = {
+    {0.0, 0.0, kWedgeRectCalloutCommands, int(std::size(kWedgeRectCalloutCommands))}
+};
+
+constexpr PathCommandDef kFlowExtractCommands[] = {
+    {CommandType::MoveTo, "0", "2"},
+    {CommandType::LineTo, "1", "0"},
+    {CommandType::LineTo, "2", "2"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowExtractPaths[] = {
+    {2.0, 2.0, kFlowExtractCommands, int(std::size(kFlowExtractCommands))}
+};
+
+constexpr PathCommandDef kFlowMergeCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "2", "0"},
+    {CommandType::LineTo, "1", "2"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowMergePaths[] = {
+    {2.0, 2.0, kFlowMergeCommands, int(std::size(kFlowMergeCommands))}
+};
+
+constexpr PathCommandDef kFlowCollateCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "2", "0"},
+    {CommandType::LineTo, "1", "1"},
+    {CommandType::LineTo, "2", "2"},
+    {CommandType::LineTo, "0", "2"},
+    {CommandType::LineTo, "1", "1"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowCollatePaths[] = {
+    {2.0, 2.0, kFlowCollateCommands, int(std::size(kFlowCollateCommands))}
+};
+
+constexpr PathCommandDef kFlowSortFillCommands[] = {
+    {CommandType::MoveTo, "0", "1"},
+    {CommandType::LineTo, "1", "0"},
+    {CommandType::LineTo, "2", "1"},
+    {CommandType::LineTo, "1", "2"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathCommandDef kFlowSortCenterLineCommands[] = {
+    {CommandType::MoveTo, "0", "1"},
+    {CommandType::LineTo, "2", "1"},
+};
+
+constexpr PathDef kFlowSortPaths[] = {
+    {2.0, 2.0, kFlowSortFillCommands, int(std::size(kFlowSortFillCommands))},
+    {2.0, 2.0, kFlowSortCenterLineCommands, int(std::size(kFlowSortCenterLineCommands))}
+};
+
+constexpr FormulaDef kFlowDocumentFormulas[] = {
+    {"y1", "*/ h 17322 21600"},
+    {"y2", "*/ h 20172 21600"},
+};
+
+constexpr PathCommandDef kFlowDocumentCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "21600", "0"},
+    {CommandType::LineTo, "21600", "17322"},
+    {CommandType::CubicBezTo, "10800", "17322", "10800", "23922", "0", "20172"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathDef kFlowDocumentPaths[] = {
+    {21600.0, 21600.0, kFlowDocumentCommands, int(std::size(kFlowDocumentCommands))}
+};
+
+constexpr PathCommandDef kFlowPredefinedProcessRectCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "1", "0"},
+    {CommandType::LineTo, "1", "1"},
+    {CommandType::LineTo, "0", "1"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathCommandDef kFlowPredefinedProcessLinesCommands[] = {
+    {CommandType::MoveTo, "1", "0"},
+    {CommandType::LineTo, "1", "8"},
+    {CommandType::MoveTo, "7", "0"},
+    {CommandType::LineTo, "7", "8"},
+};
+
+constexpr PathDef kFlowPredefinedProcessPaths[] = {
+    {1.0, 1.0, kFlowPredefinedProcessRectCommands, int(std::size(kFlowPredefinedProcessRectCommands))},
+    {8.0, 8.0, kFlowPredefinedProcessLinesCommands, int(std::size(kFlowPredefinedProcessLinesCommands))}
+};
+
+constexpr PathCommandDef kFlowInternalStorageRectCommands[] = {
+    {CommandType::MoveTo, "0", "0"},
+    {CommandType::LineTo, "1", "0"},
+    {CommandType::LineTo, "1", "1"},
+    {CommandType::LineTo, "0", "1"},
+    {CommandType::Close, nullptr, nullptr},
+};
+
+constexpr PathCommandDef kFlowInternalStorageLinesCommands[] = {
+    {CommandType::MoveTo, "1", "0"},
+    {CommandType::LineTo, "1", "8"},
+    {CommandType::MoveTo, "0", "1"},
+    {CommandType::LineTo, "8", "1"},
+};
+
+constexpr PathDef kFlowInternalStoragePaths[] = {
+    {1.0, 1.0, kFlowInternalStorageRectCommands, int(std::size(kFlowInternalStorageRectCommands))},
+    {8.0, 8.0, kFlowInternalStorageLinesCommands, int(std::size(kFlowInternalStorageLinesCommands))}
+};
+
+constexpr PresetSpec kPresetSpecs[] = {
+    {"rightArrow", kRightArrowFormulas, int(std::size(kRightArrowFormulas)), kRightArrowPaths, int(std::size(kRightArrowPaths))},
+    {"leftRightArrow", kLeftRightArrowFormulas, int(std::size(kLeftRightArrowFormulas)), kLeftRightArrowPaths, int(std::size(kLeftRightArrowPaths))},
+    {"notchedRightArrow", kNotchedRightArrowFormulas, int(std::size(kNotchedRightArrowFormulas)), kNotchedRightArrowPaths, int(std::size(kNotchedRightArrowPaths))},
+    {"flowChartManualInput", nullptr, 0, kFlowManualInputPaths, int(std::size(kFlowManualInputPaths))},
+    {"flowChartOffpageConnector", nullptr, 0, kFlowOffpageConnectorPaths, int(std::size(kFlowOffpageConnectorPaths))},
+    {"flowChartPreparation", nullptr, 0, kFlowPreparationPaths, int(std::size(kFlowPreparationPaths))},
+    {"flowChartProcess", nullptr, 0, kFlowProcessPaths, int(std::size(kFlowProcessPaths))},
+    {"flowChartDecision", nullptr, 0, kDiamondPaths, int(std::size(kDiamondPaths))},
+    {"flowChartInputOutput", nullptr, 0, kParallelogramPaths, int(std::size(kParallelogramPaths))},
+    {"diamond", nullptr, 0, kDiamondPaths, int(std::size(kDiamondPaths))},
+    {"parallelogram", nullptr, 0, kParallelogramPaths, int(std::size(kParallelogramPaths))},
+    {"trapezoid", nullptr, 0, kTrapezoidPaths, int(std::size(kTrapezoidPaths))},
+    {"hexagon", nullptr, 0, kHexagonPaths, int(std::size(kHexagonPaths))},
+    {"pentagon", nullptr, 0, kPentagonPaths, int(std::size(kPentagonPaths))},
+    {"octagon", nullptr, 0, kOctagonPaths, int(std::size(kOctagonPaths))},
+    {"quadArrow", kQuadArrowFormulas, int(std::size(kQuadArrowFormulas)), kQuadArrowPaths, int(std::size(kQuadArrowPaths))},
+    {"wedgeRectCallout", kWedgeRectCalloutFormulas, int(std::size(kWedgeRectCalloutFormulas)), kWedgeRectCalloutPaths, int(std::size(kWedgeRectCalloutPaths))},
+    {"flowChartExtract", nullptr, 0, kFlowExtractPaths, int(std::size(kFlowExtractPaths))},
+    {"flowChartMerge", nullptr, 0, kFlowMergePaths, int(std::size(kFlowMergePaths))},
+    {"flowChartCollate", nullptr, 0, kFlowCollatePaths, int(std::size(kFlowCollatePaths))},
+    {"flowChartSort", nullptr, 0, kFlowSortPaths, int(std::size(kFlowSortPaths))},
+    {"flowChartDocument", kFlowDocumentFormulas, int(std::size(kFlowDocumentFormulas)), kFlowDocumentPaths, int(std::size(kFlowDocumentPaths))},
+    {"flowChartPredefinedProcess", nullptr, 0, kFlowPredefinedProcessPaths, int(std::size(kFlowPredefinedProcessPaths))},
+    {"flowChartInternalStorage", nullptr, 0, kFlowInternalStoragePaths, int(std::size(kFlowInternalStoragePaths))},
+};
+
+const PresetSpec *findPresetSpec(const QString &presetName)
+{
+    for (const PresetSpec &spec : kPresetSpecs) {
+        if (presetName == QString::fromLatin1(spec.name)) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+namespace ShapeOoxmlPresetGeometry {
+
+bool supportsPreset(const QString &presetName)
+{
+    return findPresetSpec(presetName) != nullptr;
+}
+
+QPainterPath build(const QString &presetName, const QRectF &rect, const QVariantMap &props)
+{
+    if (const PresetSpec *spec = findPresetSpec(presetName); spec != nullptr) {
+        return buildPresetPath(*spec, rect, props);
+    }
+    return QPainterPath();
+}
+
+} // namespace ShapeOoxmlPresetGeometry

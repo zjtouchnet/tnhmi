@@ -1,0 +1,818 @@
+#include "workspace/PagePropertiesDialog.h"
+
+#include "common/RightLevelCatalog.h"
+#include "common/CommonPictureCatalog.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/PageDocument.h"
+#include "document/SourceProjectStorage.h"
+#include "document/ProjectDocument.h"
+#include "editor/SciScriptEditor.h"
+#include "workspace/HmiPictureSelectDialog.h"
+#include "resource/HmiPictureRepository.h"
+
+#include <QCheckBox>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QCryptographicHash>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QFrame>
+#include <QFont>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
+#include <QJsonDocument>
+#include <QPainter>
+#include <QPixmap>
+#include <QPushButton>
+#include <QSizePolicy>
+#include <QSpinBox>
+#include <QTabWidget>
+#include <QTemporaryDir>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <QWidgetAction>
+
+namespace {
+
+constexpr int kCompactColorButtonWidth = 60;
+constexpr int kCompactColorButtonHeight = 24;
+constexpr int kCompactColorContentWidth = 52;
+constexpr int kCompactColorContentHeight = 16;
+constexpr int kCompactColorSwatchWidth = 52;
+constexpr int kCompactColorSwatchHeight = 16;
+constexpr int kDefaultUserTimerIntervalMs = 1000;
+constexpr int kMinimumUserTimerIntervalMs = 100;
+constexpr int kMaximumUserTimerIntervalMs = 86400000;
+constexpr int kMinimumPageDimension = 40;
+constexpr int kMaximumPageDimension = 20000;
+constexpr int kMaximumGeneratedBackgroundEdge = 4096;
+const QString kCommonBackgroundGroup = QStringLiteral("normal.background");
+
+QSize boundedBackgroundRasterSize(const QSize &pageSize)
+{
+    QSize result = pageSize.expandedTo(QSize(1, 1));
+    if (result.width() <= kMaximumGeneratedBackgroundEdge
+        && result.height() <= kMaximumGeneratedBackgroundEdge) {
+        return result;
+    }
+    result.scale(kMaximumGeneratedBackgroundEdge,
+                 kMaximumGeneratedBackgroundEdge,
+                 Qt::KeepAspectRatio);
+    return result;
+}
+
+QString saveCommonPictureBackground(const QVariantMap &selection,
+                                    const QSize &pageSize,
+                                    QString *errorMessage)
+{
+    if (!CommonPictureCatalog::isCommonPictureLibrary(selection)) {
+        return HmiPictureSelectDialog::primaryImageSource(selection);
+    }
+
+    const QVariantMap state = CommonPictureCatalog::resolveState(selection);
+    const QPixmap pixmap = CommonPictureCatalog::renderPreviewPixmap(
+        CommonPictureCatalog::categoryForState(selection, state),
+        CommonPictureCatalog::groupForState(selection, state),
+        CommonPictureCatalog::resolvedStateOptions(selection, state),
+        boundedBackgroundRasterSize(pageSize),
+        1.0);
+    if (pixmap.isNull()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QObject::tr("Unable to render the selected Common Pic background.");
+        }
+        return QString();
+    }
+
+    const QByteArray selectionJson = QJsonDocument::fromVariant(selection).toJson(QJsonDocument::Compact);
+    const QString digest = QString::fromLatin1(
+        QCryptographicHash::hash(selectionJson, QCryptographicHash::Sha256).toHex().left(16));
+    const QString stableFileName = QStringLiteral("common_background_%1.png").arg(digest);
+
+    HmiPictureRepository repository;
+    QString dirId;
+    int rowIndex = -1;
+    if (repository.locatePicture(stableFileName, &dirId, &rowIndex, nullptr)) {
+        return stableFileName;
+    }
+
+    QString repositoryError;
+    dirId = repository.ensureFolder(QStringLiteral("page_background"), &repositoryError);
+    if (dirId.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = repositoryError;
+        return QString();
+    }
+
+    QTemporaryDir temporaryDir;
+    if (!temporaryDir.isValid()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QObject::tr("Unable to create a temporary folder for the background image.");
+        }
+        return QString();
+    }
+    const QString temporaryFile = temporaryDir.filePath(stableFileName);
+    if (!pixmap.save(temporaryFile, "PNG")) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QObject::tr("Unable to save the generated background image.");
+        }
+        return QString();
+    }
+
+    HmiPictureImportRequest request;
+    request.resourceKey = QStringLiteral("common-background:%1").arg(digest);
+    request.sourceFilePath = temporaryFile;
+    request.dirId = dirId;
+    request.stableFileName = stableFileName;
+    request.info = QStringLiteral("Common Pic page background");
+    request.reuseExisting = true;
+    QVector<HmiPictureImportResult> results;
+    if (!repository.importPicturesAtomically({request}, &results, &repositoryError)
+        || results.size() != 1) {
+        if (errorMessage != nullptr) *errorMessage = repositoryError;
+        return QString();
+    }
+    return results.first().fileName;
+}
+
+bool isTransparentColorText(const QString &text)
+{
+    return text.trimmed().compare(QStringLiteral("transparent"), Qt::CaseInsensitive) == 0;
+}
+
+QString colorSelectionText(const QColor &color)
+{
+    if (!color.isValid()) {
+        return QString();
+    }
+    return color.alpha() == 0 ? QStringLiteral("transparent") : color.name(QColor::HexRgb);
+}
+
+void paintCheckerSwatch(QPainter *painter, const QRect &rect)
+{
+    const QColor light(QStringLiteral("#F3F4F6"));
+    const QColor dark(QStringLiteral("#D1D5DB"));
+    const int cell = qMax(4, rect.height() / 2);
+    for (int y = rect.top(); y < rect.bottom() + 1; y += cell) {
+        for (int x = rect.left(); x < rect.right() + 1; x += cell) {
+            painter->fillRect(QRect(x, y, cell, cell),
+                              (((x - rect.left()) / cell) + ((y - rect.top()) / cell)) % 2 == 0 ? light : dark);
+        }
+    }
+}
+
+void paintColorChip(QPainter *painter, const QRect &rect, const QString &text)
+{
+    painter->setPen(QPen(QColor(QStringLiteral("#9CA3AF")), 1.0));
+    if (isTransparentColorText(text)) {
+        paintCheckerSwatch(painter, rect);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0);
+        painter->setPen(QPen(QColor(QStringLiteral("#DC2626")), 1.5));
+        painter->drawLine(QPointF(rect.left() + 2.0, rect.bottom() - 1.0),
+                          QPointF(rect.right() - 1.0, rect.top() + 2.0));
+        return;
+    }
+
+    const QColor color(text.trimmed());
+    if (color.isValid()) {
+        painter->setBrush(color);
+        painter->drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0);
+        return;
+    }
+
+    paintCheckerSwatch(painter, rect);
+    painter->setBrush(Qt::NoBrush);
+    painter->drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 2.0, 2.0);
+}
+
+QWidget *createColorPickerRow(QWidget *parent, QLineEdit *edit)
+{
+    auto *rowWidget = new QWidget(parent);
+    auto *rowLayout = new QHBoxLayout(rowWidget);
+    rowLayout->setContentsMargins(0, 0, 0, 0);
+    rowLayout->setSpacing(0);
+
+    edit->setParent(rowWidget);
+    edit->setReadOnly(true);
+    edit->setPlaceholderText(QStringLiteral("#FFFFFF"));
+    edit->hide();
+
+    auto *button = new QToolButton(rowWidget);
+    button->setPopupMode(QToolButton::InstantPopup);
+    button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    button->setFocusPolicy(Qt::NoFocus);
+    button->setFixedSize(UiScale::size(kCompactColorButtonWidth, kCompactColorButtonHeight, rowWidget));
+    button->setStyleSheet(QStringLiteral(
+        "QToolButton {"
+        " border: 1px solid #C9D5E4;"
+        " border-radius: 4px;"
+        " background: #FFFFFF;"
+        " padding: 0px;"
+        "}"
+        "QToolButton:hover {"
+        " border-color: #94A3B8;"
+        " background: #F8FAFC;"
+        "}"
+        "QToolButton::menu-indicator {"
+        " image: none;"
+        " width: 0px;"
+        " height: 0px;"
+        "}"));
+
+    const auto updatePreview = [button](const QString &text) {
+        const QSize iconSize = UiScale::size(kCompactColorContentWidth, kCompactColorContentHeight, button);
+        QPixmap pixmap(iconSize);
+        pixmap.fill(Qt::transparent);
+
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRect swatchRect(0, 0, iconSize.width(), iconSize.height());
+        paintColorChip(&painter, swatchRect, text);
+        painter.end();
+
+        const QColor color(text.trimmed());
+        button->setProperty("selectedColor",
+                            isTransparentColorText(text) ? QStringLiteral("transparent")
+                                                         : (color.isValid() ? color.name(QColor::HexRgb) : QString()));
+        button->setIcon(QIcon(pixmap));
+        button->setIconSize(UiScale::size(kCompactColorContentWidth, kCompactColorContentHeight, button));
+        button->setToolTip(isTransparentColorText(text) ? trs("Transparent")
+                                                        : (color.isValid() ? color.name(QColor::HexRgb) : trs("Select Color")));
+    };
+
+    QObject::connect(edit, &QLineEdit::textChanged, rowWidget, updatePreview);
+    auto *menu = new QMenu(button);
+    menu->setStyleSheet(QStringLiteral(
+        "QMenu {"
+        " background: #FFFFFF;"
+        " border: 1px solid #D0D7DE;"
+        " border-radius: 8px;"
+        " padding: 6px;"
+        "}"));
+
+    auto *panel = new QWidget(menu);
+    auto *panelLayout = new QVBoxLayout(panel);
+    panelLayout->setContentsMargins(QMargins(UiScale::px(6, panel),
+                                             UiScale::px(6, panel),
+                                             UiScale::px(6, panel),
+                                             UiScale::px(6, panel)));
+    panelLayout->setSpacing(UiScale::px(6, panel));
+
+    auto *transparentButton = new QPushButton(trs("Transparent"), panel);
+    transparentButton->setCursor(Qt::PointingHandCursor);
+    transparentButton->setIcon(button->icon());
+    transparentButton->setStyleSheet(QStringLiteral(
+        "QPushButton {"
+        " text-align: left;"
+        " border: none;"
+        " padding: 0px 4px 6px 0px;"
+        " color: #374151;"
+        " background: transparent;"
+        "}"
+        "QPushButton:hover {"
+        " color: #111827;"
+        "}"));
+    QObject::connect(transparentButton, &QPushButton::clicked, menu, [menu, edit]() {
+        edit->setText(QStringLiteral("transparent"));
+        menu->close();
+    });
+    panelLayout->addWidget(transparentButton);
+
+    const QVector<QVector<QColor>> paletteRows = {
+        {QColor("#000000"), QColor("#1F1F1F"), QColor("#3C3C3C"), QColor("#595959"), QColor("#7F7F7F"), QColor("#A5A5A5"), QColor("#D9D9D9"), QColor("#F3F4F6"), QColor("#FFFFFF"), QColor("#E7E6E6")},
+        {QColor("#0F172A"), QColor("#1D4ED8"), QColor("#4338CA"), QColor("#7C3AED"), QColor("#BE123C"), QColor("#DC2626"), QColor("#EA580C"), QColor("#CA8A04"), QColor("#65A30D"), QColor("#0F766E")},
+        {QColor("#111827"), QColor("#2563EB"), QColor("#4F46E5"), QColor("#9333EA"), QColor("#DB2777"), QColor("#EF4444"), QColor("#F97316"), QColor("#EAB308"), QColor("#84CC16"), QColor("#14B8A6")},
+        {QColor("#374151"), QColor("#60A5FA"), QColor("#818CF8"), QColor("#C084FC"), QColor("#F472B6"), QColor("#F87171"), QColor("#FB923C"), QColor("#FACC15"), QColor("#A3E635"), QColor("#2DD4BF")},
+        {QColor("#6B7280"), QColor("#93C5FD"), QColor("#A5B4FC"), QColor("#D8B4FE"), QColor("#F9A8D4"), QColor("#FCA5A5"), QColor("#FDBA74"), QColor("#FDE047"), QColor("#BEF264"), QColor("#5EEAD4")},
+        {QColor("#9CA3AF"), QColor("#BFDBFE"), QColor("#C7D2FE"), QColor("#E9D5FF"), QColor("#FBCFE8"), QColor("#FECACA"), QColor("#FED7AA"), QColor("#FEF08A"), QColor("#D9F99D"), QColor("#99F6E4")}
+    };
+    auto *grid = new QGridLayout();
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(UiScale::px(4, panel));
+    grid->setVerticalSpacing(UiScale::px(4, panel));
+    for (int row = 0; row < paletteRows.size(); ++row) {
+        for (int column = 0; column < paletteRows.at(row).size(); ++column) {
+            const QColor color = paletteRows.at(row).at(column);
+            auto *swatch = new QToolButton(panel);
+            swatch->setFixedSize(UiScale::size(18, 18, panel));
+            swatch->setStyleSheet(QStringLiteral(
+                "QToolButton {"
+                " border: 1px solid #CBD5E1;"
+                " border-radius: 2px;"
+                " background: %1;"
+                " padding: 0px;"
+                "}"
+                "QToolButton:hover {"
+                " border-color: #2563EB;"
+                "}"
+                "QToolButton:pressed {"
+                " border-color: #1D4ED8;"
+                "}").arg(color.name(QColor::HexRgb)));
+            QObject::connect(swatch, &QToolButton::clicked, menu, [menu, edit, color]() {
+                edit->setText(color.name(QColor::HexRgb));
+                menu->close();
+            });
+            grid->addWidget(swatch, row, column);
+        }
+    }
+    panelLayout->addLayout(grid);
+
+    auto *moreColorsButton = new QPushButton(trs("More Colors"), panel);
+    moreColorsButton->setCursor(Qt::PointingHandCursor);
+    moreColorsButton->setStyleSheet(QStringLiteral(
+        "QPushButton {"
+        " text-align: center;"
+        " border: none;"
+        " border-top: 1px solid #E5E7EB;"
+        " padding: 6px 4px 0px 4px;"
+        " color: #374151;"
+        " background: transparent;"
+        "}"
+        "QPushButton:hover {"
+        " color: #111827;"
+        "}"));
+    QObject::connect(moreColorsButton, &QPushButton::clicked, menu, [menu, parent, edit]() {
+        const QColor initial(edit->text().trimmed());
+        const QColor color = QColorDialog::getColor(initial.isValid() ? initial : QColor(Qt::white),
+                                                    parent,
+                                                    trs("More Colors"),
+                                                    QColorDialog::ShowAlphaChannel);
+        if (color.isValid()) {
+            edit->setText(colorSelectionText(color));
+        }
+        menu->close();
+    });
+    panelLayout->addWidget(moreColorsButton);
+
+    auto *action = new QWidgetAction(menu);
+    action->setDefaultWidget(panel);
+    menu->addAction(action);
+    button->setMenu(menu);
+
+    rowLayout->addWidget(button);
+    rowWidget->setFixedWidth(button->width());
+    updatePreview(edit->text());
+    return rowWidget;
+}
+
+SciScriptEditor *createEditor(QWidget *parent, int minHeight)
+{
+    auto *editor = new SciScriptEditor(parent);
+    editor->setDisplayMode(SciScriptEditor::DisplayMode::CompactScript);
+    editor->setMinimumHeight(UiScale::px(minHeight, parent));
+    return editor;
+}
+
+QWidget *createLifecycleScriptPage(QWidget *parent,
+                                   const QString &description,
+                                   QCheckBox *enableCheck,
+                                   SciScriptEditor *editor,
+                                   QWidget *settingsRow = nullptr)
+{
+    auto *page = new QWidget(parent);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(UiScale::px(12, page),
+                               UiScale::px(12, page),
+                               UiScale::px(12, page),
+                               UiScale::px(12, page));
+    layout->setSpacing(UiScale::px(8, page));
+
+    auto *descriptionLabel = new QLabel(description, page);
+    descriptionLabel->setWordWrap(true);
+
+    editor->setParent(page);
+
+    layout->addWidget(descriptionLabel);
+    if (settingsRow != nullptr) {
+        settingsRow->setParent(page);
+        layout->addWidget(settingsRow);
+    } else {
+        enableCheck->setParent(page);
+        layout->addWidget(enableCheck);
+    }
+    layout->addWidget(editor, 1);
+    return page;
+}
+
+} // namespace
+
+PagePropertiesDialog::PagePropertiesDialog(PageDocument *document, QWidget *parent)
+    : QDialog(parent)
+    , m_document(document)
+{
+    QFont dialogFont = font();
+    dialogFont.setPointSize(9);
+    setFont(dialogFont);
+    buildUi();
+    loadFromDocument(document);
+}
+
+void PagePropertiesDialog::applyToDocument(PageDocument *document) const
+{
+    if (document == nullptr) {
+        return;
+    }
+
+    document->setDisplayName(m_pageNameEdit->text().trimmed());
+    document->setUiCode(m_uiCodeEdit->text().trimmed());
+    document->setWindowTitleText(m_pageTitleEdit->text().trimmed());
+    document->setShowTitle(m_showTitleCheck->isChecked());
+    document->setTitleAlign(m_titleAlignCombo->currentData().toString());
+    document->setBackgroundFillType(m_fillTypeCombo->currentData().toString());
+    document->setBackgroundColor(m_backgroundColorEdit->text().trimmed());
+    document->setBackgroundImage(m_backgroundImageEdit->text().trimmed());
+    document->setBackgroundImageMode(m_backgroundImageModeCombo->currentData().toString());
+    document->setBackgroundOpacity(m_backgroundOpacitySpin->value());
+    document->setTopMost(m_topMostCheck->isChecked());
+    document->setRightLevel(m_rightLevelCombo->currentData().toInt());
+    document->setLauncherVisible(m_launcherVisibleCheck->isChecked());
+    document->setLauncherIcon(m_launcherIconEdit->text().trimmed());
+    document->setLauncherOrder(m_launcherOrderSpin->value());
+    document->setPageSize(QSizeF(m_widthSpin->value(), m_heightSpin->value()));
+    PageLifecycleConfig lifecycleConfig = document->pageLifecycleConfig();
+    lifecycleConfig.enableInitScript = m_enableInitScriptCheck->isChecked();
+    lifecycleConfig.enableEndScript = m_enableEndScriptCheck->isChecked();
+    lifecycleConfig.enableUserTimer = m_enableUserTimerCheck->isChecked();
+    lifecycleConfig.userTimerIntervalMs = m_userTimerIntervalSpin->value();
+    lifecycleConfig.initScript = m_initScriptEdit->toPlainText();
+    lifecycleConfig.endScript = m_endScriptEdit->toPlainText();
+    lifecycleConfig.userTimerScript = m_userTimerScriptEdit->toPlainText();
+    document->setPageLifecycleConfig(lifecycleConfig);
+}
+
+void PagePropertiesDialog::buildUi()
+{
+    setWindowTitle(trs("Page Properties"));
+    resize(UiScale::dialogSize(620, 720, this));
+
+    auto *layout = new QVBoxLayout(this);
+
+    auto *hintLabel = new QLabel(trs("Configure current page display, background, and lifecycle scripts."), this);
+    hintLabel->setWordWrap(true);
+
+    m_pageNameEdit = new QLineEdit(this);
+    m_uiCodeEdit = new QLineEdit(this);
+    m_pageTitleEdit = new QLineEdit(this);
+    m_showTitleCheck = new QCheckBox(trs("Show Page Title"), this);
+    m_titleAlignCombo = new QComboBox(this);
+    m_titleAlignCombo->addItem(trs("Left"), QStringLiteral("left"));
+    m_titleAlignCombo->addItem(trs("Center"), QStringLiteral("center"));
+    m_titleAlignCombo->addItem(trs("Right"), QStringLiteral("right"));
+
+    m_fillTypeCombo = new QComboBox(this);
+    m_fillTypeCombo->addItem(trs("None"), QStringLiteral("none"));
+    m_fillTypeCombo->addItem(trs("Color Fill"), QStringLiteral("color"));
+    m_fillTypeCombo->addItem(trs("Image Fill"), QStringLiteral("image"));
+
+    m_backgroundColorEdit = new QLineEdit(this);
+    m_backgroundImageEdit = new QLineEdit(this);
+    m_backgroundImageEdit->setPlaceholderText(trs("File name only"));
+    m_backgroundImageModeCombo = new QComboBox(this);
+    m_backgroundImageModeCombo->addItem(trs("Stretch"), QStringLiteral("stretch"));
+    m_backgroundImageModeCombo->addItem(trs("Contain"), QStringLiteral("contain"));
+    m_backgroundImageModeCombo->addItem(trs("Cover"), QStringLiteral("cover"));
+    m_backgroundImageModeCombo->addItem(trs("Tile"), QStringLiteral("tile"));
+    m_backgroundImageModeCombo->addItem(trs("Center"), QStringLiteral("center"));
+    m_backgroundOpacitySpin = new QDoubleSpinBox(this);
+    m_backgroundOpacitySpin->setRange(0.0, 1.0);
+    m_backgroundOpacitySpin->setDecimals(2);
+    m_backgroundOpacitySpin->setSingleStep(0.05);
+    m_backgroundOpacitySpin->setValue(1.0);
+    m_backgroundOpacitySpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_backgroundOpacitySpin->setFixedWidth(m_backgroundOpacitySpin->sizeHint().width());
+
+    m_topMostCheck = new QCheckBox(trs("Always On Top"), this);
+    m_rightLevelCombo = new QComboBox(this);
+    populateRightLevelCombo(m_rightLevelCombo);
+    m_launcherVisibleCheck = new QCheckBox(trs("Show In PAD Launcher"), this);
+    m_launcherIconEdit = new QLineEdit(this);
+    m_launcherIconEdit->setReadOnly(true);
+    m_launcherIconEdit->setPlaceholderText(trs("Optional"));
+    m_launcherOrderSpin = new QSpinBox(this);
+    m_launcherOrderSpin->setRange(0, 9999);
+
+    m_widthSpin = new QSpinBox(this);
+    m_widthSpin->setRange(kMinimumPageDimension, kMaximumPageDimension);
+    m_heightSpin = new QSpinBox(this);
+    m_heightSpin->setRange(kMinimumPageDimension, kMaximumPageDimension);
+    const int pageDimensionEditorWidth = qMax(m_widthSpin->sizeHint().width(),
+                                              m_heightSpin->sizeHint().width());
+    m_widthSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_widthSpin->setFixedWidth(pageDimensionEditorWidth);
+    m_heightSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_heightSpin->setFixedWidth(pageDimensionEditorWidth);
+
+    m_enableInitScriptCheck = new QCheckBox(trs("Enable"), this);
+    m_enableEndScriptCheck = new QCheckBox(trs("Enable"), this);
+    m_enableUserTimerCheck = new QCheckBox(trs("Enable"), this);
+    m_userTimerIntervalSpin = new QSpinBox(this);
+    m_userTimerIntervalSpin->setRange(kMinimumUserTimerIntervalMs, kMaximumUserTimerIntervalMs);
+    m_userTimerIntervalSpin->setSingleStep(100);
+    m_userTimerIntervalSpin->setValue(kDefaultUserTimerIntervalMs);
+    m_userTimerIntervalSpin->setSuffix(QStringLiteral(" ms"));
+    m_userTimerIntervalSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_userTimerIntervalSpin->setFixedWidth(m_userTimerIntervalSpin->sizeHint().width());
+    m_initScriptEdit = createEditor(this, 280);
+    m_endScriptEdit = createEditor(this, 280);
+    m_userTimerScriptEdit = createEditor(this, 280);
+
+    m_tabWidget = new QTabWidget(this);
+
+    auto *generalPage = new QWidget(m_tabWidget);
+    auto *generalLayout = new QFormLayout(generalPage);
+    generalLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    generalLayout->addRow(trs("Page Name"), m_pageNameEdit);
+    generalLayout->addRow(trs("ui_code"), m_uiCodeEdit);
+    generalLayout->addRow(trs("Page Title"), m_pageTitleEdit);
+    generalLayout->addRow(QString(), m_showTitleCheck);
+    generalLayout->addRow(trs("Title Align"), m_titleAlignCombo);
+    generalLayout->addRow(QString(), m_topMostCheck);
+    generalLayout->addRow(trs("Right Level"), m_rightLevelCombo);
+
+    auto *appearancePage = new QWidget(m_tabWidget);
+    auto *appearanceLayout = new QFormLayout(appearancePage);
+    appearanceLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto *backgroundImageRow = new QWidget(appearancePage);
+    auto *backgroundImageLayout = new QHBoxLayout(backgroundImageRow);
+    backgroundImageLayout->setContentsMargins(0, 0, 0, 0);
+    backgroundImageLayout->setSpacing(6);
+    auto *backgroundImageSelectButton = new QPushButton(trs("Select"), backgroundImageRow);
+    auto *backgroundImageClearButton = new QPushButton(trs("Clear"), backgroundImageRow);
+    backgroundImageLayout->addWidget(m_backgroundImageEdit, 1);
+    backgroundImageLayout->addWidget(backgroundImageSelectButton);
+    backgroundImageLayout->addWidget(backgroundImageClearButton);
+
+    appearanceLayout->addRow(trs("Background Fill"), m_fillTypeCombo);
+    auto *backgroundColorRow = new QWidget(appearancePage);
+    auto *backgroundColorLayout = new QHBoxLayout(backgroundColorRow);
+    backgroundColorLayout->setContentsMargins(0, 0, 0, 0);
+    backgroundColorLayout->setSpacing(UiScale::px(6, backgroundColorRow));
+    backgroundColorLayout->addWidget(createColorPickerRow(backgroundColorRow, m_backgroundColorEdit));
+    backgroundColorLayout->addStretch(1);
+    appearanceLayout->addRow(trs("Background Color"), backgroundColorRow);
+    appearanceLayout->addRow(trs("Background Image"), backgroundImageRow);
+    appearanceLayout->addRow(trs("Image Mode"), m_backgroundImageModeCombo);
+    auto *pageGeometryRow = new QWidget(appearancePage);
+    auto *pageGeometryLayout = new QHBoxLayout(pageGeometryRow);
+    pageGeometryLayout->setContentsMargins(0, 0, 0, 0);
+    pageGeometryLayout->setSpacing(UiScale::px(6, pageGeometryRow));
+    pageGeometryLayout->addWidget(m_backgroundOpacitySpin);
+    pageGeometryLayout->addWidget(new QLabel(trs("Page Width"), pageGeometryRow));
+    pageGeometryLayout->addWidget(m_widthSpin);
+    pageGeometryLayout->addWidget(new QLabel(trs("Page Height"), pageGeometryRow));
+    pageGeometryLayout->addWidget(m_heightSpin);
+    pageGeometryLayout->addStretch(1);
+    appearanceLayout->addRow(trs("Opacity"), pageGeometryRow);
+
+    auto *launcherPage = new QWidget(m_tabWidget);
+    auto *launcherLayout = new QFormLayout(launcherPage);
+    launcherLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto *launcherIconRow = new QWidget(launcherPage);
+    auto *launcherIconLayout = new QHBoxLayout(launcherIconRow);
+    launcherIconLayout->setContentsMargins(0, 0, 0, 0);
+    launcherIconLayout->setSpacing(6);
+    auto *launcherIconSelectButton = new QPushButton(trs("Select"), launcherIconRow);
+    auto *launcherIconClearButton = new QPushButton(trs("Clear"), launcherIconRow);
+    launcherIconLayout->addWidget(m_launcherIconEdit, 1);
+    launcherIconLayout->addWidget(launcherIconSelectButton);
+    launcherIconLayout->addWidget(launcherIconClearButton);
+    launcherLayout->addRow(QString(), m_launcherVisibleCheck);
+    launcherLayout->addRow(trs("Launcher Icon"), launcherIconRow);
+    launcherLayout->addRow(trs("Launcher Order"), m_launcherOrderSpin);
+    launcherLayout->addItem(new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding));
+
+    auto *initScriptPage = createLifecycleScriptPage(m_tabWidget,
+                                                     trs("Run this Lua script after the page finishes loading."),
+                                                     m_enableInitScriptCheck,
+                                                     m_initScriptEdit);
+    auto *endScriptPage = createLifecycleScriptPage(m_tabWidget,
+                                                    trs("Run this Lua script before the page closes. Return false or 0 to block closing."),
+                                                    m_enableEndScriptCheck,
+                                                    m_endScriptEdit);
+    auto *userTimerSettingsRow = new QWidget(m_tabWidget);
+    auto *userTimerSettingsLayout = new QHBoxLayout(userTimerSettingsRow);
+    userTimerSettingsLayout->setContentsMargins(0, 0, 0, 0);
+    userTimerSettingsLayout->setSpacing(UiScale::px(6, userTimerSettingsRow));
+    auto *userTimerIntervalLabel = new QLabel(trs("Cycle Interval"), userTimerSettingsRow);
+    m_enableUserTimerCheck->setParent(userTimerSettingsRow);
+    m_userTimerIntervalSpin->setParent(userTimerSettingsRow);
+    userTimerSettingsLayout->addWidget(m_enableUserTimerCheck);
+    userTimerSettingsLayout->addSpacing(UiScale::px(8, userTimerSettingsRow));
+    userTimerSettingsLayout->addWidget(userTimerIntervalLabel);
+    userTimerSettingsLayout->addWidget(m_userTimerIntervalSpin);
+    userTimerSettingsLayout->addStretch(1);
+    auto *userTimerScriptPage = createLifecycleScriptPage(m_tabWidget,
+                                                          trs("Run this Lua script on the page user timer. It is isolated from system timers."),
+                                                          m_enableUserTimerCheck,
+                                                          m_userTimerScriptEdit,
+                                                          userTimerSettingsRow);
+
+    m_tabWidget->addTab(generalPage, trs("General"));
+    m_tabWidget->addTab(appearancePage, trs("Appearance"));
+    m_tabWidget->addTab(launcherPage, trs("PAD Launcher"));
+    m_tabWidget->addTab(initScriptPage, trs("Init Script"));
+    m_tabWidget->addTab(endScriptPage, trs("End Script"));
+    m_tabWidget->addTab(userTimerScriptPage, trs("User Timer Script"));
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    if (QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok)) {
+        okButton->setText(trs("OK"));
+    }
+    if (QPushButton *cancelButton = m_buttonBox->button(QDialogButtonBox::Cancel)) {
+        cancelButton->setText(trs("Cancel"));
+    }
+
+    layout->addWidget(hintLabel);
+    layout->addWidget(m_tabWidget, 1);
+    layout->addWidget(m_buttonBox);
+
+    connect(m_pageNameEdit,
+            &QLineEdit::returnPressed,
+            this,
+            &PagePropertiesDialog::validateAndAccept);
+    connect(m_buttonBox, &QDialogButtonBox::accepted, this, &PagePropertiesDialog::validateAndAccept);
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_fillTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        updateBackgroundUiState();
+    });
+    connect(m_enableInitScriptCheck, &QCheckBox::toggled, this, [this](bool) {
+        updateLifecycleUiState();
+    });
+    connect(m_enableEndScriptCheck, &QCheckBox::toggled, this, [this](bool) {
+        updateLifecycleUiState();
+    });
+    connect(m_enableUserTimerCheck, &QCheckBox::toggled, this, [this](bool) {
+        updateLifecycleUiState();
+    });
+    connect(backgroundImageSelectButton, &QPushButton::clicked, this, [this]() {
+        const QString currentImage = m_backgroundImageEdit->text();
+        const QVariantMap pictureSelection = HmiPictureSelectDialog::choosePicture(
+            this,
+            QVariantMap(),
+            HmiPictureSelectDialog::FileFilter::AnyImage,
+            HmiPictureSelectDialog::LibraryScope::SystemAndCommon,
+            kCommonBackgroundGroup);
+        if (pictureSelection.isEmpty()) {
+            return;
+        }
+        QString errorMessage;
+        const QString selectedImage = saveCommonPictureBackground(
+            pictureSelection,
+            QSize(m_widthSpin->value(), m_heightSpin->value()),
+            &errorMessage);
+        if (selectedImage.isEmpty()) {
+            QMessageBox::warning(this,
+                                 trs("Select Picture"),
+                                 errorMessage.isEmpty()
+                                     ? trs("Unable to use the selected background image.")
+                                     : errorMessage);
+            m_backgroundImageEdit->setText(currentImage);
+            return;
+        }
+        m_backgroundImageEdit->setText(selectedImage);
+    });
+    connect(backgroundImageClearButton, &QPushButton::clicked, this, [this]() {
+        m_backgroundImageEdit->clear();
+    });
+    connect(launcherIconSelectButton, &QPushButton::clicked, this, [this]() {
+        const QString currentIcon = m_launcherIconEdit->text();
+        const QVariantMap selection = HmiPictureSelectDialog::choosePicture(
+            this, HmiPictureSelectDialog::buildSystemPictureSelection(currentIcon));
+        m_launcherIconEdit->setText(selection.isEmpty()
+            ? currentIcon : HmiPictureSelectDialog::primaryImageSource(selection));
+    });
+    connect(launcherIconClearButton, &QPushButton::clicked, this, [this]() {
+        m_launcherIconEdit->clear();
+    });
+
+    updateBackgroundUiState();
+    updateLifecycleUiState();
+}
+
+void PagePropertiesDialog::loadFromDocument(PageDocument *document)
+{
+    if (document == nullptr) {
+        return;
+    }
+
+    m_pageNameEdit->setText(document->displayName());
+    m_uiCodeEdit->setText(document->uiCode());
+    m_pageTitleEdit->setText(document->windowTitleText());
+    m_showTitleCheck->setChecked(document->showTitle());
+    const int titleAlignIndex = m_titleAlignCombo->findData(document->titleAlign());
+    m_titleAlignCombo->setCurrentIndex(titleAlignIndex >= 0 ? titleAlignIndex : 1);
+    const int fillIndex = m_fillTypeCombo->findData(document->backgroundFillType());
+    m_fillTypeCombo->setCurrentIndex(fillIndex >= 0 ? fillIndex : 1);
+    m_backgroundColorEdit->setText(document->backgroundColor());
+    m_backgroundImageEdit->setText(document->backgroundImage());
+    const int imageModeIndex = m_backgroundImageModeCombo->findData(document->backgroundImageMode());
+    m_backgroundImageModeCombo->setCurrentIndex(imageModeIndex >= 0 ? imageModeIndex : 0);
+    m_backgroundOpacitySpin->setValue(document->backgroundOpacity());
+    m_topMostCheck->setChecked(document->topMost());
+    const int rightLevelIndex = m_rightLevelCombo->findData(qBound(0, document->rightLevel(), 9));
+    m_rightLevelCombo->setCurrentIndex(rightLevelIndex >= 0 ? rightLevelIndex : 0);
+    m_launcherVisibleCheck->setChecked(document->launcherVisible());
+    m_launcherIconEdit->setText(document->launcherIcon());
+    m_launcherOrderSpin->setValue(document->launcherOrder());
+    m_widthSpin->setValue(int(document->pageSize().width()));
+    m_heightSpin->setValue(int(document->pageSize().height()));
+    const PageLifecycleConfig &lifecycleConfig = document->pageLifecycleConfig();
+    m_enableInitScriptCheck->setChecked(lifecycleConfig.enableInitScript);
+    m_enableEndScriptCheck->setChecked(lifecycleConfig.enableEndScript);
+    m_enableUserTimerCheck->setChecked(lifecycleConfig.enableUserTimer);
+    m_userTimerIntervalSpin->setValue(qBound(kMinimumUserTimerIntervalMs,
+                                             lifecycleConfig.userTimerIntervalMs,
+                                             kMaximumUserTimerIntervalMs));
+    m_initScriptEdit->setPlainText(lifecycleConfig.initScript);
+    m_endScriptEdit->setPlainText(lifecycleConfig.endScript);
+    m_userTimerScriptEdit->setPlainText(lifecycleConfig.userTimerScript);
+
+    updateBackgroundUiState();
+    updateLifecycleUiState();
+}
+
+void PagePropertiesDialog::updateBackgroundUiState()
+{
+    const QString fillType = m_fillTypeCombo->currentData().toString();
+    const bool useColor = (fillType == QStringLiteral("color"));
+    const bool useImage = (fillType == QStringLiteral("image"));
+    const bool useOpacity = useColor || useImage;
+
+    if (m_backgroundColorEdit != nullptr && m_backgroundColorEdit->parentWidget() != nullptr) {
+        m_backgroundColorEdit->parentWidget()->setEnabled(useColor);
+    }
+    m_backgroundColorEdit->setEnabled(useColor);
+    m_backgroundImageEdit->setEnabled(useImage);
+    m_backgroundImageModeCombo->setEnabled(useImage);
+    m_backgroundOpacitySpin->setEnabled(useOpacity);
+}
+
+void PagePropertiesDialog::updateLifecycleUiState()
+{
+    m_initScriptEdit->setEnabled(m_enableInitScriptCheck->isChecked());
+    m_endScriptEdit->setEnabled(m_enableEndScriptCheck->isChecked());
+    m_userTimerScriptEdit->setEnabled(m_enableUserTimerCheck->isChecked());
+    m_userTimerIntervalSpin->setEnabled(m_enableUserTimerCheck->isChecked());
+}
+
+void PagePropertiesDialog::validateAndAccept()
+{
+    const QString requestedUiCode = m_uiCodeEdit->text().trimmed();
+    if (requestedUiCode.isEmpty()) {
+        m_uiCodeEdit->setFocus();
+        QMessageBox::warning(
+            this, trs("Page Properties"), trs("Page UI code cannot be empty."));
+        return;
+    }
+    if (!SourceProjectStorage::isValidPageId(requestedUiCode)) {
+        m_uiCodeEdit->setFocus();
+        QMessageBox::warning(
+            this,
+            trs("Page Properties"),
+            trs("The UI code contains characters that cannot be used in a page file name."));
+        return;
+    }
+    const auto *projectDocument =
+        m_document != nullptr
+        ? qobject_cast<const ProjectDocument *>(m_document->parent())
+        : nullptr;
+    PageDocument *existing =
+        projectDocument != nullptr
+        ? projectDocument->findPageDocumentByUiCode(requestedUiCode)
+        : nullptr;
+    if (existing != nullptr && existing != m_document) {
+        m_uiCodeEdit->setFocus();
+        QMessageBox::warning(
+            this,
+            trs("Page Properties"),
+            trs("A page with this UI code already exists."));
+        return;
+    }
+
+    const auto validateScriptPage = [this](QCheckBox *enableCheck,
+                                           SciScriptEditor *editor) {
+        if (!enableCheck->isChecked() || !editor->toPlainText().trimmed().isEmpty()) {
+            return true;
+        }
+
+        if (QWidget *page = editor->parentWidget()) {
+            m_tabWidget->setCurrentWidget(page);
+        }
+        editor->setFocus();
+        QMessageBox::warning(this, trs("Page Properties"), trs("The enabled lifecycle script cannot be empty."));
+        return false;
+    };
+
+    if (!validateScriptPage(m_enableInitScriptCheck, m_initScriptEdit)
+        || !validateScriptPage(m_enableEndScriptCheck, m_endScriptEdit)
+        || !validateScriptPage(m_enableUserTimerCheck, m_userTimerScriptEdit)) {
+        return;
+    }
+
+    accept();
+}

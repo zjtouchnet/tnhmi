@@ -1,0 +1,498 @@
+#include "resource/AiCustomPictureService.h"
+
+#include "resource/HmiPictureRepository.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QHostInfo>
+#include <QImageReader>
+#include <QImageWriter>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QSvgRenderer>
+#include <QUrl>
+
+namespace {
+constexpr qint64 kMaximumBytes = 20 * 1024 * 1024;
+constexpr qint64 kMaximumPixels = 40 * 1000 * 1000;
+constexpr int kMaximumFrames = 120;
+
+QString slug(QString value)
+{
+    value = value.trimmed().toLower();
+    value.replace(QRegularExpression(QStringLiteral("[^a-z0-9]+")), QStringLiteral("-"));
+    value.remove(QRegularExpression(QStringLiteral("^-+|-+$")));
+    return value.left(48).isEmpty() ? QStringLiteral("picture") : value.left(48);
+}
+
+bool publicHttpUrl(const QUrl &url, QString *error)
+{
+    if (!url.isValid() || (url.scheme() != QStringLiteral("http")
+                           && url.scheme() != QStringLiteral("https"))
+        || url.host().isEmpty()) {
+        if (error) *error = QStringLiteral("Only absolute HTTP/HTTPS image URLs are allowed.");
+        return false;
+    }
+    const QHostInfo host = QHostInfo::fromName(url.host());
+    if (host.error() != QHostInfo::NoError || host.addresses().isEmpty()) {
+        if (error) *error = QStringLiteral("Image host could not be resolved.");
+        return false;
+    }
+    for (const QHostAddress &address : host.addresses()) {
+        if (address.isLoopback()
+            || address.isInSubnet(QHostAddress(QStringLiteral("10.0.0.0")), 8)
+            || address.isInSubnet(QHostAddress(QStringLiteral("172.16.0.0")), 12)
+            || address.isInSubnet(QHostAddress(QStringLiteral("192.168.0.0")), 16)
+            || address.isInSubnet(QHostAddress(QStringLiteral("169.254.0.0")), 16)
+            || address.isInSubnet(QHostAddress(QStringLiteral("fc00::")), 7)
+            || address.isInSubnet(QHostAddress(QStringLiteral("fe80::")), 10)) {
+            if (error) *error = QStringLiteral("Local, loopback, link-local, and private image hosts are forbidden.");
+            return false;
+        }
+    }
+    return true;
+}
+
+QString detectedExtension(const QByteArray &bytes)
+{
+    if (bytes.startsWith("\x89PNG\r\n\x1a\n")) return QStringLiteral("png");
+    if (bytes.startsWith("\xff\xd8\xff")) return QStringLiteral("jpg");
+    if (bytes.startsWith("GIF87a") || bytes.startsWith("GIF89a")) return QStringLiteral("gif");
+    if (bytes.startsWith("BM")) return QStringLiteral("bmp");
+    if (bytes.startsWith("RIFF") && bytes.mid(8, 4) == "WEBP") return QStringLiteral("webp");
+    const QByteArray head = bytes.left(4096).trimmed().toLower();
+    if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.contains("<svg"))) return QStringLiteral("svg");
+    return {};
+}
+
+QString mimeForExtension(const QString &extension)
+{
+    if (extension == QStringLiteral("svg")) return QStringLiteral("image/svg+xml");
+    if (extension == QStringLiteral("jpg")) return QStringLiteral("image/jpeg");
+    return QStringLiteral("image/") + extension;
+}
+
+bool normalizePictureFile(const QString &sourcePath,
+                          const AiCustomPictureValidation &sourceValidation,
+                          QString *normalizedPath,
+                          QString *errorMessage)
+{
+    const QFileInfo sourceInfo(sourcePath);
+    const QString targetExtension = sourceValidation.extension == QStringLiteral("svg")
+        ? QStringLiteral("svg") : QStringLiteral("png");
+    const QString target = QDir(sourceInfo.absolutePath()).filePath(
+        sourceInfo.completeBaseName() + QStringLiteral("_normalized.") + targetExtension);
+    QSaveFile output(target);
+    if (!output.open(QIODevice::WriteOnly)) {
+        if (errorMessage) *errorMessage = output.errorString();
+        return false;
+    }
+    if (sourceValidation.extension == QStringLiteral("svg")) {
+        QFile source(sourcePath);
+        if (!source.open(QIODevice::ReadOnly)) {
+            if (errorMessage) *errorMessage = source.errorString();
+            return false;
+        }
+        QString svg = QString::fromUtf8(source.readAll());
+        svg.remove(QRegularExpression(QStringLiteral(R"(<!--[\s\S]*?-->)")));
+        svg.remove(QRegularExpression(QStringLiteral(R"(<metadata\b[\s\S]*?</metadata\s*>)"),
+                                      QRegularExpression::CaseInsensitiveOption));
+        const QByteArray normalized = svg.toUtf8();
+        if (output.write(normalized) != normalized.size() || !output.commit()) {
+            if (errorMessage) *errorMessage = output.errorString();
+            return false;
+        }
+    } else {
+        QImageReader reader(sourcePath);
+        reader.setDecideFormatFromContent(true);
+        QImage image = reader.read();
+        if (image.isNull()) {
+            if (errorMessage) *errorMessage = reader.errorString();
+            return false;
+        }
+        for (const QString &key : image.textKeys()) image.setText(key, QString());
+        QImageWriter writer(&output, "PNG");
+        writer.setCompression(6);
+        if (!writer.write(image) || !output.commit()) {
+            if (errorMessage) *errorMessage = writer.errorString().isEmpty()
+                ? output.errorString() : writer.errorString();
+            return false;
+        }
+    }
+    if (normalizedPath) *normalizedPath = target;
+    return true;
+}
+}
+
+QJsonObject AiCustomPictureValidation::toJson() const
+{
+    return QJsonObject{{QStringLiteral("valid"), valid},
+                       {QStringLiteral("errorCode"), errorCode},
+                       {QStringLiteral("errorMessage"), errorMessage},
+                       {QStringLiteral("sha256"), sha256},
+                       {QStringLiteral("mimeType"), mimeType},
+                       {QStringLiteral("extension"), extension},
+                       {QStringLiteral("width"), width},
+                       {QStringLiteral("height"), height},
+                       {QStringLiteral("frameCount"), frameCount}};
+}
+
+QString AiCustomPictureService::catalogVersion()
+{
+    return QStringLiteral("tn-hmi-custom-catalog-v1");
+}
+
+QJsonObject AiCustomPictureService::schema()
+{
+    return QJsonObject{{QStringLiteral("schemaVersion"), QStringLiteral("tn-hmi-custom-picture-v1")},
+                       {QStringLiteral("catalogVersion"), catalogVersion()},
+                       {QStringLiteral("database"), QStringLiteral("hmi_picture.db")},
+                       {QStringLiteral("sharedRoot"), QStringLiteral("user_custom")},
+                       {QStringLiteral("projectSubfolderOptional"), true},
+                       {QStringLiteral("projectSubfolderPurpose"), QStringLiteral("browse-category-only")},
+                       {QStringLiteral("projectSubfolderIsIdentityBoundary"), false},
+                       {QStringLiteral("crossProjectContentReuse"), true},
+                       {QStringLiteral("stableFileName"), QStringLiteral("custom_<sha256[0:16]>_<semantic-slug>.<ext>")},
+                       {QStringLiteral("identity"), QStringLiteral("resourceKey+sha256")},
+                       {QStringLiteral("rasterNormalization"), QStringLiteral("metadata-stripped-png")},
+                       {QStringLiteral("animationNormalization"), QStringLiteral("first-frame-static")},
+                       {QStringLiteral("allowedSchemes"), QJsonArray{QStringLiteral("http"), QStringLiteral("https")}},
+                       {QStringLiteral("maximumBytes"), double(kMaximumBytes)},
+                       {QStringLiteral("maximumPixels"), double(kMaximumPixels)},
+                       {QStringLiteral("maximumFrames"), kMaximumFrames},
+                       {QStringLiteral("commonPicIdentityAllowed"), false}};
+}
+
+QString AiCustomPictureService::normalizedProjectFolderName(const QString &projectName)
+{
+    QString result = projectName.trimmed();
+    result.replace(QRegularExpression(QStringLiteral(R"([\\/:*?"<>|\x00-\x1f])")),
+                   QStringLiteral("_"));
+    result.remove(QRegularExpression(QStringLiteral(R"(^\.+|\.+$)")));
+    result = result.simplified().left(80).trimmed();
+    return result;
+}
+
+AiCustomPictureValidation AiCustomPictureService::validateFile(const QString &filePath)
+{
+    AiCustomPictureValidation result;
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        result.errorCode = QStringLiteral("custom_picture_unreadable");
+        result.errorMessage = file.errorString();
+        return result;
+    }
+    if (file.size() <= 0 || file.size() > kMaximumBytes) {
+        result.errorCode = QStringLiteral("custom_picture_size_rejected");
+        result.errorMessage = QStringLiteral("Picture must contain 1 to %1 bytes.").arg(kMaximumBytes);
+        return result;
+    }
+    const QByteArray bytes = file.readAll();
+    result.extension = detectedExtension(bytes);
+    if (result.extension.isEmpty()) {
+        result.errorCode = QStringLiteral("custom_picture_signature_rejected");
+        result.errorMessage = QStringLiteral("Picture signature is not a supported image format.");
+        return result;
+    }
+    result.sha256 = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    result.mimeType = mimeForExtension(result.extension);
+    if (result.extension == QStringLiteral("svg")) {
+        const QString svg = QString::fromUtf8(bytes);
+        static const QRegularExpression unsafe(QStringLiteral(
+            R"((<script\b|\bon[a-z]+\s*=|<!entity\b|\b(?:href|src)\s*=\s*["'](?:https?:|file:|data:text)|@font-face))"),
+            QRegularExpression::CaseInsensitiveOption);
+        if (unsafe.match(svg).hasMatch()) {
+            result.errorCode = QStringLiteral("custom_svg_unsafe");
+            result.errorMessage = QStringLiteral("SVG contains scripts, handlers, entities, or external resources.");
+            return result;
+        }
+        QSvgRenderer renderer(bytes);
+        if (!renderer.isValid() || !renderer.defaultSize().isValid()) {
+            result.errorCode = QStringLiteral("custom_picture_decode_failed");
+            result.errorMessage = QStringLiteral("SVG could not be decoded.");
+            return result;
+        }
+        result.width = renderer.defaultSize().width();
+        result.height = renderer.defaultSize().height();
+    } else {
+        QImageReader reader(filePath);
+        reader.setDecideFormatFromContent(true);
+        const QSize size = reader.size();
+        if (!size.isValid() || !reader.canRead()) {
+            result.errorCode = QStringLiteral("custom_picture_decode_failed");
+            result.errorMessage = reader.errorString();
+            return result;
+        }
+        result.width = size.width();
+        result.height = size.height();
+        result.frameCount = qMax(1, reader.imageCount());
+    }
+    if (qint64(result.width) * qint64(result.height) > kMaximumPixels
+        || result.frameCount > kMaximumFrames) {
+        result.errorCode = QStringLiteral("custom_picture_decode_limits_exceeded");
+        result.errorMessage = QStringLiteral("Picture exceeds pixel or animation-frame limits.");
+        return result;
+    }
+    result.valid = true;
+    return result;
+}
+
+bool AiCustomPictureService::downloadToStaging(const QString &urlText,
+                                               const QString &runId,
+                                               QString *filePath,
+                                               QJsonObject *receipt,
+                                               QString *errorCode,
+                                               QString *errorMessage)
+{
+    QUrl current(urlText);
+    QString validationError;
+    QByteArray content;
+    QString contentType;
+    QJsonArray redirects;
+    QNetworkAccessManager manager;
+    for (int redirect = 0; redirect <= 5; ++redirect) {
+        if (!publicHttpUrl(current, &validationError)) {
+            if (errorCode) *errorCode = QStringLiteral("custom_download_url_rejected");
+            if (errorMessage) *errorMessage = validationError;
+            return false;
+        }
+        QNetworkRequest request(current);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        request.setTransferTimeout(15000);
+        QNetworkReply *reply = manager.get(request);
+        QEventLoop loop;
+        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply]() {
+            if (reply->bytesAvailable() + reply->property("receivedBytes").toLongLong() > kMaximumBytes)
+                reply->abort();
+            else
+                reply->setProperty("receivedBytes", reply->property("receivedBytes").toLongLong() + reply->bytesAvailable());
+        });
+        loop.exec();
+        const QVariant redirectTarget = reply->attribute(QNetworkRequest::RedirectionTargetAttribute);
+        if (redirectTarget.isValid()) {
+            const QUrl next = current.resolved(redirectTarget.toUrl());
+            redirects.append(next.toString());
+            reply->deleteLater();
+            current = next;
+            continue;
+        }
+        if (reply->error() != QNetworkReply::NoError) {
+            if (errorCode) *errorCode = QStringLiteral("custom_download_failed");
+            if (errorMessage) *errorMessage = reply->errorString();
+            reply->deleteLater();
+            return false;
+        }
+        contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString().section(QLatin1Char(';'), 0, 0).trimmed().toLower();
+        content = reply->readAll();
+        reply->deleteLater();
+        break;
+    }
+    if (content.isEmpty() || content.size() > kMaximumBytes || !contentType.startsWith(QStringLiteral("image/"))) {
+        if (errorCode) *errorCode = QStringLiteral("custom_download_response_rejected");
+        if (errorMessage) *errorMessage = QStringLiteral("Downloaded response is empty, too large, or not an image MIME type.");
+        return false;
+    }
+    const QString directory = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+        .filePath(QStringLiteral("ai_custom_staging/%1").arg(slug(runId)));
+    if (!QDir().mkpath(directory)) {
+        if (errorCode) *errorCode = QStringLiteral("custom_staging_failed");
+        if (errorMessage) *errorMessage = QStringLiteral("Could not create controlled staging directory.");
+        return false;
+    }
+    const QString extension = detectedExtension(content);
+    const QString path = QDir(directory).filePath(QStringLiteral("download_%1.%2")
+        .arg(QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex().left(16)), extension));
+    QSaveFile output(path);
+    if (extension.isEmpty() || !output.open(QIODevice::WriteOnly) || output.write(content) != content.size() || !output.commit()) {
+        if (errorCode) *errorCode = QStringLiteral("custom_staging_failed");
+        if (errorMessage) *errorMessage = output.errorString();
+        return false;
+    }
+    const AiCustomPictureValidation originalValidation = validateFile(path);
+    if (!originalValidation.valid) {
+        QFile::remove(path);
+        if (errorCode) *errorCode = originalValidation.errorCode;
+        if (errorMessage) *errorMessage = originalValidation.errorMessage;
+        return false;
+    }
+    QString normalizedPath;
+    QString normalizationError;
+    if (!normalizePictureFile(path, originalValidation, &normalizedPath, &normalizationError)) {
+        QFile::remove(path);
+        if (errorCode) *errorCode = QStringLiteral("custom_picture_normalization_failed");
+        if (errorMessage) *errorMessage = normalizationError;
+        return false;
+    }
+    const AiCustomPictureValidation validation = validateFile(normalizedPath);
+    if (!validation.valid) {
+        QFile::remove(path);
+        QFile::remove(normalizedPath);
+        if (errorCode) *errorCode = validation.errorCode;
+        if (errorMessage) *errorMessage = validation.errorMessage;
+        return false;
+    }
+    QFile::remove(path);
+    if (filePath) *filePath = normalizedPath;
+    if (receipt) *receipt = QJsonObject{{QStringLiteral("url"), urlText},
+                                       {QStringLiteral("finalUrl"), current.toString()},
+                                       {QStringLiteral("redirects"), redirects},
+                                       {QStringLiteral("contentType"), contentType},
+                                        {QStringLiteral("stagedFilePath"), normalizedPath},
+                                        {QStringLiteral("originalSha256"), originalValidation.sha256},
+                                        {QStringLiteral("normalizedSha256"), validation.sha256},
+                                        {QStringLiteral("metadataSanitized"), true},
+                                        {QStringLiteral("sourceFrameCount"), originalValidation.frameCount},
+                                        {QStringLiteral("normalizedFrameCount"), validation.frameCount},
+                                        {QStringLiteral("validation"), validation.toJson()}};
+    return true;
+}
+
+bool AiCustomPictureService::importToSharedLibrary(const QString &filePath,
+                                                   const QString &semanticName,
+                                                   const QString &projectName,
+                                                   const QJsonObject &provenance,
+                                                   QJsonObject *resource,
+                                                   QString *errorCode,
+                                                   QString *errorMessage)
+{
+    const AiCustomPictureValidation validation = validateFile(filePath);
+    if (!validation.valid) {
+        if (errorCode) *errorCode = validation.errorCode;
+        if (errorMessage) *errorMessage = validation.errorMessage;
+        return false;
+    }
+    HmiPictureRepository repository;
+    QString databaseError;
+    const QString rootId = repository.ensureFolder(QStringLiteral("user_custom"), &databaseError);
+    if (rootId.isEmpty()) {
+        if (errorCode) *errorCode = QStringLiteral("custom_folder_failed");
+        if (errorMessage) *errorMessage = databaseError;
+        return false;
+    }
+    QString folderId = rootId;
+    const QString projectFolder = normalizedProjectFolderName(projectName);
+    if (!projectFolder.isEmpty()) {
+        folderId = repository.ensureChildFolder(rootId, projectFolder.left(80), &databaseError);
+        if (folderId.isEmpty()) {
+            if (errorCode) *errorCode = QStringLiteral("custom_folder_failed");
+            if (errorMessage) *errorMessage = databaseError;
+            return false;
+        }
+    }
+    const QString stableName = QStringLiteral("custom_%1_%2.%3")
+        .arg(validation.sha256.left(16), slug(semanticName), validation.extension);
+    HmiPictureImportRequest request;
+    request.resourceKey = QStringLiteral("custom:%1").arg(validation.sha256);
+    request.sourceFilePath = filePath;
+    request.dirId = folderId;
+    request.stableFileName = stableName;
+    request.info = QString::fromUtf8(QJsonDocument(provenance).toJson(QJsonDocument::Compact));
+    QVector<HmiPictureImportResult> imported;
+    if (!repository.importPicturesAtomically({request}, &imported, &databaseError) || imported.size() != 1) {
+        if (errorCode) *errorCode = QStringLiteral("custom_import_failed");
+        if (errorMessage) *errorMessage = databaseError;
+        return false;
+    }
+    const HmiPictureImportResult &saved = imported.first();
+    if (resource) *resource = QJsonObject{{QStringLiteral("resourceKey"), saved.resourceKey},
+                                         {QStringLiteral("fileId"), saved.fileId},
+                                         {QStringLiteral("fileName"), saved.fileName},
+                                         {QStringLiteral("folderId"), saved.dirId},
+                                         {QStringLiteral("folderPath"), projectFolder.isEmpty() ? QStringLiteral("user_custom") : QStringLiteral("user_custom/") + projectFolder},
+                                         {QStringLiteral("sha256"), saved.sha256},
+                                         {QStringLiteral("mimeType"), validation.mimeType},
+                                         {QStringLiteral("width"), validation.width},
+                                         {QStringLiteral("height"), validation.height},
+                                         {QStringLiteral("reused"), saved.reused},
+                                         {QStringLiteral("sourceKind"), provenance.value(QStringLiteral("sourceKind"))},
+                                         {QStringLiteral("sourceUrl"), provenance.value(QStringLiteral("sourceUrl"))},
+                                         {QStringLiteral("license"), provenance.value(QStringLiteral("license"))}};
+    return true;
+}
+
+bool AiCustomPictureService::validateStoredResource(const QString &fileName,
+                                                    const QString &expectedSha256,
+                                                    QJsonObject *resource,
+                                                    QString *errorMessage)
+{
+    HmiPictureRepository repository;
+    QString extension;
+    const QByteArray bytes = repository.loadPictureBytes(fileName, &extension, errorMessage);
+    if (bytes.isEmpty()) return false;
+    const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    if (!expectedSha256.trimmed().isEmpty() && sha != expectedSha256.trimmed().toLower()) {
+        if (errorMessage) *errorMessage = QStringLiteral("Stored custom picture SHA-256 does not match.");
+        return false;
+    }
+    const QPixmap pixmap = HmiPictureRepository::pixmapFromContent(bytes, extension);
+    if (pixmap.isNull()) {
+        if (errorMessage) *errorMessage = QStringLiteral("Stored custom picture cannot be decoded.");
+        return false;
+    }
+    QString folderId;
+    if (!repository.locatePicture(fileName, &folderId, nullptr, errorMessage)) return false;
+    if (resource) *resource = QJsonObject{{QStringLiteral("fileName"), fileName},
+                                         {QStringLiteral("folderId"), folderId},
+                                         {QStringLiteral("sha256"), sha},
+                                         {QStringLiteral("width"), pixmap.width()},
+                                         {QStringLiteral("height"), pixmap.height()},
+                                         {QStringLiteral("visible"), true}};
+    return true;
+}
+
+bool AiCustomPictureService::resolveStoredResourceKey(
+    const QString &resourceKey,
+    const QString &expectedSha256,
+    QJsonObject *resource,
+    QString *errorMessage)
+{
+    const QString key = resourceKey.trimmed().toLower();
+    const QString keySha = key.startsWith(QStringLiteral("custom:"))
+        ? key.mid(7) : QString();
+    static const QRegularExpression shaPattern(QStringLiteral("^[0-9a-f]{64}$"));
+    if (!shaPattern.match(keySha).hasMatch()) {
+        if (errorMessage) *errorMessage = QStringLiteral(
+            "Custom resourceKey must be custom:<64 lowercase hexadecimal SHA-256>.");
+        return false;
+    }
+    const QString expected = expectedSha256.trimmed().toLower();
+    if (!expected.isEmpty() && expected != keySha) {
+        if (errorMessage) *errorMessage = QStringLiteral(
+            "Custom resourceKey and expected SHA-256 do not match.");
+        return false;
+    }
+    HmiPictureRepository repository;
+    QString queryError;
+    const QString prefix = QStringLiteral("custom_") + keySha.left(16);
+    const HmiPicturePage candidates = repository.loadPictures(
+        {}, prefix, 1, 100, QString(), &queryError);
+    for (const HmiPictureRecord &candidate : candidates.records) {
+        if (!candidate.fileName.startsWith(prefix, Qt::CaseInsensitive)) continue;
+        QJsonObject resolved;
+        if (!validateStoredResource(candidate.fileName, keySha, &resolved, &queryError))
+            continue;
+        resolved.insert(QStringLiteral("resourceKey"), key);
+        resolved.insert(QStringLiteral("fileId"), candidate.fileId);
+        if (resource) *resource = resolved;
+        if (errorMessage) errorMessage->clear();
+        return true;
+    }
+    if (errorMessage) {
+        *errorMessage = queryError.isEmpty()
+            ? QStringLiteral("Custom resourceKey is not present in shared hmi_picture.db: %1")
+                  .arg(key)
+            : queryError;
+    }
+    return false;
+}

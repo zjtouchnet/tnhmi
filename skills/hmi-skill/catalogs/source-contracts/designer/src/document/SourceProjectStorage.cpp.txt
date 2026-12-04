@@ -1,0 +1,1135 @@
+#include "document/SourceProjectStorage.h"
+#include "document/SimulationConfigStorage.h"
+
+#include "document/CanonicalJson.h"
+#include "document/AcquisitionDocument.h"
+#include "document/DocumentCommandStack.h"
+#include "document/LuaSubDocument.h"
+#include "document/LuaTextEncoding.h"
+#include "document/PageDocument.h"
+#include "document/ProjectDocument.h"
+#include "document/ProjectStorage.h"
+#include "document/SourceProjectManifest.h"
+#include "document/SourceDeviceStorage.h"
+#include "document/SourceProjectDataDocument.h"
+#include "document/SourceProjectTransaction.h"
+#include "document/SourceProjectValidator.h"
+#include "document/VariableRepository.h"
+
+#include <QDir>
+#include <QDirIterator>
+#include <QFileInfo>
+#include <QFile>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSet>
+#include <QUuid>
+
+#include <algorithm>
+#include <functional>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) {
+        *errorMessage = message;
+    }
+    return false;
+}
+
+void applyLuaSourceProperties(LuaSubDocument *document,
+                              const QByteArray &bytes,
+                              const QString &encoding)
+{
+    if (document == nullptr) return;
+    document->setProperty("_sourceEncoding",
+                          encoding.isEmpty() ? QStringLiteral("utf-8") : encoding);
+    document->setProperty("_sourceEolMode", LuaTextEncoding::detectLineEnding(bytes));
+}
+
+bool encodeLuaSource(LuaSubDocument *document,
+                     const QString &filePath,
+                     QByteArray *bytes,
+                     QString *errorMessage)
+{
+    if (bytes == nullptr) return false;
+    const QString encoding = document != nullptr
+        ? document->property("_sourceEncoding").toString()
+        : QStringLiteral("utf-8");
+    bool encoded = false;
+    *bytes = LuaTextEncoding::encode(
+        document != nullptr ? document->scriptText() : QString(),
+        encoding,
+        &encoded);
+    return encoded || fail(
+        errorMessage,
+        QStringLiteral("Lua script %1 contains characters that cannot be saved as %2.")
+            .arg(filePath, encoding.isEmpty() ? QStringLiteral("UTF-8") : encoding.toUpper()));
+}
+
+bool writeBytes(const QString &filePath, const QByteArray &bytes, QString *errorMessage)
+{
+    if (!QDir().mkpath(QFileInfo(filePath).absolutePath())) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create directory: %1")
+                        .arg(QFileInfo(filePath).absolutePath()));
+    }
+    QSaveFile file(filePath);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot write %1: %2").arg(filePath, file.errorString()));
+    }
+    if (file.write(bytes) != bytes.size()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot write complete file %1: %2")
+                        .arg(filePath, file.errorString()));
+    }
+    if (!file.commit()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot publish %1: %2").arg(filePath, file.errorString()));
+    }
+    return true;
+}
+
+bool readBytes(const QString &filePath, QByteArray *bytes, QString *errorMessage)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot read %1: %2").arg(filePath, file.errorString()));
+    }
+    *bytes = file.readAll();
+    return true;
+}
+
+QByteArray preserveEquivalentJson(const QString &filePath,
+                                  const QByteArray &generatedBytes)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return generatedBytes;
+    }
+    const QByteArray existingBytes = file.readAll();
+    QJsonParseError existingError;
+    QJsonParseError generatedError;
+    const QJsonDocument existing =
+        QJsonDocument::fromJson(existingBytes, &existingError);
+    const QJsonDocument generated =
+        QJsonDocument::fromJson(generatedBytes, &generatedError);
+    if (existingError.error == QJsonParseError::NoError
+        && generatedError.error == QJsonParseError::NoError
+        && existing == generated) {
+        return existingBytes;
+    }
+    return generatedBytes;
+}
+
+bool writeJson(const QString &filePath, const QJsonObject &object, QString *errorMessage)
+{
+    return writeBytes(filePath, CanonicalJson::serialize(object), errorMessage);
+}
+
+bool writeInitialFiles(const QString &manifestFilePath,
+                       const SourceProjectManifest &manifest,
+                       const QSize &initialPageSize,
+                       QString *errorMessage)
+{
+    const QString pagesDirectory =
+        manifest.resolvePath(manifestFilePath, manifest.paths.pages);
+    const QString devicesDirectory =
+        manifest.resolvePath(manifestFilePath, manifest.paths.devices);
+    if (!QDir().mkpath(pagesDirectory) || !QDir().mkpath(devicesDirectory)) {
+        return fail(errorMessage, QStringLiteral("Cannot create source project directories."));
+    }
+
+    QJsonObject homePage;
+    homePage.insert(QStringLiteral("displayName"), QStringLiteral("Home"));
+    homePage.insert(QStringLiteral("ui_code"), manifest.homePageId);
+    const QSize pageSize =
+        initialPageSize.isValid() ? initialPageSize : QSize(1920, 1080);
+    homePage.insert(QStringLiteral("pageWidth"), pageSize.width());
+    homePage.insert(QStringLiteral("pageHeight"), pageSize.height());
+    homePage.insert(QStringLiteral("bindings"), QJsonArray());
+    homePage.insert(QStringLiteral("widgets"), QJsonArray());
+    if (!writeJson(QDir(pagesDirectory).filePath(manifest.homePageId + QStringLiteral(".tui")),
+                   homePage,
+                   errorMessage)
+        || !SimulationConfigStorage::save(manifestFilePath,
+                                          QJsonArray(),
+                                          errorMessage)) {
+        return false;
+    }
+    return true;
+}
+
+bool isSafePageId(const QString &pageId)
+{
+    return SourceProjectStorage::isValidPageId(pageId);
+}
+
+QJsonObject normalizePageIdentityForSourceFile(const QFileInfo &pageFile,
+                                               const QJsonObject &pageJson,
+                                               QString *storedUiCode = nullptr)
+{
+    QJsonObject normalizedJson = pageJson;
+    const QString embeddedUiCode =
+        pageJson.value(QStringLiteral("ui_code")).toString().trimmed();
+    if (storedUiCode != nullptr) {
+        *storedUiCode = embeddedUiCode;
+    }
+
+    const QString fileUiCode = pageFile.completeBaseName().trimmed();
+    if (!isSafePageId(fileUiCode)) {
+        return normalizedJson;
+    }
+
+    normalizedJson.insert(QStringLiteral("ui_code"), fileUiCode);
+    if (normalizedJson.contains(QStringLiteral("uiCode"))) {
+        normalizedJson.insert(QStringLiteral("uiCode"), fileUiCode);
+    }
+    if (normalizedJson.contains(QStringLiteral("pageKey"))) {
+        normalizedJson.insert(QStringLiteral("pageKey"), fileUiCode);
+    }
+
+    const QString displayName =
+        pageJson.value(QStringLiteral("displayName")).toString().trimmed();
+    if (displayName.isEmpty()
+        || (!embeddedUiCode.isEmpty()
+            && displayName.compare(embeddedUiCode, Qt::CaseInsensitive) == 0)) {
+        normalizedJson.insert(QStringLiteral("displayName"), fileUiCode);
+    }
+    return normalizedJson;
+}
+
+void sortPageFiles(QFileInfoList *pageFiles,
+                   const QDir &pagesDirectory,
+                   const QJsonObject &settings)
+{
+    if (pageFiles == nullptr) return;
+    QHash<QString, int> savedOrder;
+    const QJsonArray order = settings.value(QStringLiteral("pageOrder")).toArray();
+    for (int index = 0; index < order.size(); ++index) {
+        const QString path = QDir::fromNativeSeparators(order.at(index).toString().trimmed());
+        if (!path.isEmpty() && !savedOrder.contains(path.toCaseFolded())) {
+            savedOrder.insert(path.toCaseFolded(), index);
+        }
+    }
+    std::stable_sort(pageFiles->begin(), pageFiles->end(),
+                     [&pagesDirectory, &savedOrder](const QFileInfo &left, const QFileInfo &right) {
+        const QString leftPath = QDir::fromNativeSeparators(
+            pagesDirectory.relativeFilePath(left.absoluteFilePath()));
+        const QString rightPath = QDir::fromNativeSeparators(
+            pagesDirectory.relativeFilePath(right.absoluteFilePath()));
+        const int leftOrder = savedOrder.value(leftPath.toCaseFolded(), -1);
+        const int rightOrder = savedOrder.value(rightPath.toCaseFolded(), -1);
+        if (leftOrder >= 0 || rightOrder >= 0) {
+            if (leftOrder < 0) return false;
+            if (rightOrder < 0) return true;
+            if (leftOrder != rightOrder) return leftOrder < rightOrder;
+        }
+        return leftPath.compare(rightPath, Qt::CaseInsensitive) < 0;
+    });
+}
+
+void derivePageFoldersFromDisk(const QDir &pagesDirectory,
+                               QVector<PageFolderRecord> *folders,
+                               QHash<QString, QString> *folderIdsByPath)
+{
+    folders->clear();
+    folderIdsByPath->clear();
+    QSet<QString> directoryPaths;
+    QDirIterator directoryIterator(
+        pagesDirectory.absolutePath(),
+        QDir::Dirs | QDir::NoDotAndDotDot,
+        QDirIterator::Subdirectories);
+    while (directoryIterator.hasNext()) {
+        const QString path = QDir::fromNativeSeparators(
+            QDir::cleanPath(
+                pagesDirectory.relativeFilePath(directoryIterator.next())));
+        if (!path.isEmpty() && path != QStringLiteral(".")) {
+            directoryPaths.insert(path);
+        }
+    }
+
+    QStringList sortedPaths = directoryPaths.values();
+    std::sort(sortedPaths.begin(), sortedPaths.end(),
+              [](const QString &left, const QString &right) {
+        const int leftDepth = left.count(QLatin1Char('/'));
+        const int rightDepth = right.count(QLatin1Char('/'));
+        if (leftDepth != rightDepth) {
+            return leftDepth < rightDepth;
+        }
+        return left.compare(right, Qt::CaseInsensitive) < 0;
+    });
+
+    for (const QString &path : sortedPaths) {
+        const QString pathKey = path.toCaseFolded();
+        PageFolderRecord folder;
+        const QString parentPath = QDir::cleanPath(QFileInfo(path).path());
+        folder.folderName = QFileInfo(path).fileName();
+        folder.parentFolderId =
+            parentPath == QStringLiteral(".")
+            ? QString()
+            : folderIdsByPath->value(parentPath.toCaseFolded());
+        folder.folderId = QDir::fromNativeSeparators(path);
+        folder.sortIndex = folders->size() + 1;
+        folders->push_back(folder);
+        folderIdsByPath->insert(pathKey, folder.folderId);
+    }
+}
+
+bool copySourceDirectory(const QDir &sourceDirectory,
+                         const QDir &targetDirectory,
+                         const QString &sourceManifestFileName,
+                         QString *errorMessage)
+{
+    const QFileInfoList entries =
+        sourceDirectory.entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries, QDir::Name);
+    for (const QFileInfo &entry : entries) {
+        const QString name = entry.fileName();
+        if (sourceDirectory.absolutePath() == sourceDirectory.rootPath()) {
+            return fail(errorMessage, QStringLiteral("Refusing to clone a filesystem root."));
+        }
+        if (name == QStringLiteral(".git")
+            || name == QStringLiteral(".touchnet")
+            || name == QStringLiteral("build")
+            || (entry.isFile()
+                && (name.compare(sourceManifestFileName, Qt::CaseInsensitive) == 0
+                    || name.endsWith(QStringLiteral(".xdp"), Qt::CaseInsensitive)
+                    || name.endsWith(QStringLiteral(".xdp-wal"), Qt::CaseInsensitive)
+                    || name.endsWith(QStringLiteral(".xdp-shm"), Qt::CaseInsensitive)
+                    || name.endsWith(QStringLiteral(".xdp.build.json"),
+                                     Qt::CaseInsensitive)
+                    || name.endsWith(QStringLiteral(".xdp.runtime-ready.json"),
+                                     Qt::CaseInsensitive)))) {
+            continue;
+        }
+
+        const QString targetPath = targetDirectory.filePath(name);
+        if (entry.isDir()) {
+            if (!QDir().mkpath(targetPath)
+                || !copySourceDirectory(QDir(entry.absoluteFilePath()),
+                                        QDir(targetPath),
+                                        sourceManifestFileName,
+                                        errorMessage)) {
+                return false;
+            }
+            continue;
+        }
+        QByteArray bytes;
+        if (!readBytes(entry.absoluteFilePath(), &bytes, errorMessage)
+            || !writeBytes(targetPath, bytes, errorMessage)) {
+            return false;
+        }
+    }
+    return true;
+}
+}
+
+bool SourceProjectStorage::createProject(const QString &manifestFilePath,
+                                         const QString &projectId,
+                                         const QString &name,
+                                         const QString &displayName,
+                                         QString *errorMessage)
+{
+    return createProject(manifestFilePath,
+                         projectId,
+                         name,
+                         displayName,
+                         QSize(1920, 1080),
+                         errorMessage);
+}
+
+bool SourceProjectStorage::createProject(const QString &manifestFilePath,
+                                         const QString &projectId,
+                                         const QString &name,
+                                         const QString &displayName,
+                                         const QSize &initialPageSize,
+                                         QString *errorMessage)
+{
+    if (QFileInfo::exists(manifestFilePath)) {
+        return fail(errorMessage,
+                    QStringLiteral("TNP manifest already exists: %1").arg(manifestFilePath));
+    }
+
+    const SourceProjectManifest manifest =
+        SourceProjectManifest::createDefault(projectId, name, displayName);
+    if (!manifest.save(manifestFilePath, errorMessage)) {
+        return false;
+    }
+    return writeInitialFiles(manifestFilePath,
+                             manifest,
+                             initialPageSize,
+                             errorMessage);
+}
+
+bool SourceProjectStorage::loadProject(ProjectDocument *projectDocument,
+                                       const QString &manifestFilePath,
+                                       SourceProjectManifest *manifestOutput,
+                                       QString *errorMessage,
+                                       QStringList *warningMessages)
+{
+    if (projectDocument == nullptr) {
+        return fail(errorMessage, QStringLiteral("Project document is null."));
+    }
+
+    if (!recoverProject(manifestFilePath, errorMessage)) {
+        return false;
+    }
+
+    SourceProjectManifest manifest;
+    if (!SourceProjectManifest::load(manifestFilePath, &manifest, errorMessage)) {
+        return false;
+    }
+
+    SourceProjectDataDocument projectDataDocument;
+    const QString projectDataFilePath = manifestFilePath;
+    if (!projectDataDocument.load(projectDataFilePath, errorMessage)) {
+        return false;
+    }
+    const QDir pagesDirectory(
+        manifest.resolvePath(manifestFilePath, manifest.paths.pages));
+    QFileInfoList pageFiles;
+    QDirIterator pageIterator(
+        pagesDirectory.absolutePath(),
+        {QStringLiteral("*.tui")},
+        QDir::Files,
+        QDirIterator::Subdirectories);
+    while (pageIterator.hasNext()) {
+        pageFiles.push_back(QFileInfo(pageIterator.next()));
+    }
+    sortPageFiles(&pageFiles, pagesDirectory, projectDataDocument.data().settings);
+    if (pageFiles.isEmpty()) {
+        return fail(errorMessage, QStringLiteral("The source project contains no TUI pages."));
+    }
+
+    QHash<QString, QString> pageFolderIdsByPath;
+    QVector<PageFolderRecord> diskPageFolders;
+    derivePageFoldersFromDisk(pagesDirectory,
+                              &diskPageFolders,
+                              &pageFolderIdsByPath);
+
+    projectDocument->resetProject(false);
+    projectDocument->setPageFolders(diskPageFolders);
+    for (const QFileInfo &pageFile : pageFiles) {
+        QByteArray pageBytes;
+        if (!readBytes(pageFile.absoluteFilePath(), &pageBytes, errorMessage)) {
+            projectDocument->resetProject(false);
+            return false;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument pageJsonDocument =
+            QJsonDocument::fromJson(pageBytes, &parseError);
+        if (parseError.error != QJsonParseError::NoError
+            || !pageJsonDocument.isObject()) {
+            projectDocument->resetProject(false);
+            return fail(errorMessage,
+                        QStringLiteral("Invalid TUI JSON %1: %2")
+                            .arg(pageFile.absoluteFilePath(),
+                                 parseError.errorString()));
+        }
+        const QJsonObject pageJson = normalizePageIdentityForSourceFile(
+            pageFile, pageJsonDocument.object());
+        const QString uiCode =
+            pageJson.value(QStringLiteral("ui_code")).toString().trimmed();
+        const QString displayName =
+            pageJson.value(QStringLiteral("displayName")).toString().trimmed();
+        const QString actualFolderPath =
+            QDir::cleanPath(pagesDirectory.relativeFilePath(
+                pageFile.absoluteDir().absolutePath()));
+        PageDocument *pageDocument =
+            projectDocument->createPageDocument(
+                displayName.isEmpty() ? uiCode : displayName,
+                uiCode);
+        const QString luaPath =
+            pageFile.dir().filePath(pageFile.completeBaseName()
+                                    + QStringLiteral(".lua"));
+        if (pageDocument == nullptr) {
+            projectDocument->resetProject(false);
+            return false;
+        }
+        QByteArray luaBytes;
+        if (QFileInfo::exists(luaPath)
+            && !readBytes(luaPath, &luaBytes, errorMessage)) {
+            projectDocument->resetProject(false);
+            return false;
+        }
+        QString luaEncoding;
+        const QString luaText = LuaTextEncoding::decode(luaBytes, &luaEncoding);
+        if (!ProjectStorage::replacePageDocumentContent(
+                pageDocument,
+                pageJson,
+                luaText,
+                errorMessage,
+                warningMessages)) {
+            projectDocument->resetProject(false);
+            return false;
+        }
+        applyLuaSourceProperties(pageDocument->luaDocument(), luaBytes, luaEncoding);
+        pageDocument->setPageFolderId(
+            actualFolderPath == QStringLiteral(".")
+                ? QString()
+                : pageFolderIdsByPath.value(actualFolderPath.toCaseFolded()));
+        pageDocument->setProperty(
+            "_sourcePageUiPath", pageFile.absoluteFilePath());
+        pageDocument->setProperty("_sourcePageLuaExists", QFileInfo::exists(luaPath));
+        pageDocument->setProperty("_sourcePageLuaPath", luaPath);
+    }
+    projectDocument->setDefaultHomePageCode(manifest.homePageId);
+    if (!SourceDeviceStorage::loadDirectory(
+            projectDocument->acquisitionDocument(),
+            manifest.resolvePath(manifestFilePath, manifest.paths.devices),
+            errorMessage)) {
+        projectDocument->resetProject(false);
+        return false;
+    }
+    const SourceProjectData projectData = projectDataDocument.data();
+    QJsonArray simulationRecords = projectData.collectInfoSimulations;
+    if (QFileInfo::exists(SimulationConfigStorage::filePath(manifestFilePath))) {
+        if (!SimulationConfigStorage::load(manifestFilePath, &simulationRecords, errorMessage)) {
+            projectDocument->resetProject(false);
+            return false;
+        }
+    }
+    projectDocument->setCollectInfoSimulations(simulationRecords);
+    if (projectDocument->variableRepository() != nullptr) {
+        for (const QJsonValue &value : projectData.variables) {
+            const QJsonObject object = value.toObject();
+            const QString id =
+                object.value(QStringLiteral("id")).toString().trimmed();
+            const QString name =
+                object.value(QStringLiteral("name")).toString().trimmed();
+            const QString scopeText =
+                object.value(QStringLiteral("scope")).toString().trimmed().toLower();
+            VariableDefinition *variable =
+                projectDocument->variableRepository()->ensureVariable(
+                    id, name,
+                    scopeText == QStringLiteral("global")
+                        ? VariableDefinition::Scope::Global
+                        : VariableDefinition::Scope::Local,
+                    object.value(QStringLiteral("address")).toString());
+            if (variable == nullptr) {
+                projectDocument->resetProject(false);
+                return fail(errorMessage,
+                            QStringLiteral("Cannot load project variable: %1")
+                                .arg(id));
+            }
+            variable->setTypeName(
+                object.value(QStringLiteral("type")).toString());
+            variable->setDescription(
+                object.value(QStringLiteral("description")).toString());
+            variable->setOwnerName(
+                object.value(QStringLiteral("owner")).toString());
+            if (object.contains(QStringLiteral("value"))) {
+                variable->setValue(
+                    object.value(QStringLiteral("value")).toVariant());
+            }
+        }
+    }
+    projectDocument->setRecipeDefinitions(projectData.definitions);
+    projectDocument->setCommonFunctions(projectData.commonFunctions);
+    projectDocument->setRecipeParameters(projectData.parameters);
+    projectDocument->setRecipeDataRecords(projectData.records);
+    projectDocument->setRecipePlcTargets(projectData.plcTargets);
+    projectDocument->setRecipePlcFieldMappings(projectData.plcMappings);
+    QVector<UserAccountRecord> sourceUsers;
+    for (const QJsonValue &value : manifest.security.value(QStringLiteral("users")).toArray()) {
+        const QJsonObject object = value.toObject();
+        UserAccountRecord user;
+        user.userId = object.value(QStringLiteral("userId")).toString().trimmed();
+        user.userName = object.value(QStringLiteral("userName")).toString().trimmed();
+        user.userCnName = object.value(QStringLiteral("displayName")).toString().trimmed();
+        user.roleId = object.value(QStringLiteral("roleId")).toString().trimmed();
+        user.rightLevel = qBound(0, object.value(QStringLiteral("rightLevel")).toInt(), 9);
+        user.deliveryRequired = object.value(QStringLiteral("deliveryRequired")).toBool(false);
+        user.isLock = true;
+        user.remark = object.value(QStringLiteral("remark")).toString();
+        if (!user.userName.isEmpty()) sourceUsers.push_back(user);
+    }
+    projectDocument->setUserAccounts(sourceUsers);
+    projectDocument->setProjectFilePath(
+        manifest.resolvePath(manifestFilePath, manifest.paths.buildOutput));
+    projectDocument->setSourceProjectDataPath(projectDataFilePath);
+    for (PageDocument *page : projectDocument->pageDocuments()) {
+        if (page == nullptr) {
+            continue;
+        }
+        page->setDirty(false);
+        if (page->commandStack() != nullptr) {
+            page->commandStack()->setClean();
+        }
+        if (page->luaDocument() != nullptr) {
+            page->luaDocument()->setDirty(false);
+            if (page->luaDocument()->commandStack() != nullptr) {
+                page->luaDocument()->commandStack()->setClean();
+            }
+        }
+    }
+    projectDocument->notifyProjectReloaded();
+
+    if (manifestOutput != nullptr) {
+        *manifestOutput = manifest;
+    }
+    return true;
+}
+
+bool SourceProjectStorage::refreshPagesFromDisk(
+    ProjectDocument *projectDocument,
+    const QString &manifestFilePath,
+    bool reloadExistingPages,
+    QVector<PageDocument *> *removedPages,
+    QString *errorMessage)
+{
+    if (removedPages != nullptr) {
+        removedPages->clear();
+    }
+    if (projectDocument == nullptr) {
+        return fail(errorMessage, QStringLiteral("Project document is null."));
+    }
+
+    SourceProjectManifest manifest;
+    if (!SourceProjectManifest::load(manifestFilePath, &manifest, errorMessage)) {
+        return false;
+    }
+    const QDir pagesDirectory(
+        manifest.resolvePath(manifestFilePath, manifest.paths.pages));
+
+    QFileInfoList pageFiles;
+    QDirIterator pageIterator(
+        pagesDirectory.absolutePath(),
+        {QStringLiteral("*.tui")},
+        QDir::Files,
+        QDirIterator::Subdirectories);
+    while (pageIterator.hasNext()) {
+        pageFiles.push_back(QFileInfo(pageIterator.next()));
+    }
+    SourceProjectDataDocument orderDocument;
+    QString ignoredOrderError;
+    const QJsonObject orderSettings = orderDocument.load(manifestFilePath, &ignoredOrderError)
+        ? orderDocument.data().settings : QJsonObject();
+    sortPageFiles(&pageFiles, pagesDirectory, orderSettings);
+
+    QVector<PageFolderRecord> diskFolders;
+    QHash<QString, QString> folderIdsByPath;
+    derivePageFoldersFromDisk(pagesDirectory,
+                              &diskFolders,
+                              &folderIdsByPath);
+    projectDocument->setPageFolders(diskFolders);
+
+    QSet<QString> diskPageIds;
+    QStringList diskPageOrder;
+    for (const QFileInfo &pageFile : pageFiles) {
+        QByteArray pageBytes;
+        QByteArray luaBytes;
+        QString readError;
+        if (!readBytes(pageFile.absoluteFilePath(), &pageBytes, &readError)) {
+            continue;
+        }
+        const QString luaPath = pageFile.dir().filePath(
+            pageFile.completeBaseName() + QStringLiteral(".lua"));
+        if (QFileInfo::exists(luaPath)
+            && !readBytes(luaPath, &luaBytes, &readError)) {
+            continue;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument jsonDocument =
+            QJsonDocument::fromJson(pageBytes, &parseError);
+        if (parseError.error != QJsonParseError::NoError
+            || !jsonDocument.isObject()) {
+            continue;
+        }
+        QString storedUiCode;
+        const QJsonObject pageJson = normalizePageIdentityForSourceFile(
+            pageFile, jsonDocument.object(), &storedUiCode);
+        const QString uiCode =
+            pageJson.value(QStringLiteral("ui_code")).toString().trimmed();
+        if (uiCode.isEmpty() || diskPageIds.contains(uiCode.toCaseFolded())) {
+            continue;
+        }
+
+        PageDocument *page =
+            projectDocument->findPageDocumentByUiCode(uiCode);
+        const bool renamedOnDisk =
+            page == nullptr
+            && !storedUiCode.isEmpty()
+            && storedUiCode.compare(uiCode, Qt::CaseInsensitive) != 0;
+        if (renamedOnDisk) {
+            page = projectDocument->findPageDocumentByUiCode(storedUiCode);
+        }
+        const bool added = page == nullptr;
+        if (added) {
+            const QString displayName =
+                pageJson.value(QStringLiteral("displayName")).toString().trimmed();
+            page = projectDocument->createPageDocument(
+                displayName.isEmpty() ? uiCode : displayName, uiCode);
+        }
+        if (page == nullptr) {
+            continue;
+        }
+
+        const bool wasDirty = page->isDirty();
+        if (renamedOnDisk) {
+            const bool wasHomePage =
+                projectDocument->defaultHomePageCode().trimmed().compare(
+                    storedUiCode, Qt::CaseInsensitive) == 0;
+            page->setUiCode(uiCode);
+            if (wasHomePage) {
+                projectDocument->setDefaultHomePageCode(uiCode);
+            }
+            if (!reloadExistingPages) {
+                const QString normalizedDisplayName =
+                    pageJson.value(QStringLiteral("displayName")).toString().trimmed();
+                if (!normalizedDisplayName.isEmpty()) {
+                    page->setDisplayName(normalizedDisplayName);
+                }
+                page->setDirty(wasDirty);
+            }
+        }
+
+        if (added || reloadExistingPages) {
+            QString replaceError;
+            QString luaEncoding;
+            const QString luaText = LuaTextEncoding::decode(luaBytes, &luaEncoding);
+            if (!ProjectStorage::replacePageDocumentContent(
+                    page,
+                    pageJson,
+                    luaText,
+                    &replaceError)) {
+                if (added) {
+                    projectDocument->removePageDocument(page);
+                }
+                continue;
+            }
+            applyLuaSourceProperties(page->luaDocument(), luaBytes, luaEncoding);
+            page->setDirty(false);
+            if (page->commandStack() != nullptr) {
+                page->commandStack()->setClean();
+            }
+            if (page->luaDocument() != nullptr) {
+                page->luaDocument()->setDirty(false);
+                if (page->luaDocument()->commandStack() != nullptr) {
+                    page->luaDocument()->commandStack()->setClean();
+                }
+            }
+        }
+
+        const QString actualFolderPath = QDir::cleanPath(
+            pagesDirectory.relativeFilePath(pageFile.absolutePath()));
+        page->setPageFolderId(
+            actualFolderPath == QStringLiteral(".")
+                ? QString()
+                : folderIdsByPath.value(actualFolderPath.toCaseFolded()));
+        page->setProperty("_sourcePageUiPath", pageFile.absoluteFilePath());
+        page->setProperty("_sourcePageLuaExists", QFileInfo::exists(luaPath));
+        page->setProperty("_sourcePageLuaPath", luaPath);
+        diskPageIds.insert(uiCode.toCaseFolded());
+        diskPageOrder.push_back(uiCode);
+    }
+
+    projectDocument->setPageDocumentOrder(diskPageOrder);
+
+    for (PageDocument *page : projectDocument->pageDocuments()) {
+        if (page != nullptr
+            && !diskPageIds.contains(page->uiCode().trimmed().toCaseFolded())
+            && removedPages != nullptr) {
+            removedPages->push_back(page);
+        }
+    }
+    projectDocument->rebuildAddressUsageIndex();
+    return true;
+}
+
+bool SourceProjectStorage::saveProject(ProjectDocument *projectDocument,
+                                       const QString &manifestFilePath,
+                                       const SourceProjectManifest &manifest,
+                                       QString *errorMessage)
+{
+    if (projectDocument == nullptr) {
+        return fail(errorMessage, QStringLiteral("Project document is null."));
+    }
+    SourceProjectManifest effectiveManifest = manifest;
+    effectiveManifest.homePageId =
+        projectDocument->defaultHomePageCode().trimmed();
+    QJsonArray sourceUsers;
+    for (const UserAccountRecord &user : projectDocument->userAccounts()) {
+        if (user.userName.trimmed().isEmpty()) continue;
+        sourceUsers.append(QJsonObject{
+            {QStringLiteral("userId"), user.userId.trimmed()},
+            {QStringLiteral("userName"), user.userName.trimmed()},
+            {QStringLiteral("displayName"), user.userCnName.trimmed()},
+            {QStringLiteral("roleId"), user.roleId.trimmed()},
+            {QStringLiteral("rightLevel"), qBound(0, user.rightLevel, 9)},
+            {QStringLiteral("deliveryRequired"), user.deliveryRequired},
+            {QStringLiteral("locked"), true},
+            {QStringLiteral("pendingActivation"), true},
+            {QStringLiteral("remark"), user.remark.trimmed()}});
+    }
+    QJsonObject sourceSecurity = effectiveManifest.security;
+    sourceSecurity.insert(QStringLiteral("schemaVersion"), 1);
+    sourceSecurity.insert(QStringLiteral("users"), sourceUsers);
+    if (!sourceSecurity.value(QStringLiteral("roles")).isArray())
+        sourceSecurity.insert(QStringLiteral("roles"), QJsonArray());
+    if (!sourceSecurity.value(QStringLiteral("permissions")).isArray())
+        sourceSecurity.insert(QStringLiteral("permissions"), QJsonArray());
+    effectiveManifest.security = sourceSecurity;
+    if (!projectDocument->commonFunctions().isEmpty())
+        effectiveManifest.minimumRuntimeSchema = qMax(11, effectiveManifest.minimumRuntimeSchema);
+    QJsonArray pageOrder;
+    for (PageDocument *page : projectDocument->pageDocuments()) {
+        if (page == nullptr || page->uiCode().trimmed().isEmpty()) continue;
+        const QString fileName = page->uiCode().trimmed() + QStringLiteral(".tui");
+        pageOrder.append(page->pageFolderId().trimmed().isEmpty()
+                             ? fileName
+                             : QDir::fromNativeSeparators(
+                                   QDir(page->pageFolderId().trimmed()).filePath(fileName)));
+    }
+    effectiveManifest.settings.insert(QStringLiteral("pageOrder"), pageOrder);
+    if (!effectiveManifest.validate(manifestFilePath, errorMessage)) {
+        return false;
+    }
+    const QString projectDirectory = QFileInfo(manifestFilePath).absolutePath();
+    const QString pagesDirectory =
+        manifest.resolvePath(manifestFilePath, manifest.paths.pages);
+
+    QSet<QString> pageIds;
+    QSet<QString> expectedPageFiles;
+    QVector<SourceProjectFileWrite> writes;
+    for (PageDocument *pageDocument : projectDocument->pageDocuments()) {
+        if (pageDocument == nullptr || pageDocument->uiCode().trimmed().isEmpty()) {
+            continue;
+        }
+        const QString pageId = pageDocument->uiCode().trimmed();
+        if (!isSafePageId(pageId)) {
+            return fail(errorMessage,
+                        QStringLiteral("Page ID must be a valid file name: %1").arg(pageId));
+        }
+        const QString uniquePageId = pageId.toCaseFolded();
+        if (pageIds.contains(uniquePageId)) {
+            return fail(errorMessage,
+                        QStringLiteral("Duplicate page ID: %1").arg(pageId));
+        }
+        pageIds.insert(uniquePageId);
+        const QString folderId = pageDocument->pageFolderId().trimmed();
+        const QString relativeFolder = QDir::fromNativeSeparators(
+            QDir::cleanPath(folderId));
+        if (!relativeFolder.isEmpty()
+            && (relativeFolder == QStringLiteral("..")
+                || relativeFolder.startsWith(QStringLiteral("../"))
+                || QDir::isAbsolutePath(relativeFolder))) {
+            return fail(errorMessage,
+                        QStringLiteral("Page %1 references an invalid directory: %2")
+                            .arg(pageId, folderId));
+        }
+        const QString pageBasePath =
+            relativeFolder.isEmpty()
+                ? QDir(pagesDirectory).filePath(pageId)
+                : QDir(QDir(pagesDirectory).filePath(relativeFolder))
+                      .filePath(pageId);
+        const QString tuiPath = pageBasePath + QStringLiteral(".tui");
+        const QString luaPath = pageBasePath + QStringLiteral(".lua");
+        expectedPageFiles.insert(QDir::cleanPath(tuiPath).toCaseFolded());
+        QJsonObject pageJson =
+            ProjectStorage::serializePageDocument(pageDocument);
+        pageJson.remove(QStringLiteral("pageFolderId"));
+        const QByteArray tuiBytes = CanonicalJson::serialize(pageJson);
+        writes.push_back({
+            QDir(projectDirectory).relativeFilePath(tuiPath),
+            preserveEquivalentJson(tuiPath, tuiBytes),
+        });
+        LuaSubDocument *luaDocument = pageDocument->luaDocument();
+        const QString luaText = luaDocument != nullptr
+            ? luaDocument->scriptText()
+            : QString();
+        const SourceProjectDiagnostic luaDiagnostic =
+            SourceProjectValidator::validateLuaSource(luaPath, luaText.toUtf8());
+        if (!luaDiagnostic.code.isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("Lua syntax error in %1%2: %3")
+                            .arg(luaPath,
+                                 luaDiagnostic.line > 0
+                                     ? QStringLiteral(" at line %1").arg(luaDiagnostic.line)
+                                     : QString(),
+                                 luaDiagnostic.message));
+        }
+        const bool luaFileExists = !luaText.trimmed().isEmpty()
+            || pageDocument->property("_sourcePageLuaExists").toBool()
+            || QFileInfo::exists(luaPath);
+        if (luaFileExists) {
+            expectedPageFiles.insert(QDir::cleanPath(luaPath).toCaseFolded());
+            QByteArray luaBytes;
+            if (!encodeLuaSource(luaDocument, luaPath, &luaBytes, errorMessage)) {
+                return false;
+            }
+            writes.push_back({QDir(projectDirectory).relativeFilePath(luaPath), luaBytes});
+        }
+    }
+    if (pageIds.isEmpty()) {
+        return fail(errorMessage, QStringLiteral("A source project must contain at least one page."));
+    }
+
+    const QString devicesDirectory =
+        effectiveManifest.resolvePath(manifestFilePath, effectiveManifest.paths.devices);
+    QSet<QString> deviceIds;
+    const bool saveDevices =
+        projectDocument->acquisitionDocument() != nullptr
+        && projectDocument->acquisitionDocument()->isDirty();
+    if (saveDevices) {
+        if (!SourceDeviceStorage::collectWrites(
+                projectDocument->acquisitionDocument(),
+                projectDirectory,
+                devicesDirectory,
+                &writes,
+                &deviceIds,
+                errorMessage)) {
+            return false;
+        }
+        for (SourceProjectFileWrite &write : writes) {
+            if (QFileInfo(write.relativePath).suffix().compare(
+                    QStringLiteral("json"), Qt::CaseInsensitive) == 0) {
+                write.bytes = preserveEquivalentJson(
+                    QDir(projectDirectory).absoluteFilePath(write.relativePath),
+                    write.bytes);
+            }
+        }
+    }
+
+    SourceProjectDataDocument projectDataDocument;
+    const QString projectDataFilePath = manifestFilePath;
+    if (!projectDataDocument.load(projectDataFilePath, errorMessage)) {
+        return false;
+    }
+    SourceProjectData data = projectDataDocument.data();
+    data.settings = effectiveManifest.settings;
+    data.history = effectiveManifest.history;
+    data.events = effectiveManifest.events;
+    data.variables = QJsonArray();
+    data.collectInfoSimulations = QJsonArray();
+    if (projectDocument->variableRepository() != nullptr) {
+        for (VariableDefinition *variable :
+             projectDocument->variableRepository()->variables()) {
+            if (variable == nullptr
+                || (variable->scope() != VariableDefinition::Scope::Local
+                    && variable->scope() != VariableDefinition::Scope::Global)) {
+                continue;
+            }
+            data.variables.append(QJsonObject{
+                {QStringLiteral("id"), variable->variableId()},
+                {QStringLiteral("name"), variable->name()},
+                {QStringLiteral("scope"),
+                 variable->scope() == VariableDefinition::Scope::Global
+                     ? QStringLiteral("global")
+                     : QStringLiteral("local")},
+                {QStringLiteral("address"), variable->address()},
+                {QStringLiteral("type"), variable->typeName()},
+                {QStringLiteral("description"), variable->description()},
+                {QStringLiteral("owner"), variable->ownerName()},
+                {QStringLiteral("value"),
+                 QJsonValue::fromVariant(variable->value())},
+            });
+        }
+    }
+    data.definitions = projectDocument->recipeDefinitions();
+    data.commonFunctions = projectDocument->commonFunctions();
+    data.parameters = projectDocument->recipeParameters();
+    data.records = projectDocument->recipeDataRecords();
+    data.plcTargets = projectDocument->recipePlcTargets();
+    data.plcMappings = projectDocument->recipePlcFieldMappings();
+    projectDataDocument.setData(data);
+    if (!projectDataDocument.validate(errorMessage)) {
+        return false;
+    }
+    QJsonObject combinedRoot = projectDataDocument.toJson();
+    const QJsonObject manifestRoot = effectiveManifest.toJson();
+    const QStringList manifestKeys{
+        QStringLiteral("schemaVersion"),
+        QStringLiteral("projectId"),
+        QStringLiteral("name"),
+        QStringLiteral("displayName"),
+        QStringLiteral("homePageId"),
+        QStringLiteral("paths"),
+        QStringLiteral("build"),
+        QStringLiteral("security"),
+    };
+    for (const QString &key : manifestKeys) {
+        combinedRoot.insert(key, manifestRoot.value(key));
+    }
+    combinedRoot.remove(QStringLiteral("pageFolders"));
+    const QByteArray projectDataBytes =
+        CanonicalJson::serialize(combinedRoot);
+    writes.push_back({
+        QDir(projectDirectory).relativeFilePath(projectDataFilePath),
+        preserveEquivalentJson(projectDataFilePath, projectDataBytes),
+    });
+    const QString simulationFilePath =
+        SimulationConfigStorage::filePath(projectDataFilePath);
+    writes.push_back({
+        QDir(projectDirectory).relativeFilePath(simulationFilePath),
+        preserveEquivalentJson(
+            simulationFilePath,
+            SimulationConfigStorage::serialize(
+                projectDocument->collectInfoSimulations())),
+    });
+
+    QStringList deletes;
+    QFileInfoList existingPageFiles;
+    QDirIterator existingPageIterator(
+        pagesDirectory,
+        {QStringLiteral("*.tui"), QStringLiteral("*.lua")},
+        QDir::Files,
+        QDirIterator::Subdirectories);
+    while (existingPageIterator.hasNext()) {
+        existingPageFiles.push_back(QFileInfo(existingPageIterator.next()));
+    }
+    for (const QFileInfo &existingPageFile : existingPageFiles) {
+        const QString absolutePath = QDir::cleanPath(existingPageFile.absoluteFilePath());
+        if (expectedPageFiles.contains(absolutePath.toCaseFolded())) {
+            continue;
+        }
+        const bool isCommonLua = existingPageFile.suffix().compare(
+                                     QStringLiteral("lua"), Qt::CaseInsensitive) == 0
+            && !QFileInfo(existingPageFile.dir().filePath(
+                              existingPageFile.completeBaseName() + QStringLiteral(".tui")))
+                    .exists();
+        if (!isCommonLua) {
+            deletes.push_back(
+                QDir(projectDirectory).relativeFilePath(existingPageFile.absoluteFilePath()));
+        }
+    }
+    if (saveDevices) {
+        const QFileInfoList existingDeviceFiles =
+            QDir(devicesDirectory).entryInfoList(
+                {QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        for (const QFileInfo &existingDeviceFile : existingDeviceFiles) {
+            if (!deviceIds.contains(existingDeviceFile.completeBaseName().toCaseFolded())) {
+                deletes.push_back(
+                    QDir(projectDirectory).relativeFilePath(
+                        existingDeviceFile.absoluteFilePath()));
+            }
+        }
+    }
+    if (!SourceProjectTransaction::commit(projectDirectory, writes, deletes, errorMessage)) {
+        return false;
+    }
+
+    projectDocument->setProjectFilePath(
+        effectiveManifest.resolvePath(manifestFilePath, effectiveManifest.paths.buildOutput));
+    projectDocument->setSourceProjectDataPath(projectDataFilePath);
+    return true;
+}
+
+bool SourceProjectStorage::recoverProject(const QString &manifestFilePath,
+                                          QString *errorMessage)
+{
+    const QString projectDirectory = QFileInfo(manifestFilePath).absolutePath();
+    return SourceProjectTransaction::recover(projectDirectory, errorMessage);
+}
+
+bool SourceProjectStorage::cloneProject(const QString &sourceManifestFilePath,
+                                        const QString &targetManifestFilePath,
+                                        QString *errorMessage)
+{
+    SourceProjectManifest manifest;
+    if (!SourceProjectManifest::load(sourceManifestFilePath, &manifest, errorMessage)) {
+        return false;
+    }
+
+    const QFileInfo sourceInfo(sourceManifestFilePath);
+    const QFileInfo targetInfo(targetManifestFilePath);
+    const QString sourceDirectoryPath = sourceInfo.absoluteDir().absolutePath();
+    const QString targetDirectoryPath = targetInfo.absoluteDir().absolutePath();
+    if (sourceDirectoryPath.compare(targetDirectoryPath, Qt::CaseInsensitive) == 0) {
+        return fail(errorMessage,
+                    QStringLiteral("The cloned project must use a different directory."));
+    }
+
+    const QString sourcePrefix = QDir::fromNativeSeparators(sourceDirectoryPath) + QLatin1Char('/');
+    const QString targetPrefix = QDir::fromNativeSeparators(targetDirectoryPath) + QLatin1Char('/');
+    if (sourcePrefix.startsWith(targetPrefix, Qt::CaseInsensitive)
+        || targetPrefix.startsWith(sourcePrefix, Qt::CaseInsensitive)) {
+        return fail(errorMessage,
+                    QStringLiteral("Source and target project directories must not contain each other."));
+    }
+    if (QFileInfo::exists(targetManifestFilePath)) {
+        return fail(errorMessage,
+                    QStringLiteral("Target TNP manifest already exists: %1")
+                        .arg(targetManifestFilePath));
+    }
+    const QDir targetDirectory(targetDirectoryPath);
+    if (targetDirectory.exists()
+        && !targetDirectory.entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty()) {
+        return fail(errorMessage,
+                    QStringLiteral("Target project directory must be empty: %1")
+                        .arg(targetDirectoryPath));
+    }
+
+    const QFileInfo targetDirectoryInfo(targetDirectoryPath);
+    QDir parentDirectory(targetDirectoryInfo.absolutePath());
+    if (!parentDirectory.exists() && !QDir().mkpath(parentDirectory.absolutePath())) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create target parent directory: %1")
+                        .arg(parentDirectory.absolutePath()));
+    }
+
+    const QString stagingName =
+        QStringLiteral(".%1.touchnet-staging-%2")
+            .arg(targetDirectoryInfo.fileName(),
+                 QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const QString stagingPath = parentDirectory.filePath(stagingName);
+    if (!QDir().mkpath(stagingPath)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create project staging directory: %1")
+                        .arg(stagingPath));
+    }
+    const auto discardStaging = [&stagingPath]() {
+        QDir stagingDirectory(stagingPath);
+        if (stagingDirectory.exists()) {
+            stagingDirectory.removeRecursively();
+        }
+    };
+
+    if (!copySourceDirectory(sourceInfo.absoluteDir(),
+                             QDir(stagingPath),
+                             sourceInfo.fileName(),
+                             errorMessage)) {
+        discardStaging();
+        return false;
+    }
+    const QString stagedManifestPath =
+        QDir(stagingPath).filePath(targetInfo.fileName());
+    QByteArray sourceManifestBytes;
+    if (!readBytes(sourceManifestFilePath, &sourceManifestBytes, errorMessage)
+        || !writeBytes(stagedManifestPath, sourceManifestBytes, errorMessage)) {
+        discardStaging();
+        return false;
+    }
+    const SourceProjectValidationResult validation =
+        SourceProjectValidator::validate(stagedManifestPath, true);
+    if (!validation.isValid()) {
+        discardStaging();
+        return fail(errorMessage,
+                    QStringLiteral("Staged project validation failed: %1")
+                        .arg(validation.errors.join(QStringLiteral("; "))));
+    }
+
+    if (targetDirectory.exists()
+        && !parentDirectory.rmdir(targetDirectoryInfo.fileName())) {
+        discardStaging();
+        return fail(errorMessage,
+                    QStringLiteral("Cannot prepare empty target project directory: %1")
+                        .arg(targetDirectoryPath));
+    }
+    if (!parentDirectory.rename(stagingName, targetDirectoryInfo.fileName())) {
+        discardStaging();
+        return fail(errorMessage,
+                    QStringLiteral("Cannot publish target project directory: %1")
+                        .arg(targetDirectoryPath));
+    }
+    return true;
+}

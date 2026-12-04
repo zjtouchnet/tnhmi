@@ -1,0 +1,1471 @@
+﻿#include "widget_factory/widget_style_utils.h"
+
+#include "database/baselib_bridge.h"
+#include "database/sqlite_session.h"
+#include "app/runtime_service_registry.h"
+#include "common/TranslationManager.h"
+#include "document/runtime_project.h"
+#include "runtime/runtime_common_picture_utils.h"
+#include "runtime/runtime_container_picture_utils.h"
+#include "runtime/runtime_saved_picture_state.h"
+#include "runtime/runtime_info_box.h"
+#include "runtime/runtime_message_box.h"
+#include "service/virtual_plc_service.h"
+#include "hmi_draw_catalog.h"
+#include "hmi_draw.h"
+#include "widget_factory/widget_factory.h"
+
+#include <QApplication>
+#include <QAbstractButton>
+#include <QElapsedTimer>
+#include <QEvent>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QShowEvent>
+#include <QTimer>
+
+#include <QCoreApplication>
+#include <QDialog>
+#include <QDir>
+#include <QFileInfo>
+#include <QLinearGradient>
+#include <QPainter>
+#include <QPixmap>
+#include <QRadialGradient>
+#include <QConicalGradient>
+#include <QStyle>
+#include <QSvgRenderer>
+#include <QTextCodec>
+#include <QStringList>
+#include <QRegularExpression>
+#include <QVector>
+#include <QWidget>
+
+namespace
+{
+
+constexpr auto kCommonSecurityFilterProperty = "tn_common_security_filter";
+
+class SecurityConfirmationMessageBox final : public QMessageBox
+{
+public:
+    using QMessageBox::QMessageBox;
+
+protected:
+    void showEvent(QShowEvent* event) override
+    {
+        QMessageBox::showEvent(event);
+        setFixedSize(size().expandedTo(QSize(560, 240)));
+    }
+};
+
+class CommonSecurityEventFilter final : public QObject
+{
+public:
+    CommonSecurityEventFilter(const QVariantMap& security, int requiredLevel, QWidget* control)
+        : QObject(control), m_security(security), m_requiredLevel(requiredLevel), m_control(control) {}
+
+    void setValueAllowed(bool allowed)
+    {
+        m_valueAllowed = allowed;
+        if (m_control == NULL) return;
+        m_control->setProperty("tn_security_value_allowed", allowed);
+        const bool permissionGranted = m_control->property("tn_security_permission_granted").toBool();
+        const bool promptsDenied = m_control->property("tn_security_prompt_denied").toBool();
+        const bool disableWhenOff = m_security.value(QStringLiteral("disabledBehavior")).toString()
+            == QStringLiteral("disable");
+        m_control->setEnabled(m_control->property("tn_security_base_enabled").toBool()
+                              && (permissionGranted || promptsDenied)
+                              && (!disableWhenOff || allowed));
+        // "Do nothing when off" keeps the widget enabled so this filter can
+        // swallow the gesture, but buttons must still look unavailable just
+        // like the legacy control.  The button renderer reads the value-gate
+        // properties and paints its disabled palette without changing the
+        // configured interaction behavior.
+        m_control->update();
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (m_replayingMouseGesture)
+        {
+            return QObject::eventFilter(watched, event);
+        }
+
+        if (event->type() == QEvent::MouseButtonPress) {
+            if (!allowed()) {
+                if (!permissionAllowed()
+                    && m_security.value(QStringLiteral("promptPermissionDenied")).toBool())
+                {
+                    QWidget* control = qobject_cast<QWidget*>(watched);
+                    CRuntimeInfoBox::showTip(
+                        control != NULL ? control->window() : NULL,
+                        trs("Security").toStdString(),
+                        trs("Insufficient operating rights.").toStdString(),
+                        5000,
+                        true);
+                }
+                return true;
+            }
+            m_pressed.start();
+            if (guardsMouseGesture()) {
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            const auto clearButtonDownState = [watched]() {
+                if (QAbstractButton* button = qobject_cast<QAbstractButton*>(watched))
+                {
+                    button->setDown(false);
+                }
+            };
+            if (!allowed()) {
+                clearButtonDownState();
+                return true;
+            }
+            if (m_security.value(QStringLiteral("minimumPressTime")).toBool()) {
+                const qint64 requiredMs = qRound64(qMax(0.1, m_security.value(QStringLiteral("minimumPressTimeSeconds"), 0.1).toDouble()) * 1000.0);
+                if (!m_pressed.isValid() || m_pressed.elapsed() < requiredMs) {
+                    clearButtonDownState();
+                    return true;
+                }
+            }
+            if (m_security.value(QStringLiteral("confirmBeforeOperation")).toBool()) {
+                const int timeoutSeconds = qBound(
+                    1,
+                    m_security.value(QStringLiteral("confirmTimeoutSeconds"), 10).toInt(),
+                    999);
+                SecurityConfirmationMessageBox box(QMessageBox::Question, trs("Security"), trs("Confirm operation?"), QMessageBox::Yes | QMessageBox::No, qobject_cast<QWidget*>(watched));
+                box.setDefaultButton(QMessageBox::No);
+                if (QAbstractButton* yesButton = box.button(QMessageBox::Yes))
+                {
+                    yesButton->setText(trs("Yes"));
+                }
+                if (QAbstractButton* noButton = box.button(QMessageBox::No))
+                {
+                    noButton->setText(trs("No"));
+                }
+                box.setMinimumSize(520, 230);
+                box.setStyleSheet(QStringLiteral(
+                    "QMessageBox { min-width: 520px; min-height: 230px; }"
+                    "QMessageBox QLabel#qt_msgbox_label {"
+                    "  min-width: 390px; font-size: 18px;"
+                    "}"
+                    "QMessageBox QLabel#qt_msgbox_informativelabel {"
+                    "  min-width: 390px; font-size: 16px; color: #60656f;"
+                    "}"
+                    "QMessageBox QPushButton {"
+                    "  min-width: 112px; min-height: 42px;"
+                    "  padding: 4px 16px; font-size: 17px;"
+                    "}"));
+
+                int remainingSeconds = timeoutSeconds;
+                const auto updateCountdownText = [&box, &remainingSeconds]() {
+                    box.setInformativeText(
+                        trs("Automatically cancels in %1 seconds.")
+                            .arg(remainingSeconds));
+                };
+                updateCountdownText();
+                QTimer countdownTimer(&box);
+                countdownTimer.setInterval(1000);
+                QObject::connect(
+                    &countdownTimer,
+                    &QTimer::timeout,
+                    &box,
+                    [&box, &remainingSeconds, &updateCountdownText]() {
+                        --remainingSeconds;
+                        if (remainingSeconds <= 0) {
+                            box.done(QMessageBox::No);
+                            return;
+                        }
+                        updateCountdownText();
+                    });
+                countdownTimer.start();
+                if (box.exec() != QMessageBox::Yes) {
+                    clearButtonDownState();
+                    return true;
+                }
+            }
+
+            if (guardsMouseGesture()) {
+                QMouseEvent* mouseEvent = static_cast<QMouseEvent*>(event);
+                m_replayingMouseGesture = true;
+                QMouseEvent pressEvent(
+                    QEvent::MouseButtonPress,
+                    mouseEvent->localPos(),
+                    mouseEvent->button(),
+                    mouseEvent->button(),
+                    mouseEvent->modifiers());
+                QApplication::sendEvent(watched, &pressEvent);
+                QMouseEvent releaseEvent(
+                    QEvent::MouseButtonRelease,
+                    mouseEvent->localPos(),
+                    mouseEvent->button(),
+                    Qt::NoButton,
+                    mouseEvent->modifiers());
+                QApplication::sendEvent(watched, &releaseEvent);
+                clearButtonDownState();
+                m_replayingMouseGesture = false;
+                return true;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    bool permissionAllowed() const { return m_requiredLevel <= 0 || (qApp != NULL && qApp->property("currentRightLevel").toInt() >= m_requiredLevel); }
+    bool allowed() const { return permissionAllowed() && m_valueAllowed; }
+    bool guardsMouseGesture() const
+    {
+        return m_security.value(QStringLiteral("confirmBeforeOperation")).toBool()
+            || m_security.value(QStringLiteral("minimumPressTime")).toBool();
+    }
+
+    QVariantMap m_security;
+    int m_requiredLevel = 0;
+    QWidget* m_control = NULL;
+    bool m_valueAllowed = true;
+    QElapsedTimer m_pressed;
+    bool m_replayingMouseGesture = false;
+};
+
+QString defaultProjectDatabasePath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("ini/tn_app.xdp"));
+}
+
+QString activeProjectDatabasePath()
+{
+    // Designer-run runtime instances receive their actual project through
+    // --project.  Page loading already uses that database, so resource lookup
+    // must use the same path instead of the runtime package's fallback xdp.
+    const CRuntimeProject* project = CWidgetFactory::sharedProject();
+    if (project != NULL && !project->projectPath().empty())
+    {
+        return QDir::cleanPath(QString::fromStdString(project->projectPath()));
+    }
+    return defaultProjectDatabasePath();
+}
+
+QTextCodec* gbkCodec()
+{
+    static QTextCodec* codec = QTextCodec::codecForName("GBK");
+    return codec;
+}
+
+QByteArray encodeGbkText(const QString& text)
+{
+    QTextCodec* codec = gbkCodec();
+    return codec == NULL ? text.toLocal8Bit() : codec->fromUnicode(text);
+}
+
+std::string blobWhereClauseForFileName(const QString& imageSource)
+{
+    const QByteArray gbkBytes = encodeGbkText(imageSource.trimmed());
+    return QStringLiteral("CAST(file_name AS BLOB)=CAST(X'%1' AS BLOB)")
+        .arg(QString::fromLatin1(gbkBytes.toHex()))
+        .toStdString();
+}
+
+std::string blobWhereClauseForBytes(const QByteArray& bytes)
+{
+    return QStringLiteral("CAST(file_name AS BLOB)=CAST(X'%1' AS BLOB)")
+        .arg(QString::fromLatin1(bytes.toHex()))
+        .toStdString();
+}
+
+bool loadProjectPictureBytesByClause(CSqliteSession& session,
+                                     const std::string& whereClause,
+                                     const QString& imageSource,
+                                     QByteArray& outContent,
+                                     QString& outFileExt)
+{
+    CSelectHelp help;
+    std::string error;
+    const std::string sizeSql =
+        "select length(file_cont) as blob_size, file_ext from bs_file where "
+        + whereClause + " limit 1";
+    if (session.select(sizeSql, help, error) < 0 || help._count <= 0)
+    {
+        return false;
+    }
+
+    bool ok = false;
+    const int blobSize = QString::fromStdString(help.valueString(0, 0, true)).toInt(&ok);
+    if (!ok || blobSize <= 0)
+    {
+        return false;
+    }
+
+    outFileExt = QString::fromStdString(help.valueString(0, 1, true)).trimmed();
+    if (outFileExt.isEmpty())
+    {
+        outFileExt = QFileInfo(imageSource).suffix().trimmed();
+    }
+
+    QVector<unsigned char> blobBuffer(blobSize);
+    const std::string blobSql =
+        "select file_cont from bs_file where " + whereClause + " limit 1";
+    const int readSize = session.handle()->getBlob(
+        blobSql,
+        "file_cont",
+        blobBuffer.data());
+    if (readSize <= 0)
+    {
+        return false;
+    }
+
+    outContent = QByteArray(reinterpret_cast<const char*>(blobBuffer.constData()), readSize);
+    return !outContent.isEmpty();
+}
+
+QColor parseFunctionalColorString(const QString& value)
+{
+    static const QRegularExpression rgbaRegex(
+        QStringLiteral("^rgba?\\s*\\(([^\\)]+)\\)$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = rgbaRegex.match(value);
+    if (!match.hasMatch())
+    {
+        return QColor();
+    }
+
+    const QStringList parts = match.captured(1).split(QChar(','), Qt::SkipEmptyParts);
+    if (parts.size() < 3)
+    {
+        return QColor();
+    }
+
+    bool redOk = false;
+    bool greenOk = false;
+    bool blueOk = false;
+    const int red = parts.at(0).trimmed().toInt(&redOk);
+    const int green = parts.at(1).trimmed().toInt(&greenOk);
+    const int blue = parts.at(2).trimmed().toInt(&blueOk);
+    if (!redOk || !greenOk || !blueOk)
+    {
+        return QColor();
+    }
+
+    int alpha = 255;
+    if (parts.size() >= 4)
+    {
+        bool alphaOk = false;
+        const double alphaValue = parts.at(3).trimmed().toDouble(&alphaOk);
+        if (!alphaOk)
+        {
+            return QColor();
+        }
+        alpha = alphaValue <= 1.0
+            ? qBound(0, qRound(alphaValue * 255.0), 255)
+            : qBound(0, qRound(alphaValue), 255);
+    }
+
+    return QColor(qBound(0, red, 255),
+        qBound(0, green, 255),
+        qBound(0, blue, 255),
+        alpha);
+}
+
+QColor colorFromPackedInteger(qulonglong value, bool explicitAlpha)
+{
+    if (value > 0xFFFFFFFFULL)
+    {
+        return QColor();
+    }
+
+    return explicitAlpha || value > 0x00FFFFFFULL
+        ? QColor::fromRgba(static_cast<QRgb>(value & 0xFFFFFFFFULL))
+        : QColor::fromRgb(static_cast<QRgb>(value & 0x00FFFFFFULL));
+}
+
+} // namespace
+
+bool loadSharedProjectPictureBytes(const QString& imageSource, QByteArray& outContent, QString& outFileExt)
+{
+    return loadProjectPictureBytesFromDatabase(activeProjectDatabasePath(),
+                                               imageSource,
+                                               outContent,
+                                               outFileExt);
+}
+
+bool loadProjectPictureBytesFromDatabase(const QString& databasePath,
+                                         const QString& imageSource,
+                                         QByteArray& outContent,
+                                         QString& outFileExt)
+{
+    outContent.clear();
+    outFileExt.clear();
+
+    const QString trimmedDatabasePath = databasePath.trimmed();
+    if (trimmedDatabasePath.isEmpty() || !QFileInfo::exists(trimmedDatabasePath))
+    {
+        return false;
+    }
+
+    CSqliteSession session;
+    if (!session.openReadonly(trimmedDatabasePath.toStdString()))
+    {
+        return false;
+    }
+
+    QString trimmedSource = imageSource.trimmed();
+    if (trimmedSource.startsWith(QLatin1Char('@')))
+    {
+        trimmedSource.remove(0, 1);
+    }
+    QVector<QByteArray> candidateNames;
+    const QByteArray gbkBytes = encodeGbkText(trimmedSource);
+    const QByteArray utf8Bytes = trimmedSource.toUtf8();
+    const QByteArray localBytes = trimmedSource.toLocal8Bit();
+    if (!gbkBytes.isEmpty())
+    {
+        candidateNames.push_back(gbkBytes);
+    }
+    if (!utf8Bytes.isEmpty() && !candidateNames.contains(utf8Bytes))
+    {
+        candidateNames.push_back(utf8Bytes);
+    }
+    if (!localBytes.isEmpty() && !candidateNames.contains(localBytes))
+    {
+        candidateNames.push_back(localBytes);
+    }
+    if (candidateNames.isEmpty())
+    {
+        return false;
+    }
+
+    const std::string legacyWhereClause = blobWhereClauseForFileName(trimmedSource);
+    if (loadProjectPictureBytesByClause(session, legacyWhereClause, trimmedSource, outContent, outFileExt))
+    {
+        return true;
+    }
+
+    for (int index = 0; index < candidateNames.size(); ++index)
+    {
+        const std::string whereClause = blobWhereClauseForBytes(candidateNames.at(index));
+        if (loadProjectPictureBytesByClause(session, whereClause, trimmedSource, outContent, outFileExt))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+QVariantMap widgetTextStyle(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("textStyle")).toMap();
+}
+
+QString widgetTitle(const CRuntimeWidget& widget)
+{
+    const QString displayName = QString::fromStdString(widget.displayName()).trimmed();
+    if (!displayName.isEmpty())
+    {
+        return displayName;
+    }
+
+    const QString widgetId = QString::fromStdString(widget.widgetId()).trimmed();
+    if (!widgetId.isEmpty())
+    {
+        return widgetId;
+    }
+
+    return QString::fromStdString(widget.widgetType()).trimmed();
+}
+
+QString widgetText(const CRuntimeWidget& widget)
+{
+    const QString text = widget.prop(QStringLiteral("text")).toString().trimmed();
+    if (!text.isEmpty())
+    {
+        return text;
+    }
+
+    const QString value = widget.prop(QStringLiteral("value")).toString().trimmed();
+    if (!value.isEmpty())
+    {
+        return value;
+    }
+
+    // A widget id/display name identifies a control for bindings and scripts;
+    // it is not user-facing content.  Falling back to it made imported blank
+    // labels, edits and buttons visibly render CID values such as
+    // "id_lb_material_spec" even though neither the legacy designer nor the
+    // legacy runtime has a caption for that control.
+    return QString();
+}
+
+QString textStyleStringProp(
+    const CRuntimeWidget& widget,
+    const QString& key,
+    const QString& fallback)
+{
+    const QVariantMap style = widgetTextStyle(widget);
+    const QString value = style.value(key).toString().trimmed();
+    if (!value.isEmpty())
+    {
+        return value;
+    }
+
+    return fallback;
+}
+
+int textStyleIntProp(const CRuntimeWidget& widget, const QString& key, int fallback)
+{
+    const QVariantMap style = widgetTextStyle(widget);
+    if (style.contains(key))
+    {
+        return style.value(key).toInt();
+    }
+
+    return fallback;
+}
+
+bool textStyleBoolProp(const CRuntimeWidget& widget, const QString& key, bool fallback)
+{
+    const QVariantMap style = widgetTextStyle(widget);
+    if (style.contains(key))
+    {
+        return style.value(key).toBool();
+    }
+
+    return fallback;
+}
+
+QColor colorFromString(const QString& value, const QColor& fallback)
+{
+    const QString trimmed = value.trimmed();
+    if (trimmed.isEmpty())
+    {
+        return fallback;
+    }
+
+    if (trimmed.compare(QStringLiteral("transparent"), Qt::CaseInsensitive) == 0)
+    {
+        return QColor(Qt::transparent);
+    }
+
+    const QColor direct(trimmed);
+    if (direct.isValid())
+    {
+        return direct;
+    }
+
+    const QColor functional = parseFunctionalColorString(trimmed);
+    if (functional.isValid())
+    {
+        return functional;
+    }
+
+    bool ok = false;
+    if (trimmed.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive))
+    {
+        const QString hexText = trimmed.mid(2);
+        const qulonglong packed = hexText.toULongLong(&ok, 16);
+        if (ok)
+        {
+            const QColor numeric = colorFromPackedInteger(packed, hexText.size() > 6);
+            if (numeric.isValid())
+            {
+                return numeric;
+            }
+        }
+        return fallback;
+    }
+
+    const qulonglong packed = trimmed.toULongLong(&ok, 10);
+    if (ok)
+    {
+        const QColor numeric = colorFromPackedInteger(packed, packed > 0x00FFFFFFULL);
+        if (numeric.isValid())
+        {
+            return numeric;
+        }
+    }
+
+    return fallback;
+}
+
+QColor textColorForWidget(const CRuntimeWidget& widget, const QColor& fallback)
+{
+    return colorFromString(
+        textStyleStringProp(widget, QStringLiteral("color")),
+        fallback);
+}
+
+Qt::Alignment horizontalAlignmentFromTextAlign(const QString& textAlign, Qt::Alignment fallback)
+{
+    const QString align = textAlign.trimmed().toLower();
+    if (align == QStringLiteral("center"))
+    {
+        return Qt::AlignHCenter;
+    }
+    if (align == QStringLiteral("right"))
+    {
+        return Qt::AlignRight;
+    }
+    if (align == QStringLiteral("justify"))
+    {
+        return Qt::AlignJustify;
+    }
+    if (align == QStringLiteral("left"))
+    {
+        return Qt::AlignLeft;
+    }
+
+    return fallback;
+}
+
+Qt::Alignment verticalAlignmentFromTextAlign(const QString& verticalAlign, Qt::Alignment fallback)
+{
+    const QString align = verticalAlign.trimmed().toLower();
+    if (align == QStringLiteral("top"))
+    {
+        return Qt::AlignTop;
+    }
+    if (align == QStringLiteral("bottom"))
+    {
+        return Qt::AlignBottom;
+    }
+    if (align == QStringLiteral("middle") || align == QStringLiteral("center"))
+    {
+        return Qt::AlignVCenter;
+    }
+
+    return fallback;
+}
+
+Qt::Alignment widgetAlignment(
+    const CRuntimeWidget& widget,
+    Qt::Alignment horizontalFallback,
+    Qt::Alignment verticalFallback)
+{
+    const QString directTextAlign = widget.prop(QStringLiteral("textAlign")).toString().trimmed();
+    const QString styleTextAlign = textStyleStringProp(widget, QStringLiteral("textAlign"));
+    const QString directVerticalAlign = widget.prop(QStringLiteral("verticalAlign")).toString().trimmed();
+    const QString styleVerticalAlign = textStyleStringProp(widget, QStringLiteral("verticalAlign"));
+
+    Qt::Alignment alignment = horizontalAlignmentFromTextAlign(
+        directTextAlign.isEmpty() ? styleTextAlign : directTextAlign,
+        horizontalFallback);
+    alignment |= verticalAlignmentFromTextAlign(
+        directVerticalAlign.isEmpty() ? styleVerticalAlign : directVerticalAlign,
+        verticalFallback);
+    return alignment;
+}
+
+QFont fontFromWidget(const CRuntimeWidget& widget, const QFont& fallback)
+{
+    QFont font = fallback;
+    font.setFamily(QApplication::font().family());
+    font.setStyleStrategy(QFont::PreferDefault);
+
+    const int fontSize = textStyleIntProp(widget, QStringLiteral("size"), 0);
+    if (fontSize > 0)
+    {
+        if (textStyleStringProp(widget, QStringLiteral("unit")).compare(QStringLiteral("px"), Qt::CaseInsensitive) == 0)
+        {
+            font.setPixelSize(fontSize);
+        }
+        else
+        {
+            font.setPointSize(fontSize);
+        }
+    }
+
+    font.setBold(textStyleBoolProp(widget, QStringLiteral("bold"), font.bold()));
+    font.setItalic(textStyleBoolProp(widget, QStringLiteral("italic"), font.italic()));
+    font.setUnderline(textStyleBoolProp(widget, QStringLiteral("underline"), font.underline()));
+    font.setStrikeOut(textStyleBoolProp(widget, QStringLiteral("strikeOut"), font.strikeOut()));
+    return font;
+}
+
+QString widgetImageSource(const CRuntimeWidget& widget)
+{
+    const QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    QString fallbackSource;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        const QString imageSource = state.value(QStringLiteral("imageSource")).toString().trimmed();
+        if (imageSource.isEmpty())
+        {
+            continue;
+        }
+
+        if (state.value(QStringLiteral("isDefault")).toBool())
+        {
+            return imageSource;
+        }
+
+        if (fallbackSource.isEmpty())
+        {
+            fallbackSource = imageSource;
+        }
+    }
+
+    if (!fallbackSource.isEmpty())
+    {
+        return fallbackSource;
+    }
+
+    const QString imageSource = widget.prop(QStringLiteral("imageSource")).toString().trimmed();
+    if (!imageSource.isEmpty())
+    {
+        return imageSource;
+    }
+
+    return widget.prop(QStringLiteral("source")).toString().trimmed();
+}
+
+QString iniResourcePath(const QString& relativePath)
+{
+    const QString trimmedPath = relativePath.trimmed();
+    if (trimmedPath.isEmpty())
+    {
+        return QString();
+    }
+
+    const QFileInfo fileInfo(trimmedPath);
+    if (fileInfo.isAbsolute())
+    {
+        return QDir::cleanPath(trimmedPath);
+    }
+
+    const QString iniDir = QDir(QCoreApplication::applicationDirPath())
+                               .filePath(QStringLiteral("ini"));
+    return QDir::cleanPath(QDir(iniDir).filePath(trimmedPath));
+}
+
+QString existingResourcePath(const QString& rawPath)
+{
+    const QString trimmedPath = rawPath.trimmed();
+    if (trimmedPath.isEmpty())
+    {
+        return QString();
+    }
+
+    const QString directPath = QDir::cleanPath(trimmedPath);
+    if (QFileInfo::exists(directPath))
+    {
+        return directPath;
+    }
+
+    const QString iniPath = iniResourcePath(trimmedPath);
+    if (!iniPath.isEmpty() && QFileInfo::exists(iniPath))
+    {
+        return iniPath;
+    }
+
+    return QString();
+}
+
+QSize pictureSizeFromResourceSource(const QString& imageSource)
+{
+    const QString trimmedSource = imageSource.trimmed();
+    if (trimmedSource.isEmpty())
+    {
+        return QSize();
+    }
+
+    if (trimmedSource.startsWith(QStringLiteral(":/")))
+    {
+        if (trimmedSource.toLower().endsWith(QStringLiteral(".svg")))
+        {
+            QSvgRenderer renderer(trimmedSource);
+            if (renderer.isValid() && renderer.defaultSize().isValid())
+            {
+                return renderer.defaultSize();
+            }
+        }
+
+        const QPixmap resourcePixmap(trimmedSource);
+        if (!resourcePixmap.isNull())
+        {
+            return resourcePixmap.size() / resourcePixmap.devicePixelRatio();
+        }
+        return QSize();
+    }
+
+    QByteArray pictureBytes;
+    QString fileExt;
+    if (!loadSharedProjectPictureBytes(trimmedSource, pictureBytes, fileExt))
+    {
+        return QSize();
+    }
+
+    const auto decoded = HmiDraw::decode(pictureBytes, fileExt);
+    if (!decoded.valid) return {};
+    if (decoded.native()) return QSize(96, 96);
+    pictureBytes = HmiDraw::imageBytesForRendering(decoded);
+    fileExt = decoded.extension;
+    const QString loweredExt = fileExt.trimmed().toLower();
+    if (loweredExt == QStringLiteral("svg") || trimmedSource.toLower().endsWith(QStringLiteral(".svg")))
+    {
+        QSvgRenderer renderer(pictureBytes);
+        if (renderer.isValid() && renderer.defaultSize().isValid())
+        {
+            return renderer.defaultSize();
+        }
+        return QSize();
+    }
+
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(pictureBytes))
+    {
+        return QSize();
+    }
+
+    return pixmap.size() / pixmap.devicePixelRatio();
+}
+
+QIcon iconFromResourceSource(const QString& imageSource, QWidget* control, int preferredSize)
+{
+    const QString trimmedSource = imageSource.trimmed();
+    if (trimmedSource.isEmpty())
+    {
+        return QIcon();
+    }
+
+    if (trimmedSource.startsWith(QStringLiteral(":/")))
+    {
+        const QIcon resourceIcon(trimmedSource);
+        if (!resourceIcon.isNull())
+        {
+            return resourceIcon;
+        }
+    }
+
+    QByteArray pictureBytes;
+    QString fileExt;
+    if (!loadSharedProjectPictureBytes(trimmedSource, pictureBytes, fileExt))
+    {
+        return QIcon();
+    }
+
+    const int iconSize = qMax(16,
+        preferredSize > 0
+            ? preferredSize
+            : (control != NULL ? control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control) : 16));
+    if (pictureBytes.startsWith(QByteArray("HMIRES1\0", 8))) return iconFromHmiPictureSource(trimmedSource, control, preferredSize);
+    const auto imageResource = HmiDraw::decode(pictureBytes, fileExt);
+    if (!imageResource.valid) return {};
+    pictureBytes = HmiDraw::imageBytesForRendering(imageResource); fileExt = imageResource.extension;
+    const QSize naturalSize = pictureSizeFromResourceSource(trimmedSource);
+    const QSize fittedSize = naturalSize.isValid()
+        ? naturalSize.scaled(QSize(iconSize, iconSize), Qt::KeepAspectRatio)
+        : QSize(iconSize, iconSize);
+    const qreal devicePixelRatio = control != NULL ? qMax<qreal>(1.0, control->devicePixelRatioF()) : 1.0;
+    const QSize deviceSize(qMax(1, qRound(fittedSize.width() * devicePixelRatio)),
+                           qMax(1, qRound(fittedSize.height() * devicePixelRatio)));
+    const QString loweredExt = fileExt.trimmed().toLower();
+    if (loweredExt == QStringLiteral("svg") || trimmedSource.toLower().endsWith(QStringLiteral(".svg")))
+    {
+        QSvgRenderer renderer(pictureBytes);
+        if (!renderer.isValid())
+        {
+            return QIcon();
+        }
+
+        QPixmap pixmap(deviceSize);
+        pixmap.fill(Qt::transparent);
+        pixmap.setDevicePixelRatio(devicePixelRatio);
+        QPainter painter(&pixmap);
+        renderer.render(&painter, QRectF(0.0, 0.0, fittedSize.width(), fittedSize.height()));
+        return QIcon(pixmap);
+    }
+
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(pictureBytes))
+    {
+        return QIcon();
+    }
+
+    if (pixmap.devicePixelRatio() != devicePixelRatio
+        || pixmap.size() / pixmap.devicePixelRatio() != fittedSize)
+    {
+        pixmap = pixmap.scaled(deviceSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        pixmap.setDevicePixelRatio(devicePixelRatio);
+    }
+
+    return QIcon(pixmap);
+}
+
+QIcon iconFromHmiPictureSource(const QString& imageSource, QWidget* control, int preferredSize)
+{
+    const QString trimmedSource = imageSource.trimmed();
+    if (trimmedSource.isEmpty())
+    {
+        return QIcon();
+    }
+
+    QByteArray pictureBytes;
+    QString fileExt;
+    const QString databasePath = activeProjectDatabasePath();
+    const QString fileName = QFileInfo(trimmedSource).fileName();
+    if (!loadProjectPictureBytesFromDatabase(databasePath, fileName, pictureBytes, fileExt)
+        && (fileName == trimmedSource
+            || !loadProjectPictureBytesFromDatabase(databasePath, trimmedSource, pictureBytes, fileExt)))
+    {
+        return QIcon();
+    }
+
+    const int iconSize = qMax(16,
+        preferredSize > 0
+            ? preferredSize
+            : (control != NULL ? control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control) : 16));
+    const qreal devicePixelRatio = control != NULL ? qMax<qreal>(1.0, control->devicePixelRatioF()) : 1.0;
+    const QSize deviceSize(qMax(1, qRound(iconSize * devicePixelRatio)),
+                           qMax(1, qRound(iconSize * devicePixelRatio)));
+    const auto resource = HmiDraw::decode(pictureBytes, fileExt);
+    if (!resource.valid) return {};
+    QPixmap unifiedPixmap(deviceSize);
+    unifiedPixmap.setDevicePixelRatio(devicePixelRatio);
+    unifiedPixmap.fill(Qt::transparent);
+    QPainter unifiedPainter(&unifiedPixmap);
+    if (!HmiDraw::paint(&unifiedPainter, QRectF(0, 0, iconSize, iconSize), resource)) return {};
+    unifiedPainter.end();
+    return QIcon(unifiedPixmap);
+}
+
+QIcon iconFromPictureConfig(const QVariantMap& props,
+                            const QVariantMap& state,
+                            QWidget* control,
+                            int preferredSize)
+{
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    const QString currentValue = props.value(QStringLiteral("value")).toString();
+    const QString controlType = props.value(QStringLiteral("widgetType")).toString();
+    const QVariantMap selected = state.isEmpty()
+        ? RuntimeSavedPictureState::selectedState(props, currentValue, controlType)
+        : state;
+    const QString group = RuntimeCommonPictureUtils::resolvedCommonPictureGroup(props, selected);
+    if (group.isEmpty() || !containsPicFileName(group))
+    {
+        return QIcon();
+    }
+
+    const QVariantMap options = RuntimeSavedPictureState::drawOptions(
+        props,
+        selected,
+        controlType,
+        currentValue);
+#else
+    const QString group = RuntimeCommonPictureUtils::resolvedCommonPictureGroup(props, state);
+    if (!containsPicFileName(group))
+    {
+        return QIcon();
+    }
+    QVariantMap options;
+    if (RuntimeCommonPictureUtils::isShapeCommonPictureProps(props, state))
+    {
+        options = RuntimeCommonPictureUtils::resolvedShapePictureOptions(props, state);
+    }
+    else if (RuntimeContainerPictureUtils::isContainerCommonPictureProps(props, state))
+    {
+        options = RuntimeContainerPictureUtils::resolvedContainerPictureOptions(props, state);
+    }
+    else
+    {
+        options = RuntimeContainerPictureUtils::baseCommonPictureStateOptions(props, state);
+    }
+#endif
+
+    const int iconSize = qMax(16,
+        preferredSize > 0
+            ? preferredSize
+            : (control != NULL ? control->style()->pixelMetric(QStyle::PM_SmallIconSize, NULL, control) : 16));
+    const qreal devicePixelRatio = control != NULL ? qMax<qreal>(1.0, control->devicePixelRatioF()) : 1.0;
+    const QSize deviceSize(qMax(1, qRound(iconSize * devicePixelRatio)),
+                           qMax(1, qRound(iconSize * devicePixelRatio)));
+    QPixmap pixmap(deviceSize);
+    pixmap.fill(Qt::transparent);
+    pixmap.setDevicePixelRatio(devicePixelRatio);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    if (!drawPic(&painter, QRectF(0.0, 0.0, iconSize, iconSize), group, options))
+    {
+        return QIcon();
+    }
+    return QIcon(pixmap);
+}
+
+QIcon iconFromPictureValue(const QVariant& value, QWidget* control, int preferredSize)
+{
+    const QVariantMap picture = value.toMap();
+    if (!picture.isEmpty())
+    {
+        const QIcon commonIcon = iconFromPictureConfig(picture, QVariantMap(), control, preferredSize);
+        if (!commonIcon.isNull())
+        {
+            return commonIcon;
+        }
+        return iconFromResourceSource(picture.value(QStringLiteral("image"),
+                                                    picture.value(QStringLiteral("imageSource"))).toString(),
+                                      control,
+                                      preferredSize);
+    }
+    return iconFromResourceSource(value.toString(), control, preferredSize);
+}
+
+void applyTextStyle(const CRuntimeWidget& widget, QWidget* control)
+{
+    if (control == NULL)
+    {
+        return;
+    }
+
+    control->setFont(fontFromWidget(widget, control->font()));
+
+    const QColor textColor = textColorForWidget(widget, QColor());
+    const QColor backgroundColor = colorFromString(
+        textStyleStringProp(
+            widget,
+            QStringLiteral("backgroundColor"),
+            widget.prop(QStringLiteral("backgroundColor")).toString()),
+        QColor());
+
+    QStringList styleParts;
+    if (textColor.isValid())
+    {
+        styleParts.push_back(QStringLiteral("color:%1").arg(textColor.name(QColor::HexArgb)));
+    }
+
+    if (backgroundColor.isValid())
+    {
+        if (backgroundColor.alpha() == 0)
+        {
+            styleParts.push_back(QStringLiteral("background-color:transparent"));
+        }
+        else
+        {
+            styleParts.push_back(QStringLiteral("background-color:%1").arg(backgroundColor.name(QColor::HexArgb)));
+        }
+    }
+
+    if (!styleParts.isEmpty())
+    {
+        control->setStyleSheet(styleParts.join(QStringLiteral(";")));
+    }
+}
+
+void applyCommonState(const CRuntimeWidget& widget, QWidget* control)
+{
+    if (control == NULL)
+    {
+        return;
+    }
+
+    const QString objectName = QString::fromStdString(widget.widgetId()).trimmed();
+    if (!objectName.isEmpty())
+    {
+        control->setObjectName(objectName);
+    }
+
+    const QVariantMap security = widget.prop(QStringLiteral("security")).toMap();
+    const int requiredLevel = qBound(0, widget.prop(QStringLiteral("rightLevel")).toInt(), 9);
+    const int currentLevel = qApp != NULL ? qApp->property("currentRightLevel").toInt() : 0;
+    const bool permissionGranted = requiredLevel <= 0 || currentLevel >= requiredLevel;
+    const bool hideForPermission = !permissionGranted
+        && security.value(QStringLiteral("hidePermissionDenied")).toBool();
+
+    // Security is a common control property: every factory control takes the
+    // same initial visibility/enabled decision, rather than each control type
+    // having a partial, divergent right-level implementation.
+    control->setProperty("tn_security_permission_granted", permissionGranted);
+    control->setProperty("tn_security_required_level", requiredLevel);
+    control->setProperty("tn_security_base_enabled", widget.isEnabled());
+    control->setProperty("tn_security_base_visible", widget.isVisible());
+    control->setProperty("tn_security_hide_denied",
+                         security.value(QStringLiteral("hidePermissionDenied")).toBool());
+    control->setProperty("tn_security_prompt_denied", security.value(QStringLiteral("promptPermissionDenied")).toBool());
+    control->setProperty("tn_security_confirm", security.value(QStringLiteral("confirmBeforeOperation")).toBool());
+    control->setProperty("tn_security_sound", security.value(QStringLiteral("soundEnabled")).toBool());
+    const bool enableByValue = security.value(QStringLiteral("enableByValue")).toBool();
+    const bool hasEnableAddress =
+        !security.value(QStringLiteral("enableDeviceId")).toString().trimmed().isEmpty()
+        && !security.value(QStringLiteral("enableSegment")).toString().trimmed().isEmpty()
+        && !security.value(QStringLiteral("enableAddress")).toString().trimmed().isEmpty();
+    control->setProperty("tn_security_value_gate", enableByValue);
+    control->setProperty("tn_security_value_allowed", !enableByValue);
+    control->setProperty("tn_security_disable_when_off",
+                         security.value(QStringLiteral("disabledBehavior")).toString() == QStringLiteral("disable"));
+    const bool promptsDenied = security.value(QStringLiteral("promptPermissionDenied")).toBool();
+    control->setEnabled(widget.isEnabled() && (permissionGranted || promptsDenied));
+    control->setVisible(widget.isVisible() && !hideForPermission);
+    if (!security.isEmpty() || requiredLevel > 0)
+    {
+        CommonSecurityEventFilter* filter =
+            new CommonSecurityEventFilter(security, requiredLevel, control);
+        control->setProperty(
+            kCommonSecurityFilterProperty,
+            QVariant::fromValue(static_cast<QObject*>(filter)));
+        control->installEventFilter(filter);
+        if (enableByValue)
+        {
+            filter->setValueAllowed(false);
+        }
+        if (enableByValue && hasEnableAddress)
+        {
+            QVariantMap addressInfo;
+            addressInfo.insert(QStringLiteral("deviceId"), security.value(QStringLiteral("enableDeviceId")));
+            addressInfo.insert(QStringLiteral("segment"), security.value(QStringLiteral("enableSegment")));
+            addressInfo.insert(QStringLiteral("address"), security.value(QStringLiteral("enableAddress")));
+            addressInfo.insert(QStringLiteral("type"), security.value(QStringLiteral("enableType"), QStringLiteral("BOOL")));
+            addressInfo.insert(QStringLiteral("length"), qMax(1, security.value(QStringLiteral("enableLength"), 1).toInt()));
+            addressInfo.insert(QStringLiteral("bitStart"), security.value(QStringLiteral("enableBitStart"), -1));
+            const bool enabledState = security.value(QStringLiteral("enableState"), true).toBool();
+            CRuntimeServiceRegistry* registry = CWidgetFactory::sharedServiceRegistry();
+            CVirtualPlcService* plc = registry == NULL ? NULL
+                : static_cast<CVirtualPlcService*>(registry->service("virtual_plc_service"));
+            if (plc != NULL)
+            {
+                const auto applyValue = [filter, enabledState](const QVariant& value) {
+                    if (!value.isValid() || value.isNull()) {
+                        filter->setValueAllowed(false);
+                        return;
+                    }
+                    bool ok = false;
+                    const qlonglong numeric = value.toLongLong(&ok);
+                    const bool state = ok ? numeric != 0 : value.toBool();
+                    filter->setValueAllowed(state == enabledState);
+                };
+                QVariant initialValue;
+                if (plc->readRuntimeAddress(addressInfo, initialValue)) applyValue(initialValue);
+                QObject::connect(plc, &CVirtualPlcService::runtimeAddressValueChanged, filter,
+                    [addressInfo, applyValue](const QVariantMap& changedAddress, const QVariant& value, qint64) {
+                        if (changedAddress.value(QStringLiteral("deviceId")).toString().compare(
+                                addressInfo.value(QStringLiteral("deviceId")).toString(), Qt::CaseInsensitive) == 0
+                            && changedAddress.value(QStringLiteral("segment")).toString().compare(
+                                addressInfo.value(QStringLiteral("segment")).toString(), Qt::CaseInsensitive) == 0
+                            && changedAddress.value(QStringLiteral("address")).toString().compare(
+                                addressInfo.value(QStringLiteral("address")).toString(), Qt::CaseInsensitive) == 0
+                            && changedAddress.value(QStringLiteral("type")).toString().compare(
+                                addressInfo.value(QStringLiteral("type")).toString(), Qt::CaseInsensitive) == 0
+                            && changedAddress.value(QStringLiteral("length"), 1).toInt()
+                                == addressInfo.value(QStringLiteral("length"), 1).toInt()
+                            && changedAddress.value(QStringLiteral("bitStart"), -1).toInt()
+                                == addressInfo.value(QStringLiteral("bitStart"), -1).toInt()) {
+                            applyValue(value);
+                        }
+                    });
+                QObject::connect(plc, &CVirtualPlcService::valueChanged, filter,
+                    [plc, addressInfo, applyValue](const QString& segment, const QString& address, const QVariant&, qint64) {
+                        if (segment.compare(addressInfo.value(QStringLiteral("segment")).toString(), Qt::CaseInsensitive) == 0
+                            && address.compare(addressInfo.value(QStringLiteral("address")).toString(), Qt::CaseInsensitive) == 0) {
+                            QVariant logicalValue;
+                            if (plc->readRuntimeAddress(addressInfo, logicalValue)) applyValue(logicalValue);
+                        }
+                    });
+            }
+        }
+    }
+
+    if (!permissionGranted && security.value(QStringLiteral("promptPermissionDenied")).toBool())
+    {
+        control->setToolTip(trs("Insufficient user permission."));
+    }
+}
+
+void promoteCommonSecurityEventFilter(QWidget* control)
+{
+    if (control == NULL)
+    {
+        return;
+    }
+    QObject* filter = control->property(kCommonSecurityFilterProperty).value<QObject*>();
+    if (filter == NULL)
+    {
+        return;
+    }
+    control->removeEventFilter(filter);
+    control->installEventFilter(filter);
+}
+
+void refreshCommonSecurityState(QWidget* root)
+{
+    if (root == NULL)
+    {
+        return;
+    }
+
+    QList<QWidget*> controls = root->findChildren<QWidget*>();
+    controls.prepend(root);
+    const int currentLevel = qApp != NULL ? qApp->property("currentRightLevel").toInt() : 0;
+    for (QWidget* control : controls)
+    {
+        if (control == NULL || !control->property("tn_security_required_level").isValid())
+        {
+            continue;
+        }
+        const int requiredLevel =
+            qBound(0, control->property("tn_security_required_level").toInt(), 9);
+        const bool granted = requiredLevel <= 0 || currentLevel >= requiredLevel;
+        const bool promptsDenied = control->property("tn_security_prompt_denied").toBool();
+        control->setProperty("tn_security_permission_granted", granted);
+        control->setEnabled(control->property("tn_security_base_enabled").toBool()
+                            && (granted || promptsDenied)
+                            && (!control->property("tn_security_disable_when_off").toBool()
+                                || control->property("tn_security_value_allowed").toBool()));
+        control->setVisible(control->property("tn_security_base_visible").toBool()
+                            && (granted
+                                || !control->property("tn_security_hide_denied").toBool()));
+        if (!granted && promptsDenied)
+            control->setToolTip(trs("Insufficient user permission."));
+    }
+}
+
+QVariantMap shapeBorderMap(const QVariantMap& props)
+{
+    QVariantMap border = props.value(QStringLiteral("border")).toMap();
+    if (!border.contains(QStringLiteral("color")))
+    {
+        border.insert(QStringLiteral("color"),
+            props.value(QStringLiteral("strokeColor"),
+                props.value(QStringLiteral("lineColor"),
+                    props.value(QStringLiteral("borderColor")))));
+    }
+    if (!border.contains(QStringLiteral("width")))
+    {
+        border.insert(QStringLiteral("width"), props.value(QStringLiteral("lineWidth"), 2));
+    }
+    if (!border.contains(QStringLiteral("lineStyle")))
+    {
+        border.insert(QStringLiteral("lineStyle"), props.value(QStringLiteral("lineStyle"), QStringLiteral("solid")));
+    }
+    if (!border.contains(QStringLiteral("enabled")))
+    {
+        border.insert(QStringLiteral("enabled"), true);
+    }
+    if (!border.contains(QStringLiteral("opacity")))
+    {
+        border.insert(QStringLiteral("opacity"), 1.0);
+    }
+    if (!border.contains(QStringLiteral("joinStyle")))
+    {
+        border.insert(QStringLiteral("joinStyle"), QStringLiteral("miter"));
+    }
+    if (!border.contains(QStringLiteral("capStyle")))
+    {
+        border.insert(QStringLiteral("capStyle"), QStringLiteral("square"));
+    }
+    return border;
+}
+
+QVariantMap shapeFillMap(const QVariantMap& props)
+{
+    QVariantMap fill = props.value(QStringLiteral("fill")).toMap();
+    const QVariant legacyFill = props.contains(QStringLiteral("fillColor"))
+        ? props.value(QStringLiteral("fillColor"))
+        : props.value(QStringLiteral("backgroundColor"));
+    if (!fill.contains(QStringLiteral("color")))
+    {
+        fill.insert(QStringLiteral("color"), legacyFill);
+    }
+    if (!fill.contains(QStringLiteral("mode")))
+    {
+        fill.insert(QStringLiteral("mode"), QStringLiteral("color"));
+    }
+    if (!fill.contains(QStringLiteral("opacity")))
+    {
+        fill.insert(QStringLiteral("opacity"), 1.0);
+    }
+    if (!fill.contains(QStringLiteral("gradientType")))
+    {
+        fill.insert(QStringLiteral("gradientType"), QStringLiteral("linear"));
+    }
+    if (!fill.contains(QStringLiteral("color2")))
+    {
+        fill.insert(QStringLiteral("color2"), legacyFill);
+    }
+    if (!fill.contains(QStringLiteral("hatchStyle")))
+    {
+        fill.insert(QStringLiteral("hatchStyle"), QStringLiteral("none"));
+    }
+    return fill;
+}
+
+Qt::PenStyle penStyleFromString(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    if (normalized == QStringLiteral("dash"))
+    {
+        return Qt::DashLine;
+    }
+    if (normalized == QStringLiteral("dot"))
+    {
+        return Qt::DotLine;
+    }
+    if (normalized == QStringLiteral("dashdot"))
+    {
+        return Qt::DashDotLine;
+    }
+    if (normalized == QStringLiteral("dashdotdot"))
+    {
+        return Qt::DashDotDotLine;
+    }
+    if (normalized == QStringLiteral("none"))
+    {
+        return Qt::NoPen;
+    }
+    return Qt::SolidLine;
+}
+
+Qt::PenJoinStyle penJoinStyleFromString(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    if (normalized == QStringLiteral("round"))
+    {
+        return Qt::RoundJoin;
+    }
+    if (normalized == QStringLiteral("bevel"))
+    {
+        return Qt::BevelJoin;
+    }
+    return Qt::MiterJoin;
+}
+
+Qt::PenCapStyle penCapStyleFromString(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    if (normalized == QStringLiteral("flat"))
+    {
+        return Qt::FlatCap;
+    }
+    if (normalized == QStringLiteral("round"))
+    {
+        return Qt::RoundCap;
+    }
+    return Qt::SquareCap;
+}
+
+Qt::BrushStyle hatchBrushStyleFromString(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    if (normalized == QStringLiteral("dense1"))
+    {
+        return Qt::Dense1Pattern;
+    }
+    if (normalized == QStringLiteral("dense2"))
+    {
+        return Qt::Dense2Pattern;
+    }
+    if (normalized == QStringLiteral("dense3"))
+    {
+        return Qt::Dense3Pattern;
+    }
+    if (normalized == QStringLiteral("dense4"))
+    {
+        return Qt::Dense4Pattern;
+    }
+    if (normalized == QStringLiteral("dense5"))
+    {
+        return Qt::Dense5Pattern;
+    }
+    if (normalized == QStringLiteral("dense6"))
+    {
+        return Qt::Dense6Pattern;
+    }
+    if (normalized == QStringLiteral("dense7"))
+    {
+        return Qt::Dense7Pattern;
+    }
+    if (normalized == QStringLiteral("hor"))
+    {
+        return Qt::HorPattern;
+    }
+    if (normalized == QStringLiteral("ver"))
+    {
+        return Qt::VerPattern;
+    }
+    if (normalized == QStringLiteral("cross"))
+    {
+        return Qt::CrossPattern;
+    }
+    if (normalized == QStringLiteral("bdiag"))
+    {
+        return Qt::BDiagPattern;
+    }
+    if (normalized == QStringLiteral("fdiag"))
+    {
+        return Qt::FDiagPattern;
+    }
+    if (normalized == QStringLiteral("diagcross"))
+    {
+        return Qt::DiagCrossPattern;
+    }
+    return Qt::SolidPattern;
+}
+
+QColor colorWithOpacity(QColor color, qreal opacity)
+{
+    color.setAlphaF(qBound(0.0, opacity, 1.0));
+    return color;
+}
+
+QBrush shapeFillBrush(const QVariantMap& fill, const QRectF& rect)
+{
+    const QString mode = fill.value(QStringLiteral("mode"), QStringLiteral("color")).toString().trimmed().toLower();
+    const QColor primary = colorWithOpacity(
+        colorFromString(fill.value(QStringLiteral("color")).toString(), QColor(QStringLiteral("#DBEAFE"))),
+        fill.value(QStringLiteral("opacity"), 1.0).toDouble());
+    if (mode == QStringLiteral("hatch"))
+    {
+        return QBrush(primary, hatchBrushStyleFromString(fill.value(QStringLiteral("hatchStyle")).toString()));
+    }
+    if (mode == QStringLiteral("gradient"))
+    {
+        const QColor secondary = colorWithOpacity(
+            colorFromString(fill.value(QStringLiteral("color2")).toString(), primary),
+            fill.value(QStringLiteral("opacity"), 1.0).toDouble());
+        const QString gradientType = fill.value(QStringLiteral("gradientType"), QStringLiteral("linear"))
+                                         .toString().trimmed().toLower();
+        if (gradientType == QStringLiteral("radial"))
+        {
+            QRadialGradient gradient(rect.center(), qMin(rect.width(), rect.height()) / 2.0);
+            gradient.setColorAt(0.0, primary);
+            gradient.setColorAt(1.0, secondary);
+            return QBrush(gradient);
+        }
+        if (gradientType == QStringLiteral("conical"))
+        {
+            QConicalGradient gradient(rect.center(), 0.0);
+            gradient.setColorAt(0.0, primary);
+            gradient.setColorAt(1.0, secondary);
+            return QBrush(gradient);
+        }
+
+        QLinearGradient gradient(rect.topLeft(), rect.bottomRight());
+        gradient.setColorAt(0.0, primary);
+        gradient.setColorAt(1.0, secondary);
+        return QBrush(gradient);
+    }
+    if (primary.alpha() == 0)
+    {
+        return Qt::NoBrush;
+    }
+    return QBrush(primary);
+}
+
+QPen shapeBorderPen(const QVariantMap& border)
+{
+    if (!border.value(QStringLiteral("enabled"), true).toBool())
+    {
+        return Qt::NoPen;
+    }
+
+    const QColor borderColor = colorWithOpacity(
+        colorFromString(border.value(QStringLiteral("color")).toString(), QColor(QStringLiteral("#94A3B8"))),
+        border.value(QStringLiteral("opacity"), 1.0).toDouble());
+
+    QPen pen(borderColor);
+    pen.setWidthF(qMax(0.0, border.value(QStringLiteral("width"), 1.0).toDouble()));
+    pen.setStyle(penStyleFromString(border.value(QStringLiteral("lineStyle")).toString()));
+    pen.setJoinStyle(penJoinStyleFromString(border.value(QStringLiteral("joinStyle")).toString()));
+    pen.setCapStyle(penCapStyleFromString(border.value(QStringLiteral("capStyle")).toString()));
+    return pen;
+}
+

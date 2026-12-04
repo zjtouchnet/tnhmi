@@ -1,0 +1,998 @@
+#include "workspace/SourceEventSettingsDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "common/ComparisonOperator.h"
+#include "document/EventCatalogGenerated.h"
+#include "workspace/ControlDcValueSelectDialog.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHash>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QSet>
+#include <QSizePolicy>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QVBoxLayout>
+
+namespace
+{
+QString eventSeverityText(int severity)
+{
+    switch (qBound(0, severity, 5)) {
+    case 0: return trs("Information");
+    case 1: return trs("Notice");
+    case 2: return trs("Warning");
+    case 3: return trs("Serious");
+    case 4: return trs("Critical");
+    case 5: return trs("Emergency");
+    }
+    return QString();
+}
+
+void populateSeverityCombo(QComboBox *combo)
+{
+    for (int severity = 0; severity <= 5; ++severity)
+        combo->addItem(eventSeverityText(severity), severity);
+}
+
+void setSeverityComboValue(QComboBox *combo, int severity)
+{
+    const int index = combo->findData(qBound(0, severity, 5));
+    combo->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+int nextUserEventNumber(const QJsonArray &events, const QJsonArray &subEventTypes)
+{
+    QSet<int> usedNumbers;
+    const auto collect = [&usedNumbers](const QJsonArray &items, const QString &key) {
+        for (const QJsonValue &value : items) {
+            const QString id = value.toObject().value(key).toString().trimmed();
+            const QString prefix = QStringLiteral("user.event");
+            if (!id.startsWith(prefix, Qt::CaseInsensitive)) continue;
+            bool ok = false;
+            const int number = id.mid(prefix.size()).toInt(&ok);
+            if (ok && number > 0) usedNumbers.insert(number);
+        }
+    };
+    collect(events, QStringLiteral("subEventTypeId"));
+    collect(subEventTypes, QStringLiteral("subEventTypeId"));
+    int number = 1;
+    while (usedNumbers.contains(number)) ++number;
+    return number;
+}
+
+class EventEditor final : public QDialog
+{
+public:
+    EventEditor(const QJsonObject &event,
+                const QJsonObject &subEventType,
+                const QJsonArray &eventTypes,
+                int generatedEventNumber,
+                ProjectDocument *projectDocument,
+                QWidget *parent)
+        : QDialog(parent)
+        , m_existingEventId(event.value(QStringLiteral("eventId")).toString())
+    {
+        setWindowTitle(event.isEmpty() ? trs("Add Event") : trs("Edit Event"));
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(10, 10, 10, 10);
+        root->setSpacing(6);
+
+        auto *basic = new QGroupBox(trs("Basic"), this);
+        auto *basicGrid = new QGridLayout(basic);
+        basicGrid->setContentsMargins(8, 6, 8, 8);
+        basicGrid->setHorizontalSpacing(6);
+        basicGrid->setVerticalSpacing(4);
+        m_name = new QLineEdit(basic);
+        m_name->setObjectName(QStringLiteral("eventNameEdit"));
+        m_nameEn = new QLineEdit(basic);
+        m_nameEn->setObjectName(QStringLiteral("eventNameEnglishEdit"));
+        m_type = new QComboBox(basic);
+        m_type->setObjectName(QStringLiteral("eventTypeCombo"));
+        for (const QJsonValue &value : eventTypes) {
+            const QJsonObject type = value.toObject();
+            const QString sourceId =
+                type.value(QStringLiteral("eventTypeId")).toVariant().toString();
+            const int runtimeId = type.value(QStringLiteral("runtimeId")).toInt();
+            m_type->addItem(QStringLiteral("%1 - %2").arg(runtimeId).arg(
+                                type.value(QStringLiteral("nameCn")).toString()),
+                            sourceId);
+            m_type->setItemData(m_type->count() - 1, runtimeId, Qt::UserRole + 1);
+        }
+        m_subType = new QLineEdit(basic);
+        m_subType->setObjectName(QStringLiteral("subEventTypeEdit"));
+        m_enabled = new QCheckBox(trs("Enabled"), basic);
+        m_level = new QComboBox(basic);
+        populateSeverityCombo(m_level);
+        m_monitorDelay = new QSpinBox(basic);
+        m_monitorDelay->setRange(0, 86400000);
+        m_monitorDelay->setSuffix(QStringLiteral(" ms"));
+        basicGrid->addWidget(new QLabel(trs("Type"), basic), 0, 0);
+        basicGrid->addWidget(m_type, 0, 1);
+        basicGrid->addWidget(new QLabel(trs("Sub-event Type"), basic), 0, 2);
+        basicGrid->addWidget(m_subType, 0, 3);
+        basicGrid->addWidget(new QLabel(trs("Chinese Name"), basic), 1, 0);
+        basicGrid->addWidget(m_name, 1, 1);
+        basicGrid->addWidget(new QLabel(trs("English Name"), basic), 1, 2);
+        basicGrid->addWidget(m_nameEn, 1, 3);
+        auto *stateRow = new QWidget(basic);
+        auto *stateLayout = new QHBoxLayout(stateRow);
+        stateLayout->setContentsMargins(0, 0, 0, 0);
+        stateLayout->setSpacing(6);
+        stateLayout->addWidget(m_enabled);
+        stateLayout->addWidget(new QLabel(trs("Level"), stateRow));
+        stateLayout->addWidget(m_level);
+        stateLayout->addWidget(new QLabel(trs("Monitor Delay"), stateRow));
+        stateLayout->addWidget(m_monitorDelay);
+        stateLayout->addStretch(1);
+        basicGrid->addWidget(stateRow, 2, 0, 1, 4);
+        basicGrid->setColumnStretch(1, 1);
+        basicGrid->setColumnStretch(3, 1);
+        root->addWidget(basic);
+
+        auto *addressGroup = new QGroupBox(trs("Address"), this);
+        auto *addressLayout = new QVBoxLayout(addressGroup);
+        addressLayout->setContentsMargins(8, 6, 8, 8);
+        addressLayout->setSpacing(4);
+        m_addressSelector =
+            new ControlDcValueSelectWidget(projectDocument, {}, addressGroup);
+        m_addressSelector->setObjectName(QStringLiteral("eventAddressSelector"));
+        m_addressSelector->setCompactMode(true);
+        m_addressSelector->setAccessMode(ControlDcValueSelectWidget::AccessMode::Read);
+        addressLayout->addWidget(m_addressSelector);
+        root->addWidget(addressGroup);
+
+        auto *triggerGroup = new QGroupBox(trs("Trigger Condition"), this);
+        auto *triggerGrid = new QGridLayout(triggerGroup);
+        triggerGrid->setContentsMargins(8, 6, 8, 8);
+        triggerGrid->setHorizontalSpacing(6);
+        triggerGrid->setVerticalSpacing(4);
+        m_operator = new QComboBox(triggerGroup);
+        m_operator->setObjectName(QStringLiteral("eventOperatorCombo"));
+        m_operator->addItems({QStringLiteral(">"), QStringLiteral(">="),
+                              QStringLiteral("<"), QStringLiteral("<="),
+                              QStringLiteral("=="), QStringLiteral("!=")});
+        m_triggerValue = new QLineEdit(triggerGroup);
+        m_triggerValue->setObjectName(QStringLiteral("eventTriggerValueEdit"));
+        triggerGrid->addWidget(new QLabel(trs("Condition"), triggerGroup), 0, 0);
+        auto *condition = new QWidget(triggerGroup);
+        auto *conditionLayout = new QHBoxLayout(condition);
+        conditionLayout->setContentsMargins(0, 0, 0, 0);
+        conditionLayout->setSpacing(4);
+        conditionLayout->addWidget(m_operator);
+        conditionLayout->addWidget(m_triggerValue, 1);
+        triggerGrid->addWidget(condition, 0, 1);
+        triggerGrid->setColumnStretch(1, 1);
+        root->addWidget(triggerGroup);
+
+        auto *notificationGroup = new QGroupBox(trs("Notification Output"), this);
+        auto *notificationLayout = new QVBoxLayout(notificationGroup);
+        notificationLayout->setContentsMargins(8, 6, 8, 8);
+        notificationLayout->setSpacing(4);
+        auto *notificationOptions = new QWidget(notificationGroup);
+        auto *notificationOptionsLayout = new QHBoxLayout(notificationOptions);
+        notificationOptionsLayout->setContentsMargins(0, 0, 0, 0);
+        notificationOptionsLayout->setSpacing(6);
+        m_notifyEnabled = new QCheckBox(trs("Enabled"), notificationGroup);
+        m_notifyWriteMode = new QComboBox(notificationGroup);
+        m_notifyWriteMode->addItem(trs("Fixed"), QStringLiteral("fixed"));
+        m_notifyWriteMode->addItem(trs("Event Value"), QStringLiteral("eventValue"));
+        m_notifyWriteMode->addItem(trs("Trigger Value"), QStringLiteral("triggerValue"));
+        m_notifyReset = new QCheckBox(trs("Reset on Recovery"), notificationGroup);
+        notificationOptionsLayout->addWidget(m_notifyEnabled);
+        notificationOptionsLayout->addWidget(new QLabel(trs("Write Mode"), notificationOptions));
+        notificationOptionsLayout->addWidget(m_notifyWriteMode);
+        notificationOptionsLayout->addWidget(m_notifyReset);
+        notificationOptionsLayout->addStretch(1);
+        notificationLayout->addWidget(notificationOptions);
+        m_notifyAddressSelector =
+            new ControlDcValueSelectWidget(projectDocument, {}, notificationGroup);
+        m_notifyAddressSelector->setObjectName(
+            QStringLiteral("eventNotificationAddressSelector"));
+        m_notifyAddressSelector->setCompactMode(true);
+        m_notifyAddressSelector->setAccessMode(
+            ControlDcValueSelectWidget::AccessMode::Write);
+        notificationLayout->addWidget(m_notifyAddressSelector);
+        connect(m_notifyEnabled, &QCheckBox::toggled, this, [this](bool enabled) {
+            m_notifyAddressSelector->setEnabled(enabled);
+            m_notifyWriteMode->setEnabled(enabled);
+            m_notifyReset->setEnabled(enabled);
+        });
+        root->addWidget(notificationGroup);
+
+        auto *messageGroup = new QGroupBox(trs("Message"), this);
+        auto *messageForm = new QFormLayout(messageGroup);
+        messageForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        messageForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_message = new QLineEdit(messageGroup);
+        m_message->setObjectName(QStringLiteral("eventMessageEdit"));
+        messageForm->addRow(trs("Message"), m_message);
+        auto *options = new QWidget(messageGroup);
+        auto *optionsLayout = new QHBoxLayout(options);
+        optionsLayout->setContentsMargins(0, 0, 0, 0);
+        optionsLayout->setSpacing(6);
+        m_soundEnabled = new QCheckBox(trs("Sound"), options);
+        m_soundId = new QLineEdit(options);
+        m_soundRepeat = new QCheckBox(trs("Repeat"), options);
+        m_statsCount = new QCheckBox(trs("Count Statistics"), options);
+        m_statsDuration = new QCheckBox(trs("Duration Statistics"), options);
+        optionsLayout->addWidget(m_soundEnabled);
+        optionsLayout->addWidget(m_soundId);
+        optionsLayout->addWidget(m_soundRepeat);
+        optionsLayout->addSpacing(8);
+        optionsLayout->addWidget(m_statsCount);
+        optionsLayout->addWidget(m_statsDuration);
+        optionsLayout->addStretch(1);
+        messageForm->addRow(trs("Options"), options);
+        root->addWidget(messageGroup);
+
+        auto *buttons =
+            new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+            if (m_type->currentIndex() < 0
+                || m_subType->text().trimmed().isEmpty()
+                || m_name->text().trimmed().isEmpty()
+                || !m_addressSelector->hasValidAddress()
+                || (m_notifyEnabled->isChecked()
+                    && !m_notifyAddressSelector->hasValidAddress())) {
+                QMessageBox::warning(this, trs("Event Settings"),
+                                     trs("Event type, name and enabled addresses are required."));
+                return;
+            }
+            accept();
+        });
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        root->addWidget(buttons);
+
+        const QJsonObject source = event.value(QStringLiteral("source")).toObject();
+        const QJsonObject trigger = event.value(QStringLiteral("trigger")).toObject();
+        const QJsonObject notification =
+            event.value(QStringLiteral("notification")).toObject();
+        const QJsonObject sound = event.value(QStringLiteral("sound")).toObject();
+        const QJsonObject statistics =
+            event.value(QStringLiteral("statistics")).toObject();
+        const bool isNewEvent = event.isEmpty();
+        m_name->setText(subEventType.value(QStringLiteral("nameCn"))
+                            .toString(event.value(QStringLiteral("name")).toString()));
+        m_nameEn->setText(subEventType.value(QStringLiteral("nameEn"))
+                              .toString(event.value(QStringLiteral("name")).toString()));
+        const int typeIndex = m_type->findData(
+            event.value(QStringLiteral("eventTypeId")).toVariant().toString());
+        m_type->setCurrentIndex(typeIndex >= 0 ? typeIndex : 0);
+        m_subType->setText(event.value(QStringLiteral("subEventTypeId")).toString());
+        if (isNewEvent) {
+            const int number = qMax(1, generatedEventNumber);
+            m_subType->setText(QStringLiteral("user.event%1").arg(number));
+            m_name->setText(trs("Event") + QString::number(number));
+            m_nameEn->setText(QStringLiteral("Event %1").arg(number));
+        }
+        m_enabled->setChecked(event.value(QStringLiteral("enabled")).toBool(true));
+        setSeverityComboValue(
+            m_level,
+            subEventType.value(QStringLiteral("severity"))
+                .toInt(event.value(QStringLiteral("level")).toInt()));
+        m_monitorDelay->setValue(event.value(QStringLiteral("monitorDelayMs")).toInt());
+        ControlDcValueSelection addressSelection;
+        addressSelection.deviceId = source.value(QStringLiteral("deviceId"))
+                                        .toString(isNewEvent ? QStringLiteral("0") : QString());
+        addressSelection.segment = source.value(QStringLiteral("segment"))
+                                       .toString(isNewEvent ? QStringLiteral("LW") : QString());
+        addressSelection.address = source.value(QStringLiteral("address"))
+                                       .toString(isNewEvent ? QStringLiteral("0") : QString());
+        addressSelection.dataType = source.value(QStringLiteral("dataType"))
+                                        .toString(isNewEvent ? QStringLiteral("UINT16") : QString());
+        addressSelection.length = qMax(1, source.value(QStringLiteral("length")).toInt(1));
+        addressSelection.bitStart = source.value(QStringLiteral("bitStart")).toInt(-1);
+        m_addressSelector->setSelection(addressSelection);
+        m_operator->setCurrentText(isNewEvent
+            ? QStringLiteral(">")
+            : ComparisonOperator::symbol(trigger.value(QStringLiteral("operator")).toString()));
+        m_triggerValue->setText(isNewEvent
+            ? QStringLiteral("0")
+            : trigger.value(QStringLiteral("value")).toVariant().toString());
+        ControlDcValueSelection notificationSelection;
+        notificationSelection.deviceId =
+            notification.value(QStringLiteral("deviceId")).toString();
+        notificationSelection.segment =
+            notification.value(QStringLiteral("segment")).toString();
+        notificationSelection.address =
+            notification.value(QStringLiteral("address")).toString();
+        notificationSelection.dataType =
+            notification.value(QStringLiteral("dataType")).toString();
+        notificationSelection.length =
+            qMax(1, notification.value(QStringLiteral("length")).toInt(1));
+        notificationSelection.bitStart =
+            notification.value(QStringLiteral("bitStart")).toInt(-1);
+        m_notifyAddressSelector->setSelection(notificationSelection);
+        const int writeModeIndex = m_notifyWriteMode->findData(
+            notification.value(QStringLiteral("writeMode")).toString(QStringLiteral("fixed")));
+        m_notifyWriteMode->setCurrentIndex(writeModeIndex >= 0 ? writeModeIndex : 0);
+        m_notifyReset->setChecked(
+            notification.value(QStringLiteral("resetEnabled")).toBool());
+        const bool notificationEnabled =
+            notification.value(QStringLiteral("enabled")).toBool();
+        m_notifyEnabled->setChecked(notificationEnabled);
+        m_notifyAddressSelector->setEnabled(notificationEnabled);
+        m_notifyWriteMode->setEnabled(notificationEnabled);
+        m_notifyReset->setEnabled(notificationEnabled);
+        m_message->setText(event.value(QStringLiteral("message")).toString());
+        m_soundEnabled->setChecked(sound.value(QStringLiteral("enabled")).toBool());
+        m_soundId->setText(sound.value(QStringLiteral("soundId")).toString());
+        m_soundRepeat->setChecked(sound.value(QStringLiteral("repeat")).toBool());
+        m_statsCount->setChecked(statistics.value(QStringLiteral("count")).toBool());
+        m_statsDuration->setChecked(statistics.value(QStringLiteral("duration")).toBool());
+        resize(900, 700);
+    }
+
+    QJsonObject event() const
+    {
+        const ControlDcValueSelection addressSelection = m_addressSelector->selection();
+        const QJsonObject source{
+            {QStringLiteral("sourceKind"), QStringLiteral("directAddress")},
+            {QStringLiteral("deviceId"), addressSelection.deviceId},
+            {QStringLiteral("segment"), addressSelection.segment},
+            {QStringLiteral("address"), addressSelection.address},
+            {QStringLiteral("dataType"), addressSelection.dataType},
+            {QStringLiteral("length"), addressSelection.length},
+            {QStringLiteral("bitStart"), addressSelection.bitStart},
+        };
+        bool numberOk = false;
+        const double number = m_triggerValue->text().toDouble(&numberOk);
+        const QJsonValue triggerValue =
+            numberOk ? QJsonValue(number) : QJsonValue(m_triggerValue->text());
+        const ControlDcValueSelection notificationSelection =
+            m_notifyAddressSelector->selection();
+        return QJsonObject{
+            {QStringLiteral("eventId"), m_existingEventId.trimmed().isEmpty()
+                 ? m_subType->text().trimmed() : m_existingEventId.trimmed()},
+            {QStringLiteral("eventTypeId"), m_type->currentData().toString()},
+            {QStringLiteral("subEventTypeId"), m_subType->text().trimmed()},
+            {QStringLiteral("name"), m_name->text().trimmed()},
+            {QStringLiteral("nameEn"), m_nameEn->text().trimmed().isEmpty()
+                 ? m_name->text().trimmed() : m_nameEn->text().trimmed()},
+            {QStringLiteral("enabled"), m_enabled->isChecked()},
+            {QStringLiteral("level"), m_level->currentData().toInt()},
+            {QStringLiteral("monitorDelayMs"), m_monitorDelay->value()},
+            {QStringLiteral("source"), source},
+            {QStringLiteral("trigger"), QJsonObject{
+                {QStringLiteral("operator"), m_operator->currentText()},
+                {QStringLiteral("value"), triggerValue},
+            }},
+            {QStringLiteral("notification"), QJsonObject{
+                {QStringLiteral("enabled"), m_notifyEnabled->isChecked()},
+                {QStringLiteral("deviceId"), notificationSelection.deviceId},
+                {QStringLiteral("segment"), notificationSelection.segment},
+                {QStringLiteral("address"), notificationSelection.address},
+                {QStringLiteral("dataType"), notificationSelection.dataType},
+                {QStringLiteral("length"), notificationSelection.length},
+                {QStringLiteral("bitStart"), notificationSelection.bitStart},
+                {QStringLiteral("writeMode"), m_notifyWriteMode->currentData().toString()},
+                {QStringLiteral("resetEnabled"), m_notifyReset->isChecked()},
+            }},
+            {QStringLiteral("message"), m_message->text()},
+            {QStringLiteral("sound"), QJsonObject{
+                {QStringLiteral("enabled"), m_soundEnabled->isChecked()},
+                {QStringLiteral("soundId"), m_soundId->text().trimmed()},
+                {QStringLiteral("repeat"), m_soundRepeat->isChecked()},
+            }},
+            {QStringLiteral("statistics"), QJsonObject{
+                {QStringLiteral("count"), m_statsCount->isChecked()},
+                {QStringLiteral("duration"), m_statsDuration->isChecked()},
+            }},
+        };
+    }
+
+    QJsonObject subEventType() const
+    {
+        return QJsonObject{
+            {QStringLiteral("subEventTypeId"), m_subType->text().trimmed()},
+            {QStringLiteral("eventTypeId"), m_type->currentData().toString()},
+            {QStringLiteral("nameCn"), m_name->text().trimmed()},
+            {QStringLiteral("nameEn"), m_nameEn->text().trimmed().isEmpty()
+                 ? m_name->text().trimmed() : m_nameEn->text().trimmed()},
+            {QStringLiteral("severity"), m_level->currentData().toInt()},
+        };
+    }
+
+private:
+    QString m_existingEventId;
+    QLineEdit *m_name = nullptr;
+    QLineEdit *m_nameEn = nullptr;
+    QComboBox *m_type = nullptr;
+    QLineEdit *m_subType = nullptr;
+    QCheckBox *m_enabled = nullptr;
+    QComboBox *m_level = nullptr;
+    QSpinBox *m_monitorDelay = nullptr;
+    ControlDcValueSelectWidget *m_addressSelector = nullptr;
+    QComboBox *m_operator = nullptr;
+    QLineEdit *m_triggerValue = nullptr;
+    QCheckBox *m_notifyEnabled = nullptr;
+    ControlDcValueSelectWidget *m_notifyAddressSelector = nullptr;
+    QComboBox *m_notifyWriteMode = nullptr;
+    QCheckBox *m_notifyReset = nullptr;
+    QLineEdit *m_message = nullptr;
+    QCheckBox *m_soundEnabled = nullptr;
+    QLineEdit *m_soundId = nullptr;
+    QCheckBox *m_soundRepeat = nullptr;
+    QCheckBox *m_statsCount = nullptr;
+    QCheckBox *m_statsDuration = nullptr;
+};
+
+QJsonArray tableToArray(QTableWidget *table, const QStringList &keys)
+{
+    QJsonArray result;
+    for (int row = 0; row < table->rowCount(); ++row) {
+        QJsonObject object;
+        for (int column = 0; column < keys.size(); ++column) {
+            const QString text =
+                table->item(row, column) != nullptr
+                ? table->item(row, column)->text().trimmed() : QString();
+            bool numberOk = false;
+            const int number = text.toInt(&numberOk);
+            object.insert(keys.at(column),
+                          numberOk ? QJsonValue(number) : QJsonValue(text));
+        }
+        result.append(object);
+    }
+    return result;
+}
+
+void fillTable(QTableWidget *table,
+               const QJsonArray &rows,
+               const QStringList &keys)
+{
+    table->setRowCount(0);
+    for (const QJsonValue &value : rows) {
+        const QJsonObject object = value.toObject();
+        const int row = table->rowCount();
+        table->insertRow(row);
+        for (int column = 0; column < keys.size(); ++column) {
+            table->setItem(row, column,
+                           new QTableWidgetItem(
+                               object.value(keys.at(column)).toVariant().toString()));
+        }
+    }
+}
+
+QJsonArray normalizedEventTypes(const QJsonObject &root)
+{
+    const QJsonArray defaults = SourceEventDocument::defaultCustomEventTypes();
+    QHash<int, QJsonObject> typesByRuntimeId;
+    QSet<QString> sourceIds;
+
+    const auto nextFreeRuntimeId = [&typesByRuntimeId]() {
+        for (int runtimeId = 16; runtimeId <= 50; ++runtimeId) {
+            if (!typesByRuntimeId.contains(runtimeId)) return runtimeId;
+        }
+        return -1;
+    };
+
+    for (const QJsonValue &value : root.value(QStringLiteral("customEventTypes")).toArray()) {
+        QJsonObject type = value.toObject();
+        const QString sourceId =
+            type.value(QStringLiteral("eventTypeId")).toVariant().toString().trimmed();
+        bool numericId = false;
+        const int sourceRuntimeId = sourceId.toInt(&numericId);
+        int runtimeId = type.contains(QStringLiteral("runtimeId"))
+            ? type.value(QStringLiteral("runtimeId")).toInt(-1)
+            : (numericId && sourceRuntimeId >= 16 && sourceRuntimeId <= 50
+                   ? sourceRuntimeId : nextFreeRuntimeId());
+        if (sourceId.isEmpty() || runtimeId < 16 || runtimeId > 50
+            || typesByRuntimeId.contains(runtimeId)) {
+            continue;
+        }
+        const QJsonObject defaultType = defaults.at(runtimeId - 16).toObject();
+        if (type.value(QStringLiteral("nameCn")).toString().trimmed().isEmpty()) {
+            type.insert(QStringLiteral("nameCn"), defaultType.value(QStringLiteral("nameCn")));
+        }
+        if (type.value(QStringLiteral("nameEn")).toString().trimmed().isEmpty()) {
+            type.insert(QStringLiteral("nameEn"), defaultType.value(QStringLiteral("nameEn")));
+        }
+        type.insert(QStringLiteral("runtimeId"), runtimeId);
+        typesByRuntimeId.insert(runtimeId, type);
+        sourceIds.insert(sourceId.toCaseFolded());
+    }
+
+    QStringList referencedTypeIds;
+    for (const QJsonValue &value : root.value(QStringLiteral("customSubEventTypes")).toArray()) {
+        referencedTypeIds.append(
+            value.toObject().value(QStringLiteral("eventTypeId")).toVariant().toString().trimmed());
+    }
+    for (const QJsonValue &value : root.value(QStringLiteral("events")).toArray()) {
+        referencedTypeIds.append(
+            value.toObject().value(QStringLiteral("eventTypeId")).toVariant().toString().trimmed());
+    }
+    for (const QString &sourceId : referencedTypeIds) {
+        bool numericId = false;
+        const int numericTypeId = sourceId.toInt(&numericId);
+        if (sourceId.isEmpty() || sourceIds.contains(sourceId.toCaseFolded())
+            || (numericId && numericTypeId >= 0 && numericTypeId <= 15)) {
+            continue;
+        }
+        const int runtimeId = nextFreeRuntimeId();
+        if (runtimeId < 0) break;
+        QJsonObject type = defaults.at(runtimeId - 16).toObject();
+        type.insert(QStringLiteral("eventTypeId"), sourceId);
+        typesByRuntimeId.insert(runtimeId, type);
+        sourceIds.insert(sourceId.toCaseFolded());
+    }
+
+    QJsonArray result;
+    for (int runtimeId = 16; runtimeId <= 50; ++runtimeId) {
+        result.append(typesByRuntimeId.value(runtimeId, defaults.at(runtimeId - 16).toObject()));
+    }
+    return result;
+}
+
+QJsonArray eventTypesToArray(QTableWidget *table)
+{
+    QJsonArray result;
+    for (int row = 0; row < table->rowCount(); ++row) {
+        result.append(QJsonObject{
+            {QStringLiteral("eventTypeId"),
+             table->item(row, 0)->data(Qt::UserRole + 1).toString()},
+            {QStringLiteral("runtimeId"), table->item(row, 0)->data(Qt::UserRole).toInt()},
+            {QStringLiteral("nameCn"), table->item(row, 1)->text().trimmed()},
+            {QStringLiteral("nameEn"), table->item(row, 2)->text().trimmed()},
+        });
+    }
+    return result;
+}
+
+QString builtInEventTypeName(int eventTypeId)
+{
+    static const char *names[] = {
+        "Configuration", "Deployment and Lifecycle", "System and Runtime",
+        "Resources and Performance", "Power and Environment", "Network and Transport",
+        "Protocol and Session", "Device and Driver", "Acquisition and Data Quality",
+        "Data Processing and Storage", "Script, Logic and Control",
+        "Process, Production and Safety", "HMI and Interaction", "Operation and Task",
+        "IoT, Edge and Center", "Security and Audit",
+    };
+    return eventTypeId >= 0 && eventTypeId < 16
+        ? trs(names[eventTypeId]) : QString::number(eventTypeId);
+}
+}
+
+SourceEventSettingsDialog::SourceEventSettingsDialog(
+    const QString &projectDirectory,
+    const QString &sourceFilePath,
+    InitialPage initialPage,
+    ProjectDocument *projectDocument,
+    QWidget *parent)
+    : QDialog(parent)
+    , m_projectDirectory(projectDirectory)
+    , m_projectDocument(projectDocument)
+{
+    QString error;
+    m_loaded = m_document.load(sourceFilePath, &error);
+    if (!m_loaded) {
+        QMessageBox::critical(parent, trs("Event Settings"), error);
+        return;
+    }
+    buildUi();
+    loadTables();
+    m_tabs->setCurrentIndex(initialPage == InitialPage::Presentation ? 1 : 0);
+}
+
+bool SourceEventSettingsDialog::isLoaded() const
+{
+    return m_loaded;
+}
+
+void SourceEventSettingsDialog::buildUi()
+{
+    setWindowTitle(trs("Event Settings"));
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(10, 10, 10, 10);
+    root->setSpacing(6);
+    m_tabs = new QTabWidget(this);
+
+    auto *eventsPage = new QWidget(m_tabs);
+    auto *eventsLayout = new QVBoxLayout(eventsPage);
+    eventsLayout->setContentsMargins(6, 6, 6, 6);
+    eventsLayout->setSpacing(6);
+    auto *eventCommands = new QHBoxLayout;
+    m_showSystemEvents = new QCheckBox(trs("Show System Events"), eventsPage);
+    m_showSystemEvents->setObjectName(QStringLiteral("showSystemEventsCheck"));
+    m_addEventButton = new QPushButton(trs("Add"), eventsPage);
+    m_addEventButton->setObjectName(QStringLiteral("addEventButton"));
+    m_editEventButton = new QPushButton(trs("Edit"), eventsPage);
+    m_editEventButton->setObjectName(QStringLiteral("editEventButton"));
+    m_deleteEventButton = new QPushButton(trs("Delete"), eventsPage);
+    eventCommands->addWidget(m_showSystemEvents);
+    eventCommands->addStretch(1);
+    eventCommands->addWidget(m_addEventButton);
+    eventCommands->addWidget(m_editEventButton);
+    eventCommands->addWidget(m_deleteEventButton);
+    eventsLayout->addLayout(eventCommands);
+    m_eventsTable = new QTableWidget(0, 7, eventsPage);
+    m_eventsTable->setObjectName(QStringLiteral("eventDefinitionsTable"));
+    m_eventsTable->setHorizontalHeaderLabels(
+        {trs("Type"), trs("Sub-event Type"), trs("Name"), trs("Level"), trs("Address"),
+         trs("Condition"), trs("Enabled")});
+    m_eventsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_eventsTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_eventsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_eventsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    m_eventsTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    m_eventsTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    eventsLayout->addWidget(m_eventsTable, 1);
+    connect(m_showSystemEvents, &QCheckBox::toggled,
+            this, [this](bool) { reloadEventTable(); });
+    connect(m_addEventButton, &QPushButton::clicked,
+            this, &SourceEventSettingsDialog::addEvent);
+    connect(m_editEventButton, &QPushButton::clicked,
+            this, &SourceEventSettingsDialog::editEvent);
+    connect(m_deleteEventButton, &QPushButton::clicked,
+            this, &SourceEventSettingsDialog::deleteEvent);
+    connect(m_eventsTable, &QTableWidget::cellDoubleClicked,
+            this, [this](int, int) { editEvent(); });
+    connect(m_eventsTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        const int row = m_eventsTable->currentRow();
+        const bool editable = row >= 0
+            && m_eventsTable->item(row, 0)->data(Qt::UserRole).toInt() >= 0;
+        m_editEventButton->setEnabled(editable);
+        m_deleteEventButton->setEnabled(editable);
+    });
+    m_tabs->addTab(eventsPage, trs("Event Definitions"));
+
+    auto *settingsPage = new QWidget(m_tabs);
+    auto *settingsLayout = new QVBoxLayout(settingsPage);
+    settingsLayout->setContentsMargins(6, 6, 6, 6);
+    auto *eventTypesGroup = new QGroupBox(trs("User Event Categories"), settingsPage);
+    auto *eventTypesLayout = new QVBoxLayout(eventTypesGroup);
+    m_eventTypes = new QTableWidget(0, 3, eventTypesGroup);
+    m_eventTypes->setObjectName(QStringLiteral("eventTypesTable"));
+    m_eventTypes->setHorizontalHeaderLabels(
+        {trs("Type ID"), trs("Chinese Name"), trs("English Name")});
+    m_eventTypes->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    eventTypesLayout->addWidget(m_eventTypes);
+    settingsLayout->addWidget(eventTypesGroup);
+    auto *history = new QGroupBox(trs("History Data"), settingsPage);
+    auto *historyGrid = new QGridLayout(history);
+    m_historyEnabled = new QCheckBox(trs("Enabled"), history);
+    m_saveHmi = new QCheckBox(trs("Save to HMI"), history);
+    m_saveUsb1 = new QCheckBox(trs("Save to USB Drive 1"), history);
+    m_saveUsb2 = new QCheckBox(trs("Save to USB Drive 2"), history);
+    m_retentionEnabled = new QCheckBox(trs("File Retention Limit"), history);
+    m_retentionDays = new QSpinBox(history);
+    m_retentionDays->setRange(1, 3650);
+    m_eventDatabasePath = new QLineEdit(history);
+    m_eventDatabasePath->setObjectName(QStringLiteral("eventDatabasePathEdit"));
+    m_eventDatabasePath->setPlaceholderText(QStringLiteral("data/event_log.db"));
+    m_eventDatabasePath->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    historyGrid->addWidget(m_historyEnabled, 0, 0);
+    historyGrid->addWidget(m_saveHmi, 0, 1);
+    historyGrid->addWidget(m_saveUsb1, 0, 2);
+    historyGrid->addWidget(m_saveUsb2, 0, 3);
+    historyGrid->addWidget(m_retentionEnabled, 1, 0);
+    historyGrid->addWidget(new QLabel(trs("Retention Time"), history), 1, 1);
+    historyGrid->addWidget(m_retentionDays, 1, 2, Qt::AlignLeft);
+    historyGrid->addWidget(new QLabel(trs("Days"), history), 1, 3, Qt::AlignLeft);
+    historyGrid->addWidget(new QLabel(trs("Storage Path"), history), 2, 0, Qt::AlignRight | Qt::AlignVCenter);
+    historyGrid->addWidget(m_eventDatabasePath, 2, 1, 1, 3);
+    historyGrid->setColumnStretch(3, 1);
+    settingsLayout->addWidget(history);
+    auto *presentation = new QGroupBox(trs("Presentation"), settingsPage);
+    auto *presentationGrid = new QGridLayout(presentation);
+    m_alarmBacklight = new QCheckBox(trs("Backlight on Alarm"), presentation);
+    m_defaultLevel = new QComboBox(presentation);
+    populateSeverityCombo(m_defaultLevel);
+    presentationGrid->addWidget(m_alarmBacklight, 0, 0);
+    presentationGrid->addWidget(new QLabel(trs("Default Level"), presentation), 0, 1);
+    presentationGrid->addWidget(m_defaultLevel, 0, 2, Qt::AlignLeft);
+    presentationGrid->setColumnStretch(3, 1);
+    settingsLayout->addWidget(presentation);
+    settingsLayout->addStretch(1);
+    m_tabs->addTab(settingsPage, trs("Settings"));
+    root->addWidget(m_tabs, 1);
+
+    auto *buttons =
+        new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        if (save()) accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    root->addWidget(buttons);
+    resize(UiScale::dialogSize(1160, 760, this));
+}
+
+void SourceEventSettingsDialog::loadTables()
+{
+    const QJsonObject root = m_document.root();
+    const QJsonArray eventTypes = normalizedEventTypes(root);
+    fillTable(m_eventTypes, eventTypes,
+              {QStringLiteral("eventTypeId"), QStringLiteral("nameCn"), QStringLiteral("nameEn")});
+    for (int row = 0; row < m_eventTypes->rowCount(); ++row) {
+        QTableWidgetItem *idItem = m_eventTypes->item(row, 0);
+        const QJsonObject eventType = eventTypes.at(row).toObject();
+        const int runtimeId = eventType.value(QStringLiteral("runtimeId")).toInt();
+        idItem->setText(QString::number(runtimeId));
+        idItem->setData(Qt::UserRole, runtimeId);
+        idItem->setData(Qt::UserRole + 1,
+                        eventType.value(QStringLiteral("eventTypeId")).toVariant().toString());
+        idItem->setFlags(idItem->flags() & ~Qt::ItemIsEditable);
+    }
+    m_customSubEventTypes = root.value(QStringLiteral("customSubEventTypes")).toArray();
+    m_events = root.value(QStringLiteral("events")).toArray();
+    const QJsonObject settings = root.value(QStringLiteral("settings")).toObject();
+    const QJsonObject history = settings.value(QStringLiteral("history")).toObject();
+    const QJsonObject presentation = settings.value(QStringLiteral("presentation")).toObject();
+    m_historyEnabled->setChecked(history.value(QStringLiteral("enabled")).toBool(true));
+    m_saveHmi->setChecked(history.value(QStringLiteral("saveHmi")).toBool());
+    m_saveUsb1->setChecked(history.value(QStringLiteral("saveUsb1")).toBool());
+    m_saveUsb2->setChecked(history.value(QStringLiteral("saveUsb2")).toBool());
+    m_retentionEnabled->setChecked(history.value(QStringLiteral("retentionEnabled")).toBool(true));
+    m_retentionDays->setValue(history.value(QStringLiteral("retentionDays")).toInt(7));
+    m_eventDatabasePath->setText(
+        history.value(QStringLiteral("databasePath")).toString(QStringLiteral("data/event_log.db")));
+    m_alarmBacklight->setChecked(presentation.value(QStringLiteral("alarmBacklight")).toBool());
+    setSeverityComboValue(
+        m_defaultLevel,
+        presentation.value(QStringLiteral("defaultLevel")).toInt(2));
+    reloadEventTable();
+}
+
+void SourceEventSettingsDialog::reloadEventTable()
+{
+    m_eventsTable->setRowCount(0);
+
+    const auto appendRow = [this](const QStringList &values, int eventIndex) {
+        const int row = m_eventsTable->rowCount();
+        m_eventsTable->insertRow(row);
+        for (int column = 0; column < values.size(); ++column) {
+            auto *item = new QTableWidgetItem(values.at(column));
+            item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+            m_eventsTable->setItem(row, column, item);
+        }
+        m_eventsTable->item(row, 0)->setData(Qt::UserRole, eventIndex);
+    };
+
+    if (m_showSystemEvents->isChecked()) {
+        for (const TNEventCatalogRow &catalogEvent : kTNEventCatalog) {
+            appendRow({QStringLiteral("%1 - %2")
+                           .arg(catalogEvent.eventTypeId)
+                           .arg(builtInEventTypeName(catalogEvent.eventTypeId)),
+                       QString::fromUtf8(catalogEvent.subEventTypeId),
+                       QString::fromUtf8(catalogEvent.nameCn),
+                       eventSeverityText(catalogEvent.severity),
+                       QStringLiteral("-"), QStringLiteral("-"), trs("System")},
+                      -1);
+        }
+    }
+
+    const auto typeDisplay = [this](const QString &sourceTypeId) {
+        for (int row = 0; row < m_eventTypes->rowCount(); ++row) {
+            if (m_eventTypes->item(row, 0)->data(Qt::UserRole + 1).toString()
+                    .compare(sourceTypeId, Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("%1 - %2")
+                    .arg(m_eventTypes->item(row, 0)->data(Qt::UserRole).toInt())
+                    .arg(m_eventTypes->item(row, 1)->text());
+            }
+        }
+        bool ok = false;
+        const int numericId = sourceTypeId.toInt(&ok);
+        return ok ? QString::number(numericId) : sourceTypeId;
+    };
+    for (int index = 0; index < m_events.size(); ++index) {
+        const QJsonObject event = m_events.at(index).toObject();
+        const QJsonObject subType =
+            subEventType(event.value(QStringLiteral("subEventTypeId")).toString());
+        const QJsonObject source = event.value(QStringLiteral("source")).toObject();
+        const QJsonObject trigger = event.value(QStringLiteral("trigger")).toObject();
+        const QString sourceText =
+            source.value(QStringLiteral("sourceKind")).toString() == QStringLiteral("point")
+            ? QStringLiteral("%1/%2").arg(source.value(QStringLiteral("deviceId")).toString(),
+                                          source.value(QStringLiteral("pointId")).toString())
+            : QStringLiteral("%1/%2/%3").arg(source.value(QStringLiteral("deviceId")).toString(),
+                                              source.value(QStringLiteral("segment")).toString(),
+                                              source.value(QStringLiteral("address")).toString());
+        const QString sourceTypeId =
+            event.value(QStringLiteral("eventTypeId")).toVariant().toString();
+        appendRow({
+            typeDisplay(sourceTypeId),
+            event.value(QStringLiteral("subEventTypeId")).toString(),
+            event.value(QStringLiteral("name")).toString(),
+            eventSeverityText(subType.value(QStringLiteral("severity"))
+                                  .toInt(event.value(QStringLiteral("level")).toInt())),
+            sourceText,
+            QStringLiteral("%1 %2").arg(trigger.value(QStringLiteral("operator")).toString(),
+                                        trigger.value(QStringLiteral("value")).toVariant().toString()),
+            event.value(QStringLiteral("enabled")).toBool(true) ? trs("Yes") : trs("No"),
+        }, index);
+    }
+    m_editEventButton->setEnabled(false);
+    m_deleteEventButton->setEnabled(false);
+}
+
+void SourceEventSettingsDialog::addEvent()
+{
+    EventEditor editor({}, {}, eventTypesToArray(m_eventTypes),
+                       nextUserEventNumber(m_events, m_customSubEventTypes),
+                       m_projectDocument, this);
+    if (editor.exec() == QDialog::Accepted) {
+        const QJsonObject event = editor.event();
+        m_events.append(event);
+        upsertSubEventType(editor.subEventType());
+        reloadEventTable();
+    }
+}
+
+void SourceEventSettingsDialog::editEvent()
+{
+    const int row = m_eventsTable->currentRow();
+    if (row < 0) return;
+    const int index = m_eventsTable->item(row, 0)->data(Qt::UserRole).toInt();
+    if (index < 0 || index >= m_events.size()) return;
+    const QJsonObject previousEvent = m_events.at(index).toObject();
+    const QString previousSubEventTypeId =
+        previousEvent.value(QStringLiteral("subEventTypeId")).toString();
+    EventEditor editor(previousEvent, subEventType(previousSubEventTypeId),
+                       eventTypesToArray(m_eventTypes), 1, m_projectDocument, this);
+    if (editor.exec() == QDialog::Accepted) {
+        const QJsonObject event = editor.event();
+        const QString subEventTypeId =
+            event.value(QStringLiteral("subEventTypeId")).toString();
+        m_events.replace(index, event);
+        bool previousTypeStillUsed = false;
+        for (int otherIndex = 0; otherIndex < m_events.size(); ++otherIndex) {
+            if (otherIndex != index
+                && m_events.at(otherIndex).toObject()
+                       .value(QStringLiteral("subEventTypeId")).toString()
+                       .compare(previousSubEventTypeId, Qt::CaseInsensitive) == 0) {
+                previousTypeStillUsed = true;
+                break;
+            }
+        }
+        const bool typeIdChanged =
+            subEventTypeId.compare(previousSubEventTypeId, Qt::CaseInsensitive) != 0;
+        upsertSubEventType(editor.subEventType(),
+                           typeIdChanged && previousTypeStillUsed
+                               ? QString() : previousSubEventTypeId);
+        reloadEventTable();
+    }
+}
+
+void SourceEventSettingsDialog::deleteEvent()
+{
+    const int row = m_eventsTable->currentRow();
+    if (row < 0) return;
+    const int index = m_eventsTable->item(row, 0)->data(Qt::UserRole).toInt();
+    if (index < 0 || index >= m_events.size()) return;
+    if (QMessageBox::question(this, trs("Delete Event"),
+                              trs("Delete the selected event?"),
+                              QMessageBox::Yes | QMessageBox::Cancel,
+                              QMessageBox::Cancel) != QMessageBox::Yes) {
+        return;
+    }
+    const QString subEventTypeId =
+        m_events.at(index).toObject().value(QStringLiteral("subEventTypeId")).toString();
+    m_events.removeAt(index);
+    bool subEventTypeStillUsed = false;
+    for (const QJsonValue &value : m_events) {
+        if (value.toObject().value(QStringLiteral("subEventTypeId")).toString()
+                .compare(subEventTypeId, Qt::CaseInsensitive) == 0) {
+            subEventTypeStillUsed = true;
+            break;
+        }
+    }
+    if (subEventTypeStillUsed) {
+        reloadEventTable();
+        return;
+    }
+    for (int subIndex = m_customSubEventTypes.size() - 1; subIndex >= 0; --subIndex) {
+        if (m_customSubEventTypes.at(subIndex).toObject()
+                .value(QStringLiteral("subEventTypeId")).toString()
+                .compare(subEventTypeId, Qt::CaseInsensitive) == 0) {
+            m_customSubEventTypes.removeAt(subIndex);
+        }
+    }
+    reloadEventTable();
+}
+
+QJsonObject SourceEventSettingsDialog::subEventType(const QString &subEventTypeId) const
+{
+    for (const QJsonValue &value : m_customSubEventTypes) {
+        const QJsonObject subType = value.toObject();
+        if (subType.value(QStringLiteral("subEventTypeId")).toString()
+                .compare(subEventTypeId, Qt::CaseInsensitive) == 0) {
+            return subType;
+        }
+    }
+    return {};
+}
+
+void SourceEventSettingsDialog::upsertSubEventType(
+    const QJsonObject &subEventType, const QString &previousSubEventTypeId)
+{
+    const QString targetId = subEventType.value(QStringLiteral("subEventTypeId")).toString();
+    int targetIndex = -1;
+    int previousIndex = -1;
+    for (int index = 0; index < m_customSubEventTypes.size(); ++index) {
+        const QString currentId = m_customSubEventTypes.at(index).toObject()
+                                      .value(QStringLiteral("subEventTypeId")).toString();
+        if (currentId.compare(targetId, Qt::CaseInsensitive) == 0)
+            targetIndex = index;
+        if (!previousSubEventTypeId.isEmpty()
+            && currentId.compare(previousSubEventTypeId, Qt::CaseInsensitive) == 0)
+            previousIndex = index;
+    }
+    if (targetIndex >= 0) {
+        m_customSubEventTypes.replace(targetIndex, subEventType);
+        if (previousIndex >= 0 && previousIndex != targetIndex)
+            m_customSubEventTypes.removeAt(previousIndex);
+        return;
+    }
+    if (previousIndex >= 0) {
+        m_customSubEventTypes.replace(previousIndex, subEventType);
+        return;
+    }
+    m_customSubEventTypes.append(subEventType);
+}
+
+bool SourceEventSettingsDialog::save()
+{
+    QString databasePath = QDir::cleanPath(m_eventDatabasePath->text().trimmed());
+    if (databasePath.isEmpty() || databasePath == QStringLiteral(".")) {
+        databasePath = QStringLiteral("data/event_log.db");
+    }
+    if (QDir::isAbsolutePath(databasePath)
+        || databasePath == QStringLiteral("..")
+        || databasePath.startsWith(QStringLiteral("../"))) {
+        QMessageBox::warning(this, trs("Event Settings"),
+                             trs("The event storage path must be relative to the runtime directory."));
+        return false;
+    }
+    QJsonObject root = m_document.root();
+    QJsonObject settings = root.value(QStringLiteral("settings")).toObject();
+    QJsonObject presentation =
+        settings.value(QStringLiteral("presentation")).toObject();
+    root.insert(QStringLiteral("schemaVersion"), 1);
+    root.insert(QStringLiteral("customEventTypes"), eventTypesToArray(m_eventTypes));
+    root.insert(QStringLiteral("customSubEventTypes"), m_customSubEventTypes);
+    QJsonArray normalizedEvents;
+    for (int index = 0; index < m_events.size(); ++index) {
+        QJsonObject event = m_events.at(index).toObject();
+        event.insert(QStringLiteral("eventNo"), index + 1);
+        event.insert(QStringLiteral("sortOrder"), index);
+        normalizedEvents.append(event);
+    }
+    m_events = normalizedEvents;
+    root.insert(QStringLiteral("events"), m_events);
+    settings.insert(QStringLiteral("history"), QJsonObject{
+            {QStringLiteral("enabled"), m_historyEnabled->isChecked()},
+            {QStringLiteral("saveHmi"), m_saveHmi->isChecked()},
+            {QStringLiteral("saveUsb1"), m_saveUsb1->isChecked()},
+            {QStringLiteral("saveUsb2"), m_saveUsb2->isChecked()},
+            {QStringLiteral("retentionEnabled"), m_retentionEnabled->isChecked()},
+            {QStringLiteral("retentionDays"), m_retentionDays->value()},
+            {QStringLiteral("databasePath"), databasePath},
+    });
+    presentation.insert(QStringLiteral("alarmBacklight"),
+                        m_alarmBacklight->isChecked());
+    presentation.insert(QStringLiteral("defaultLevel"),
+                        m_defaultLevel->currentData().toInt());
+    settings.insert(QStringLiteral("presentation"), presentation);
+    root.insert(QStringLiteral("settings"), settings);
+    m_document.setRoot(root);
+    QString error;
+    if (!m_document.save(m_projectDirectory, &error)) {
+        QMessageBox::critical(this, trs("Event Settings"), error);
+        return false;
+    }
+    return true;
+}

@@ -1,0 +1,2563 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "app/runtime_service_registry.h"
+#include "common/TranslationManager.h"
+#include "document/runtime_widget.h"
+#include "runtime/runtime_action_dispatcher.h"
+#include "runtime/runtime_action_executor.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "runtime/runtime_common_picture_utils.h"
+#include "runtime/runtime_container_picture_utils.h"
+#include "runtime/runtime_kernel.h"
+#include "runtime/runtime_page_host.h"
+#include "runtime/runtime_message_box.h"
+#include "runtime/runtime_user_session.h"
+#include "runtime/runtime_web_button_picture_utils.h"
+#include "service/virtual_plc_service.h"
+#include "hmi_draw_catalog.h"
+#include "widget_factory/controls/write_algorithm_controller.h"
+#include "widget_factory/widget_factory.h"
+#include "widget_factory/widget_style_utils.h"
+
+#include <QButtonGroup>
+#include <QColorDialog>
+#include <QCoreApplication>
+#include <QDynamicPropertyChangeEvent>
+#include <QDialog>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QGridLayout>
+#include <QIcon>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPixmap>
+#include <QPointer>
+#include <QHideEvent>
+#include <QShowEvent>
+#include <QScreen>
+#include <QSize>
+#include <QStyleOptionToolButton>
+#include <QTimer>
+#include <QToolButton>
+#include <QWidgetAction>
+
+namespace
+{
+
+void bindButtonGroup(QWidget* button);
+void unbindButtonGroup(QWidget* button);
+
+CRuntimeKernel* sharedRuntimeKernel()
+{
+    CRuntimeServiceRegistry* serviceRegistry = CWidgetFactory::sharedServiceRegistry();
+    if (serviceRegistry == NULL)
+    {
+        return NULL;
+    }
+
+    return static_cast<CRuntimeKernel*>(serviceRegistry->service("runtime_kernel"));
+}
+
+bool isHomeNavigationButton(const CRuntimeWidget& widget)
+{
+    const QString widgetId = QString::fromStdString(widget.widgetId()).trimmed();
+    const QString text = widget.prop(QStringLiteral("text")).toString().trimmed();
+    const QString displayName = QString::fromStdString(widget.displayName()).trimmed();
+    const QString homeText = QString(QChar(0x9996)) + QChar(0x9875);
+
+    return widgetId.compare(QStringLiteral("navHome"), Qt::CaseInsensitive) == 0
+        || widgetId.contains(QStringLiteral("home"), Qt::CaseInsensitive)
+        || text.contains(homeText)
+        || text.contains(QStringLiteral("home"), Qt::CaseInsensitive)
+        || displayName.contains(homeText)
+        || displayName.contains(QStringLiteral("home"), Qt::CaseInsensitive);
+}
+
+bool triggerButtonTargetAction(const CRuntimeWidget& widget, QWidget* sourceControl)
+{
+    const QString targetRef = widget.prop(QStringLiteral("target.ref")).toString().trimmed();
+    const QString targetType = widget.prop(QStringLiteral("target.type"))
+        .toString().trimmed().toLower();
+
+    // Legacy projects encode the home button as a page target with an empty
+    // reference.  Resolve it through the runtime kernel so the single-page
+    // case can exit the application as well.
+    if (targetRef.isEmpty())
+    {
+        if (targetType == QStringLiteral("page") && isHomeNavigationButton(widget))
+        {
+            QTimer::singleShot(0, []() {
+                if (CRuntimeKernel* runtimeKernel = sharedRuntimeKernel())
+                {
+                    runtimeKernel->openHomePage();
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+
+    if (!targetType.isEmpty()
+        && targetType != QStringLiteral("page")
+        && targetType != QStringLiteral("popup")
+        && targetType != QStringLiteral("tab"))
+    {
+        return false;
+    }
+
+    const QString openMode = widget.prop(QStringLiteral("target.openMode"))
+        .toString().trimmed().toLower();
+    const bool useCurrentPageHost =
+        targetType == QStringLiteral("popup")
+        || targetType == QStringLiteral("tab")
+        || openMode == QStringLiteral("popup")
+        || openMode == QStringLiteral("modal")
+        || openMode == QStringLiteral("tab");
+    CRuntimeKernel* runtimeKernel = sharedRuntimeKernel();
+    if (runtimeKernel == NULL)
+    {
+        return false;
+    }
+
+    if (useCurrentPageHost)
+    {
+        QString hostedMode = openMode;
+        if (targetType == QStringLiteral("tab")
+                && (hostedMode.isEmpty() || hostedMode == QStringLiteral("replace")))
+        {
+            hostedMode = QStringLiteral("tab");
+        }
+        else if (targetType == QStringLiteral("popup")
+                 && (hostedMode.isEmpty()
+                     || hostedMode == QStringLiteral("replace")
+                     || hostedMode == QStringLiteral("popup")))
+        {
+            hostedMode = QStringLiteral("modeless");
+        }
+        else if (hostedMode.isEmpty())
+        {
+            hostedMode = QStringLiteral("modal");
+        }
+
+        QVariantMap params;
+        params.insert(QStringLiteral("targetKind"), QStringLiteral("user"));
+        params.insert(QStringLiteral("target"), targetRef);
+        params.insert(QStringLiteral("openMode"), hostedMode);
+        const QVariantMap targetOptions = widget.prop(QStringLiteral("target.options")).toMap();
+        for (auto it = targetOptions.constBegin(); it != targetOptions.constEnd(); ++it)
+        {
+            params.insert(it.key(), it.value());
+        }
+
+        QVariantMap action;
+        action.insert(QStringLiteral("actionType"), QStringLiteral("window.open"));
+        action.insert(QStringLiteral("parameters"), params);
+        RuntimeActionExecutor executor;
+        return executor.execute(widget, action, sourceControl).success;
+    }
+
+    // Replacing the active page destroys the source button. Queue the
+    // navigation so the current Qt click/signal stack can return first.
+    const std::string targetPage = targetRef.toStdString();
+    QTimer::singleShot(0, [targetPage]() {
+        if (CRuntimeKernel* runtimeKernel = sharedRuntimeKernel())
+        {
+            runtimeKernel->openPage(targetPage, NULL);
+        }
+    });
+    return true;
+}
+
+CVirtualPlcService* sharedVirtualPlcService()
+{
+    CRuntimeServiceRegistry* serviceRegistry = CWidgetFactory::sharedServiceRegistry();
+    return serviceRegistry == NULL ? NULL
+        : static_cast<CVirtualPlcService*>(serviceRegistry->service("virtual_plc_service"));
+}
+
+QColor themeBackgroundColor(const QString& themeType, const QColor& fallback)
+{
+    const QString theme = themeType.trimmed().toLower();
+    if (theme == QStringLiteral("primary"))
+    {
+        return QColor(QStringLiteral("#409EFF"));
+    }
+    if (theme == QStringLiteral("success"))
+    {
+        return QColor(QStringLiteral("#67C23A"));
+    }
+    if (theme == QStringLiteral("warning"))
+    {
+        return QColor(QStringLiteral("#E6A23C"));
+    }
+    if (theme == QStringLiteral("danger"))
+    {
+        return QColor(QStringLiteral("#F56C6C"));
+    }
+    if (theme == QStringLiteral("info"))
+    {
+        return QColor(QStringLiteral("#909399"));
+    }
+    return fallback;
+}
+
+QColor themeTextColor(const QString& themeType, const QColor& fallback)
+{
+    const QString theme = themeType.trimmed().toLower();
+    if (theme == QStringLiteral("primary")
+        || theme == QStringLiteral("success")
+        || theme == QStringLiteral("warning")
+        || theme == QStringLiteral("danger")
+        || theme == QStringLiteral("info"))
+    {
+        return QColor(Qt::white);
+    }
+    return fallback;
+}
+
+QColor blendButtonColor(const QColor& from, const QColor& to, qreal ratio)
+{
+    if (!from.isValid())
+    {
+        return to;
+    }
+    if (!to.isValid())
+    {
+        return from;
+    }
+
+    const qreal clamped = qBound<qreal>(0.0, ratio, 1.0);
+    return QColor(
+        qRound(from.red() + (to.red() - from.red()) * clamped),
+        qRound(from.green() + (to.green() - from.green()) * clamped),
+        qRound(from.blue() + (to.blue() - from.blue()) * clamped),
+        qRound(from.alpha() + (to.alpha() - from.alpha()) * clamped));
+}
+
+bool isLightButtonColor(const QColor& color)
+{
+    if (!color.isValid())
+    {
+        return true;
+    }
+
+    const int luminance = qRound(color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114);
+    return luminance >= 186;
+}
+
+bool binaryVariantValue(const QVariant& value)
+{
+    if (!value.isValid() || value.isNull())
+    {
+        return false;
+    }
+    if (value.type() == QVariant::String)
+    {
+        return value.toString().trimmed() == QStringLiteral("1");
+    }
+    if (value.type() == QVariant::Bool)
+    {
+        return value.toBool();
+    }
+    bool ok = false;
+    const int intValue = value.toInt(&ok);
+    return ok && intValue != 0;
+}
+
+bool usesValueDrivenCheckState(const CRuntimeWidget& widget)
+{
+    const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed().toLower();
+    return widgetType == QStringLiteral("set_bit");
+}
+
+int comboButtonStateIndex(const CRuntimeWidget& widget, QToolButton* button)
+{
+    const QVariantMap config = widget.prop(QStringLiteral("comboButton")).toMap();
+    const QVariantMap indicator = config.value(QStringLiteral("indicator")).toMap();
+    const QString mode = indicator.value(QStringLiteral("mode")).toString();
+    const int stateCount = mode == QStringLiteral("bit")
+        ? 2 : qBound(2, indicator.value(QStringLiteral("stateCount"), 2).toInt(), 256);
+    const QVariant rawValue = button != NULL && button->property("value").isValid()
+        ? button->property("value") : widget.prop(QStringLiteral("value"));
+    int stateIndex = -1;
+    if (mode == QStringLiteral("bit"))
+    {
+        bool value = binaryVariantValue(rawValue);
+        if (indicator.value(QStringLiteral("invert")).toBool()) value = !value;
+        stateIndex = value ? 1 : 0;
+    }
+    else if (mode == QStringLiteral("word"))
+    {
+        if (indicator.value(QStringLiteral("stateMode")).toString() == QStringLiteral("range"))
+        {
+            const double value = rawValue.toDouble();
+            const QVariantList ranges = indicator.value(QStringLiteral("ranges")).toList();
+            for (const QVariant& rangeValue : ranges)
+            {
+                const QVariantMap range = rangeValue.toMap();
+                if (value >= range.value(QStringLiteral("min")).toDouble()
+                    && value <= range.value(QStringLiteral("max")).toDouble())
+                {
+                    stateIndex = range.value(QStringLiteral("stateIndex")).toInt();
+                    break;
+                }
+            }
+        }
+        else
+        {
+            bool ok = false;
+            const int directState = rawValue.toInt(&ok);
+            if (ok && directState >= 0 && directState < stateCount) stateIndex = directState;
+        }
+    }
+    else
+    {
+        stateIndex = 0;
+    }
+
+    if (stateIndex < 0 || stateIndex >= stateCount)
+    {
+        if (indicator.value(QStringLiteral("invalidPolicy")).toString() == QStringLiteral("errorState"))
+            stateIndex = qBound(0, indicator.value(QStringLiteral("errorStateIndex")).toInt(), stateCount - 1);
+        else if (button != NULL)
+            stateIndex = qBound(0, button->property("tn_combo_state_index").toInt(), stateCount - 1);
+        else
+            stateIndex = 0;
+    }
+    if (button != NULL) button->setProperty("tn_combo_state_index", stateIndex);
+    return stateIndex;
+}
+
+QString buttonPictureStateValue(const CRuntimeWidget& widget, QToolButton* button)
+{
+    const QString widgetType = QString::fromStdString(widget.widgetType()).trimmed().toLower();
+    const bool comboButton = widgetType == QStringLiteral("combo_button");
+    QString stateValue = comboButton
+        ? QString::number(comboButtonStateIndex(widget, button))
+        : widget.prop(QStringLiteral("value")).toString().trimmed();
+    if (stateValue.isEmpty())
+    {
+        stateValue = QStringLiteral("0");
+    }
+    if (comboButton || widgetType == QStringLiteral("function_key"))
+    {
+        return stateValue;
+    }
+    return RuntimeCommonPictureUtils::resolvedMomentaryPressValue(
+        widgetType,
+        widget.props(),
+        stateValue,
+        true,
+        button != NULL && (button->isDown() || button->isChecked()));
+}
+
+QVariantMap functionKeyVectorAppearance(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("functionKey")).toMap()
+        .value(QStringLiteral("vectorAppearance")).toMap();
+}
+
+bool usesFunctionKeyVectorAppearance(const CRuntimeWidget& widget)
+{
+    const QVariantMap appearance = functionKeyVectorAppearance(widget);
+    return QString::fromStdString(widget.widgetType()).trimmed().toLower()
+               == QStringLiteral("function_key")
+        && !appearance.isEmpty()
+        && appearance.value(QStringLiteral("enabled"), true).toBool();
+}
+
+Qt::BrushStyle functionKeyHatchStyle(const QString& value)
+{
+    const QString normalized = value.trimmed().toLower();
+    if (normalized == QStringLiteral("dense1")) return Qt::Dense1Pattern;
+    if (normalized == QStringLiteral("dense2")) return Qt::Dense2Pattern;
+    if (normalized == QStringLiteral("dense3")) return Qt::Dense3Pattern;
+    if (normalized == QStringLiteral("dense4")) return Qt::Dense4Pattern;
+    if (normalized == QStringLiteral("dense5")) return Qt::Dense5Pattern;
+    if (normalized == QStringLiteral("dense6")) return Qt::Dense6Pattern;
+    if (normalized == QStringLiteral("dense7")) return Qt::Dense7Pattern;
+    if (normalized == QStringLiteral("hor")) return Qt::HorPattern;
+    if (normalized == QStringLiteral("ver")) return Qt::VerPattern;
+    if (normalized == QStringLiteral("cross")) return Qt::CrossPattern;
+    if (normalized == QStringLiteral("bdiag")) return Qt::BDiagPattern;
+    if (normalized == QStringLiteral("fdiag")) return Qt::FDiagPattern;
+    if (normalized == QStringLiteral("diagcross")) return Qt::DiagCrossPattern;
+    return Qt::SolidPattern;
+}
+
+void paintFunctionKeyVectorAppearance(const CRuntimeWidget& widget,
+                                      QPainter* painter,
+                                      const QRectF& rect)
+{
+    if (painter == NULL || rect.isEmpty())
+    {
+        return;
+    }
+    const QVariantMap appearance = functionKeyVectorAppearance(widget);
+    if (appearance.isEmpty())
+    {
+        return;
+    }
+    const bool innerVisible = appearance.value(QStringLiteral("innerVisible"), true).toBool();
+    const bool outerVisible = appearance.value(QStringLiteral("outerVisible"), true).toBool();
+    const QColor inner = colorFromString(appearance.value(QStringLiteral("innerColor")).toString(),
+                                         QColor(QStringLiteral("#F2F2F2")));
+    const QColor outer = colorFromString(appearance.value(QStringLiteral("outerColor")).toString(),
+                                         QColor(QStringLiteral("#0000FF")));
+    const qreal outerWidth = qBound<qreal>(0.0,
+                                            appearance.value(QStringLiteral("outerWidth"), 1).toDouble(),
+                                            32.0);
+    const bool rounded = appearance.value(QStringLiteral("outerStyle"), QStringLiteral("rounded")).toString()
+        != QStringLiteral("square");
+    const qreal cornerRadius = rounded ? qMin<qreal>(4.0, qMin(rect.width(), rect.height()) / 2.0) : 0.0;
+    const QColor pattern = colorFromString(appearance.value(QStringLiteral("patternColor")).toString(),
+                                           QColor(QStringLiteral("#8080FF")));
+    const QString patternType = appearance.value(QStringLiteral("patternType"),
+                                            QStringLiteral("none")).toString();
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setPen(Qt::NoPen);
+    const bool drawOuter = outerVisible && outerWidth > 0.0;
+    const auto drawShape = [painter](const QRectF& targetRect, qreal radius) {
+        if (radius > 0.0) painter->drawRoundedRect(targetRect, radius, radius);
+        else painter->drawRect(targetRect);
+    };
+    if (drawOuter)
+    {
+        painter->setBrush(outer);
+        drawShape(rect, cornerRadius);
+    }
+    const qreal contentInset = drawOuter
+        ? qMin(outerWidth, qMin(rect.width(), rect.height()) / 2.0)
+        : 0.0;
+    const QRectF contentRect = rect.adjusted(contentInset, contentInset, -contentInset, -contentInset);
+    const qreal contentRadius = qMax<qreal>(0.0, cornerRadius - contentInset);
+    if (!contentRect.isEmpty())
+    {
+        painter->setBrush(innerVisible ? QBrush(inner) : Qt::NoBrush);
+        drawShape(contentRect, contentRadius);
+    }
+    if (!contentRect.isEmpty() && patternType != QStringLiteral("none"))
+    {
+        painter->setBrush(QBrush(pattern, functionKeyHatchStyle(patternType)));
+        drawShape(contentRect, contentRadius);
+    }
+    painter->restore();
+}
+
+QColor buttonBackgroundColor(const CRuntimeWidget& widget)
+{
+    return colorFromString(widget.prop(QStringLiteral("backgroundColor")).toString(),
+                           QColor(QStringLiteral("#FFFFFF")));
+}
+
+QColor buttonTextColor(const CRuntimeWidget& widget)
+{
+    return textColorForWidget(widget, QColor(QStringLiteral("#1F2937")));
+}
+
+QColor buttonBorderColor(const CRuntimeWidget& widget, const QColor& background)
+{
+    const QColor configuredBorder = colorFromString(widget.prop(QStringLiteral("borderColor")).toString(), QColor());
+    if (configuredBorder.isValid())
+    {
+        return configuredBorder;
+    }
+
+    const QString themeType = widget.prop(QStringLiteral("themeType")).toString().trimmed().toLower();
+    if (!themeType.isEmpty() && themeType != QStringLiteral("none"))
+    {
+        return background;
+    }
+
+    return QColor(QStringLiteral("#CBD5E1"));
+}
+
+QColor legacyButtonPaletteColor(const CRuntimeWidget& widget,
+                                const QString& key,
+                                const QColor& fallback)
+{
+    const QVariantMap palette = widget.prop(QStringLiteral("legacyButtonPalette")).toMap();
+    return colorFromString(palette.value(key).toString(), fallback);
+}
+
+QColor buttonHoverBackgroundColor(const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#F3F6FA"));
+    }
+    return blendButtonColor(background, QColor(Qt::white), 0.12);
+}
+
+QColor buttonPressedBackgroundColor(const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#E7EDF5"));
+    }
+    return blendButtonColor(background, QColor(Qt::black), 0.10);
+}
+
+QColor buttonDisabledBackgroundColor(const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#F8FAFC"));
+    }
+    return blendButtonColor(background, QColor(Qt::white), 0.72);
+}
+
+QColor buttonHoverBorderColor(const QColor& border, const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#B8C4D6"));
+    }
+    return blendButtonColor(border, QColor(Qt::black), 0.08);
+}
+
+QColor buttonPressedBorderColor(const QColor& border, const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#9FB0C8"));
+    }
+    return blendButtonColor(border, QColor(Qt::black), 0.16);
+}
+
+QColor buttonDisabledBorderColor(const QColor& border, const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#E2E8F0"));
+    }
+    return blendButtonColor(border, QColor(Qt::white), 0.55);
+}
+
+QColor buttonDisabledTextColor(const QColor& text, const QColor& background)
+{
+    if (isLightButtonColor(background))
+    {
+        return QColor(QStringLiteral("#94A3B8"));
+    }
+    return blendButtonColor(text, QColor(Qt::white), 0.45);
+}
+
+bool isWebButtonCommonPicture(const CRuntimeWidget& widget)
+{
+    return RuntimeWebButtonPictureUtils::isWebButtonCommonPictureProps(widget.props());
+}
+
+bool buttonIsVisuallyEnabled(const QToolButton* button)
+{
+    if (button == NULL || !button->isEnabled())
+    {
+        return false;
+    }
+    return !button->property("tn_security_value_gate").toBool()
+        || button->property("tn_security_value_allowed").toBool();
+}
+
+QVariantMap defaultWebButtonPictureState(const CRuntimeWidget& widget)
+{
+    const QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    QVariantMap fallbackState;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        if (state.value(QStringLiteral("isDefault")).toBool())
+        {
+            return state;
+        }
+        if (fallbackState.isEmpty())
+        {
+            fallbackState = state;
+        }
+    }
+    return fallbackState;
+}
+
+bool paintWebButtonCommonPicture(const CRuntimeWidget& widget,
+                                 const QToolButton* button,
+                                 QPainter* painter,
+                                 const QRectF& rect)
+{
+    if (button == NULL || painter == NULL || rect.isEmpty() || !isWebButtonCommonPicture(widget))
+    {
+        return false;
+    }
+
+    const QVariantMap state = defaultWebButtonPictureState(widget);
+    const QString group = RuntimeCommonPictureUtils::resolvedCommonPictureGroup(widget.props(), state);
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    if (group.isEmpty())
+#else
+    if (!containsPicFileName(group))
+#endif
+    {
+        return false;
+    }
+
+    const bool fixedPicture =
+        QString::fromStdString(widget.widgetType()).trimmed().toLower()
+        == QStringLiteral("function_key");
+    const QVariantMap options = RuntimeWebButtonPictureUtils::resolvedWebButtonPictureOptions(
+        widget.props(),
+        state,
+        !fixedPicture && button->underMouse(),
+        !fixedPicture && button->isDown() && button->underMouse(),
+        buttonIsVisuallyEnabled(button),
+        !fixedPicture && button->isCheckable() && button->isChecked()
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+        , QString::fromStdString(widget.widgetType()).trimmed()
+#endif
+        );
+    return drawPic(painter, rect, group, options);
+}
+
+QString buttonStateImageSource(const CRuntimeWidget& widget, const QString& stateValue)
+{
+    const QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    QString defaultSource;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        const QString imageSource = state.value(QStringLiteral("imageSource")).toString().trimmed();
+        if (imageSource.isEmpty())
+        {
+            continue;
+        }
+
+        if (state.value(QStringLiteral("isDefault")).toBool() && defaultSource.isEmpty())
+        {
+            defaultSource = imageSource;
+        }
+
+        if (!stateValue.isEmpty()
+            && state.value(QStringLiteral("value")).toString().trimmed() == stateValue)
+        {
+            return imageSource;
+        }
+    }
+
+    return defaultSource;
+}
+
+QVariantMap buttonStateImageConfig(const CRuntimeWidget& widget, const QString& stateValue)
+{
+    const QVariantList imageStates = widget.prop(QStringLiteral("imageStates")).toList();
+    QVariantMap defaultState;
+    for (int index = 0; index < imageStates.size(); ++index)
+    {
+        const QVariantMap state = imageStates.at(index).toMap();
+        if (state.isEmpty())
+        {
+            continue;
+        }
+        if (state.value(QStringLiteral("isDefault")).toBool() && defaultState.isEmpty())
+        {
+            defaultState = state;
+        }
+        if (!stateValue.isEmpty()
+            && state.value(QStringLiteral("value")).toString().trimmed() == stateValue)
+        {
+            return state;
+        }
+    }
+    return defaultState;
+}
+
+QString buttonIconSource(const CRuntimeWidget& widget, QToolButton* button)
+{
+    const QString stateValue = buttonPictureStateValue(widget, button);
+
+    const QString imageSource = buttonStateImageSource(widget, stateValue);
+    if (!imageSource.isEmpty())
+    {
+        return imageSource;
+    }
+
+    const QString fallbackImage = widgetImageSource(widget);
+    if (!fallbackImage.isEmpty())
+    {
+        return fallbackImage;
+    }
+
+    return widget.prop(QStringLiteral("iconSource")).toString().trimmed();
+}
+
+Qt::ToolButtonStyle buttonStyleForWidget(const CRuntimeWidget& widget, bool hasIcon)
+{
+    if (widget.prop(QStringLiteral("hideText")).toBool())
+    {
+        return Qt::ToolButtonIconOnly;
+    }
+
+    if (!hasIcon)
+    {
+        return Qt::ToolButtonTextOnly;
+    }
+
+    const QString imagePosition = widget.prop(QStringLiteral("imagePosition"))
+        .toString().trimmed().toLower();
+    if (imagePosition == QStringLiteral("top"))
+    {
+        return Qt::ToolButtonTextUnderIcon;
+    }
+
+    return Qt::ToolButtonTextBesideIcon;
+}
+
+QSize buttonIconSizeForWidget(const CRuntimeWidget& widget)
+{
+    const int configuredWidth = widget.prop(QStringLiteral("imageWidth")).toInt();
+    const int configuredHeight = widget.prop(QStringLiteral("imageHeight")).toInt();
+    // Zero means automatic independently for each dimension.  Keep a useful
+    // icon-loading hint here; paintEvent computes the final box from the
+    // current button contents instead of turning an automatic side into 1px.
+    return QSize(configuredWidth > 0 ? configuredWidth : 64,
+                 configuredHeight > 0 ? configuredHeight : 64);
+}
+
+Qt::PenStyle buttonBorderPenStyle(const CRuntimeWidget& widget)
+{
+    const QString style = widget.prop(QStringLiteral("borderLineStyle"))
+        .toString().trimmed().toLower();
+    if (style == QStringLiteral("dot"))
+    {
+        return Qt::DotLine;
+    }
+    if (style == QStringLiteral("dash"))
+    {
+        return Qt::DashLine;
+    }
+    if (style == QStringLiteral("dashdot"))
+    {
+        return Qt::DashDotLine;
+    }
+    if (style == QStringLiteral("dashdotdot"))
+    {
+        return Qt::DashDotDotLine;
+    }
+    return Qt::SolidLine;
+}
+
+void paintButtonPanel(const CRuntimeWidget& widget,
+                      const QToolButton* button,
+                      QPainter* painter,
+                      const QRectF& rect)
+{
+    if (button == NULL || painter == NULL || rect.isEmpty())
+    {
+        return;
+    }
+    if (usesFunctionKeyVectorAppearance(widget))
+    {
+        paintFunctionKeyVectorAppearance(widget, painter, rect);
+        return;
+    }
+
+    const QColor defaultBackground = buttonBackgroundColor(widget);
+    const QColor normalBackground = legacyButtonPaletteColor(
+        widget, QStringLiteral("normalBackgroundColor"), defaultBackground);
+    const QColor defaultBorder = buttonBorderColor(widget, normalBackground);
+    const QColor normalBorder = legacyButtonPaletteColor(
+        widget, QStringLiteral("normalBorderColor"), defaultBorder);
+
+    QColor background = normalBackground;
+    QColor border = normalBorder;
+    if (!buttonIsVisuallyEnabled(button))
+    {
+        background = buttonDisabledBackgroundColor(normalBackground);
+        border = buttonDisabledBorderColor(normalBorder, normalBackground);
+    }
+    else if (button->isDown() || button->isChecked())
+    {
+        background = legacyButtonPaletteColor(
+            widget, QStringLiteral("pressedBackgroundColor"),
+            buttonPressedBackgroundColor(normalBackground));
+        border = legacyButtonPaletteColor(
+            widget, QStringLiteral("pressedBorderColor"),
+            buttonPressedBorderColor(normalBorder, normalBackground));
+    }
+    else if (button->underMouse())
+    {
+        background = legacyButtonPaletteColor(
+            widget, QStringLiteral("hoverBackgroundColor"),
+            buttonHoverBackgroundColor(normalBackground));
+        border = legacyButtonPaletteColor(
+            widget, QStringLiteral("hoverBorderColor"),
+            buttonHoverBorderColor(normalBorder, normalBackground));
+    }
+
+    const QVariant borderWidthValue = widget.prop(QStringLiteral("borderWidth"));
+    const qreal borderWidth = borderWidthValue.isValid()
+        ? qMax(0, borderWidthValue.toInt()) : 1;
+    const QVariant radiusValue = widget.prop(QStringLiteral("borderRadius"));
+    const qreal requestedRadius = radiusValue.isValid()
+        ? qMax(0, radiusValue.toInt()) : 4;
+    const qreal radius = qMin(requestedRadius, qMin(rect.width(), rect.height()) / 2.0);
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(background);
+    painter->drawRoundedRect(rect, radius, radius);
+    if (borderWidth > 0.0 && border.alpha() > 0)
+    {
+        const qreal inset = borderWidth / 2.0;
+        const QRectF strokeRect = rect.adjusted(inset, inset, -inset, -inset);
+        if (strokeRect.width() > 0.0 && strokeRect.height() > 0.0)
+        {
+            const qreal strokeRadius = qMin(
+                qMax<qreal>(0.0, radius - inset),
+                qMin(strokeRect.width(), strokeRect.height()) / 2.0);
+            painter->setBrush(Qt::NoBrush);
+            painter->setPen(QPen(border, borderWidth, buttonBorderPenStyle(widget)));
+            painter->drawRoundedRect(strokeRect, strokeRadius, strokeRadius);
+        }
+    }
+    painter->restore();
+}
+
+void paintButtonIcon(QPainter* painter,
+                     const QIcon& icon,
+                     const QRect& targetRect,
+                     QIcon::Mode mode,
+                     QIcon::State state)
+{
+    if (painter == NULL || icon.isNull() || targetRect.isEmpty())
+    {
+        return;
+    }
+
+    QPixmap pixmap = icon.pixmap(targetRect.size(), mode, state);
+    if (pixmap.isNull())
+    {
+        return;
+    }
+
+    const qreal ratio = pixmap.devicePixelRatio();
+    const QSize logicalSize(qMax(1, qRound(pixmap.width() / ratio)),
+                            qMax(1, qRound(pixmap.height() / ratio)));
+    const QSize drawSize = logicalSize.scaled(targetRect.size(), Qt::KeepAspectRatio);
+    const QRect drawRect(targetRect.center().x() - drawSize.width() / 2,
+                         targetRect.center().y() - drawSize.height() / 2,
+                         drawSize.width(),
+                         drawSize.height());
+    painter->drawPixmap(drawRect, pixmap, pixmap.rect());
+}
+
+bool paintButtonCommonPicture(const CRuntimeWidget& widget,
+                              QToolButton* button,
+                              QPainter* painter,
+                              const QRectF& targetRect)
+{
+    if (button == NULL || painter == NULL || targetRect.isEmpty())
+    {
+        return false;
+    }
+
+    const QString stateValue = buttonPictureStateValue(widget, button);
+
+    const QVariantMap state = buttonStateImageConfig(widget, stateValue);
+    const QVariantMap props = widget.props();
+    const QString group = RuntimeCommonPictureUtils::resolvedCommonPictureGroup(props, state);
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    if (group.isEmpty())
+#else
+    if (!containsPicFileName(group))
+#endif
+    {
+        return false;
+    }
+
+#if defined(TN_APP_SAVED_PICTURE_RESOURCE_V1)
+    const QVariantMap options = RuntimeSavedPictureState::drawOptions(
+        props,
+        state,
+        QString::fromStdString(widget.widgetType()).trimmed(),
+        stateValue,
+        QVariant(),
+        RuntimeWebButtonPictureUtils::resolvedWebButtonPictureState(
+            button->underMouse(),
+            button->isDown() && button->underMouse(),
+            buttonIsVisuallyEnabled(button),
+            button->isCheckable() && button->isChecked()));
+#else
+    QVariantMap options;
+    if (RuntimeCommonPictureUtils::isShapeCommonPictureProps(props, state))
+    {
+        options = RuntimeCommonPictureUtils::resolvedShapePictureOptions(props, state);
+    }
+    else if (RuntimeContainerPictureUtils::isContainerCommonPictureProps(props, state))
+    {
+        options = RuntimeContainerPictureUtils::resolvedContainerPictureOptions(props, state);
+    }
+    else
+    {
+        options = RuntimeContainerPictureUtils::baseCommonPictureStateOptions(props, state);
+    }
+#endif
+    return drawPic(painter, targetRect, group, options);
+}
+
+QString buttonStyleSheetForWidget(const CRuntimeWidget& widget)
+{
+    const QColor defaultBackground = buttonBackgroundColor(widget);
+    const QColor background = legacyButtonPaletteColor(widget, QStringLiteral("normalBackgroundColor"), defaultBackground);
+    const QColor defaultText = buttonTextColor(widget);
+    const QColor text = legacyButtonPaletteColor(widget, QStringLiteral("normalTextColor"), defaultText);
+    const QColor defaultBorder = buttonBorderColor(widget, background);
+    const QColor border = legacyButtonPaletteColor(widget, QStringLiteral("normalBorderColor"), defaultBorder);
+    const QColor hoverBackground = legacyButtonPaletteColor(widget, QStringLiteral("hoverBackgroundColor"), buttonHoverBackgroundColor(background));
+    const QColor pressedBackground = legacyButtonPaletteColor(widget, QStringLiteral("pressedBackgroundColor"), buttonPressedBackgroundColor(background));
+    const QColor disabledBackground = buttonDisabledBackgroundColor(background);
+    const QColor hoverBorder = legacyButtonPaletteColor(widget, QStringLiteral("hoverBorderColor"), buttonHoverBorderColor(border, background));
+    const QColor pressedBorder = legacyButtonPaletteColor(widget, QStringLiteral("pressedBorderColor"), buttonPressedBorderColor(border, background));
+    const QColor disabledBorder = buttonDisabledBorderColor(border, background);
+    const QColor disabledText = buttonDisabledTextColor(text, background);
+    const QColor hoverText = legacyButtonPaletteColor(widget, QStringLiteral("hoverTextColor"), text);
+    const QColor pressedText = legacyButtonPaletteColor(widget, QStringLiteral("pressedTextColor"), text);
+    // Imported custom buttons explicitly carry borderWidth (which may be 0).
+    // Ordinary new buttons do not, and must retain the normal one-pixel frame.
+    const QVariant borderWidthValue = widget.prop(QStringLiteral("borderWidth"));
+    const int borderWidth = borderWidthValue.isValid()
+        ? qMax(0, borderWidthValue.toInt())
+        : 1;
+    const QVariant borderRadiusValue = widget.prop(QStringLiteral("borderRadius"));
+    const int borderRadius = borderRadiusValue.isValid()
+        ? qMax(0, borderRadiusValue.toInt())
+        : 4;
+    const QString borderLineStyle = widget.prop(QStringLiteral("borderLineStyle")).toString().trimmed().toLower();
+    const bool customBorderPattern = borderLineStyle == QStringLiteral("dashdot")
+        || borderLineStyle == QStringLiteral("dashdotdot");
+    const QString cssBorderStyle = customBorderPattern ? QStringLiteral("solid")
+        : borderLineStyle == QStringLiteral("dot") ? QStringLiteral("dotted")
+        : (borderLineStyle == QStringLiteral("dash") || borderLineStyle == QStringLiteral("dashdot")
+           || borderLineStyle == QStringLiteral("dashdotdot")) ? QStringLiteral("dashed")
+        : QStringLiteral("solid");
+    // QToolButton centres the TextOnly caption and the icon/text compound
+    // when no horizontal padding is reserved for a nonexistent icon.
+    const QString padding = widget.prop(QStringLiteral("hideText")).toBool()
+        ? QStringLiteral("4px")
+        : QStringLiteral("4px 0px");
+    const Qt::Alignment alignment = widgetAlignment(widget, Qt::AlignHCenter, Qt::AlignVCenter);
+    const QString textAlignment = alignment.testFlag(Qt::AlignRight)
+        ? QStringLiteral("right")
+        : (alignment.testFlag(Qt::AlignLeft) ? QStringLiteral("left")
+                                             : QStringLiteral("center"));
+
+    QStringList rules;
+    rules.push_back(QStringLiteral(
+        "QToolButton{background-color:%1;border:%2px %3 %4;border-radius:%5px;color:%6;padding:%7;text-align:%8;}"
+    ).arg(background.name(QColor::HexArgb),
+        QString::number(customBorderPattern ? 0 : borderWidth), cssBorderStyle,
+        customBorderPattern ? QStringLiteral("transparent") : border.name(QColor::HexArgb),
+        QString::number(borderRadius),
+        text.name(QColor::HexArgb),
+        padding,
+        textAlignment));
+    rules.push_back(QStringLiteral(
+        "QToolButton:hover{background-color:%1;border-color:%2;color:%3;}"
+    ).arg(hoverBackground.name(QColor::HexArgb),
+        hoverBorder.name(QColor::HexArgb),
+        hoverText.name(QColor::HexArgb)));
+    rules.push_back(QStringLiteral(
+        "QToolButton:pressed,QToolButton:checked{background-color:%1;border-color:%2;color:%3;}"
+    ).arg(pressedBackground.name(QColor::HexArgb),
+        pressedBorder.name(QColor::HexArgb),
+        pressedText.name(QColor::HexArgb)));
+    rules.push_back(QStringLiteral(
+        "QToolButton:disabled{background-color:%1;border-color:%2;color:%3;}"
+    ).arg(disabledBackground.name(QColor::HexArgb),
+        disabledBorder.name(QColor::HexArgb),
+        disabledText.name(QColor::HexArgb)));
+    return rules.join(QStringLiteral(""));
+}
+
+bool buttonShowsArrow(const CRuntimeWidget& widget)
+{
+    return widget.prop(QStringLiteral("showArrow")).toBool();
+}
+
+QStringList colorButtonPalette(const QVariant& value)
+{
+    if (value.type() == QVariant::StringList)
+    {
+        return value.toStringList();
+    }
+    if (value.type() == QVariant::List)
+    {
+        QStringList colors;
+        const QVariantList values = value.toList();
+        for (int index = 0; index < values.size(); ++index)
+        {
+            const QString color = values.at(index).toString().trimmed();
+            if (!color.isEmpty())
+            {
+                colors.push_back(color);
+            }
+        }
+        return colors;
+    }
+    const QString text = value.toString().trimmed();
+    return text.isEmpty() ? QStringList() : (QStringList() << text);
+}
+
+QStringList defaultColorButtonPalette()
+{
+    return QStringList()
+        << QStringLiteral("#000000")
+        << QStringLiteral("#1F1F1F")
+        << QStringLiteral("#3C3C3C")
+        << QStringLiteral("#595959")
+        << QStringLiteral("#7F7F7F")
+        << QStringLiteral("#A5A5A5")
+        << QStringLiteral("#D9D9D9")
+        << QStringLiteral("#F3F4F6")
+        << QStringLiteral("#FFFFFF")
+        << QStringLiteral("#E7E6E6")
+        << QStringLiteral("#0F172A")
+        << QStringLiteral("#1D4ED8")
+        << QStringLiteral("#4338CA")
+        << QStringLiteral("#7C3AED")
+        << QStringLiteral("#BE123C")
+        << QStringLiteral("#DC2626")
+        << QStringLiteral("#EA580C")
+        << QStringLiteral("#CA8A04")
+        << QStringLiteral("#65A30D")
+        << QStringLiteral("#0F766E")
+        << QStringLiteral("#111827")
+        << QStringLiteral("#2563EB")
+        << QStringLiteral("#4F46E5")
+        << QStringLiteral("#9333EA")
+        << QStringLiteral("#DB2777")
+        << QStringLiteral("#EF4444")
+        << QStringLiteral("#F97316")
+        << QStringLiteral("#EAB308")
+        << QStringLiteral("#84CC16")
+        << QStringLiteral("#14B8A6")
+        << QStringLiteral("#374151")
+        << QStringLiteral("#60A5FA")
+        << QStringLiteral("#818CF8")
+        << QStringLiteral("#C084FC")
+        << QStringLiteral("#F472B6")
+        << QStringLiteral("#F87171")
+        << QStringLiteral("#FB923C")
+        << QStringLiteral("#FACC15")
+        << QStringLiteral("#A3E635")
+        << QStringLiteral("#2DD4BF")
+        << QStringLiteral("#6B7280")
+        << QStringLiteral("#93C5FD")
+        << QStringLiteral("#A5B4FC")
+        << QStringLiteral("#D8B4FE")
+        << QStringLiteral("#F9A8D4")
+        << QStringLiteral("#FCA5A5")
+        << QStringLiteral("#FDBA74")
+        << QStringLiteral("#FDE047")
+        << QStringLiteral("#BEF264")
+        << QStringLiteral("#5EEAD4")
+        << QStringLiteral("#9CA3AF")
+        << QStringLiteral("#BFDBFE")
+        << QStringLiteral("#C7D2FE")
+        << QStringLiteral("#E9D5FF")
+        << QStringLiteral("#FBCFE8")
+        << QStringLiteral("#FECACA")
+        << QStringLiteral("#FED7AA")
+        << QStringLiteral("#FEF08A")
+        << QStringLiteral("#D9F99D")
+        << QStringLiteral("#99F6E4");
+}
+
+QString normalizedColorButtonPaletteEntry(const QString& colorText)
+{
+    const QColor color(colorText.trimmed());
+    return color.isValid() ? color.name(QColor::HexRgb) : QString();
+}
+
+QStringList mergedColorButtonPalette(const QVariant& extraColorsValue)
+{
+    QStringList merged;
+    const auto appendUniqueColors = [&merged](const QStringList& source) {
+        for (int index = 0; index < source.size(); ++index)
+        {
+            const QString normalized = normalizedColorButtonPaletteEntry(source.at(index));
+            if (normalized.isEmpty() || merged.contains(normalized, Qt::CaseInsensitive))
+            {
+                continue;
+            }
+            merged.push_back(normalized);
+        }
+    };
+
+    appendUniqueColors(defaultColorButtonPalette());
+    appendUniqueColors(colorButtonPalette(extraColorsValue));
+    return merged;
+}
+
+bool isColorButtonTransparentSelection(const QString& colorText)
+{
+    return colorText.trimmed() == QStringLiteral("-1");
+}
+
+QColor resolveColorButtonValue(const CRuntimeWidget& widget, const QVariant& runtimeValue = QVariant())
+{
+    QString colorText = runtimeValue.isValid() ? runtimeValue.toString().trimmed() : QString();
+    if (colorText.isEmpty())
+    {
+        colorText = widget.prop(QStringLiteral("value")).toString().trimmed();
+    }
+    if (colorText.isEmpty())
+    {
+        colorText = widget.prop(QStringLiteral("defaultColor")).toString().trimmed();
+    }
+
+    if (isColorButtonTransparentSelection(colorText))
+    {
+        return QColor();
+    }
+
+    QColor color(colorText);
+    if (color.isValid())
+    {
+        return color;
+    }
+
+    const QStringList colors = colorButtonPalette(widget.prop(QStringLiteral("colors")));
+    for (int index = 0; index < colors.size(); ++index)
+    {
+        const QColor fallback(colors.at(index).trimmed());
+        if (fallback.isValid())
+        {
+            return fallback;
+        }
+    }
+
+    return QColor();
+}
+
+void applyButtonVisuals(const CRuntimeWidget& widget, QToolButton* button)
+{
+    if (button == NULL)
+    {
+        return;
+    }
+
+    const bool comboButton = QString::fromStdString(widget.widgetType()).trimmed().toLower()
+        == QStringLiteral("combo_button");
+    button->setText(comboButton
+        ? widget.prop(QStringLiteral("text")).toString().trimmed()
+        : widgetText(widget));
+    button->setFont(fontFromWidget(widget, button->font()));
+    button->setIconSize(buttonIconSizeForWidget(widget));
+    button->setCursor(Qt::PointingHandCursor);
+
+    if (isWebButtonCommonPicture(widget))
+    {
+        button->setIcon(QIcon());
+        button->setStyleSheet(QStringLiteral("QToolButton{background:transparent;border:none;padding:0px;}"));
+        return;
+    }
+
+    const QString stateValue = buttonPictureStateValue(widget, button);
+    int preferredIconSize = qMax(button->iconSize().width(), button->iconSize().height());
+    if (widget.prop(QStringLiteral("imageWidth")).toInt() <= 0
+        || widget.prop(QStringLiteral("imageHeight")).toInt() <= 0)
+    {
+        preferredIconSize = qMax(preferredIconSize, qMax(button->width(), button->height()));
+    }
+    const QIcon commonIcon = iconFromPictureConfig(widget.props(),
+                                                   buttonStateImageConfig(widget, stateValue),
+                                                   button,
+                                                   preferredIconSize);
+    if (!commonIcon.isNull())
+    {
+        button->setIcon(commonIcon);
+    }
+    else
+    {
+        const QString iconSource = buttonIconSource(widget, button);
+        QIcon resourceIcon = iconFromResourceSource(iconSource,
+                                                    button,
+                                                    preferredIconSize);
+        // Keep legacy pages that still point directly to a local image file.
+        if (resourceIcon.isNull())
+        {
+            const QString iconPath = existingResourcePath(iconSource);
+            resourceIcon = iconPath.isEmpty() ? QIcon() : QIcon(iconPath);
+        }
+        button->setIcon(resourceIcon);
+    }
+
+    button->setToolButtonStyle(buttonStyleForWidget(widget, !button->icon().isNull()));
+    button->setStyleSheet(buttonStyleSheetForWidget(widget));
+}
+
+class CBoundPushButton : public QToolButton
+{
+public:
+    explicit CBoundPushButton(QWidget* parent = NULL)
+        : QToolButton(parent)
+        , m_pWriteController(new CWriteAlgorithmController(this))
+        , m_comboTimer(new QTimer(this))
+        , m_accessDeniedThisPress(false)
+        , m_draggingWindow(false)
+        , m_syncTriggerInitialized(false)
+        , m_syncTransferRunning(false)
+    {
+        m_comboTimer->setSingleShot(true);
+        connect(m_comboTimer, &QTimer::timeout, this, [this]() { handleComboTimer(); });
+        if (parent != NULL)
+        {
+            parent->installEventFilter(this);
+        }
+    }
+
+    ~CBoundPushButton() override
+    {
+        if (parentWidget() != NULL)
+        {
+            parentWidget()->removeEventFilter(this);
+        }
+        setPageActive(false);
+    }
+
+    void setSourceWidget(const CRuntimeWidget& widget)
+    {
+        m_widget = widget;
+        // Initialise the serialized tooltip once.  Runtime control.update
+        // actions are allowed to change it; the frequent pressed/checked
+        // visual refresh must not restore the stale serialized value.
+        setToolTip(widget.prop(QStringLiteral("toolTip")).toString());
+        if (m_pWriteController != NULL)
+        {
+            m_pWriteController->setRuntimeWidget(widget);
+        }
+        if (parentWidget() != NULL && parentWidget()->isVisible())
+        {
+            setPageActive(true);
+        }
+        refreshVisuals();
+    }
+
+    void handleClickWrite()
+    {
+        if (!hasOperateRight())
+        {
+            if (!m_accessDeniedThisPress)
+            {
+                showAccessDenied();
+            }
+            m_accessDeniedThisPress = false;
+            return;
+        }
+        m_accessDeniedThisPress = false;
+        if (property("tn_bound_read_only").toBool())
+        {
+            return;
+        }
+        if (isComboButton())
+        {
+            return;
+        }
+        if (isSyncPlc())
+        {
+            const QVariantMap config = syncPlcConfig();
+            if (config.value(QStringLiteral("mode"), QStringLiteral("manual")).toString()
+                    == QStringLiteral("manual")
+                && !config.value(QStringLiteral("releaseOnUp"), false).toBool())
+            {
+                executeSyncPlcTransfer();
+            }
+        }
+        else if (m_pWriteController != NULL)
+        {
+            m_pWriteController->handleClick();
+        }
+
+        RuntimeActionDispatcher dispatcher;
+        const RuntimeActionDispatchResult actionResult =
+            dispatcher.dispatch(m_widget, QStringLiteral("click"), this);
+        if (!actionResult.handled)
+        {
+            triggerButtonTargetAction(m_widget, this);
+        }
+    }
+
+    void handleComboPressed()
+    {
+        if (isComboButton() && hasOperateRight() && !property("tn_bound_read_only").toBool())
+        {
+            m_comboPressActive = true;
+            startComboSequence();
+        }
+    }
+
+    void handleComboReleased()
+    {
+        if (isComboButton())
+        {
+            m_comboPressActive = false;
+            releaseComboMomentaryBits();
+        }
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL
+            && (event->type() == QEvent::UngrabMouse
+                || event->type() == QEvent::WindowDeactivate
+                || event->type() == QEvent::TouchCancel)
+            && m_pWriteController != NULL)
+            m_pWriteController->handleCancel();
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "text")
+            {
+                syncRuntimeProperty(propertyName);
+                setText(property("text").toString());
+            }
+            else if (propertyName == "value")
+            {
+                syncRuntimeProperty(propertyName);
+                if (usesValueDrivenCheckState(m_widget))
+                {
+                    setCheckable(true);
+                    setChecked(binaryVariantValue(property("value")));
+                }
+                refreshVisuals();
+            }
+            else if (propertyName == "syncTrigger")
+            {
+                const bool current = property("syncTrigger").toBool();
+                if (!m_syncTriggerInitialized)
+                {
+                    m_syncTriggerInitialized = true;
+                    m_lastSyncTrigger = current;
+                }
+                else
+                {
+                    const bool rising = !m_lastSyncTrigger && current;
+                    const bool falling = m_lastSyncTrigger && !current;
+                    m_lastSyncTrigger = current;
+                    const QVariantMap config = syncPlcConfig();
+                    const QString edge = config.value(QStringLiteral("triggerEdge"), QStringLiteral("rising"))
+                        .toString().trimmed().toLower();
+                    if (config.value(QStringLiteral("mode")).toString() == QStringLiteral("trigger")
+                        && ((edge == QStringLiteral("rising") && rising)
+                            || (edge == QStringLiteral("falling") && falling)
+                            || (edge == QStringLiteral("both") && (rising || falling))))
+                    {
+                        executeSyncPlcTransfer();
+                    }
+                }
+            }
+            else if (propertyName == "checked")
+            {
+                if (usesValueDrivenCheckState(m_widget))
+                {
+                    return QToolButton::event(event);
+                }
+                syncRuntimeProperty(propertyName);
+                setCheckable(true);
+                setChecked(property("checked").toBool());
+                refreshVisuals();
+            }
+            else if (propertyName == "buttonGroup")
+            {
+                syncRuntimeProperty(propertyName);
+                setCheckable(!property("buttonGroup").toString().trimmed().isEmpty()
+                    || property("checked").isValid()
+                    || usesValueDrivenCheckState(m_widget));
+                unbindButtonGroup(this);
+                bindButtonGroup(this);
+            }
+            else if (propertyName == "imageStates"
+                || propertyName == "imageSource"
+                || propertyName == "source"
+                || propertyName == "pic_options")
+            {
+                syncRuntimeProperty(propertyName);
+                refreshVisuals();
+            }
+            else if (propertyName == "target.type"
+                || propertyName == "target.ref"
+                || propertyName == "target.openMode")
+            {
+                syncRuntimeProperty(propertyName);
+            }
+            else if (propertyName == "hideText"
+                || propertyName == "imagePosition"
+                || propertyName == "imageWidth"
+                || propertyName == "imageHeight"
+                || propertyName == "themeType"
+                || propertyName == "showArrow"
+                || propertyName == "iconSource"
+                || propertyName == "backgroundColor"
+                || propertyName == "borderColor"
+                || propertyName == "borderWidth"
+                || propertyName == "borderLineStyle"
+                || propertyName == "borderRadius"
+                || propertyName == "legacyButtonPalette"
+                || propertyName == "textStyle"
+                || propertyName == "writeDevice"
+                || propertyName == "write.algorithm"
+                || propertyName == "releaseOnUp"
+                || propertyName == "tn_bound_read_only")
+            {
+                syncRuntimeProperty(propertyName);
+                refreshVisuals();
+            }
+        }
+
+        return QToolButton::event(event);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (watched == parentWidget() && event != NULL)
+        {
+            if (event->type() == QEvent::Show)
+            {
+                setPageActive(true);
+            }
+            else if (event->type() == QEvent::Hide)
+            {
+                setPageActive(false);
+            }
+        }
+        return QToolButton::eventFilter(watched, event);
+    }
+
+    void mousePressEvent(QMouseEvent* event)
+    {
+        if (event != NULL && event->button() == Qt::LeftButton)
+        {
+            m_accessDeniedThisPress = !hasOperateRight();
+            if (m_accessDeniedThisPress)
+            {
+                showAccessDenied();
+                event->ignore();
+                return;
+            }
+            if (property("tn_bound_read_only").toBool())
+            {
+                event->ignore();
+                return;
+            }
+            if (isComboButton())
+            {
+                m_comboPressActive = true;
+                startComboSequence();
+            }
+            else if (!isSyncPlc() && m_pWriteController != NULL)
+            {
+                m_pWriteController->handlePress();
+            }
+            if (isWindowTitleBarFunction())
+            {
+                QDialog* dialog = qobject_cast<QDialog*>(window());
+                if (dialog != NULL)
+                {
+                    m_draggingWindow = true;
+                    m_dragStartGlobal = event->globalPosition().toPoint();
+                    m_dragStartWindow = dialog->pos();
+                }
+            }
+            if (!isSyncPlc() && !isComboButton())
+            {
+                RuntimeActionDispatcher dispatcher;
+                dispatcher.dispatch(m_widget, QStringLiteral("press"), this);
+            }
+        }
+        QToolButton::mousePressEvent(event);
+        // QToolButton sets its down state in the base handler.  Refreshing
+        // before that handler always selected the normal image state.
+        refreshVisuals();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event)
+    {
+        if (m_accessDeniedThisPress)
+        {
+            if (event != NULL)
+            {
+                event->ignore();
+            }
+            return;
+        }
+        QToolButton::mouseReleaseEvent(event);
+        m_draggingWindow = false;
+        if (event != NULL && event->button() == Qt::LeftButton)
+        {
+            if (property("tn_bound_read_only").toBool())
+            {
+                return;
+            }
+            if (isComboButton())
+            {
+                m_comboPressActive = false;
+                releaseComboMomentaryBits();
+            }
+            else if (isSyncPlc())
+            {
+                const QVariantMap config = syncPlcConfig();
+                if (config.value(QStringLiteral("mode"), QStringLiteral("manual")).toString()
+                        == QStringLiteral("manual")
+                    && config.value(QStringLiteral("releaseOnUp"), false).toBool())
+                {
+                    executeSyncPlcTransfer();
+                }
+            }
+            else if (m_pWriteController != NULL)
+            {
+                m_pWriteController->handleRelease();
+            }
+            if (!isComboButton())
+            {
+                RuntimeActionDispatcher dispatcher;
+                dispatcher.dispatch(m_widget, QStringLiteral("release"), this);
+            }
+            refreshVisuals();
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent* event)
+    {
+        if (m_draggingWindow && event != NULL)
+        {
+            QDialog* dialog = qobject_cast<QDialog*>(window());
+            if (dialog != NULL)
+            {
+                dialog->move(m_dragStartWindow
+                             + event->globalPosition().toPoint()
+                             - m_dragStartGlobal);
+                event->accept();
+                return;
+            }
+        }
+        QToolButton::mouseMoveEvent(event);
+    }
+
+    void showEvent(QShowEvent* event)
+    {
+        QToolButton::showEvent(event);
+        // Standalone controls used outside a runtime page have no parent page
+        // lifecycle to observe, so retain the historical fallback for them.
+        if (parentWidget() == NULL)
+        {
+            setPageActive(true);
+        }
+    }
+
+    void hideEvent(QHideEvent* event)
+    {
+        if (isComboButton())
+        {
+            m_comboPressActive = false;
+            cancelComboSequence();
+            releaseComboMomentaryBits();
+        }
+        if (m_pWriteController != NULL) m_pWriteController->handleCancel();
+        // A control becoming visually hidden does not mean that its runtime
+        // page closed.  Page-driven modes must continue while that page is
+        // active.  Only standalone controls use their own visibility here.
+        if (parentWidget() == NULL)
+        {
+            setPageActive(false);
+        }
+        QToolButton::hideEvent(event);
+    }
+
+    void paintEvent(QPaintEvent* event)
+    {
+        const bool functionKeyVectorAppearance = usesFunctionKeyVectorAppearance(m_widget);
+        if (!isComboButton() && isWebButtonCommonPicture(m_widget) && !functionKeyVectorAppearance)
+        {
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            if (!paintWebButtonCommonPicture(m_widget, this, &painter, rect()))
+            {
+                QToolButton::paintEvent(event);
+            }
+            return;
+        }
+
+        QStyleOptionToolButton option;
+        initStyleOption(&option);
+        // Let the active style draw the normal/hover/pressed button panel,
+        // but draw the label ourselves.  The native Windows tool-button
+        // label starts TextBesideIcon at the left edge and ignores the CSS
+        // text-align declaration for the icon/text compound.
+        option.icon = QIcon();
+        option.text.clear();
+        QPainter painter(this);
+        style()->drawComplexControl(QStyle::CC_ToolButton, &option, &painter, this);
+        // Repaint the complete panel with the same inset-stroke geometry used
+        // by the designer.  Qt style sheets render thick borders with small
+        // radii inconsistently (for example width 8/radius 4).
+        paintButtonPanel(m_widget, this, &painter, QRectF(rect()));
+
+        const QRect contentRect = style()->subControlRect(QStyle::CC_ToolButton,
+                                                           &option,
+                                                           QStyle::SC_ToolButton,
+                                                           this);
+        const QSize availableSize(qMax(0, contentRect.width()), qMax(0, contentRect.height()));
+        const int configuredWidth = m_widget.prop(QStringLiteral("imageWidth")).toInt();
+        const int configuredHeight = m_widget.prop(QStringLiteral("imageHeight")).toInt();
+        QSize maximumIconSize = availableSize;
+        const bool hasText = !text().isEmpty();
+        if (toolButtonStyle() == Qt::ToolButtonTextUnderIcon && hasText)
+        {
+            maximumIconSize.setHeight(
+                qMax(0, availableSize.height() - QFontMetrics(font()).height() - 4));
+        }
+        else if (toolButtonStyle() == Qt::ToolButtonTextBesideIcon && hasText)
+        {
+            maximumIconSize.setWidth(qMax(0, qMin(availableSize.width() * 45 / 100,
+                                                  availableSize.height() * 18 / 10)));
+        }
+        const QSize iconBoxSize(
+            qMin(maximumIconSize.width(),
+                 configuredWidth > 0 ? configuredWidth : maximumIconSize.width()),
+            qMin(maximumIconSize.height(),
+                 configuredHeight > 0 ? configuredHeight : maximumIconSize.height()));
+        const bool hasIcon = !functionKeyVectorAppearance && !icon().isNull() && !iconBoxSize.isEmpty();
+        const bool visuallyEnabled = buttonIsVisuallyEnabled(this);
+        const QIcon::Mode iconMode = visuallyEnabled ? QIcon::Normal : QIcon::Disabled;
+        const QIcon::State iconState = (isDown() || isChecked()) ? QIcon::On : QIcon::Off;
+        painter.setPen(palette().color(visuallyEnabled ? QPalette::Active : QPalette::Disabled,
+                                       QPalette::ButtonText));
+        painter.setFont(font());
+
+        if (isComboButton() && hasIcon)
+        {
+            const QRect imageRect = rect();
+            if (!paintButtonCommonPicture(m_widget, this, &painter, imageRect))
+            {
+                paintButtonIcon(&painter, icon(), imageRect, iconMode, iconState);
+            }
+            if (hasText)
+            {
+                painter.drawText(imageRect,
+                                 widgetAlignment(m_widget, Qt::AlignHCenter, Qt::AlignVCenter),
+                                 text());
+            }
+            return;
+        }
+
+        if (toolButtonStyle() == Qt::ToolButtonTextUnderIcon && hasIcon)
+        {
+            const QFontMetrics metrics(font());
+            const int textHeight = hasText ? metrics.height() : 0;
+            const int spacing = hasText ? 4 : 0;
+            const int groupHeight = iconBoxSize.height() + spacing + textHeight;
+            const int groupTop = contentRect.center().y() - groupHeight / 2;
+            const QRect iconRect(contentRect.center().x() - iconBoxSize.width() / 2,
+                                 groupTop,
+                                 iconBoxSize.width(),
+                                 iconBoxSize.height());
+            if (!paintButtonCommonPicture(m_widget, this, &painter, iconRect))
+            {
+                paintButtonIcon(&painter, icon(), iconRect, iconMode, iconState);
+            }
+            if (hasText)
+            {
+                const QRect textRect(contentRect.left(), iconRect.bottom() + 1 + spacing,
+                                     contentRect.width(), textHeight);
+                painter.drawText(textRect, Qt::AlignHCenter | Qt::AlignVCenter, text());
+            }
+        }
+        else if (toolButtonStyle() == Qt::ToolButtonTextBesideIcon && hasIcon)
+        {
+            const QFontMetrics metrics(font());
+            const int textWidth = hasText ? metrics.horizontalAdvance(text()) : 0;
+            const int spacing = hasText ? 4 : 0;
+            const int groupWidth = iconBoxSize.width() + spacing + textWidth;
+            const int groupLeft = contentRect.center().x() - groupWidth / 2;
+            const QRect iconRect(groupLeft,
+                                 contentRect.center().y() - iconBoxSize.height() / 2,
+                                 iconBoxSize.width(), iconBoxSize.height());
+            if (!paintButtonCommonPicture(m_widget, this, &painter, iconRect))
+            {
+                paintButtonIcon(&painter, icon(), iconRect, iconMode, iconState);
+            }
+            if (hasText)
+            {
+                const QRect textRect(iconRect.right() + 1 + spacing,
+                                     contentRect.top(), textWidth, contentRect.height());
+                painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, text());
+            }
+        }
+        else if (toolButtonStyle() == Qt::ToolButtonIconOnly && hasIcon)
+        {
+            const QRect iconRect(contentRect.center().x() - iconBoxSize.width() / 2,
+                                 contentRect.center().y() - iconBoxSize.height() / 2,
+                                 iconBoxSize.width(), iconBoxSize.height());
+            if (!paintButtonCommonPicture(m_widget, this, &painter, iconRect))
+            {
+                paintButtonIcon(&painter, icon(), iconRect, iconMode, iconState);
+            }
+        }
+        else
+        {
+            painter.drawText(contentRect,
+                             widgetAlignment(m_widget, Qt::AlignHCenter, Qt::AlignVCenter),
+                             text());
+        }
+
+        if (!buttonShowsArrow(m_widget))
+        {
+            return;
+        }
+
+        QPainter arrowPainter(this);
+        arrowPainter.setRenderHint(QPainter::Antialiasing, true);
+        const QColor arrowColor = visuallyEnabled
+            ? buttonTextColor(m_widget)
+            : buttonDisabledTextColor(buttonTextColor(m_widget), buttonBackgroundColor(m_widget));
+        arrowPainter.setPen(QPen(arrowColor, 1.4));
+
+        const QRect arrowRect(width() - 16, qMax(4, height() / 2 - 3), 8, 6);
+        arrowPainter.drawLine(arrowRect.left(), arrowRect.top(),
+            arrowRect.left() + arrowRect.width() / 2, arrowRect.bottom());
+        arrowPainter.drawLine(arrowRect.left() + arrowRect.width() / 2, arrowRect.bottom(),
+            arrowRect.right(), arrowRect.top());
+    }
+
+private:
+    bool isComboButton() const
+    {
+        return QString::fromStdString(m_widget.widgetType()).trimmed().toLower()
+            == QStringLiteral("combo_button");
+    }
+
+    QVariantMap comboConfig() const
+    {
+        return m_widget.prop(QStringLiteral("comboButton")).toMap();
+    }
+
+    bool writeComboAddress(const QVariantMap& address, const QVariant& value, QString* errorMessage)
+    {
+        CVirtualPlcService* service = sharedVirtualPlcService();
+        if (service == NULL)
+        {
+            if (errorMessage != NULL) *errorMessage = trs("PLC service is not ready.");
+            return false;
+        }
+        CRuntimeVariableWriteResult result;
+        if (service->writeRuntimeAddress(address, value, result)) return true;
+        QString error = QString::fromStdString(result.errorText()).trimmed();
+        if (error.isEmpty()) error = QString::fromStdString(result.errorCode()).trimmed();
+        if (error.isEmpty()) error = QString::fromStdString(service->lastError()).trimmed();
+        if (errorMessage != NULL) *errorMessage = error;
+        return false;
+    }
+
+    void startComboSequence()
+    {
+        if (m_comboRunning) return;
+        m_comboActions = comboConfig().value(QStringLiteral("actions")).toList();
+        if (m_comboActions.size() > 20)
+        {
+            m_comboRunning = true;
+            finishComboSequence(false, trs("A combo button can contain at most 20 actions."));
+            return;
+        }
+        for (int index = 0; index + 1 < m_comboActions.size(); ++index)
+        {
+            const QString type = m_comboActions.at(index).toMap()
+                .value(QStringLiteral("type")).toString();
+            if (type == QStringLiteral("closePopup") || type == QStringLiteral("changePage"))
+            {
+                m_comboRunning = true;
+                finishComboSequence(false,
+                    type == QStringLiteral("closePopup")
+                        ? trs("Close Popup Window must be the last combo button action.")
+                        : trs("Change Window must be the last combo button action."));
+                return;
+            }
+        }
+        m_comboActionIndex = 0;
+        m_comboRunning = true;
+        m_comboTimerMode.clear();
+        executeNextComboAction();
+    }
+
+    void cancelComboSequence()
+    {
+        if (m_comboTimer != NULL) m_comboTimer->stop();
+        m_comboRunning = false;
+        m_comboTimerMode.clear();
+        m_comboWaitParams.clear();
+        m_comboActions.clear();
+    }
+
+    void finishComboSequence(bool success, const QString& message = QString())
+    {
+        if (m_comboTimer != NULL) m_comboTimer->stop();
+        m_comboRunning = false;
+        m_comboTimerMode.clear();
+        m_comboWaitParams.clear();
+        m_comboActions.clear();
+        if (!success && message != QStringLiteral("user_input_cancelled"))
+        {
+            CRuntimeMessageBox::showMessage(window(),
+                                            message.isEmpty() ? trs("Combo button action failed.") : message,
+                                            QString(), trs("Combo Button"),
+                                            CRuntimeMessageBox::Warning);
+        }
+    }
+
+    bool executeComboImmediateAction(const QString& type,
+                                     const QVariantMap& params,
+                                     QString* errorMessage)
+    {
+        if (type == QStringLiteral("setBit"))
+        {
+            const QVariantMap target = params.value(QStringLiteral("target")).toMap();
+            const QString mode = params.value(QStringLiteral("mode"), QStringLiteral("setOn")).toString();
+            if (mode != QStringLiteral("setOn") && mode != QStringLiteral("setOff")
+                && mode != QStringLiteral("toggle") && mode != QStringLiteral("momentary"))
+            {
+                if (errorMessage != NULL) *errorMessage = trs("Invalid bit setting mode.");
+                return false;
+            }
+            QVariant value;
+            if (mode == QStringLiteral("toggle"))
+            {
+                CVirtualPlcService* service = sharedVirtualPlcService();
+                QVariant current;
+                if (service == NULL || !service->readRuntimeAddress(target, current))
+                {
+                    if (errorMessage != NULL) *errorMessage = trs("Failed to read the bit before toggling it.");
+                    return false;
+                }
+                value = !current.toBool();
+            }
+            else
+            {
+                value = mode != QStringLiteral("setOff");
+            }
+            if (mode == QStringLiteral("momentary") && !m_comboPressActive) value = false;
+            if (!writeComboAddress(target, value, errorMessage)) return false;
+            if (mode == QStringLiteral("momentary") && m_comboPressActive)
+                m_comboMomentaryTargets.push_back(target);
+            return true;
+        }
+        if (type == QStringLiteral("setWord"))
+        {
+            const QVariantMap target = params.value(QStringLiteral("target")).toMap();
+            const QString mode = params.value(QStringLiteral("mode"), QStringLiteral("writeConstant")).toString();
+            if (mode != QStringLiteral("writeConstant") && mode != QStringLiteral("jogPlus")
+                && mode != QStringLiteral("jogMinus"))
+            {
+                if (errorMessage != NULL) *errorMessage = trs("Invalid word setting mode.");
+                return false;
+            }
+            double value = params.value(QStringLiteral("value")).toDouble();
+            if (mode == QStringLiteral("jogPlus") || mode == QStringLiteral("jogMinus"))
+            {
+                CVirtualPlcService* service = sharedVirtualPlcService();
+                QVariant current;
+                if (service == NULL || !service->readRuntimeAddress(target, current))
+                {
+                    if (errorMessage != NULL) *errorMessage = trs("Failed to read the word before applying JOG.");
+                    return false;
+                }
+                const double step = params.value(QStringLiteral("step"), 1).toDouble();
+                const double minimum = params.value(QStringLiteral("minimum")).toDouble();
+                const double maximum = params.value(QStringLiteral("maximum"), 100).toDouble();
+                if (step <= 0.0 || maximum < minimum)
+                {
+                    if (errorMessage != NULL) *errorMessage = trs("Invalid JOG step or limits.");
+                    return false;
+                }
+                value = current.toDouble() + (mode == QStringLiteral("jogMinus") ? -step : step);
+                value = qBound(minimum, value, maximum);
+            }
+            return writeComboAddress(target, value, errorMessage);
+        }
+        if (type == QStringLiteral("plcTransfer"))
+        {
+            const int byteCount = params.value(QStringLiteral("count"), 1).toInt();
+            if (byteCount < 1 || byteCount > 65535)
+            {
+                if (errorMessage != NULL) *errorMessage = trs("PLC transfer byte count must be from 1 to 65535.");
+                return false;
+            }
+            CVirtualPlcService* service = sharedVirtualPlcService();
+            if (service == NULL)
+            {
+                if (errorMessage != NULL) *errorMessage = trs("PLC transfer service is not ready.");
+                return false;
+            }
+            CRuntimeVariableWriteResult result;
+            if (service->transferAddressBlock(params.value(QStringLiteral("source")).toMap(),
+                                              params.value(QStringLiteral("target")).toMap(),
+                                              byteCount,
+                                              result))
+                return true;
+            QString error = QString::fromStdString(result.errorText()).trimmed();
+            if (error.isEmpty()) error = QString::fromStdString(result.errorCode()).trimmed();
+            if (errorMessage != NULL) *errorMessage = error;
+            return false;
+        }
+        if (type == QStringLiteral("screenCapture")
+            && params.value(QStringLiteral("destination"), QStringLiteral("local")).toString()
+                   == QStringLiteral("local"))
+        {
+            QScreen* screen = window() != NULL && window()->screen() != NULL
+                ? window()->screen() : QGuiApplication::primaryScreen();
+            if (screen == NULL)
+            {
+                if (errorMessage != NULL) *errorMessage = trs("No screen is available for capture.");
+                return false;
+            }
+            QString prefix = params.value(QStringLiteral("prefix"), QStringLiteral("capture")).toString().trimmed();
+            if (prefix.isEmpty()) prefix = QStringLiteral("capture");
+            QString fileName = prefix;
+            if (params.value(QStringLiteral("appendTimestamp"), true).toBool())
+                fileName += QStringLiteral("_") + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss"));
+            fileName += QStringLiteral(".png");
+            QDir directory(QCoreApplication::applicationDirPath() + QStringLiteral("/ScreenHardcopy"));
+            if ((!directory.exists() && !QDir().mkpath(directory.path()))
+                || !screen->grabWindow(0).save(directory.filePath(fileName)))
+            {
+                if (errorMessage != NULL) *errorMessage = trs("Failed to save the screen capture.");
+                return false;
+            }
+            return true;
+        }
+        if (type == QStringLiteral("closePopup"))
+        {
+            const QPointer<CBoundPushButton> source(this);
+            QTimer::singleShot(0, QCoreApplication::instance(), [source]() {
+                if (source.isNull()) return;
+                CRuntimePageHost* pageHost =
+                    control_runtime_utils::runtimePageHostFromObject(source.data());
+                CRuntimePageHost* owner = pageHost != NULL ? pageHost->ownerPageHost() : NULL;
+                QString error;
+                if (owner == NULL) {
+                    error = trs("The combo button is not inside a popup window.");
+                } else if (!owner->closeChildPage(pageHost)) {
+                    error = QString::fromStdString(owner->lastError()).trimmed();
+                    if (error.isEmpty()) error = trs("Failed to close the popup window.");
+                }
+                if (!error.isEmpty() && !source.isNull()) {
+                    CRuntimeMessageBox::showMessage(
+                        source->window(), error, QString(), trs("Combo Button"),
+                        CRuntimeMessageBox::Warning);
+                }
+            });
+            return true;
+        }
+        if (type == QStringLiteral("changePage"))
+        {
+            const QString target = params.value(QStringLiteral("target")).toString().trimmed();
+            const CRuntimeWidget sourceWidget = m_widget;
+            const QPointer<CBoundPushButton> source(this);
+            QTimer::singleShot(0, QCoreApplication::instance(), [sourceWidget, source, target]() {
+                if (source.isNull()) return;
+                const QVariantMap action{
+                    {QStringLiteral("actionType"), QStringLiteral("page.navigate")},
+                    {QStringLiteral("parameters"), QVariantMap{
+                        {QStringLiteral("target"), target},
+                        {QStringLiteral("navigationMode"), QStringLiteral("replace")}}}};
+                const ActionExecutionResult result =
+                    RuntimeActionExecutor().execute(sourceWidget, action, source.data());
+                if (!result.success && !source.isNull()) {
+                    CRuntimeMessageBox::showMessage(
+                        source->window(), result.message, QString(), trs("Combo Button"),
+                        CRuntimeMessageBox::Warning);
+                }
+            });
+            return true;
+        }
+
+        QString actionType;
+        QVariantMap executorParams;
+        if (type == QStringLiteral("openPopup"))
+        {
+            const bool waitForClose = params.value(QStringLiteral("waitForClose")).toBool();
+            actionType = QStringLiteral("window.open");
+            executorParams = QVariantMap{{QStringLiteral("target"), params.value(QStringLiteral("target"))},
+                                         {QStringLiteral("targetKind"), QStringLiteral("user")},
+                                         {QStringLiteral("openMode"), (waitForClose || params.value(QStringLiteral("modal"), true).toBool())
+                                              ? QStringLiteral("modal") : QStringLiteral("modeless")},
+                                         {QStringLiteral("waitForClose"), waitForClose}};
+        }
+        else if (type == QStringLiteral("userInput"))
+        {
+            actionType = QStringLiteral("input.user");
+            executorParams = params;
+            executorParams.insert(QStringLiteral("outputToAddress"), true);
+            executorParams.insert(QStringLiteral("outputToControl"), false);
+            executorParams.insert(QStringLiteral("outputAddress"), params.value(QStringLiteral("target")));
+        }
+        else if (type == QStringLiteral("screenCapture"))
+        {
+            actionType = QStringLiteral("capture.screen");
+            executorParams = params;
+            QString fileName = params.value(QStringLiteral("prefix"), QStringLiteral("capture")).toString();
+            if (params.value(QStringLiteral("appendTimestamp"), true).toBool())
+                fileName += QStringLiteral("_") + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss"));
+            executorParams.insert(QStringLiteral("fileName"), fileName + QStringLiteral(".png"));
+        }
+        else
+        {
+            if (errorMessage != NULL) *errorMessage = trs("Unsupported combo button action: %1").arg(type);
+            return false;
+        }
+        const QVariantMap action{{QStringLiteral("actionType"), actionType},
+                                 {QStringLiteral("parameters"), executorParams}};
+        const ActionExecutionResult result = RuntimeActionExecutor().execute(m_widget, action, this);
+        if (errorMessage != NULL) *errorMessage = result.message;
+        return result.success;
+    }
+
+    void executeNextComboAction()
+    {
+        while (m_comboRunning && m_comboActionIndex < m_comboActions.size())
+        {
+            const QVariantMap action = m_comboActions.at(m_comboActionIndex++).toMap();
+            const QString type = action.value(QStringLiteral("type")).toString();
+            const QVariantMap params = action.value(QStringLiteral("params")).toMap();
+            if (type == QStringLiteral("delay"))
+            {
+                m_comboTimerMode = QStringLiteral("delay");
+                m_comboTimer->setSingleShot(true);
+                m_comboTimer->start(qMax(0, params.value(QStringLiteral("milliseconds"), 50).toInt()));
+                return;
+            }
+            if (type == QStringLiteral("waitUntil"))
+            {
+                const QString comparison = params.value(QStringLiteral("comparison"), QStringLiteral("==")).toString();
+                const bool validComparison = comparison == QStringLiteral("==")
+                    || comparison == QStringLiteral("!=") || comparison == QStringLiteral(">")
+                    || comparison == QStringLiteral(">=") || comparison == QStringLiteral("<")
+                    || comparison == QStringLiteral("<=") || comparison == QStringLiteral("range")
+                    || comparison == QStringLiteral("risingEdge")
+                    || comparison == QStringLiteral("fallingEdge");
+                if (!validComparison
+                    || (comparison == QStringLiteral("range")
+                        && params.value(QStringLiteral("minimum")).toDouble()
+                            > params.value(QStringLiteral("maximum")).toDouble())
+                    || (!params.value(QStringLiteral("infiniteWait")).toBool()
+                        && params.value(QStringLiteral("timeoutMs"), 5000).toInt() < 0))
+                {
+                    finishComboSequence(false, trs("Invalid Wait Until settings."));
+                    return;
+                }
+                m_comboTimerMode = QStringLiteral("waitUntil");
+                m_comboWaitParams = params;
+                m_comboWaitPrevious.clear();
+                m_comboWaitHasPrevious = false;
+                m_comboWaitElapsed.restart();
+                m_comboTimer->setSingleShot(false);
+                m_comboTimer->start(25);
+                return;
+            }
+            QString error;
+            if (!executeComboImmediateAction(type, params, &error))
+            {
+                finishComboSequence(false, error);
+                return;
+            }
+        }
+        if (m_comboRunning) finishComboSequence(true);
+    }
+
+    void handleComboTimer()
+    {
+        if (!m_comboRunning) return;
+        if (m_comboTimerMode == QStringLiteral("delay"))
+        {
+            m_comboTimerMode.clear();
+            executeNextComboAction();
+            return;
+        }
+        if (m_comboTimerMode != QStringLiteral("waitUntil")) return;
+        CVirtualPlcService* service = sharedVirtualPlcService();
+        QVariant current;
+        if (service == NULL
+            || !service->readRuntimeAddress(m_comboWaitParams.value(QStringLiteral("monitor")).toMap(), current))
+        {
+            finishComboSequence(false, trs("Failed to read the Wait Until monitor address."));
+            return;
+        }
+        const QString comparison = m_comboWaitParams.value(QStringLiteral("comparison"), QStringLiteral("==")).toString();
+        const double currentNumber = current.toDouble();
+        const double expected = m_comboWaitParams.value(QStringLiteral("expected")).toDouble();
+        bool matched = comparison == QStringLiteral("==") ? currentNumber == expected
+            : comparison == QStringLiteral("!=") ? currentNumber != expected
+            : comparison == QStringLiteral(">") ? currentNumber > expected
+            : comparison == QStringLiteral(">=") ? currentNumber >= expected
+            : comparison == QStringLiteral("<") ? currentNumber < expected
+            : comparison == QStringLiteral("<=") ? currentNumber <= expected
+            : comparison == QStringLiteral("range")
+                ? currentNumber >= m_comboWaitParams.value(QStringLiteral("minimum")).toDouble()
+                    && currentNumber <= m_comboWaitParams.value(QStringLiteral("maximum")).toDouble()
+            : comparison == QStringLiteral("risingEdge")
+                ? m_comboWaitHasPrevious && !m_comboWaitPrevious.toBool() && current.toBool()
+            : comparison == QStringLiteral("fallingEdge")
+                ? m_comboWaitHasPrevious && m_comboWaitPrevious.toBool() && !current.toBool()
+            : false;
+        m_comboWaitPrevious = current;
+        m_comboWaitHasPrevious = true;
+        if (matched)
+        {
+            m_comboTimer->stop();
+            m_comboTimerMode.clear();
+            executeNextComboAction();
+            return;
+        }
+        if (!m_comboWaitParams.value(QStringLiteral("infiniteWait")).toBool()
+            && m_comboWaitElapsed.elapsed() >= qMax(0, m_comboWaitParams.value(QStringLiteral("timeoutMs"), 5000).toInt()))
+            finishComboSequence(false, trs("Wait Until timed out."));
+    }
+
+    void releaseComboMomentaryBits()
+    {
+        if (m_comboMomentaryTargets.isEmpty()) return;
+        const QVariantList targets = m_comboMomentaryTargets;
+        m_comboMomentaryTargets.clear();
+        for (const QVariant& targetValue : targets)
+        {
+            QString ignored;
+            writeComboAddress(targetValue.toMap(), false, &ignored);
+        }
+    }
+
+    bool isSyncPlc() const
+    {
+        return QString::fromStdString(m_widget.widgetType()).trimmed().toLower()
+            == QStringLiteral("sync_plc");
+    }
+
+    QVariantMap syncPlcConfig() const
+    {
+        return m_widget.prop(QStringLiteral("syncPlc")).toMap();
+    }
+
+    void executeSyncPlcTransfer()
+    {
+        if (m_syncTransferRunning) return;
+        CVirtualPlcService* service = sharedVirtualPlcService();
+        const QVariantMap config = syncPlcConfig();
+        if (service == NULL)
+        {
+            CRuntimeMessageBox::showMessage(window(), trs("PLC transfer service is not ready."),
+                                            QString(), trs("PLC Transfer"), CRuntimeMessageBox::Warning);
+            return;
+        }
+        m_syncTransferRunning = true;
+        CRuntimeVariableWriteResult result;
+        const bool ok = service->transferAddressBlock(
+            config.value(QStringLiteral("source")).toMap(),
+            config.value(QStringLiteral("target")).toMap(),
+            qMax(1, config.value(QStringLiteral("byteCount"), 1).toInt()),
+            result);
+        m_syncTransferRunning = false;
+        if (!ok)
+        {
+            const QString message = !result.errorText().empty()
+                ? QString::fromStdString(result.errorText())
+                : QString::fromStdString(result.errorCode());
+            CRuntimeMessageBox::showMessage(window(), message, QString(),
+                                            trs("PLC Transfer"), CRuntimeMessageBox::Warning);
+        }
+    }
+
+    void syncRuntimeProperty(const QByteArray& propertyName)
+    {
+        const QString name = QString::fromUtf8(propertyName);
+        const QVariant value = property(propertyName.constData());
+        QVariantMap props = m_widget.props();
+        props.insert(name, value);
+        m_widget.setProps(props);
+        if (m_pWriteController != NULL)
+        {
+            m_pWriteController->updateRuntimeProperty(name, value);
+        }
+    }
+
+    void refreshVisuals()
+    {
+        applyButtonVisuals(m_widget, this);
+        if (buttonShowsArrow(m_widget))
+        {
+            setStyleSheet(styleSheet() + QStringLiteral("QToolButton{padding-right:18px;}"));
+        }
+    }
+
+private:
+    bool hasOperateRight() const
+    {
+        const QString widgetType = QString::fromStdString(m_widget.widgetType()).trimmed().toLower();
+        if (widgetType != QStringLiteral("function_key")
+            && widgetType != QStringLiteral("combo_button"))
+        {
+            return true;
+        }
+        const int requiredLevel = qBound(0, m_widget.prop(QStringLiteral("rightLevel")).toInt(), 9);
+        return requiredLevel == 0 || RuntimeUserSession::currentRightLevel() >= requiredLevel;
+    }
+
+    bool isWindowTitleBarFunction() const
+    {
+        return QString::fromStdString(m_widget.widgetType()).trimmed().toLower()
+                   == QStringLiteral("function_key")
+            && m_widget.prop(QStringLiteral("functionKey")).toMap()
+                   .value(QStringLiteral("actionType")).toString()
+                   == QStringLiteral("windowTitleBar");
+    }
+
+    void showAccessDenied()
+    {
+        CRuntimeMessageBox::showMessage(window(), trs("Insufficient operating rights."), QString(), trs("Security"), CRuntimeMessageBox::Warning);
+    }
+
+    void setPageActive(bool active)
+    {
+        if (m_bWindowActive == active || m_pWriteController == NULL)
+        {
+            return;
+        }
+        m_bWindowActive = active;
+        if (active)
+        {
+            m_pWriteController->handleWindowOpen();
+        }
+        else
+        {
+            m_pWriteController->handleWindowClose();
+        }
+    }
+
+    CRuntimeWidget m_widget;
+    CWriteAlgorithmController* m_pWriteController;
+    QTimer* m_comboTimer;
+    QVariantList m_comboActions;
+    QVariantList m_comboMomentaryTargets;
+    QVariantMap m_comboWaitParams;
+    QVariant m_comboWaitPrevious;
+    QElapsedTimer m_comboWaitElapsed;
+    QString m_comboTimerMode;
+    int m_comboActionIndex = 0;
+    bool m_comboRunning = false;
+    bool m_comboWaitHasPrevious = false;
+    bool m_comboPressActive = false;
+    bool m_bWindowActive = false;
+    bool m_accessDeniedThisPress;
+    bool m_draggingWindow;
+    QPoint m_dragStartGlobal;
+    QPoint m_dragStartWindow;
+    bool m_syncTriggerInitialized;
+    bool m_lastSyncTrigger = false;
+    bool m_syncTransferRunning;
+};
+
+class CColorButtonControl : public QToolButton
+{
+public:
+    explicit CColorButtonControl(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QToolButton(parent)
+        , m_widget(widget)
+    {
+        setCursor(Qt::PointingHandCursor);
+        setPopupMode(QToolButton::DelayedPopup);
+        refresh();
+    }
+
+protected:
+    bool event(QEvent* event)
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
+        {
+            QDynamicPropertyChangeEvent* changeEvent =
+                static_cast<QDynamicPropertyChangeEvent*>(event);
+            const QByteArray propertyName = changeEvent->propertyName();
+            if (propertyName == "value"
+                || propertyName == "selectedColor"
+                || propertyName == "defaultColor"
+                || propertyName == "colors"
+                || propertyName == "enableCustomColor"
+                || propertyName == "allowPalette"
+                || propertyName == "backgroundColor"
+                || propertyName == "textStyle")
+            {
+                syncRuntimeProperty(propertyName);
+                refresh();
+                update();
+            }
+        }
+
+        return QToolButton::event(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event)
+    {
+        if (event != NULL && event->button() == Qt::LeftButton)
+        {
+            showColorMenu();
+            event->accept();
+            return;
+        }
+        QToolButton::mousePressEvent(event);
+    }
+
+    void paintEvent(QPaintEvent*)
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF bounds = rect().adjusted(0.5, 0.5, -0.5, -0.5);
+        const QColor fill = colorFromString(m_widget.prop(QStringLiteral("backgroundColor")).toString(), QColor(QStringLiteral("#FFFFFF")));
+        const QColor border(QStringLiteral("#8C98A8"));
+        const QColor arrowColor(QStringLiteral("#475569"));
+        const QRectF arrowArea(bounds.right() - 27.0, bounds.top(), 27.0, bounds.height());
+
+        painter.setPen(QPen(border, 1.0));
+        painter.setBrush(fill);
+        painter.drawRoundedRect(bounds, 4.0, 4.0);
+        painter.drawLine(QPointF(arrowArea.left(), bounds.top() + 1.0), QPointF(arrowArea.left(), bounds.bottom() - 1.0));
+
+        const QRectF swatchRect(bounds.left() + 7.0, bounds.top() + (bounds.height() - 13.0) / 2.0, 28.0, 13.0);
+        painter.setPen(QPen(QColor(QStringLiteral("#9CA3AF")), 1.0));
+        if (m_color.isValid())
+        {
+            painter.setBrush(m_color);
+        }
+        else
+        {
+            painter.setBrush(QColor(QStringLiteral("#F3F4F6")));
+        }
+        painter.drawRoundedRect(swatchRect, 2.0, 2.0);
+
+        if (!m_color.isValid())
+        {
+            painter.setPen(QPen(QColor(QStringLiteral("#D1D5DB")), 1.0));
+            painter.drawLine(swatchRect.topLeft(), swatchRect.bottomRight());
+            painter.drawLine(swatchRect.bottomLeft(), swatchRect.topRight());
+        }
+
+        painter.setPen(QPen(arrowColor, 1.6));
+        const QPointF center = arrowArea.center();
+        painter.drawLine(center + QPointF(-4.0, -2.0), center + QPointF(0.0, 2.0));
+        painter.drawLine(center + QPointF(0.0, 2.0), center + QPointF(4.0, -2.0));
+    }
+
+private:
+    void syncRuntimeProperty(const QByteArray& propertyName)
+    {
+        QVariantMap props = m_widget.props();
+        props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+        m_widget.setProps(props);
+    }
+
+    void refresh()
+    {
+        const QString rawValue = property(QStringLiteral("value").toUtf8().constData()).toString().trimmed();
+        const QString effectiveValue = rawValue.isEmpty()
+            ? m_widget.prop(QStringLiteral("value")).toString().trimmed()
+            : rawValue;
+        const bool transparentSelection = isColorButtonTransparentSelection(effectiveValue);
+        m_color = resolveColorButtonValue(m_widget, effectiveValue);
+        setProperty("selectedColor", m_color.isValid() ? m_color.name(QColor::HexRgb) : QString());
+        setFont(fontFromWidget(m_widget, font()));
+        setToolTip(transparentSelection
+            ? trs("No Transparent Color (-1)")
+            : (m_color.isValid() ? m_color.name(QColor::HexRgb) : trs("Select Color")));
+        setMinimumHeight(23);
+    }
+
+    void applyColor(const QString& colorText)
+    {
+        const QString normalized = colorText.trimmed();
+        setProperty("selectedColor", normalized);
+        setProperty("value", normalized);
+        RuntimeActionDispatcher dispatcher;
+        dispatcher.dispatch(m_widget, QStringLiteral("valueChanged"), this);
+    }
+
+    void showColorMenu()
+    {
+        QMenu menu(this);
+        QWidgetAction* paletteAction = new QWidgetAction(&menu);
+        QWidget* panel = new QWidget(&menu);
+        QGridLayout* grid = new QGridLayout(panel);
+        grid->setContentsMargins(6, 6, 6, 6);
+        grid->setHorizontalSpacing(4);
+        grid->setVerticalSpacing(4);
+
+        const QStringList colors = mergedColorButtonPalette(m_widget.prop(QStringLiteral("colors")));
+        const int paletteColumns = 10;
+        for (int index = 0; index < colors.size(); ++index)
+        {
+            const QColor color(colors.at(index));
+            if (!color.isValid())
+            {
+                continue;
+            }
+            QToolButton* swatch = new QToolButton(panel);
+            swatch->setFixedSize(18, 18);
+            swatch->setStyleSheet(QStringLiteral(
+                "QToolButton{border:1px solid #D1D5DB;border-radius:2px;background:%1;padding:0px;}"
+                "QToolButton:hover{border-color:#2563EB;}").arg(color.name(QColor::HexRgb)));
+            connect(swatch, &QToolButton::clicked, &menu, [this, &menu, color]() {
+                applyColor(color.name(QColor::HexRgb));
+                menu.close();
+            });
+            grid->addWidget(swatch, index / paletteColumns, index % paletteColumns);
+        }
+        paletteAction->setDefaultWidget(panel);
+        menu.addAction(paletteAction);
+
+        const bool allowCustomColor = m_widget.prop(QStringLiteral("enableCustomColor")).toBool()
+            || m_widget.prop(QStringLiteral("allowPalette")).toBool();
+        if (allowCustomColor)
+        {
+            menu.addSeparator();
+            QAction* noTransparentColor = menu.addAction(trs("No Transparent Color (-1)"));
+            connect(noTransparentColor, &QAction::triggered, &menu, [this]() {
+                applyColor(QStringLiteral("-1"));
+            });
+        }
+        if (allowCustomColor)
+        {
+            QAction* moreColors = menu.addAction(trs("More Colors..."));
+            connect(moreColors, &QAction::triggered, &menu, [this]() {
+                const QColor initial = m_color.isValid() ? m_color : QColor(Qt::white);
+                const QColor color = QColorDialog::getColor(initial, this, trs("More Colors"));
+                if (color.isValid())
+                {
+                    applyColor(color.name(QColor::HexRgb));
+                }
+            });
+        }
+
+        menu.exec(mapToGlobal(rect().bottomLeft()));
+    }
+
+private:
+    CRuntimeWidget m_widget;
+    QColor m_color;
+};
+
+void bindButtonGroup(QWidget* button)
+{
+    if (button == NULL || button->parentWidget() == NULL)
+    {
+        return;
+    }
+
+    const QString groupName = button->property("buttonGroup").toString().trimmed();
+    if (groupName.isEmpty())
+    {
+        return;
+    }
+
+    const QString objectName = QStringLiteral("tn_app_button_group_%1").arg(groupName);
+    QButtonGroup* group = button->parentWidget()->findChild<QButtonGroup*>(objectName);
+    if (group == NULL)
+    {
+        group = new QButtonGroup(button->parentWidget());
+        group->setObjectName(objectName);
+        group->setExclusive(true);
+    }
+
+    QAbstractButton* abstractButton = qobject_cast<QAbstractButton*>(button);
+    if (abstractButton != NULL)
+    {
+        group->addButton(abstractButton);
+    }
+}
+
+void unbindButtonGroup(QWidget* button)
+{
+    if (button == NULL || button->parentWidget() == NULL)
+    {
+        return;
+    }
+
+    QAbstractButton* abstractButton = qobject_cast<QAbstractButton*>(button);
+    if (abstractButton == NULL)
+    {
+        return;
+    }
+
+    const QList<QButtonGroup*> groups = button->parentWidget()->findChildren<QButtonGroup*>();
+    for (int index = 0; index < groups.size(); ++index)
+    {
+        if (groups.at(index) != NULL)
+        {
+            groups.at(index)->removeButton(abstractButton);
+        }
+    }
+}
+}
+
+QWidget* createButtonControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CBoundPushButton* button = new CBoundPushButton(parent);
+    button->setSourceWidget(widget);
+    applyButtonVisuals(widget, button);
+    button->setProperty("writeDevice", widget.prop(QStringLiteral("writeDevice")));
+    button->setProperty("write.algorithm", widget.prop(QStringLiteral("write.algorithm")));
+    button->setProperty("releaseOnUp", widget.prop(QStringLiteral("releaseOnUp")));
+    button->setProperty("buttonGroup", widget.prop(QStringLiteral("buttonGroup")));
+    button->setProperty("target.type", widget.prop(QStringLiteral("target.type")));
+    button->setProperty("target.ref", widget.prop(QStringLiteral("target.ref")));
+    button->setProperty("target.openMode", widget.prop(QStringLiteral("target.openMode")));
+    if (widget.prop(QStringLiteral("value")).isValid())
+    {
+        button->setProperty("value", widget.prop(QStringLiteral("value")));
+    }
+
+    const bool hasButtonGroup = !widget.prop(QStringLiteral("buttonGroup")).toString().trimmed().isEmpty();
+    if (usesValueDrivenCheckState(widget) || widget.prop(QStringLiteral("checked")).isValid() || hasButtonGroup)
+    {
+        button->setCheckable(true);
+        if (usesValueDrivenCheckState(widget))
+        {
+            button->setChecked(binaryVariantValue(widget.prop(QStringLiteral("value"))));
+        }
+        else if (widget.prop(QStringLiteral("checked")).isValid())
+        {
+            button->setChecked(widget.prop(QStringLiteral("checked")).toBool());
+        }
+    }
+
+    QObject::connect(button, &QToolButton::clicked, button, [button]() {
+        button->handleClickWrite();
+    });
+    QObject::connect(button, &QToolButton::pressed, button, [button]() {
+        button->handleComboPressed();
+    });
+    QObject::connect(button, &QToolButton::released, button, [button]() {
+        button->handleComboReleased();
+    });
+
+    applyCommonState(widget, button);
+    bindButtonGroup(button);
+    return button;
+}
+
+QWidget* createColorButtonControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CColorButtonControl* button = new CColorButtonControl(widget, parent);
+    applyCommonState(widget, button);
+    return button;
+}

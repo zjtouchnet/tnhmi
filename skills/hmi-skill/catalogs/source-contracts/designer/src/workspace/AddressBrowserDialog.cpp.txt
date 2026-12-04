@@ -1,0 +1,578 @@
+#include "workspace/AddressBrowserDialog.h"
+
+#include "common/TableViewUtils.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "device/DevicePluginCatalogService.h"
+#include "document/ProjectDocument.h"
+#include "workspace/DeviceCatalogTreeIconUtils.h"
+
+#include <QAbstractItemView>
+#include <QDialogButtonBox>
+#include <QHeaderView>
+#include <QIcon>
+#include <QItemSelectionModel>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSplitter>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QStyle>
+#include <QTableView>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QTreeWidgetItemIterator>
+#include <QVector>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kInterfaceIdRole = Qt::UserRole + 81;
+constexpr int kEntryKeyRole = Qt::UserRole + 82;
+const auto kLocalHmiInterfaceId = "__local_hmi__";
+const auto kLocalHmiEntryKey = "__local_hmi_entry__";
+
+QStandardItem *makeReadOnlyItem(const QString &text)
+{
+    auto *item = new QStandardItem(text);
+    item->setEditable(false);
+    return item;
+}
+
+QString makeEntryKey(const DevicePluginCatalogEntry &entry)
+{
+    return QStringLiteral("%1::%2")
+        .arg(entry.driverFile.trimmed().toLower(),
+             entry.modelName.trimmed().isEmpty()
+                 ? entry.driverName.trimmed().toLower()
+                 : entry.modelName.trimmed().toLower());
+}
+
+QString selectedInterfaceId(QTreeWidgetItem *item)
+{
+    return item == nullptr ? QString() : item->data(0, kInterfaceIdRole).toString().trimmed();
+}
+
+QString selectedEntryKeyValue(QTreeWidgetItem *item)
+{
+    return item == nullptr ? QString() : item->data(0, kEntryKeyRole).toString().trimmed();
+}
+
+QString translatedAccessMode(const QString &mode)
+{
+    const QString normalized = mode.trimmed().toLower();
+    if (normalized == QStringLiteral("r")) return trs("Read Only");
+    if (normalized == QStringLiteral("w")) return trs("Write Only");
+    if (normalized == QStringLiteral("rw")
+        || normalized == QStringLiteral("wr")) {
+        return trs("Read/Write");
+    }
+    return mode.trimmed();
+}
+
+QString translatedSegmentMemo(const QString &memo)
+{
+    QStringList translatedLines;
+    const QStringList lines = memo.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
+    translatedLines.reserve(lines.size());
+    for (const QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        const int separator = trimmed.indexOf(QLatin1Char(':'));
+        if (separator < 0) {
+            translatedLines.push_back(trs(trimmed));
+            continue;
+        }
+
+        const QString label = trimmed.left(separator).trimmed();
+        QString value = trimmed.mid(separator + 1).trimmed();
+        if (label.compare(QStringLiteral("Access"), Qt::CaseInsensitive) == 0) {
+            value = translatedAccessMode(value);
+            translatedLines.push_back(
+                trs("Access") + QStringLiteral(": ") + value);
+        } else if (label.compare(
+                       QStringLiteral("Dot Range"),
+                       Qt::CaseInsensitive) == 0) {
+            translatedLines.push_back(
+                trs("Dot Range") + QStringLiteral(": ") + value);
+        } else {
+            translatedLines.push_back(trs(trimmed));
+        }
+    }
+    return translatedLines.join(QLatin1Char('\n'));
+}
+
+void appendSegmentRow(QStandardItemModel *model,
+                      const QString &segment,
+                      const QString &bitWord,
+                      const QString &format,
+                      const QString &range,
+                      const QString &memo)
+{
+    if (model == nullptr) {
+        return;
+    }
+    model->appendRow({
+        makeReadOnlyItem(segment),
+        makeReadOnlyItem(bitWord),
+        makeReadOnlyItem(format),
+        makeReadOnlyItem(range),
+        makeReadOnlyItem(translatedSegmentMemo(memo))
+    });
+}
+
+void appendLocalSegments(QStandardItemModel *model)
+{
+    appendSegmentRow(model,
+                     QStringLiteral("LB"),
+                     trs("Bit"),
+                     QStringLiteral("bit"),
+                     QStringLiteral("0-1048575"),
+                     trs("Local HMI PLC bit memory."));
+    appendSegmentRow(model,
+                     QStringLiteral("LW"),
+                     trs("Word"),
+                     QStringLiteral("word"),
+                     QStringLiteral("0-524287"),
+                     trs("Local HMI PLC word memory."));
+    appendSegmentRow(model,
+                     QStringLiteral("LW_Bit"),
+                     trs("Bit"),
+                     QStringLiteral("word.bit"),
+                     QStringLiteral("0-524287.0-15"),
+                     trs("Bit view of Local HMI LW memory. Address format: LW_Bit<word>.<bit>."));
+    appendSegmentRow(model,
+                     QStringLiteral("RW"),
+                     trs("Word"),
+                     QStringLiteral("word"),
+                     QStringLiteral("0-524287"),
+                     trs("Local HMI recipe word memory."));
+    appendSegmentRow(model,
+                     QStringLiteral("RW_Bit"),
+                     trs("Bit"),
+                     QStringLiteral("word.bit"),
+                     QStringLiteral("0-524287.0-15"),
+                     trs("Bit view of Local HMI RW memory. Address format: RW_Bit<word>.<bit>."));
+}
+
+int selectedSegmentRow(const QTableView *table)
+{
+    if (table == nullptr || table->selectionModel() == nullptr || !table->selectionModel()->hasSelection()) {
+        return -1;
+    }
+    const QModelIndex index = table->currentIndex();
+    return index.isValid() ? index.row() : -1;
+}
+
+}
+
+AddressBrowserDialog::AddressBrowserDialog(ProjectDocument *projectDocument, QWidget *parent)
+    : QDialog(parent)
+    , m_projectDocument(projectDocument)
+{
+    setWindowTitle(trs("Address Browser"));
+    resize(UiScale::dialogSize(1180, 720, this));
+
+    buildUi();
+    if (loadCatalog()) {
+        populateCatalogTree();
+    }
+}
+
+void AddressBrowserDialog::setCurrentInterfaceId(const QString &interfaceId)
+{
+    const QString targetInterfaceId = interfaceId.trimmed();
+    if (targetInterfaceId.isEmpty() || m_catalogTree == nullptr) {
+        updateSelectionState();
+        return;
+    }
+
+    if (targetInterfaceId.compare(QString::fromLatin1(kLocalHmiInterfaceId), Qt::CaseInsensitive) == 0) {
+        setCurrentItemByEntryKey(QString::fromLatin1(kLocalHmiEntryKey));
+        return;
+    }
+
+    for (QTreeWidgetItemIterator it(m_catalogTree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        if (selectedInterfaceId(item).compare(targetInterfaceId, Qt::CaseInsensitive) == 0) {
+            m_catalogTree->setCurrentItem(item);
+            return;
+        }
+    }
+
+    updateSelectionState();
+}
+
+void AddressBrowserDialog::setCurrentDeviceContext(const QString &interfaceId, const QString &modelName)
+{
+    m_currentModelName = modelName.trimmed();
+    if (m_currentModelName.isEmpty()) {
+        setCurrentInterfaceId(interfaceId);
+        return;
+    }
+
+    const QString targetInterfaceId = interfaceId.trimmed();
+    for (QTreeWidgetItemIterator it(m_catalogTree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        const QString entryKey = selectedEntryKey(item);
+        if (entryKey.isEmpty() || entryKey == QString::fromLatin1(kLocalHmiEntryKey)) {
+            continue;
+        }
+        const DevicePluginCatalogEntry entry = m_entryMap.value(entryKey);
+        if (entry.driverName.compare(targetInterfaceId, Qt::CaseInsensitive) == 0
+            && entry.modelName.compare(m_currentModelName, Qt::CaseInsensitive) == 0) {
+            m_catalogTree->setCurrentItem(item);
+            return;
+        }
+    }
+
+    setCurrentInterfaceId(interfaceId);
+}
+
+QString AddressBrowserDialog::currentInterfaceId() const
+{
+    return selectedInterfaceId(m_catalogTree != nullptr ? m_catalogTree->currentItem() : nullptr);
+}
+
+QString AddressBrowserDialog::selectedSegmentName() const
+{
+    const int row = selectedSegmentRow(m_segmentTable);
+    if (row < 0 || m_segmentModel == nullptr) {
+        return {};
+    }
+    return m_segmentModel->data(m_segmentModel->index(row, 0)).toString().trimmed();
+}
+
+QString AddressBrowserDialog::selectedAddressText() const
+{
+    return selectedSegmentName();
+}
+
+QString AddressBrowserDialog::selectedDataType() const
+{
+    const int row = selectedSegmentRow(m_segmentTable);
+    if (row < 0 || m_segmentModel == nullptr) {
+        return {};
+    }
+    return m_segmentModel->data(m_segmentModel->index(row, 1)).toString().trimmed();
+}
+
+int AddressBrowserDialog::selectedDataLength() const
+{
+    Q_UNUSED(m_projectDocument);
+    return 1;
+}
+
+void AddressBrowserDialog::buildUi()
+{
+    auto *mainLayout = new QVBoxLayout(this);
+
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setPlaceholderText(trs("Search Model Or Name"));
+
+    m_errorLabel = new QLabel(this);
+    m_errorLabel->setWordWrap(true);
+    m_errorLabel->setStyleSheet(QStringLiteral("color:#c0392b;"));
+    m_errorLabel->hide();
+
+    m_catalogTree = new QTreeWidget(this);
+    m_catalogTree->setColumnCount(1);
+    m_catalogTree->setHeaderHidden(true);
+    m_catalogTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_catalogTree->setMinimumWidth(UiScale::px(240, this));
+    // Company marks are commonly horizontal.  Reserve a rectangular slot so a
+    // wide mark can use its natural width while the navigation remains compact.
+    m_catalogTree->setIconSize(UiScale::size(60, 18, this));
+
+    m_segmentCountLabel = new QLabel(this);
+    m_segmentModel = new QStandardItemModel(0, 5, this);
+    m_segmentModel->setHorizontalHeaderLabels(
+        {trs("Device Type"), trs("Bit/Word"), trs("Address Format"), trs("Address Range"), trs("Description")});
+
+    m_segmentTable = new QTableView(this);
+    m_segmentTable->setModel(m_segmentModel);
+    m_segmentTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_segmentTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_segmentTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_segmentTable->setAlternatingRowColors(false);
+    m_segmentTable->verticalHeader()->setVisible(false);
+
+    auto *leftPanel = new QWidget(this);
+    auto *leftLayout = new QVBoxLayout(leftPanel);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+    leftLayout->setSpacing(UiScale::px(8, this));
+    leftLayout->addWidget(new QLabel(trs("Device Catalog"), leftPanel));
+    leftLayout->addWidget(m_catalogTree, 1);
+
+    auto *rightPanel = new QWidget(this);
+    auto *rightLayout = new QVBoxLayout(rightPanel);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(UiScale::px(8, this));
+    rightLayout->addWidget(m_segmentCountLabel);
+    rightLayout->addWidget(m_segmentTable, 1);
+
+    auto *splitter = new QSplitter(Qt::Horizontal, this);
+    splitter->addWidget(leftPanel);
+    splitter->addWidget(rightPanel);
+    splitter->setStretchFactor(0, 3);
+    splitter->setStretchFactor(1, 5);
+
+    auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Close, this);
+    m_selectButton = buttonBox->button(QDialogButtonBox::Ok);
+    if (m_selectButton != nullptr) {
+        m_selectButton->setText(trs("Use Selected"));
+    }
+    m_closeButton = buttonBox->button(QDialogButtonBox::Close);
+    if (m_closeButton != nullptr) {
+        m_closeButton->setText(trs("Close"));
+    }
+
+    connect(m_searchEdit, &QLineEdit::textChanged, this, &AddressBrowserDialog::applyFilter);
+    connect(m_catalogTree, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem *, QTreeWidgetItem *) { updateCurrentSelection(); });
+    connect(m_segmentTable->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            [this](const QItemSelection &, const QItemSelection &) {
+                updateSelectionState();
+            });
+    connect(buttonBox, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    mainLayout->addWidget(m_searchEdit);
+    mainLayout->addWidget(m_errorLabel);
+    mainLayout->addWidget(splitter, 1);
+    mainLayout->addWidget(buttonBox);
+}
+
+bool AddressBrowserDialog::loadCatalog()
+{
+    DevicePluginCatalogService catalogService;
+    QString errorMessage;
+    m_entries = catalogService.loadCatalog(&errorMessage);
+    m_groups = buildAddressBrowserCatalogGroups(m_entries);
+    m_entryMap.clear();
+    for (const DevicePluginCatalogEntry &entry : m_entries) {
+        m_entryMap.insert(makeEntryKey(entry), entry);
+    }
+
+    if (!errorMessage.isEmpty()) {
+        m_errorLabel->setText(errorMessage);
+        m_errorLabel->show();
+    } else {
+        m_errorLabel->hide();
+    }
+    return true;
+}
+
+void AddressBrowserDialog::populateCatalogTree()
+{
+    if (m_catalogTree == nullptr) {
+        return;
+    }
+
+    m_catalogTree->clear();
+
+    auto *touchnetItem = new QTreeWidgetItem(m_catalogTree, QStringList{trs("Touchnet")});
+    touchnetItem->setFirstColumnSpanned(true);
+    touchnetItem->setIcon(0,
+                          DeviceCatalogTreeIcons::companyIcon(
+                              QStringLiteral("touchnet"),
+                              m_catalogTree->style()->standardIcon(
+                                  QStyle::SP_DirIcon)));
+
+    const QIcon modelIcon =
+        DeviceCatalogTreeIcons::modelIcon(m_catalogTree);
+    auto *localItem = new QTreeWidgetItem(touchnetItem, QStringList{trs("Local HMI")});
+    localItem->setData(0, kInterfaceIdRole, QString::fromLatin1(kLocalHmiInterfaceId));
+    localItem->setData(0, kEntryKeyRole, QString::fromLatin1(kLocalHmiEntryKey));
+    localItem->setToolTip(0, trs("Built-in Local HMI address segments."));
+    localItem->setIcon(0, modelIcon);
+
+    for (const AddressBrowserCatalogGroup &group : m_groups) {
+        QTreeWidgetItem *groupItem = touchnetItem;
+        if (group.companyCode.compare(QStringLiteral("touchnet"), Qt::CaseInsensitive) != 0) {
+            groupItem = new QTreeWidgetItem(m_catalogTree, QStringList{group.companyName});
+            groupItem->setFirstColumnSpanned(true);
+            groupItem->setIcon(0,
+                               DeviceCatalogTreeIcons::companyIcon(
+                                   group.companyCode,
+                                   m_catalogTree->style()->standardIcon(
+                                       QStyle::SP_DirIcon)));
+        }
+        for (const AddressBrowserCatalogItem &item : group.items) {
+            auto *childItem = new QTreeWidgetItem(groupItem, QStringList{item.displayText});
+            childItem->setData(0, kInterfaceIdRole, item.interfaceId);
+            childItem->setData(0, kEntryKeyRole, item.entryKey);
+            childItem->setToolTip(0, QStringLiteral("%1 / %2").arg(item.driverName, item.driverFile));
+            childItem->setIcon(0, modelIcon);
+        }
+    }
+    touchnetItem->setExpanded(true);
+
+    selectFirstVisibleItem();
+}
+
+void AddressBrowserDialog::applyFilter(const QString &keyword)
+{
+    if (m_catalogTree == nullptr) {
+        return;
+    }
+
+    const QString normalized = keyword.trimmed();
+    for (int i = 0; i < m_catalogTree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem *groupItem = m_catalogTree->topLevelItem(i);
+        bool visible = false;
+        for (int j = 0; j < groupItem->childCount(); ++j) {
+            QTreeWidgetItem *childItem = groupItem->child(j);
+            const DevicePluginCatalogEntry entry = m_entryMap.value(selectedEntryKey(childItem));
+            const bool matched = normalized.isEmpty()
+                || childItem->text(0).contains(normalized, Qt::CaseInsensitive)
+                || groupItem->text(0).contains(normalized, Qt::CaseInsensitive)
+                || entry.driverName.contains(normalized, Qt::CaseInsensitive);
+            childItem->setHidden(!matched);
+            visible = visible || matched;
+        }
+        groupItem->setHidden(!visible);
+        // Keep the catalog compact when the filter is cleared.  A non-empty
+        // search expands only the companies that contain matching models.
+        groupItem->setExpanded(visible && (i == 0 || !normalized.isEmpty()));
+    }
+
+    if (m_catalogTree->currentItem() == nullptr || m_catalogTree->currentItem()->isHidden()) {
+        selectFirstVisibleItem();
+    }
+}
+
+void AddressBrowserDialog::updateCurrentSelection()
+{
+    QTreeWidgetItem *currentItem = m_catalogTree != nullptr ? m_catalogTree->currentItem() : nullptr;
+    if (currentItem == nullptr) {
+        m_segmentModel->removeRows(0, m_segmentModel->rowCount());
+        m_segmentCountLabel->setText(trs("Total Segments") + QStringLiteral(": 0"));
+        updateSelectionState();
+        return;
+    }
+
+    const QString interfaceId = selectedInterfaceId(currentItem);
+    if (interfaceId.isEmpty() && currentItem->childCount() > 0) {
+        for (int i = 0; i < currentItem->childCount(); ++i) {
+            QTreeWidgetItem *childItem = currentItem->child(i);
+            if (!childItem->isHidden()) {
+                m_catalogTree->setCurrentItem(childItem);
+                return;
+            }
+        }
+    }
+
+    if (interfaceId.compare(QString::fromLatin1(kLocalHmiInterfaceId), Qt::CaseInsensitive) == 0) {
+        m_currentModelName.clear();
+        loadSegmentTable(interfaceId);
+        updateSelectionState();
+        return;
+    }
+
+    const DevicePluginCatalogEntry entry = m_entryMap.value(selectedEntryKey(currentItem));
+    m_currentModelName = entry.modelName;
+    loadSegmentTable(entry.driverName);
+    updateSelectionState();
+}
+
+void AddressBrowserDialog::loadSegmentTable(const QString &interfaceId)
+{
+    m_segmentModel->removeRows(0, m_segmentModel->rowCount());
+
+    if (interfaceId.compare(QString::fromLatin1(kLocalHmiInterfaceId), Qt::CaseInsensitive) == 0) {
+        appendLocalSegments(m_segmentModel);
+        m_segmentCountLabel->setText(trs("Total Segments") + QStringLiteral(": ") + QString::number(m_segmentModel->rowCount()));
+        TableViewUtils::sizeColumnsForInteractiveResize(
+            m_segmentTable,
+            {
+                UiScale::px(120, m_segmentTable),
+                UiScale::px(90, m_segmentTable),
+                UiScale::px(200, m_segmentTable),
+                UiScale::px(120, m_segmentTable),
+                UiScale::px(260, m_segmentTable),
+            });
+        updateSelectionState();
+        return;
+    }
+
+    DevicePluginCatalogService catalogService;
+    QString errorMessage;
+    const QVector<DeviceInterfaceSegment> segments =
+        catalogService.loadSegmentsForInterface(interfaceId, m_currentModelName, &errorMessage);
+    for (const DeviceInterfaceSegment &segment : segments) {
+        appendSegmentRow(m_segmentModel,
+                         segment.deviceType,
+                         segment.bitWord,
+                         segment.formatStr,
+                         segment.addrRange,
+                         segment.memo);
+    }
+
+    if (!errorMessage.isEmpty()) {
+        m_errorLabel->setText(errorMessage);
+        m_errorLabel->show();
+    } else if (!m_entries.isEmpty()) {
+        m_errorLabel->hide();
+    }
+
+    m_segmentCountLabel->setText(trs("Total Segments") + QStringLiteral(": ") + QString::number(segments.size()));
+    TableViewUtils::sizeColumnsForInteractiveResize(
+        m_segmentTable,
+        {
+            UiScale::px(120, m_segmentTable),
+            UiScale::px(90, m_segmentTable),
+            UiScale::px(140, m_segmentTable),
+            UiScale::px(150, m_segmentTable),
+            UiScale::px(220, m_segmentTable),
+        });
+    updateSelectionState();
+}
+
+QString AddressBrowserDialog::selectedEntryKey(QTreeWidgetItem *item) const
+{
+    return selectedEntryKeyValue(item);
+}
+
+void AddressBrowserDialog::setCurrentItemByEntryKey(const QString &entryKey)
+{
+    if (entryKey.isEmpty() || m_catalogTree == nullptr) {
+        return;
+    }
+    for (QTreeWidgetItemIterator it(m_catalogTree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        if (selectedEntryKey(item) == entryKey) {
+            if (QTreeWidgetItem *parentItem = item->parent(); parentItem != nullptr) {
+                parentItem->setExpanded(true);
+            }
+            m_catalogTree->setCurrentItem(item);
+            return;
+        }
+    }
+}
+
+void AddressBrowserDialog::selectFirstVisibleItem()
+{
+    if (m_catalogTree == nullptr) {
+        return;
+    }
+    for (QTreeWidgetItemIterator it(m_catalogTree); *it != nullptr; ++it) {
+        QTreeWidgetItem *item = *it;
+        if (!item->isHidden() && !selectedInterfaceId(item).isEmpty()) {
+            m_catalogTree->setCurrentItem(item);
+            return;
+        }
+    }
+}
+
+void AddressBrowserDialog::updateSelectionState()
+{
+    if (m_selectButton == nullptr) {
+        return;
+    }
+
+    const bool hasSegmentSelection = m_segmentTable != nullptr
+        && m_segmentTable->selectionModel() != nullptr
+        && m_segmentTable->selectionModel()->hasSelection();
+    m_selectButton->setEnabled(hasSegmentSelection);
+}

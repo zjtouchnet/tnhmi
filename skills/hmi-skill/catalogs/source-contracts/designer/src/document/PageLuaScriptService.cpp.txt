@@ -1,0 +1,886 @@
+#include "document/PageLuaScriptService.h"
+
+#include "document/PageDocument.h"
+#include "document/ProjectDocument.h"
+#include "document/SourceProjectManifest.h"
+#include "document/SourceProjectTransaction.h"
+#include "document/SourceProjectValidator.h"
+#include "editor/lua/LuaApiCatalog.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFileInfo>
+#include <QFile>
+#include <QHash>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QSet>
+
+namespace {
+
+QString maskedLua(const QString &source)
+{
+    QString masked = source;
+    int i = 0;
+    const auto blank = [&masked](int at) {
+        if (masked.at(at) != QLatin1Char('\n') && masked.at(at) != QLatin1Char('\r'))
+            masked[at] = QLatin1Char(' ');
+    };
+    while (i < source.size()) {
+        if (source.mid(i, 2) == QStringLiteral("--")) {
+            int equals = 0;
+            int open = i + 2;
+            if (open < source.size() && source.at(open) == QLatin1Char('[')) {
+                int cursor = open + 1;
+                while (cursor < source.size() && source.at(cursor) == QLatin1Char('=')) {
+                    ++equals;
+                    ++cursor;
+                }
+                if (cursor < source.size() && source.at(cursor) == QLatin1Char('[')) {
+                    const QString close = QLatin1Char(']') + QString(equals, QLatin1Char('=')) + QLatin1Char(']');
+                    const int end = source.indexOf(close, cursor + 1);
+                    const int limit = end < 0 ? source.size() : end + close.size();
+                    while (i < limit) blank(i++);
+                    continue;
+                }
+            }
+            const int end = source.indexOf(QLatin1Char('\n'), i + 2);
+            const int limit = end < 0 ? source.size() : end;
+            while (i < limit) blank(i++);
+            continue;
+        }
+        if (source.at(i) == QLatin1Char('\'') || source.at(i) == QLatin1Char('"')) {
+            const QChar quote = source.at(i);
+            blank(i++);
+            while (i < source.size()) {
+                const bool escaped = source.at(i) == QLatin1Char('\\');
+                const bool closing = source.at(i) == quote;
+                blank(i++);
+                if (escaped && i < source.size()) blank(i++);
+                else if (closing) break;
+            }
+            continue;
+        }
+        if (source.at(i) == QLatin1Char('[')) {
+            int cursor = i + 1;
+            int equals = 0;
+            while (cursor < source.size() && source.at(cursor) == QLatin1Char('=')) {
+                ++equals;
+                ++cursor;
+            }
+            if (cursor < source.size() && source.at(cursor) == QLatin1Char('[')) {
+                const QString close = QLatin1Char(']') + QString(equals, QLatin1Char('=')) + QLatin1Char(']');
+                const int end = source.indexOf(close, cursor + 1);
+                const int limit = end < 0 ? source.size() : end + close.size();
+                while (i < limit) blank(i++);
+                continue;
+            }
+        }
+        ++i;
+    }
+    return masked;
+}
+
+qsizetype matchingParenthesis(const QString &masked, qsizetype opening)
+{
+    int depth = 0;
+    for (qsizetype i = opening; i < masked.size(); ++i) {
+        if (masked.at(i) == QLatin1Char('(')) ++depth;
+        else if (masked.at(i) == QLatin1Char(')') && --depth == 0) return i;
+    }
+    return -1;
+}
+
+bool isInsideFunction(qsizetype position,
+                      const QVector<PageLuaScriptService::FunctionRecord> &functions)
+{
+    for (const auto &function : functions) {
+        if (position >= function.start && position < function.end) return true;
+    }
+    return false;
+}
+
+QVector<PageLuaScriptService::EventDescriptor> eventCatalog()
+{
+    using D = PageLuaScriptService::EventDescriptor;
+    return {
+        {QStringLiteral("click"), QStringLiteral("setClickEvent"), QStringLiteral("onClick"), {}},
+        {QStringLiteral("double_click"), QStringLiteral("setDoubleClickEvent"), QStringLiteral("onDoubleClick"), {}},
+        {QStringLiteral("press"), QStringLiteral("setPressEvent"), QStringLiteral("onPress"), {}},
+        {QStringLiteral("release"), QStringLiteral("setReleaseEvent"), QStringLiteral("onRelease"), {}},
+        {QStringLiteral("focus_in"), QStringLiteral("setFocusInEvent"), QStringLiteral("onFocusIn"), {}},
+        {QStringLiteral("focus_out"), QStringLiteral("setFocusOutEvent"), QStringLiteral("onFocusOut"), {}},
+        {QStringLiteral("value_change"), QStringLiteral("setValueChangeEvent"), QStringLiteral("onValueChange"), {}},
+        {QStringLiteral("selection_change"), QStringLiteral("setSelChangeEvent"), QStringLiteral("onSelChange"),
+         {QStringLiteral("combobox"), QStringLiteral("listbox"), QStringLiteral("tree"), QStringLiteral("tab")}},
+        {QStringLiteral("grid_cell_value_change"), QStringLiteral("setGridCellValueChangeEvent"), QStringLiteral("onGridCellValueChange"),
+         {QStringLiteral("grid")}},
+        {QStringLiteral("grid_row_selection_change"), QStringLiteral("setGridRowSelChangeEvent"), QStringLiteral("onGridRowSelChange"),
+         {QStringLiteral("grid")}},
+        {QStringLiteral("right_menu_click"), QStringLiteral("setRightMenuClickEvent"), QStringLiteral("onRightMenuClick"), {}},
+    };
+}
+
+struct Registration {
+    QString api;
+    QString widgetId;
+    QString handlerName;
+    qsizetype start = -1;
+};
+
+QVector<Registration> registrations(const QString &script,
+                                    const QVector<PageLuaScriptService::FunctionRecord> &functions)
+{
+    const QString masked = maskedLua(script);
+    static const QRegularExpression expression(
+        QStringLiteral(R"(\bui\s*:\s*(set[A-Za-z0-9_]+Event)\s*\()"));
+    static const QRegularExpression argumentsExpression(
+        QStringLiteral(R"(^\s*(["'])([^"']+)\1\s*,\s*(["'])([^"']+)\3)"));
+    QVector<Registration> result;
+    auto it = expression.globalMatch(masked);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        if (isInsideFunction(match.capturedStart(), functions)) continue;
+        const qsizetype opening = match.capturedEnd() - 1;
+        const qsizetype closing = matchingParenthesis(masked, opening);
+        if (closing < 0) continue;
+        const auto arguments = argumentsExpression.match(
+            script.mid(opening + 1, closing - opening - 1));
+        if (!arguments.hasMatch()) continue;
+        result.push_back({match.captured(1), arguments.captured(2),
+                          arguments.captured(4), match.capturedStart()});
+    }
+    return result;
+}
+
+} // namespace
+
+QString PageLuaScriptService::sha256(const QString &script)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(script.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+QJsonArray PageLuaScriptService::eventCatalogJson()
+{
+    QJsonArray result;
+    for (const EventDescriptor &descriptor : eventCatalog()) {
+        result.append(QJsonObject{{QStringLiteral("eventType"), descriptor.eventType},
+                                  {QStringLiteral("registrationApi"), QStringLiteral("ui:") + descriptor.registrationApi},
+                                  {QStringLiteral("handlerNamePrefix"), descriptor.handlerNamePrefix},
+                                  {QStringLiteral("supportedWidgetTypes"), QJsonArray::fromStringList(descriptor.supportedWidgetTypes)}});
+    }
+    return result;
+}
+
+bool PageLuaScriptService::findEventDescriptor(const QString &eventType,
+                                               EventDescriptor *descriptor)
+{
+    const QString key = eventType.trimmed().toLower();
+    for (const EventDescriptor &candidate : eventCatalog()) {
+        if (candidate.eventType == key) {
+            if (descriptor != nullptr) *descriptor = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+QVector<PageLuaScriptService::FunctionRecord>
+PageLuaScriptService::topLevelFunctions(const QString &script, QString *errorMessage)
+{
+    const QString masked = maskedLua(script);
+    static const QRegularExpression tokenExpression(QStringLiteral(R"(\b[A-Za-z_]\w*\b)"));
+    const QVector<QString> openingKeywords{QStringLiteral("function"), QStringLiteral("if"),
+        QStringLiteral("for"), QStringLiteral("while"), QStringLiteral("do"), QStringLiteral("repeat")};
+    struct OpenBlock { QString keyword; qsizetype start; int functionIndex; };
+    QVector<OpenBlock> stack;
+    QVector<FunctionRecord> functions;
+    auto it = tokenExpression.globalMatch(masked);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        const QString token = match.captured();
+        if (token == QStringLiteral("function")) {
+            static const QRegularExpression declaration(
+                QStringLiteral(R"(\G\s+([A-Za-z_]\w*)\s*\()"));
+            const auto declarationMatch = declaration.match(masked, match.capturedEnd());
+            int functionIndex = -1;
+            if (stack.isEmpty() && declarationMatch.hasMatch()) {
+                const qsizetype opening = declarationMatch.capturedEnd() - 1;
+                const qsizetype closing = matchingParenthesis(masked, opening);
+                if (closing < 0) {
+                    if (errorMessage) *errorMessage = QStringLiteral("Lua function parameter list is incomplete.");
+                    return {};
+                }
+                functionIndex = functions.size();
+                functions.push_back({declarationMatch.captured(1), match.capturedStart(), closing + 1, -1, -1});
+            }
+            stack.push_back({token, match.capturedStart(), functionIndex});
+            continue;
+        }
+        if (token == QStringLiteral("for") || token == QStringLiteral("while")) {
+            stack.push_back({token + QStringLiteral("_pending"), match.capturedStart(), -1});
+            continue;
+        }
+        if (token == QStringLiteral("do")) {
+            if (!stack.isEmpty() && stack.last().keyword.endsWith(QStringLiteral("_pending")))
+                stack.last().keyword.chop(8);
+            else stack.push_back({token, match.capturedStart(), -1});
+            continue;
+        }
+        if (token == QStringLiteral("if") || token == QStringLiteral("repeat")) {
+            stack.push_back({token, match.capturedStart(), -1});
+            continue;
+        }
+        if (token != QStringLiteral("end") && token != QStringLiteral("until")) continue;
+        if (stack.isEmpty()) {
+            if (errorMessage) *errorMessage = QStringLiteral("Lua block structure contains an unmatched terminator.");
+            return {};
+        }
+        const OpenBlock block = stack.takeLast();
+        if ((token == QStringLiteral("until")) != (block.keyword == QStringLiteral("repeat"))) {
+            if (errorMessage) *errorMessage = QStringLiteral("Lua repeat/end block structure is inconsistent.");
+            return {};
+        }
+        if (block.keyword == QStringLiteral("function") && block.functionIndex >= 0) {
+            functions[block.functionIndex].bodyEnd = match.capturedStart();
+            functions[block.functionIndex].end = match.capturedEnd();
+        }
+    }
+    if (!stack.isEmpty()) {
+        if (errorMessage) *errorMessage = QStringLiteral("Lua block structure is incomplete.");
+        return {};
+    }
+    return functions;
+}
+
+QStringList PageLuaScriptService::callableGlobalFunctionNames(const QString &script,
+                                                              QString *errorMessage,
+                                                              QStringList *nonCallableLocalNames)
+{
+    if (errorMessage != nullptr) {
+        errorMessage->clear();
+    }
+    if (nonCallableLocalNames != nullptr) {
+        nonCallableLocalNames->clear();
+    }
+
+    const QString masked = maskedLua(script);
+    static const QRegularExpression tokenExpression(QStringLiteral(R"(\b[A-Za-z_]\w*\b)"));
+    static const QRegularExpression declarationExpression(
+        QStringLiteral(R"(\G\s+([A-Za-z_]\w*)\s*\()"));
+    static const QRegularExpression localFunctionExpression(
+        QStringLiteral(R"(\G\s+function\s+([A-Za-z_]\w*)\s*\()"));
+    static const QRegularExpression localNamesExpression(
+        QStringLiteral(R"(\G\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*))"));
+    static const QRegularExpression assignmentExpression(
+        QStringLiteral(R"((?:^|[;\n])\s*(local\s+)?([A-Za-z_]\w*)\s*=\s*$)"));
+    static const QRegularExpression localKeywordBeforeFunction(
+        QStringLiteral(R"(\blocal\s*$)"));
+
+    QStringList functionNames;
+    QSet<QString> declaredTopLevelLocals;
+    QVector<QString> blockStack;
+    const auto addFunctionName = [&functionNames](const QString &name) {
+        if (!name.isEmpty() && !functionNames.contains(name)) {
+            functionNames.push_back(name);
+        }
+    };
+
+    auto it = tokenExpression.globalMatch(masked);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch match = it.next();
+        const QString token = match.captured();
+        if (token == QStringLiteral("local")) {
+            if (blockStack.isEmpty()) {
+                const QRegularExpressionMatch localFunction =
+                    localFunctionExpression.match(masked, match.capturedEnd());
+                if (localFunction.hasMatch()) {
+                    declaredTopLevelLocals.insert(localFunction.captured(1));
+                } else {
+                    const QRegularExpressionMatch localNames =
+                        localNamesExpression.match(masked, match.capturedEnd());
+                    if (localNames.hasMatch()) {
+                        const QStringList names = localNames.captured(1).split(QLatin1Char(','));
+                        for (const QString &name : names) {
+                            declaredTopLevelLocals.insert(name.trimmed());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (token == QStringLiteral("function")) {
+            int functionParenthesis = -1;
+            QString functionName;
+            if (blockStack.isEmpty()) {
+                const QRegularExpressionMatch declaration =
+                    declarationExpression.match(masked, match.capturedEnd());
+                if (declaration.hasMatch()) {
+                    functionName = declaration.captured(1);
+                    functionParenthesis = declaration.capturedEnd() - 1;
+                    const QString prefix = masked.left(match.capturedStart());
+                    const bool localDeclaration =
+                        localKeywordBeforeFunction.match(prefix).hasMatch()
+                        || declaredTopLevelLocals.contains(functionName);
+                    if (!localDeclaration) {
+                        addFunctionName(functionName);
+                    }
+                } else {
+                    const QString prefix = masked.left(match.capturedStart());
+                    const QRegularExpressionMatch assignment = assignmentExpression.match(prefix);
+                    if (assignment.hasMatch()
+                        && assignment.capturedEnd() == prefix.size()
+                        && assignment.captured(1).isEmpty()) {
+                        functionName = assignment.captured(2);
+                        const bool localAssignment =
+                            declaredTopLevelLocals.contains(functionName);
+                        const QRegularExpressionMatch anonymousFunction =
+                            QRegularExpression(QStringLiteral(R"(\G\s*\()"))
+                                .match(masked, match.capturedEnd());
+                        if (!localAssignment && anonymousFunction.hasMatch()) {
+                            functionParenthesis = anonymousFunction.capturedEnd() - 1;
+                            addFunctionName(functionName);
+                        }
+                    }
+                }
+            }
+
+            if (functionParenthesis >= 0
+                && matchingParenthesis(masked, functionParenthesis) < 0) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = QStringLiteral("Lua function parameter list is incomplete.");
+                }
+                return {};
+            }
+            blockStack.push_back(token);
+            continue;
+        }
+
+        if (token == QStringLiteral("for") || token == QStringLiteral("while")) {
+            blockStack.push_back(token + QStringLiteral("_pending"));
+            continue;
+        }
+        if (token == QStringLiteral("do")) {
+            if (!blockStack.isEmpty() && blockStack.last().endsWith(QStringLiteral("_pending"))) {
+                blockStack.last().chop(8);
+            } else {
+                blockStack.push_back(token);
+            }
+            continue;
+        }
+        if (token == QStringLiteral("if") || token == QStringLiteral("repeat")) {
+            blockStack.push_back(token);
+            continue;
+        }
+        if (token != QStringLiteral("end") && token != QStringLiteral("until")) {
+            continue;
+        }
+        if (blockStack.isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Lua block structure contains an unmatched terminator.");
+            }
+            return {};
+        }
+        const QString block = blockStack.takeLast();
+        if ((token == QStringLiteral("until")) != (block == QStringLiteral("repeat"))) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Lua repeat/end block structure is inconsistent.");
+            }
+            return {};
+        }
+    }
+
+    if (!blockStack.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Lua block structure is incomplete.");
+        }
+        return {};
+    }
+    if (nonCallableLocalNames != nullptr) {
+        *nonCallableLocalNames = declaredTopLevelLocals.values();
+        nonCallableLocalNames->sort(Qt::CaseInsensitive);
+    }
+    return functionNames;
+}
+
+PageLuaScriptService::EventInspection PageLuaScriptService::inspectEvent(
+    const QString &script, const QString &widgetId, const QString &eventType)
+{
+    EventInspection result;
+    if (!findEventDescriptor(eventType, &result.descriptor)) {
+        result.errorCode = QStringLiteral("unsupported_event_type");
+        result.errorMessage = QStringLiteral("The event type is not in the published event catalog.");
+        return result;
+    }
+    const QString normalizedId = widgetId.trimmed();
+    static const QRegularExpression validId(QStringLiteral(R"(^[A-Za-z_][A-Za-z0-9_]*$)"));
+    if (!validId.match(normalizedId).hasMatch()) {
+        result.errorCode = QStringLiteral("invalid_widget_id");
+        result.errorMessage = QStringLiteral("The widget ID cannot be used in a deterministic Lua handler name.");
+        return result;
+    }
+    result.handlerName = result.descriptor.handlerNamePrefix + normalizedId;
+    QString structureError;
+    const QVector<FunctionRecord> functions = topLevelFunctions(script, &structureError);
+    if (!structureError.isEmpty()) {
+        result.errorCode = QStringLiteral("lua_structure_unreliable");
+        result.errorMessage = structureError;
+        return result;
+    }
+    for (const FunctionRecord &function : functions) {
+        result.functionIndex.append(QJsonObject{{QStringLiteral("name"), function.name},
+                                                {QStringLiteral("start"), function.start},
+                                                {QStringLiteral("end"), function.end}});
+        if (function.name == result.handlerName) {
+            ++result.handlerCount;
+            result.handlerBody = script.mid(function.bodyStart, function.bodyEnd - function.bodyStart).trimmed();
+        }
+    }
+    for (const Registration &registration : registrations(script, functions)) {
+        if (registration.widgetId != normalizedId || registration.api != result.descriptor.registrationApi) continue;
+        ++result.registrationCount;
+        if (registration.handlerName == result.handlerName) result.canonicalRegistration = true;
+    }
+    if (result.handlerCount > 1 || result.registrationCount > 1
+        || (result.registrationCount == 1 && !result.canonicalRegistration)
+        || (result.handlerCount == 0 && result.registrationCount != 0)) {
+        result.errorCode = QStringLiteral("event_structure_conflict");
+        result.errorMessage = QStringLiteral("The event has duplicate or non-canonical Lua structure; use page_script mode.");
+        return result;
+    }
+    result.ok = true;
+    return result;
+}
+
+bool PageLuaScriptService::buildEventScript(const QString &currentScript,
+                                            const QString &widgetId,
+                                            const QString &eventType,
+                                            const QString &functionBody,
+                                            QString *candidate,
+                                            QString *errorCode,
+                                            QString *errorMessage)
+{
+    const EventInspection inspection = inspectEvent(currentScript, widgetId, eventType);
+    if (!inspection.ok) {
+        if (errorCode) *errorCode = inspection.errorCode;
+        if (errorMessage) *errorMessage = inspection.errorMessage;
+        return false;
+    }
+    QString body = functionBody;
+    body.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    body.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    body = body.trimmed();
+    for (const FunctionRecord &function : topLevelFunctions(body)) {
+        if (function.name != inspection.handlerName) continue;
+        if (errorCode) *errorCode = QStringLiteral("event_handler_body_contains_handler");
+        if (errorMessage) *errorMessage = QStringLiteral(
+            "functionBody must contain only executable handler statements, not function %1() ... end. "
+            "Remove the outer function declaration and its end; the designer generates them. No script was changed.")
+            .arg(inspection.handlerName);
+        return false;
+    }
+    const QString editableBody = body.isEmpty() ? QStringLiteral("    ") : body;
+    QString updated = currentScript;
+    if (inspection.handlerCount == 1) {
+        const QVector<FunctionRecord> functions = topLevelFunctions(currentScript);
+        for (const FunctionRecord &function : functions) {
+            if (function.name != inspection.handlerName) continue;
+            updated.replace(function.bodyStart, function.bodyEnd - function.bodyStart,
+                            QStringLiteral("\n") + editableBody + QStringLiteral("\n"));
+            break;
+        }
+    } else {
+        if (!updated.isEmpty() && !updated.endsWith(QLatin1Char('\n'))) updated.append(QLatin1Char('\n'));
+        if (!updated.isEmpty() && !updated.endsWith(QStringLiteral("\n\n"))) updated.append(QLatin1Char('\n'));
+        updated.append(QStringLiteral("function %1()\n%2%3end\n")
+                       .arg(inspection.handlerName,
+                            editableBody,
+                            editableBody.endsWith(QLatin1Char('\n')) ? QString() : QStringLiteral("\n")));
+    }
+    if (candidate) *candidate = updated;
+    return true;
+}
+
+PageLuaScriptService::ValidationResult PageLuaScriptService::validateCandidate(
+    const QString &uiCode, const QString &script, const QString &widgetId,
+    const QString &eventType, bool highRiskConfirmed)
+{
+    ValidationResult result;
+    const QByteArray utf8 = script.toUtf8();
+    if (utf8.size() > MaximumScriptBytes) {
+        result.errorCode = QStringLiteral("lua_script_too_large");
+        result.errorMessage = QStringLiteral("Page Lua scripts are limited to 4 MiB.");
+        return result;
+    }
+    if (script.contains(QChar::Null)) {
+        result.errorCode = QStringLiteral("lua_script_contains_nul");
+        result.errorMessage = QStringLiteral("Page Lua scripts cannot contain NUL bytes.");
+        return result;
+    }
+    const SourceProjectDiagnostic syntax = SourceProjectValidator::validateLuaSource(
+        uiCode + QStringLiteral(".lua"), utf8);
+    if (!syntax.code.isEmpty()) {
+        result.errorCode = syntax.code;
+        result.errorMessage = syntax.message;
+        result.diagnostics.append(QJsonObject{{QStringLiteral("severity"), syntax.severity},
+                                              {QStringLiteral("code"), syntax.code},
+                                              {QStringLiteral("message"), syntax.message},
+                                              {QStringLiteral("line"), syntax.line},
+                                              {QStringLiteral("column"), syntax.column}});
+        return result;
+    }
+    const LuaCapabilityCatalogV2 &catalog = LuaCapabilityCatalogV2::instance();
+    const QJsonObject apiValidation = catalog.validateScript(script, true,
+        highRiskConfirmed ? QSet<QString>{QStringLiteral("database_write"), QStringLiteral("file_write"),
+            QStringLiteral("network_access"), QStringLiteral("process_execution"), QStringLiteral("credential_or_security")}
+                          : QSet<QString>{});
+    result.diagnostics = apiValidation.value(QStringLiteral("diagnostics")).toArray();
+    result.usedApis = apiValidation.value(QStringLiteral("usedApis")).toArray();
+    for (const QJsonValue &value : result.usedApis) {
+        const QJsonObject api = value.toObject();
+        const QString risk = api.value(QStringLiteral("risk")).toString();
+        if (risk == QStringLiteral("database_write") || risk == QStringLiteral("file_write")
+            || risk == QStringLiteral("network_access") || risk == QStringLiteral("process_execution")
+            || risk == QStringLiteral("credential_or_security")) result.riskyApis.append(api);
+    }
+    if (!result.riskyApis.isEmpty() && !highRiskConfirmed) {
+        result.confirmationRequired = true;
+        result.errorCode = QStringLiteral("lua_high_risk_confirmation_required");
+        result.errorMessage = QStringLiteral("The candidate uses file, database, network, process, or credential APIs and requires one confirmation.");
+        return result;
+    }
+    if (!apiValidation.value(QStringLiteral("passed")).toBool()) {
+        result.errorCode = QStringLiteral("lua_api_validation_failed");
+        result.errorMessage = QStringLiteral("The candidate uses an unknown, invalid, dynamic, or unauthorized Lua API.");
+        return result;
+    }
+    const QString maskedScript = maskedLua(script);
+    static const QRegularExpression localIoCall(
+        QStringLiteral(R"(\bui\s*:\s*(?:read|write)\s*\()"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression repeatedLocalSegmentArguments(
+        QStringLiteral(
+            R"(^\s*(['"])0\1\s*,\s*(['"])(LW_Bit|RW_Bit|LB|LW|RW)\2\s*,\s*(['"])\3[^'"]*\4)"),
+        QRegularExpression::CaseInsensitiveOption);
+    auto localIoIt = localIoCall.globalMatch(maskedScript);
+    while (localIoIt.hasNext()) {
+        const QRegularExpressionMatch callMatch = localIoIt.next();
+        const qsizetype opening = callMatch.capturedEnd() - 1;
+        const qsizetype closing = matchingParenthesis(maskedScript, opening);
+        if (closing < 0) continue;
+        const QRegularExpressionMatch repeatedSegmentMatch =
+            repeatedLocalSegmentArguments.match(
+                script.mid(opening + 1, closing - opening - 1));
+        if (!repeatedSegmentMatch.hasMatch()) continue;
+        result.errorCode = QStringLiteral("lua_local_address_repeats_segment");
+        result.errorMessage = QStringLiteral(
+            "For ui:read/ui:write Local HMI calls, segment is already the second "
+            "argument and address must be only its numeric offset (for example "
+            "ui:write('0', 'LB', '80', ...), not address 'LB80').");
+        result.diagnostics.append(QJsonObject{
+            {QStringLiteral("severity"), QStringLiteral("error")},
+            {QStringLiteral("code"), result.errorCode},
+            {QStringLiteral("message"), result.errorMessage},
+            {QStringLiteral("segment"), repeatedSegmentMatch.captured(3)}});
+        return result;
+    }
+    static const QRegularExpression readAssignment(
+        QStringLiteral(R"(\blocal\s+([A-Za-z_]\w*)\s*=\s*ui\s*:\s*read\s*\()"));
+    auto readAssignmentIt = readAssignment.globalMatch(maskedScript);
+    while (readAssignmentIt.hasNext()) {
+        const QString variable = readAssignmentIt.next().captured(1);
+        const QString escaped = QRegularExpression::escape(variable);
+        const QRegularExpression rawTruthiness(
+            QStringLiteral(
+                R"((?:\b(?:if|elseif|while|until)\s+%1\b|\bnot\s+%1\b|\b%1\s+(?:and|or)\b|\b(?:and|or)\s+%1\b))")
+                .arg(escaped));
+        if (!rawTruthiness.match(maskedScript).hasMatch()) continue;
+        result.errorCode = QStringLiteral("lua_read_text_used_as_boolean");
+        result.errorMessage = QStringLiteral(
+            "ui:read returns text, so values such as '0' are truthy in Lua. "
+            "Convert %1 with tonumber or compare it with '1' before using it "
+            "in if/not/and/or logic.").arg(variable);
+        result.diagnostics.append(QJsonObject{
+            {QStringLiteral("severity"), QStringLiteral("error")},
+            {QStringLiteral("code"), result.errorCode},
+            {QStringLiteral("message"), result.errorMessage},
+            {QStringLiteral("variable"), variable}});
+        return result;
+    }
+    QString structureError;
+    const QVector<FunctionRecord> functions = topLevelFunctions(script, &structureError);
+    if (!structureError.isEmpty()) {
+        result.errorCode = QStringLiteral("lua_structure_unreliable");
+        result.errorMessage = structureError;
+        return result;
+    }
+    QString topLevel = maskedLua(script);
+    for (const FunctionRecord &function : functions) {
+        for (qsizetype index = function.start; index < function.end; ++index) {
+            if (topLevel.at(index) != QLatin1Char('\n') && topLevel.at(index) != QLatin1Char('\r'))
+                topLevel[index] = QLatin1Char(' ');
+        }
+    }
+    static const QRegularExpression topLevelMethodCall(
+        QStringLiteral(R"(\b([A-Za-z_]\w*)\s*[:.]\s*([A-Za-z_]\w*)\s*\()"));
+    auto callIt = topLevelMethodCall.globalMatch(topLevel);
+    bool foundTopLevelSideEffect = false;
+    while (callIt.hasNext()) {
+        const auto call = callIt.next();
+        if (call.captured(1) == QStringLiteral("ui")
+            && call.captured(2).startsWith(QStringLiteral("set"))
+            && call.captured(2).endsWith(QStringLiteral("Event"))) continue;
+        foundTopLevelSideEffect = true;
+        result.errorCode = QStringLiteral("lua_top_level_side_effect");
+        result.errorMessage = QStringLiteral("Runtime UI, device, file, database, network, or process calls must be inside a page handler, not executed while the page script loads.");
+        result.diagnostics.append(QJsonObject{{QStringLiteral("severity"), QStringLiteral("error")},
+                                              {QStringLiteral("code"), result.errorCode},
+                                              {QStringLiteral("message"), result.errorMessage},
+                                              {QStringLiteral("owner"), call.captured(1)},
+                                              {QStringLiteral("method"), call.captured(2)}});
+    }
+    if (foundTopLevelSideEffect) return result;
+    if (!widgetId.trimmed().isEmpty()) {
+        const EventInspection event = inspectEvent(script, widgetId, eventType);
+        if (!event.ok || event.handlerCount != 1) {
+            result.errorCode = event.errorCode.isEmpty()
+                ? QStringLiteral("event_validation_failed") : event.errorCode;
+            result.errorMessage = event.errorMessage.isEmpty()
+                ? QStringLiteral("The canonical event handler must exist exactly once.")
+                : event.errorMessage;
+            return result;
+        }
+    }
+    result.passed = true;
+    return result;
+}
+
+bool PageLuaScriptService::applyEditorEdits(
+    const QString &currentScript, const QJsonArray &edits,
+    QString *candidateScript, QJsonArray *normalizations,
+    QString *errorCode, QString *errorMessage)
+{
+    if (candidateScript != nullptr) candidateScript->clear();
+    if (normalizations != nullptr) *normalizations = QJsonArray();
+    const auto fail = [errorCode, errorMessage](const QString &code,
+                                                const QString &message) {
+        if (errorCode != nullptr) *errorCode = code;
+        if (errorMessage != nullptr) *errorMessage = message;
+        return false;
+    };
+    if (edits.isEmpty() || edits.size() > 128) {
+        return fail(QStringLiteral("invalid_script_edits"),
+                    QStringLiteral("edits must contain between 1 and 128 patch operations."));
+    }
+
+    QString candidate = currentScript;
+    for (qsizetype editIndex = 0; editIndex < edits.size(); ++editIndex) {
+        const QJsonObject edit = edits.at(editIndex).toObject();
+        const QString operation = edit.value(QStringLiteral("operation"))
+                                      .toString().trimmed().toLower();
+        const bool insertion = operation == QStringLiteral("insert_before")
+            || operation == QStringLiteral("insert_after");
+        const QString needle = edit.value(
+            insertion ? QStringLiteral("anchorText")
+                      : QStringLiteral("oldText")).toString();
+        if (needle.isEmpty()) {
+            return fail(QStringLiteral("script_edit_anchor_required"),
+                        QStringLiteral("Every script edit requires a non-empty exact oldText or anchorText."));
+        }
+        int matchCount = 0;
+        int matchPosition = -1;
+        int searchFrom = 0;
+        while ((searchFrom = candidate.indexOf(needle, searchFrom)) >= 0) {
+            if (matchPosition < 0) matchPosition = searchFrom;
+            ++matchCount;
+            searchFrom += needle.size();
+        }
+        if (matchCount != 1) {
+            return fail(matchCount == 0
+                            ? QStringLiteral("script_edit_anchor_not_found")
+                            : QStringLiteral("script_edit_anchor_ambiguous"),
+                        matchCount == 0
+                            ? QStringLiteral("A script edit no longer matches the current buffer.")
+                            : QStringLiteral("A script edit anchor matches more than once; use a larger unique code block."));
+        }
+
+        QString newText = edit.value(QStringLiteral("newText")).toString();
+        if (operation == QStringLiteral("insert_before")
+            && newText.endsWith(needle)) {
+            newText.chop(needle.size());
+            if (normalizations != nullptr) {
+                normalizations->append(QJsonObject{
+                    {QStringLiteral("editIndex"), editIndex},
+                    {QStringLiteral("kind"), QStringLiteral("removed_repeated_trailing_anchor")}});
+            }
+        } else if (operation == QStringLiteral("insert_after")
+                   && newText.startsWith(needle)) {
+            newText.remove(0, needle.size());
+            if (normalizations != nullptr) {
+                normalizations->append(QJsonObject{
+                    {QStringLiteral("editIndex"), editIndex},
+                    {QStringLiteral("kind"), QStringLiteral("removed_repeated_leading_anchor")}});
+            }
+        }
+
+        if (operation == QStringLiteral("replace")) {
+            candidate.replace(matchPosition, needle.size(), newText);
+        } else if (operation == QStringLiteral("delete")) {
+            candidate.remove(matchPosition, needle.size());
+        } else if (operation == QStringLiteral("insert_before")) {
+            candidate.insert(matchPosition, newText);
+        } else if (operation == QStringLiteral("insert_after")) {
+            candidate.insert(matchPosition + needle.size(), newText);
+        } else {
+            return fail(QStringLiteral("invalid_script_edit_operation"),
+                        QStringLiteral("Script edit operation must be replace, insert_before, insert_after, or delete."));
+        }
+    }
+    if (candidateScript != nullptr) *candidateScript = candidate;
+    if (errorCode != nullptr) errorCode->clear();
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+PageLuaScriptService::ValidationResult
+PageLuaScriptService::validateEditorCandidate(
+    const QString &uiCode, const QString &currentScript,
+    const QString &candidateScript, bool highRiskConfirmed)
+{
+    ValidationResult candidate = validateCandidate(
+        uiCode, candidateScript, QString(), QString(), highRiskConfirmed);
+    if (candidate.passed) return candidate;
+    if (candidate.confirmationRequired
+        || candidate.errorCode != QStringLiteral("lua_top_level_side_effect")) {
+        return candidate;
+    }
+
+    const ValidationResult baseline = validateCandidate(
+        uiCode, currentScript, QString(), QString(), highRiskConfirmed);
+    if (baseline.errorCode != QStringLiteral("lua_top_level_side_effect")) {
+        return candidate;
+    }
+    QHash<QString, int> baselineCalls;
+    for (const QJsonValue &value : baseline.diagnostics) {
+        const QJsonObject diagnostic = value.toObject();
+        const QString key = diagnostic.value(QStringLiteral("owner")).toString()
+            + QLatin1Char(':')
+            + diagnostic.value(QStringLiteral("method")).toString();
+        baselineCalls.insert(key, baselineCalls.value(key) + 1);
+    }
+    QHash<QString, int> candidateCalls;
+    for (const QJsonValue &value : candidate.diagnostics) {
+        const QJsonObject diagnostic = value.toObject();
+        const QString key = diagnostic.value(QStringLiteral("owner")).toString()
+            + QLatin1Char(':')
+            + diagnostic.value(QStringLiteral("method")).toString();
+        candidateCalls.insert(key, candidateCalls.value(key) + 1);
+    }
+    for (auto iterator = candidateCalls.cbegin();
+         iterator != candidateCalls.cend(); ++iterator) {
+        if (iterator.value() > baselineCalls.value(iterator.key())) return candidate;
+    }
+    candidate.passed = true;
+    candidate.errorCode.clear();
+    candidate.errorMessage.clear();
+    return candidate;
+}
+
+bool PageLuaScriptService::widgetSupportsEvent(const QString &widgetType,
+                                               const EventDescriptor &descriptor)
+{
+    if (descriptor.supportedWidgetTypes.isEmpty()) return true;
+    return descriptor.supportedWidgetTypes.contains(widgetType.trimmed().toLower());
+}
+
+QString PageLuaScriptService::resolveScriptPath(const QString &manifestPath,
+                                                const ProjectDocument *project,
+                                                const PageDocument *page,
+                                                QString *errorMessage)
+{
+    if (project == nullptr || page == nullptr || manifestPath.trimmed().isEmpty()) {
+        if (errorMessage) *errorMessage = QStringLiteral("An open source project and page are required.");
+        return {};
+    }
+    SourceProjectManifest manifest;
+    if (!SourceProjectManifest::load(manifestPath, &manifest, errorMessage)) return {};
+    QString pagesDirectory = manifest.resolvePath(manifestPath, manifest.paths.pages);
+    QHash<QString, PageFolderRecord> folders;
+    for (const PageFolderRecord &folder : project->pageFolders())
+        folders.insert(folder.folderId.toCaseFolded(), folder);
+    QStringList parts;
+    QSet<QString> visited;
+    QString folderId = page->pageFolderId().trimmed();
+    while (!folderId.isEmpty()) {
+        const QString key = folderId.toCaseFolded();
+        if (visited.contains(key) || !folders.contains(key)) {
+            if (errorMessage) *errorMessage = QStringLiteral("The page folder hierarchy is invalid.");
+            return {};
+        }
+        visited.insert(key);
+        const PageFolderRecord folder = folders.value(key);
+        parts.prepend(folder.folderName);
+        folderId = folder.parentFolderId.trimmed();
+    }
+    for (const QString &part : parts) pagesDirectory = QDir(pagesDirectory).filePath(part);
+    const QString sourceTuiPath = page->property("_sourcePageUiPath").toString().trimmed();
+    if (!sourceTuiPath.isEmpty()) {
+        const QFileInfo sourceTui(sourceTuiPath);
+        return sourceTui.dir().filePath(sourceTui.completeBaseName() + QStringLiteral(".lua"));
+    }
+    return QDir(pagesDirectory).filePath(page->uiCode().trimmed() + QStringLiteral(".lua"));
+}
+
+bool PageLuaScriptService::saveSingleScript(const QString &manifestPath,
+                                            const ProjectDocument *project,
+                                            const PageDocument *page,
+                                            const QString &script,
+                                            QString *absolutePath,
+                                            QString *errorMessage)
+{
+    const QString target = resolveScriptPath(manifestPath, project, page, errorMessage);
+    if (target.isEmpty()) return false;
+    const QString projectDirectory = QFileInfo(manifestPath).absolutePath();
+    const QString relative = QDir(projectDirectory).relativeFilePath(target);
+    if (relative.startsWith(QStringLiteral("..")) || QDir::isAbsolutePath(relative)) {
+        if (errorMessage) *errorMessage = QStringLiteral("The page Lua path is outside the source project.");
+        return false;
+    }
+    if (!SourceProjectTransaction::commit(projectDirectory,
+            {{QDir::fromNativeSeparators(relative), script.toUtf8()}}, {}, errorMessage)) return false;
+    if (absolutePath) *absolutePath = target;
+    return true;
+}
+
+bool PageLuaScriptService::persistedWidgetExists(const QString &manifestPath,
+                                                 const ProjectDocument *project,
+                                                 const PageDocument *page,
+                                                 const QString &widgetId,
+                                                 QString *errorMessage)
+{
+    const QString scriptPath = resolveScriptPath(manifestPath, project, page, errorMessage);
+    if (scriptPath.isEmpty()) return false;
+    const QString tuiPath = QFileInfo(scriptPath).dir().filePath(
+        QFileInfo(scriptPath).completeBaseName() + QStringLiteral(".tui"));
+    QFile file(tuiPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage) *errorMessage = QStringLiteral("Save the page .tui before editing a control event.");
+        return false;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (!document.isObject() || parseError.error != QJsonParseError::NoError) {
+        if (errorMessage) *errorMessage = QStringLiteral("The saved page .tui is not valid JSON.");
+        return false;
+    }
+    const QString target = widgetId.trimmed();
+    for (const QJsonValue &value : document.object().value(QStringLiteral("widgets")).toArray()) {
+        const QJsonObject widget = value.toObject();
+        const QString persistedId = widget.value(QStringLiteral("widgetId")).toString(
+            widget.value(QStringLiteral("id")).toString());
+        if (persistedId == target) return true;
+    }
+    if (errorMessage) *errorMessage = QStringLiteral("The target control is not present in the saved .tui; save the page structure first.");
+    return false;
+}

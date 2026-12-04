@@ -1,0 +1,265 @@
+#pragma warning(push)
+#pragma warning(disable: 4828)
+#include "eutils_arm_v3.h"
+#pragma warning(pop)
+
+#include "workspace/TerminalDeviceDiscoveryService.h"
+#include "workspace/TerminalDeviceDiscoveryLog.h"
+#include "workspace/TerminalDeviceDiscoveryUtils.h"
+
+#include <QDebug>
+#include <QElapsedTimer>
+#include <QHostAddress>
+#include <QNetworkInterface>
+#include <QUdpSocket>
+#include <QUuid>
+
+namespace {
+
+QStringList collectLocalIpv4s()
+{
+    QStringList ips;
+    const QList<QHostAddress> addresses = QNetworkInterface::allAddresses();
+    for (const QHostAddress &address : addresses) {
+        if (address.protocol() != QAbstractSocket::IPv4Protocol || address.isLoopback()) {
+            continue;
+        }
+        const QString ip = address.toString();
+        if (!ips.contains(ip, Qt::CaseInsensitive)) {
+            ips.append(ip);
+        }
+    }
+    return ips;
+}
+
+QList<QNetworkInterface> outboundInterfaces()
+{
+    QList<QNetworkInterface> result;
+    const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &iface : interfaces) {
+        const auto flags = iface.flags();
+        if (!flags.testFlag(QNetworkInterface::IsUp)
+            || !flags.testFlag(QNetworkInterface::IsRunning)
+            || flags.testFlag(QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+
+        bool hasIpv4 = false;
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol && !entry.ip().isLoopback()) {
+                hasIpv4 = true;
+                break;
+            }
+        }
+        if (hasIpv4) {
+            result.append(iface);
+        }
+    }
+    return result;
+}
+
+QString deviceKey(const TerminalDeviceRecord &device)
+{
+    if (!device.deviceId.trimmed().isEmpty()) {
+        return device.deviceId.trimmed();
+    }
+    if (!device.sourceIp.trimmed().isEmpty()) {
+        return device.sourceIp.trimmed();
+    }
+    return device.deviceName.trimmed();
+}
+
+} // namespace
+
+QList<TerminalDeviceRecord> TerminalDeviceDiscoveryService::scan(
+    int timeoutMs,
+    QString *errorMessage,
+    const CancellationCallback &cancellationRequested,
+    const ProgressCallback &progress) const
+{
+    QList<TerminalDeviceRecord> devices;
+    scanIncrementally(timeoutMs,
+                      [&devices](const TerminalDeviceRecord &device) {
+                          const QString key = deviceKey(device);
+                          for (int index = 0; index < devices.size(); ++index) {
+                              if (deviceKey(devices.at(index)).compare(key, Qt::CaseInsensitive) == 0) {
+                                  devices[index] = device;
+                                  return;
+                              }
+                          }
+                          devices.append(device);
+                      },
+                      errorMessage,
+                      cancellationRequested,
+                      progress);
+    return devices;
+}
+
+void TerminalDeviceDiscoveryService::scanIncrementally(int timeoutMs,
+                                                       const DeviceDiscoveredCallback &onDevice,
+                                                       QString *errorMessage,
+                                                       const CancellationCallback &cancellationRequested,
+                                                       const ProgressCallback &progress) const
+{
+    QUdpSocket responseSocket;
+    if (!responseSocket.bind(QHostAddress::AnyIPv4,
+                             discoveryResponsePort(),
+                             QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = responseSocket.errorString();
+        }
+        return;
+    }
+
+    QUdpSocket requestSocket;
+    if (!requestSocket.bind(QHostAddress::AnyIPv4, 0, QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = requestSocket.errorString();
+        }
+        return;
+    }
+
+    CIntent request;
+    const QMap<QString, QString> requestFields =
+        TerminalDeviceDiscoveryUtils::buildRequestFields(collectLocalIpv4s(),
+                                                         QUuid::createUuid().toString(QUuid::WithoutBraces),
+                                                         discoveryResponsePort());
+    for (auto it = requestFields.cbegin(); it != requestFields.cend(); ++it) {
+        request.set(it.key().toStdString(), it.value().toStdString());
+    }
+    const QByteArray payload = QByteArray::fromStdString(request.toString());
+    const QString requestMessage =
+        QStringLiteral("[device_discovery][request] message_port=%1 response_port=%2 log_file=%3 payload=%4")
+            .arg(discoveryMessagePort())
+            .arg(discoveryResponsePort())
+            .arg(TerminalDeviceDiscoveryLog::defaultLogFilePath())
+            .arg(QString::fromUtf8(payload));
+    qDebug().noquote() << requestMessage;
+    TerminalDeviceDiscoveryLog::appendLogLine(requestMessage);
+
+    const QHostAddress multicastAddress(QStringLiteral("239.255.255.255"));
+    const QList<QNetworkInterface> interfaces = outboundInterfaces();
+    const auto sendRequests = [&]() {
+        for (const QNetworkInterface &iface : interfaces) {
+            requestSocket.setMulticastInterface(iface);
+            const auto send = [&](const QHostAddress &destination, const QString &mode) {
+                const qint64 sent = requestSocket.writeDatagram(payload, destination, discoveryMessagePort());
+                const QString message = QStringLiteral("[device_discovery][send] iface=%1 %2=%3:%4 bytes=%5%6")
+                    .arg(iface.humanReadableName(), mode, destination.toString())
+                    .arg(discoveryMessagePort()).arg(sent)
+                    .arg(sent < 0 ? QStringLiteral(" error=") + requestSocket.errorString() : QString());
+                qDebug().noquote() << message;
+                TerminalDeviceDiscoveryLog::appendLogLine(message);
+            };
+            send(multicastAddress, QStringLiteral("multicast"));
+            // Some field agents/interfaces do not join multicast, and managed
+            // switches can filter it. The same read-only query also works as
+            // a directed subnet broadcast; do not assume every NIC is /24.
+            for (const QNetworkAddressEntry &address : iface.addressEntries()) {
+                if (address.ip().protocol() == QAbstractSocket::IPv4Protocol
+                    && !address.broadcast().isNull()) {
+                    send(address.broadcast(), QStringLiteral("broadcast"));
+                }
+            }
+        }
+    };
+
+    QList<DiscoveryEntry> entries;
+    QElapsedTimer timer;
+    timer.start();
+    int nextProgressMs = 0;
+    int requestRound = 0;
+    while (timer.elapsed() < timeoutMs) {
+        const int elapsedMs = static_cast<int>(timer.elapsed());
+        if (progress && elapsedMs >= nextProgressMs) {
+            progress(elapsedMs, timeoutMs);
+            nextProgressMs = elapsedMs + 500;
+        }
+        if (cancellationRequested && cancellationRequested()) {
+            if (errorMessage != nullptr)
+                *errorMessage = QStringLiteral("Terminal discovery was cancelled.");
+            return;
+        }
+        // Three bounded rounds tolerate UDP loss without extending scan time.
+        if (requestRound < 3 && elapsedMs >= requestRound * 1500) {
+            sendRequests();
+            ++requestRound;
+        }
+        const int remaining = timeoutMs - static_cast<int>(timer.elapsed());
+        if (!responseSocket.waitForReadyRead(qBound(1, remaining, 100))) continue;
+
+        while (responseSocket.hasPendingDatagrams()) {
+            QByteArray datagram;
+            datagram.resize(static_cast<int>(responseSocket.pendingDatagramSize()));
+            QHostAddress sender;
+            quint16 senderPort = 0;
+            responseSocket.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort);
+            const QString recvMessage =
+                QStringLiteral("[device_discovery][recv] from=%1:%2 bytes=%3 payload=%4")
+                    .arg(sender.toString())
+                    .arg(senderPort)
+                    .arg(datagram.size())
+                    .arg(QString::fromUtf8(datagram));
+            qDebug().noquote() << recvMessage;
+            TerminalDeviceDiscoveryLog::appendLogLine(recvMessage);
+
+            DiscoveryEntry entry;
+            if (parseDiscoveryResponse(datagram, sender.toString(), &entry)) {
+                bool replaced = false;
+                for (DiscoveryEntry &previous : entries) {
+                    if (previous.sourceIp == entry.sourceIp
+                        && deviceKey(previous.device) == deviceKey(entry.device)) {
+                        previous = entry;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) entries.append(entry);
+                if (onDevice) {
+                    const QList<TerminalDeviceRecord> mergedDevices = mergeEntries(entries);
+                    const QString key = deviceKey(entry.device);
+                    for (const TerminalDeviceRecord &device : mergedDevices) {
+                        if (deviceKey(device).compare(key, Qt::CaseInsensitive) == 0) {
+                            onDevice(device);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const QString ignoredMessage =
+                    QStringLiteral("[device_discovery][recv] ignored packet from=%1:%2")
+                        .arg(sender.toString())
+                        .arg(senderPort);
+                qDebug().noquote() << ignoredMessage;
+                TerminalDeviceDiscoveryLog::appendLogLine(ignoredMessage);
+            }
+        }
+    }
+    if (progress) progress(timeoutMs, timeoutMs);
+}
+
+bool TerminalDeviceDiscoveryService::parseDiscoveryResponse(const QByteArray &payload,
+                                                            const QString &sourceIp,
+                                                            DiscoveryEntry *entry)
+{
+    if (entry == nullptr) {
+        return false;
+    }
+
+    const QMap<QString, QString> fields = TerminalDeviceDiscoveryUtils::parsePayloadFields(payload);
+    QStringList fieldPairs;
+    for (auto it = fields.cbegin(); it != fields.cend(); ++it) {
+        fieldPairs.append(QStringLiteral("%1=%2").arg(it.key(), it.value()));
+    }
+    const QString fieldsMessage =
+        QStringLiteral("[device_discovery][fields] source_ip=%1 %2")
+            .arg(sourceIp, fieldPairs.join(QStringLiteral(" ")));
+    qDebug().noquote() << fieldsMessage;
+    TerminalDeviceDiscoveryLog::appendLogLine(fieldsMessage);
+    return TerminalDeviceDiscoveryUtils::buildEntryFromFields(fields, sourceIp, entry);
+}
+
+QList<TerminalDeviceRecord> TerminalDeviceDiscoveryService::mergeEntries(const QList<DiscoveryEntry> &entries)
+{
+    return TerminalDeviceDiscoveryUtils::mergeEntries(entries);
+}

@@ -1,0 +1,1625 @@
+#include "editor/DocumentHostWidget.h"
+
+#include "common/AppResourceHelper.h"
+#include "center/CenterManagementWindow.h"
+#include "common/UiScaleHelper.h"
+#include "common/TranslationManager.h"
+#include "document/DesignerDocument.h"
+#include "document/DocumentManager.h"
+#include "document/LuaSubDocument.h"
+#include "document/LuaTextEncoding.h"
+#include "document/PageDocument.h"
+#include "document/PageLuaScriptService.h"
+#include "document/ProjectDocument.h"
+#include "document/SourceProjectManifest.h"
+#include "document/SourceProjectValidator.h"
+#include "workspace/DeviceDetailWidget.h"
+#include "editor/LuaEditorWidget.h"
+#include "editor/PageEditorWidget.h"
+
+#include <QAbstractButton>
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFrame>
+#include <QHash>
+#include <QIcon>
+#include <QGuiApplication>
+#include <QLabel>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPen>
+#include <QPixmap>
+#include <QProcess>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QScopedValueRollback>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStyle>
+#include <QTabBar>
+#include <QStringList>
+#include <QToolButton>
+#include <QUrl>
+#include <QVariant>
+#include <QVBoxLayout>
+
+namespace {
+
+QIcon iconFromRibbonOrStyle(QWidget *widget, const QString &fileName, QStyle::StandardPixmap fallback)
+{
+    const QString iconPath = AppResourceHelper::resolveRibbonIconPath(fileName);
+    if (!iconPath.isEmpty()) {
+        return QIcon(iconPath);
+    }
+    return widget != nullptr && widget->style() != nullptr ? widget->style()->standardIcon(fallback) : QIcon();
+}
+
+QString decodeExtendedSearchText(const QString &text)
+{
+    QString result;
+    result.reserve(text.size());
+    for (int i = 0; i < text.size(); ++i) {
+        if (text.at(i) != QLatin1Char('\\') || i + 1 >= text.size()) {
+            result.append(text.at(i));
+            continue;
+        }
+        const QChar escaped = text.at(++i);
+        if (escaped == QLatin1Char('n')) result.append(QLatin1Char('\n'));
+        else if (escaped == QLatin1Char('r')) result.append(QLatin1Char('\r'));
+        else if (escaped == QLatin1Char('t')) result.append(QLatin1Char('\t'));
+        else if (escaped == QLatin1Char('0')) result.append(QChar(0));
+        else if (escaped == QLatin1Char('\\')) result.append(QLatin1Char('\\'));
+        else result.append(escaped);
+    }
+    return result;
+}
+
+QRegularExpression luaSearchExpression(const QString &text, const QVariantMap &options)
+{
+    const QString searchText = options.value(QStringLiteral("extended")).toBool()
+        ? decodeExtendedSearchText(text) : text;
+    QString pattern = options.value(QStringLiteral("regex")).toBool()
+        ? searchText : QRegularExpression::escape(searchText);
+    if (options.value(QStringLiteral("wholeWord")).toBool()) {
+        pattern = QStringLiteral("(?<![\\p{L}\\p{N}_])(?:%1)(?![\\p{L}\\p{N}_])").arg(pattern);
+    }
+    QRegularExpression::PatternOptions patternOptions = QRegularExpression::UseUnicodePropertiesOption;
+    if (!options.value(QStringLiteral("matchCase")).toBool())
+        patternOptions |= QRegularExpression::CaseInsensitiveOption;
+    if (options.value(QStringLiteral("dotMatchesNewline")).toBool())
+        patternOptions |= QRegularExpression::DotMatchesEverythingOption;
+    return QRegularExpression(pattern, patternOptions);
+}
+
+QIcon documentTabIcon(QWidget *widget, const QString &tabKind)
+{
+    if (tabKind == QStringLiteral("home")) {
+        return widget != nullptr && widget->style() != nullptr ? widget->style()->standardIcon(QStyle::SP_DirHomeIcon) : QIcon();
+    }
+    if (tabKind == QStringLiteral("page")) {
+        return iconFromRibbonOrStyle(widget, QStringLiteral("doc_tab_ui_style.svg"), QStyle::SP_FileIcon);
+    }
+    if (tabKind == QStringLiteral("lua")) {
+        return iconFromRibbonOrStyle(widget, QStringLiteral("doc_tab_lua_modify.svg"), QStyle::SP_FileIcon);
+    }
+    if (tabKind == QStringLiteral("deviceDetail")) {
+        return widget != nullptr && widget->style() != nullptr ? widget->style()->standardIcon(QStyle::SP_ComputerIcon) : QIcon();
+    }
+    if (tabKind == QStringLiteral("centerAcquisition")) {
+        return iconFromRibbonOrStyle(widget, QStringLiteral("center_acquisition.svg"),
+                                     QStyle::SP_ComputerIcon);
+    }
+    return widget != nullptr && widget->style() != nullptr ? widget->style()->standardIcon(QStyle::SP_FileIcon) : QIcon();
+}
+
+QPixmap documentTabClosePixmap(QWidget *widget, const QColor &color)
+{
+    // QIcon sizes are device-independent.  Build the backing store at the
+    // screen DPR instead of giving Qt a small scaled bitmap to enlarge.
+    constexpr QSize logicalSize(10, 10);
+    const qreal dpr = widget != nullptr ? widget->devicePixelRatioF() : 1.0;
+    const qreal safeDpr = qMax<qreal>(1.0, dpr);
+    const QSize pixelSize(qMax(1, qRound(logicalSize.width() * safeDpr)),
+                          qMax(1, qRound(logicalSize.height() * safeDpr)));
+    QPixmap pixmap(pixelSize);
+    pixmap.fill(Qt::transparent);
+
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QPen pen(color);
+    pen.setWidthF(1.55 * safeDpr);
+    pen.setCapStyle(Qt::RoundCap);
+    painter.setPen(pen);
+    const qreal inset = 2.1 * safeDpr;
+    painter.drawLine(QPointF(inset, inset),
+                     QPointF(pixelSize.width() - inset, pixelSize.height() - inset));
+    painter.drawLine(QPointF(pixelSize.width() - inset, inset),
+                     QPointF(inset, pixelSize.height() - inset));
+    painter.end();
+    pixmap.setDevicePixelRatio(safeDpr);
+
+    return pixmap;
+}
+
+QIcon documentTabCloseIcon(QWidget *widget)
+{
+    QIcon icon;
+    icon.addPixmap(documentTabClosePixmap(widget, QColor(QStringLiteral("#66707F"))), QIcon::Normal, QIcon::Off);
+    icon.addPixmap(documentTabClosePixmap(widget, QColor(QStringLiteral("#1F2328"))), QIcon::Active, QIcon::Off);
+    icon.addPixmap(documentTabClosePixmap(widget, QColor(QStringLiteral("#111827"))), QIcon::Selected, QIcon::Off);
+    icon.addPixmap(documentTabClosePixmap(widget, QColor(QStringLiteral("#AAB3BF"))), QIcon::Disabled, QIcon::Off);
+    return icon;
+}
+
+QString ensureSuffix(const QString &baseName, const QString &suffix)
+{
+    const QString trimmed = baseName.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    return trimmed.endsWith(suffix, Qt::CaseInsensitive) ? trimmed : trimmed + suffix;
+}
+
+void configureTabCloseButton(QTabBar *tabBar, int index)
+{
+    if (tabBar == nullptr || index < 0 || index >= tabBar->count()) {
+        return;
+    }
+
+    if (QWidget *leftButton = tabBar->tabButton(index, QTabBar::LeftSide); leftButton != nullptr) {
+        leftButton->hide();
+        tabBar->setTabButton(index, QTabBar::LeftSide, nullptr);
+    }
+    if (auto *existingButton = tabBar->tabButton(index, QTabBar::RightSide); existingButton != nullptr) {
+        if (existingButton->property("documentTabCloseHost").toBool()) {
+            return;
+        }
+        existingButton->hide();
+        tabBar->setTabButton(index, QTabBar::RightSide, nullptr);
+    }
+
+    auto *host = new QWidget(tabBar);
+    host->setObjectName(QStringLiteral("documentTabCloseHost"));
+    host->setProperty("documentTabCloseHost", true);
+    host->setFixedSize(UiScale::size(18, 22, tabBar));
+
+    auto *hostLayout = new QVBoxLayout(host);
+    hostLayout->setContentsMargins(0, 0, 0, 0);
+    hostLayout->setSpacing(0);
+
+    auto *button = new QToolButton(host);
+    button->setObjectName(QStringLiteral("documentTabCloseButton"));
+    button->setProperty("documentTabCloseButton", true);
+    button->setAutoRaise(true);
+    button->setCursor(Qt::PointingHandCursor);
+    button->setFocusPolicy(Qt::NoFocus);
+    button->setText(QString());
+    button->setIcon(documentTabCloseIcon(tabBar));
+    button->setIconSize(QSize(10, 10));
+    button->setFixedSize(UiScale::size(16, 16, tabBar));
+    hostLayout->addWidget(button, 0, Qt::AlignCenter);
+
+    QObject::connect(button, &QToolButton::clicked, tabBar, [tabBar, host]() {
+        if (tabBar == nullptr) {
+            return;
+        }
+        for (int tabIndex = 0; tabIndex < tabBar->count(); ++tabIndex) {
+            if (tabBar->tabButton(tabIndex, QTabBar::RightSide) == host) {
+                emit tabBar->tabCloseRequested(tabIndex);
+                return;
+            }
+        }
+    });
+    tabBar->setTabButton(index, QTabBar::RightSide, host);
+}
+
+void applyDocumentTabVisuals(QTabBar *tabBar, QWidget *tabWidget, int index)
+{
+    if (tabBar == nullptr || tabWidget == nullptr || index < 0 || index >= tabBar->count()) {
+        return;
+    }
+
+    tabBar->setTabIcon(index, documentTabIcon(tabBar, tabWidget->property("tabKind").toString().trimmed()));
+    if (tabWidget->property("tabClosable").toBool()) {
+        configureTabCloseButton(tabBar, index);
+    } else {
+        if (QWidget *leftButton = tabBar->tabButton(index, QTabBar::LeftSide); leftButton != nullptr) {
+            leftButton->hide();
+            tabBar->setTabButton(index, QTabBar::LeftSide, nullptr);
+        }
+        if (QWidget *rightButton = tabBar->tabButton(index, QTabBar::RightSide); rightButton != nullptr) {
+            rightButton->hide();
+            tabBar->setTabButton(index, QTabBar::RightSide, nullptr);
+        }
+    }
+}
+
+} // namespace
+
+DocumentHostWidget::DocumentHostWidget(QWidget *parent)
+    : QWidget(parent)
+{
+    buildUi();
+}
+
+void DocumentHostWidget::setDocumentContext(ProjectDocument *projectDocument, DocumentManager *documentManager)
+{
+    m_projectDocument = projectDocument;
+    m_documentManager = documentManager;
+
+    if (m_projectDocument == nullptr || m_documentManager == nullptr) {
+        return;
+    }
+
+    connect(m_projectDocument, &ProjectDocument::pageDocumentAdded, this, &DocumentHostWidget::addPageDocument);
+    connect(m_projectDocument, &ProjectDocument::pageDocumentRemoved, this, [this](PageDocument *document) {
+        if (document == nullptr) {
+            return;
+        }
+
+        if (m_documentManager != nullptr) {
+            m_documentManager->unregisterDocument(document);
+            if (document->luaDocument() != nullptr) {
+                m_documentManager->unregisterDocument(document->luaDocument());
+            }
+        }
+
+        removeDocumentTabById(document->documentId());
+        if (document->luaDocument() != nullptr) {
+            removeDocumentTabById(document->luaDocument()->documentId());
+        }
+        updateActiveDocumentFromCurrentTab();
+    });
+    connect(m_projectDocument, &ProjectDocument::projectReloaded, this, [this]() {
+        closeStandaloneLuaDocuments();
+        closeAuxiliaryTabs();
+        if (m_tabBar != nullptr && m_tabBar->count() > 0) {
+            m_tabBar->setCurrentIndex(0);
+        }
+        updateActiveDocumentFromCurrentTab();
+    });
+    connect(m_projectDocument, &ProjectDocument::pageFoldersChanged, this, [this]() {
+        emit currentDocumentPathHintChanged(currentDocumentPathHint());
+    });
+    connect(m_tabBar, &QTabBar::currentChanged, this, [this](int index) {
+        if (m_stack != nullptr && index >= 0 && index < m_stack->count()) {
+            m_stack->setCurrentIndex(index);
+        }
+        updateActiveDocumentFromCurrentTab();
+    });
+    connect(m_tabBar, &QTabBar::tabCloseRequested, this, [this](int index) {
+        closeDocumentTab(index, false);
+    });
+
+    for (PageDocument *document : m_projectDocument->pageDocuments()) {
+        addPageDocument(document);
+    }
+
+    updateActiveDocumentFromCurrentTab();
+}
+
+PageEditorWidget *DocumentHostWidget::activePageEditor() const
+{
+    return m_stack != nullptr ? qobject_cast<PageEditorWidget *>(m_stack->currentWidget()) : nullptr;
+}
+
+PageEditorWidget *DocumentHostWidget::pageEditorForDocument(
+    PageDocument *document) const
+{
+    if (m_stack == nullptr || document == nullptr) return nullptr;
+    for (int index = 0; index < m_stack->count(); ++index) {
+        auto *editor = qobject_cast<PageEditorWidget *>(m_stack->widget(index));
+        if (editor != nullptr && editor->document() == document) return editor;
+    }
+    return nullptr;
+}
+
+LuaEditorWidget *DocumentHostWidget::activeLuaEditor() const
+{
+    return m_stack != nullptr ? qobject_cast<LuaEditorWidget *>(m_stack->currentWidget()) : nullptr;
+}
+
+QString DocumentHostWidget::activeLuaSelectedControlId() const
+{
+    LuaEditorWidget *luaEditor = activeLuaEditor();
+    if (luaEditor == nullptr || luaEditor->document() == nullptr || m_stack == nullptr) return {};
+    for (int index = 0; index < m_stack->count(); ++index) {
+        auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(index));
+        if (pageEditor == nullptr || pageEditor->document() == nullptr
+            || pageEditor->document()->luaDocument() != luaEditor->document()) continue;
+        const QStringList ids = pageEditor->selectedWidgetIds();
+        return ids.size() == 1 ? ids.constFirst() : QString();
+    }
+    return {};
+}
+
+QString DocumentHostWidget::currentDocumentPathHint() const
+{
+    if (m_stack == nullptr || m_tabBar == nullptr) {
+        return {};
+    }
+
+    return documentPathHintForTab(m_tabBar->currentIndex());
+}
+
+QString DocumentHostWidget::documentPathHintForTab(int index) const
+{
+    if (index < 0 || m_stack == nullptr || index >= m_stack->count()
+        || m_projectDocument == nullptr) {
+        return {};
+    }
+
+    QWidget *tabWidget = m_stack->widget(index);
+    if (tabWidget != nullptr
+        && tabWidget->property("tabKind").toString() == QStringLiteral("home")) {
+        const QString sourcePath = m_projectDocument->sourceProjectDataPath().trimmed();
+        return !sourcePath.isEmpty() ? sourcePath : m_projectDocument->projectFilePath().trimmed();
+    }
+
+    PageDocument *pageDocument = nullptr;
+    QString suffix;
+    if (auto *pageEditor = qobject_cast<PageEditorWidget *>(tabWidget)) {
+        pageDocument = pageEditor->document();
+        suffix = QStringLiteral(".tui");
+    } else if (auto *luaEditor = qobject_cast<LuaEditorWidget *>(tabWidget)) {
+        const QString standalonePath = luaEditor->document()->property("_standaloneLuaPath").toString();
+        if (!standalonePath.isEmpty()) {
+            return standalonePath;
+        }
+        pageDocument = qobject_cast<PageDocument *>(luaEditor->document()->parent());
+        suffix = QStringLiteral(".lua");
+    }
+    if (pageDocument == nullptr) {
+        return {};
+    }
+
+    const QString manifestPath =
+        !m_projectDocument->sourceProjectDataPath().trimmed().isEmpty()
+        ? m_projectDocument->sourceProjectDataPath().trimmed()
+        : m_projectDocument->projectFilePath().trimmed();
+    if (manifestPath.isEmpty()) {
+        return {};
+    }
+    SourceProjectManifest manifest;
+    QString pagesDirectory = QFileInfo(manifestPath).absolutePath();
+    if (SourceProjectManifest::load(manifestPath, &manifest)) {
+        pagesDirectory =
+            manifest.resolvePath(manifestPath, manifest.paths.pages);
+    }
+
+    QHash<QString, PageFolderRecord> foldersById;
+    for (const PageFolderRecord &folder : m_projectDocument->pageFolders()) {
+        foldersById.insert(folder.folderId.toCaseFolded(), folder);
+    }
+    QStringList pathParts;
+    QSet<QString> visited;
+    QString folderId = pageDocument->pageFolderId().trimmed();
+    while (!folderId.isEmpty()) {
+        const QString key = folderId.toCaseFolded();
+        if (visited.contains(key) || !foldersById.contains(key)) {
+            pathParts.clear();
+            break;
+        }
+        visited.insert(key);
+        const PageFolderRecord folder = foldersById.value(key);
+        pathParts.prepend(folder.folderName);
+        folderId = folder.parentFolderId.trimmed();
+    }
+    for (const QString &pathPart : pathParts) {
+        pagesDirectory = QDir(pagesDirectory).filePath(pathPart);
+    }
+    const QString sourceUiPath =
+        pageDocument->property("_sourcePageUiPath").toString().trimmed();
+    if (!sourceUiPath.isEmpty() && QFileInfo::exists(sourceUiPath)) {
+        const QFileInfo sourceUiFile(sourceUiPath);
+        return suffix == QStringLiteral(".lua")
+            ? sourceUiFile.dir().filePath(
+                  sourceUiFile.completeBaseName() + suffix)
+            : sourceUiFile.absoluteFilePath();
+    }
+    return QDir(pagesDirectory).filePath(
+        ensureSuffix(pageDocument->uiCode(), suffix));
+}
+
+bool DocumentHostWidget::closeCurrentDocumentTab()
+{
+    if (m_tabBar == nullptr) {
+        return false;
+    }
+    return closeDocumentTab(m_tabBar->currentIndex(), false);
+}
+
+QTabBar *DocumentHostWidget::documentTabBar() const
+{
+    return m_tabBar;
+}
+
+void DocumentHostWidget::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+
+    m_tabBar = new QTabBar(this);
+    m_tabBar->setObjectName(QStringLiteral("mainDocumentTabs"));
+    m_tabBar->setDocumentMode(true);
+    m_tabBar->setDrawBase(false);
+    m_tabBar->setExpanding(false);
+    m_tabBar->setMovable(false);
+    m_tabBar->setTabsClosable(true);
+    m_tabBar->setUsesScrollButtons(true);
+    m_tabBar->setElideMode(Qt::ElideRight);
+    m_tabBar->setIconSize(QSize(16, 16));
+    m_tabBar->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_tabBar, &QWidget::customContextMenuRequested, this, &DocumentHostWidget::showTabContextMenu);
+    m_tabBar->setStyleSheet(QStringLiteral(
+        "QTabBar#mainDocumentTabs {"
+        " background: transparent;"
+        "}"
+        "QTabBar#mainDocumentTabs::tab {"
+        " color: #2F3437;"
+        " background: rgba(255, 255, 255, 0.16);"
+        " border: 1px solid transparent;"
+        " border-top-left-radius: 4px;"
+        " border-top-right-radius: 4px;"
+        " min-height: 28px;"
+        " max-height: 28px;"
+        " max-width: 220px;"
+        " margin: 1px 3px 0 0;"
+        " padding: 0 2px 0 12px;"
+        "}"
+        "QTabBar#mainDocumentTabs::tab:selected {"
+        " color: #1F2328;"
+        " background: #FFFFFF;"
+        " border-color: #C9CDD3;"
+        "}"
+        "QTabBar#mainDocumentTabs::tab:hover:!selected {"
+        " background: rgba(255, 255, 255, 0.34);"
+        " color: #1F2328;"
+        "}"
+        "QTabBar#mainDocumentTabs QToolButton#documentTabCloseButton {"
+        " width: 16px;"
+        " height: 16px;"
+        " padding: 0px;"
+        " margin: 0px;"
+        " border: none;"
+        " border-radius: 4px;"
+        " background: transparent;"
+        "}"
+        "QTabBar#mainDocumentTabs QToolButton#documentTabCloseButton:hover {"
+        " background: rgba(80, 97, 122, 0.12);"
+        "}"
+        "QTabBar#mainDocumentTabs QToolButton#documentTabCloseButton:pressed {"
+        " background: rgba(80, 97, 122, 0.18);"
+        "}"));
+    m_tabBar->hide();
+
+    m_stack = new QStackedWidget(this);
+    m_stack->setObjectName(QStringLiteral("mainDocumentStack"));
+    m_stack->setStyleSheet(QStringLiteral(
+        "QStackedWidget#mainDocumentStack {"
+        " background: #FFFFFF;"
+        "}"));
+    layout->addWidget(m_stack);
+}
+
+void DocumentHostWidget::showTabContextMenu(const QPoint &position)
+{
+    if (m_tabBar == nullptr || m_stack == nullptr) {
+        return;
+    }
+
+    const int index = m_tabBar->tabAt(position);
+    if (index < 0 || index >= m_stack->count()) {
+        return;
+    }
+
+    QWidget *tabWidget = m_stack->widget(index);
+    if (tabWidget == nullptr) {
+        return;
+    }
+
+    const QString tabKind = tabWidget->property("tabKind").toString().trimmed();
+    QMenu menu(this);
+    const auto tabClosable = [this](int tabIndex) {
+        QWidget *candidate = m_stack != nullptr ? m_stack->widget(tabIndex) : nullptr;
+        return candidate != nullptr && candidate->property("tabClosable").toBool();
+    };
+    QAction *closeCurrentAction = menu.addAction(trs("Close Current"));
+    QAction *closeNonCurrentAction = menu.addAction(trs("Close Non-current"));
+    QAction *closeLeftAction = menu.addAction(trs("Close Left"));
+    QAction *closeRightAction = menu.addAction(trs("Close Right"));
+    QAction *closeAllAction = menu.addAction(trs("Close All"));
+    closeCurrentAction->setEnabled(tabClosable(index));
+    closeNonCurrentAction->setEnabled(m_tabBar->count() > 1);
+    closeLeftAction->setEnabled(index > 0);
+    closeRightAction->setEnabled(index + 1 < m_tabBar->count());
+    closeAllAction->setEnabled(m_tabBar->count() > 0);
+
+    QAction *openFileDirectoryAction = nullptr;
+    QAction *openExternalAction = nullptr;
+    QAction *copyFilePathAction = nullptr;
+    QAction *copyFileNameAction = nullptr;
+    QAction *copyCurrentPathAction = nullptr;
+    const QString tabFilePath = documentPathHintForTab(index);
+    if (tabKind == QStringLiteral("page")
+        || tabKind == QStringLiteral("lua")
+        || tabKind == QStringLiteral("home")) {
+        menu.addSeparator();
+        openFileDirectoryAction = menu.addAction(
+            iconFromRibbonOrStyle(this, QStringLiteral("fluent_folder_open.svg"), QStyle::SP_DialogOpenButton),
+            trs("Open File Directory"));
+        openFileDirectoryAction->setEnabled(tabKind == QStringLiteral("lua")
+            || (m_projectDocument != nullptr
+                && !m_projectDocument->projectFilePath().trimmed().isEmpty()));
+
+        if (tabKind == QStringLiteral("lua")) {
+            menu.addSeparator();
+            openExternalAction = menu.addAction(
+                style()->standardIcon(QStyle::SP_FileIcon), trs("Open File Externally"));
+            openExternalAction->setEnabled(QFileInfo(tabFilePath).isFile());
+        }
+
+        menu.addSeparator();
+        copyFilePathAction = menu.addAction(trs("Copy File Path to Clipboard"));
+        copyFileNameAction = menu.addAction(trs("Copy File Name to Clipboard"));
+        copyCurrentPathAction = menu.addAction(trs("Copy Current Path to Clipboard"));
+        const bool hasFilePath = !tabFilePath.trimmed().isEmpty();
+        copyFilePathAction->setEnabled(hasFilePath);
+        copyFileNameAction->setEnabled(hasFilePath);
+        copyCurrentPathAction->setEnabled(hasFilePath);
+    }
+
+    QAction *selectedAction = menu.exec(m_tabBar->mapToGlobal(position));
+    if (selectedAction == openFileDirectoryAction) {
+        if (auto *luaEditor = qobject_cast<LuaEditorWidget *>(tabWidget)) {
+            const QString standalonePath =
+                luaEditor->document()->property("_standaloneLuaPath").toString();
+            if (!standalonePath.isEmpty()) {
+                openFileDirectory(standalonePath, QFileInfo(standalonePath).absolutePath());
+            } else {
+                openPageFileDirectory(pageDocumentForTab(index), true);
+            }
+        } else {
+            openPageFileDirectory(pageDocumentForTab(index));
+        }
+        return;
+    }
+    if (selectedAction == openExternalAction) {
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(tabFilePath))) {
+            QMessageBox::warning(this, trs("Open File Externally"),
+                                 trs("Failed to open file with the system application."));
+        }
+        return;
+    }
+    if (selectedAction == copyFilePathAction
+        || selectedAction == copyFileNameAction
+        || selectedAction == copyCurrentPathAction) {
+        QString clipboardText;
+        if (selectedAction == copyFileNameAction) {
+            clipboardText = QFileInfo(tabFilePath).fileName();
+        } else if (selectedAction == copyCurrentPathAction) {
+            clipboardText = QFileInfo(tabFilePath).absolutePath();
+        } else {
+            clipboardText = QFileInfo(tabFilePath).absoluteFilePath();
+        }
+        QGuiApplication::clipboard()->setText(QDir::toNativeSeparators(clipboardText));
+        return;
+    }
+
+    const auto closeMatchingTabs = [this, &tabClosable](const std::function<bool(int)> &matches) {
+        for (int tabIndex = m_tabBar->count() - 1; tabIndex >= 0; --tabIndex) {
+            if (matches(tabIndex) && tabClosable(tabIndex) && !closeDocumentTab(tabIndex, false)) {
+                return;
+            }
+        }
+    };
+    if (selectedAction == closeCurrentAction) {
+        closeDocumentTab(index, false);
+    } else if (selectedAction == closeNonCurrentAction) {
+        closeMatchingTabs([index](int tabIndex) { return tabIndex != index; });
+    } else if (selectedAction == closeLeftAction) {
+        closeMatchingTabs([index](int tabIndex) { return tabIndex < index; });
+    } else if (selectedAction == closeRightAction) {
+        closeMatchingTabs([index](int tabIndex) { return tabIndex > index; });
+    } else if (selectedAction == closeAllAction) {
+        closeMatchingTabs([](int) { return true; });
+    }
+}
+
+void DocumentHostWidget::addPageDocument(PageDocument *document)
+{
+    Q_UNUSED(document);
+}
+
+void DocumentHostWidget::ensurePageDocumentOpen(PageDocument *document)
+{
+    if (document == nullptr) {
+        return;
+    }
+
+    const int existingPageIndex = findTabIndexByDocumentId(document->documentId());
+    if (existingPageIndex >= 0) {
+        m_tabBar->setCurrentIndex(existingPageIndex);
+        if (auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(existingPageIndex))) {
+            pageEditor->scrollToPageOrigin();
+        }
+        return;
+    }
+
+    if (m_documentManager != nullptr) {
+        m_documentManager->registerDocument(document);
+    }
+
+    auto *pageEditor = new PageEditorWidget(document, this);
+    pageEditor->setProperty("documentId", document->documentId());
+    pageEditor->setProperty("tabKind", QStringLiteral("page"));
+    pageEditor->setProperty("tabClosable", true);
+    connect(pageEditor, &PageEditorWidget::editScriptRequested, this, [this](PageDocument *pageDocument) {
+        QString errorMessage;
+        if (!ensurePageLuaFileExists(pageDocument, &errorMessage)) {
+            QMessageBox::warning(this, trs("Open Lua Script"), errorMessage);
+            return;
+        }
+        ensureLuaDocumentOpen(pageDocument);
+    });
+    connect(pageEditor, &PageEditorWidget::editScriptEventRequested,
+            this, &DocumentHostWidget::openLuaEventHandler);
+    connect(pageEditor, &PageEditorWidget::aiEditLuaEventRequested,
+            this, &DocumentHostWidget::aiModifyPageEventRequested);
+    connect(pageEditor, &PageEditorWidget::legacyXuiImportRequested,
+            this, &DocumentHostWidget::legacyXuiImportRequested);
+    connect(pageEditor, &PageEditorWidget::pageBundleUiImportRequested,
+            this, &DocumentHostWidget::pageBundleUiImportRequested);
+    connect(document, &PageDocument::documentIdChanged, pageEditor,
+            [pageEditor](const QString &documentId) {
+                pageEditor->setProperty("documentId", documentId);
+            });
+    const int pageIndex = m_stack->addWidget(pageEditor);
+    m_tabBar->addTab(document->displayName());
+    applyDocumentTabVisuals(m_tabBar, pageEditor, pageIndex);
+    m_tabBar->setCurrentIndex(pageIndex);
+    m_stack->setCurrentIndex(pageIndex);
+    pageEditor->scrollToPageOrigin();
+
+    if (!document->property("_hostTabSignalsBound").toBool()) {
+        connect(document, &PageDocument::displayNameChanged, this, [this, document]() {
+            refreshDocumentTab(document);
+        });
+        connect(document, &PageDocument::dirtyChanged, this, [this, document](bool) {
+            refreshDocumentTab(document);
+        });
+        connect(document, &PageDocument::pageFolderIdChanged, this, [this](const QString &) {
+            emit currentDocumentPathHintChanged(currentDocumentPathHint());
+        });
+        connect(document, &PageDocument::uiCodeChanged, this, [this](const QString &) {
+            emit currentDocumentPathHintChanged(currentDocumentPathHint());
+        });
+        document->setProperty("_hostTabSignalsBound", true);
+    }
+}
+
+bool DocumentHostWidget::ensurePageLuaFileExists(PageDocument *document,
+                                                 QString *errorMessage)
+{
+    if (document == nullptr || document->luaDocument() == nullptr
+        || m_projectDocument == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("No page is available for script editing.");
+        }
+        return false;
+    }
+
+    const QString manifestPath =
+        !m_projectDocument->sourceProjectDataPath().trimmed().isEmpty()
+            ? m_projectDocument->sourceProjectDataPath().trimmed()
+            : m_projectDocument->projectFilePath().trimmed();
+    const QString scriptPath = PageLuaScriptService::resolveScriptPath(
+        manifestPath, m_projectDocument, document, errorMessage);
+    if (scriptPath.isEmpty()) {
+        return false;
+    }
+    if (!QFileInfo::exists(scriptPath)) {
+        QString savedPath;
+        if (!PageLuaScriptService::saveSingleScript(
+                manifestPath, m_projectDocument, document, QString(),
+                &savedPath, errorMessage)) {
+            return false;
+        }
+    }
+    document->setProperty("_sourcePageLuaExists", true);
+    document->setProperty("_sourcePageLuaPath", scriptPath);
+    return true;
+}
+
+void DocumentHostWidget::openLuaEventHandler(PageDocument *document,
+                                             const QString &widgetId,
+                                             const QString &eventType)
+{
+    QString errorMessage;
+    if (!ensurePageLuaFileExists(document, &errorMessage)) {
+        QMessageBox::warning(this, trs("Open Lua Script"), errorMessage);
+        return;
+    }
+
+    LuaSubDocument *luaDocument = document != nullptr ? document->luaDocument() : nullptr;
+    if (luaDocument == nullptr) {
+        return;
+    }
+
+    QString script = luaDocument->scriptText();
+    PageLuaScriptService::EventInspection inspection =
+        PageLuaScriptService::inspectEvent(script, widgetId, eventType);
+    if (!inspection.ok) {
+        QMessageBox::warning(this, trs("Open Lua Script"), inspection.errorMessage);
+        return;
+    }
+
+    if (inspection.handlerCount == 0) {
+        QString candidate;
+        QString errorCode;
+        if (!PageLuaScriptService::buildEventScript(script, widgetId, eventType, QString(),
+                                                    &candidate, &errorCode, &errorMessage)) {
+            QMessageBox::warning(this, trs("Open Lua Script"), errorMessage);
+            return;
+        }
+        script = candidate;
+        luaDocument->setScriptText(script);
+        inspection = PageLuaScriptService::inspectEvent(script, widgetId, eventType);
+        if (!inspection.ok) {
+            QMessageBox::warning(this, trs("Open Lua Script"), inspection.errorMessage);
+            return;
+        }
+    }
+
+    int handlerLine = 1;
+    int handlerColumn = 0;
+    for (const PageLuaScriptService::FunctionRecord &function :
+         PageLuaScriptService::topLevelFunctions(script)) {
+        if (function.name == inspection.handlerName) {
+            qsizetype cursorOffset = function.bodyStart;
+            const qsizetype bodyLineBreak = script.indexOf(QLatin1Char('\n'), function.bodyStart);
+            if (bodyLineBreak >= 0 && bodyLineBreak + 1 < function.bodyEnd) {
+                cursorOffset = bodyLineBreak + 1;
+                while (cursorOffset < function.bodyEnd
+                       && (script.at(cursorOffset) == QLatin1Char(' ')
+                           || script.at(cursorOffset) == QLatin1Char('\t'))) {
+                    ++cursorOffset;
+                }
+            }
+            const qsizetype previousLineBreak = script.lastIndexOf(QLatin1Char('\n'), cursorOffset - 1);
+            handlerLine = script.left(cursorOffset).count(QLatin1Char('\n')) + 1;
+            handlerColumn = static_cast<int>(cursorOffset - previousLineBreak - 1);
+            break;
+        }
+    }
+
+    ensureLuaDocumentOpen(document);
+    if (LuaEditorWidget *luaEditor = activeLuaEditor()) {
+        luaEditor->goToPosition(handlerLine, handlerColumn);
+    }
+}
+
+void DocumentHostWidget::ensureLuaDocumentOpen(PageDocument *document)
+{
+    if (document == nullptr || document->luaDocument() == nullptr) {
+        return;
+    }
+
+    const int existingLuaIndex = findTabIndexByDocumentId(document->luaDocument()->documentId());
+    if (existingLuaIndex >= 0) {
+        m_tabBar->setCurrentIndex(existingLuaIndex);
+        return;
+    }
+
+    if (!document->luaDocument()->property("_hostTabSignalsBound").toBool()) {
+        connect(document->luaDocument(), &LuaSubDocument::displayNameChanged, this, [this, document]() {
+            refreshDocumentTab(document->luaDocument());
+        });
+        connect(document->luaDocument(), &LuaSubDocument::dirtyChanged, this, [this, document](bool) {
+            refreshDocumentTab(document->luaDocument());
+        });
+        document->luaDocument()->setProperty("_hostTabSignalsBound", true);
+    }
+
+    if (m_documentManager != nullptr) {
+        m_documentManager->registerDocument(document->luaDocument());
+    }
+
+    auto *luaEditor = new LuaEditorWidget(document->luaDocument(), this);
+    luaEditor->setProperty("documentId", document->luaDocument()->documentId());
+    luaEditor->setProperty("tabKind", QStringLiteral("lua"));
+    luaEditor->setProperty("tabClosable", true);
+    connect(luaEditor, &LuaEditorWidget::saveRequested, this, &DocumentHostWidget::projectSaveRequested);
+    connect(luaEditor, &LuaEditorWidget::luaHelpRequested,
+            this, &DocumentHostWidget::luaHelpRequested);
+    connect(luaEditor, &LuaEditorWidget::projectFindAllRequested, this,
+            [this, luaEditor](const QString &pattern, const QVariantMap &options) {
+        findInLuaProject(luaEditor, pattern, options);
+    });
+    connect(luaEditor, &LuaEditorWidget::searchResultActivated,
+            this, &DocumentHostWidget::activateLuaSearchResult);
+    connect(luaEditor, &LuaEditorWidget::aiConversationRequested, this,
+            [this, document]() {
+        emit aiScriptConversationRequested(document);
+    });
+    connect(luaEditor, &LuaEditorWidget::aiUndoRequested, this, [this, document]() {
+        emit aiUndoPageScriptRequested(document);
+    });
+    connect(document->luaDocument(), &LuaSubDocument::documentIdChanged, luaEditor,
+            [luaEditor](const QString &documentId) {
+                luaEditor->setProperty("documentId", documentId);
+            });
+    const int luaIndex = m_stack->addWidget(luaEditor);
+    m_tabBar->addTab(document->luaDocument()->displayName());
+    applyDocumentTabVisuals(m_tabBar, luaEditor, luaIndex);
+    m_tabBar->setCurrentIndex(luaIndex);
+    m_stack->setCurrentIndex(luaIndex);
+}
+
+void DocumentHostWidget::ensureStandaloneLuaDocumentOpen(const QString &filePath)
+{
+    const QString normalizedPath = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath());
+    if (normalizedPath.isEmpty() || !QFileInfo(normalizedPath).isFile()) {
+        // Standalone script entries can become stale while the page tree is
+        // refreshed after an external rename/delete. A page does not require a
+        // paired Lua file, so a missing path must not create a script or block
+        // opening the page with a modal warning.
+        return;
+    }
+
+    LuaSubDocument *document = m_standaloneLuaDocuments.value(normalizedPath, nullptr);
+    if (document == nullptr) {
+        QFile file(normalizedPath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            QMessageBox::warning(this, trs("Open Lua Script"), file.errorString());
+            return;
+        }
+        document = new LuaSubDocument(QStringLiteral("standalone.lua:") + normalizedPath,
+                                      QFileInfo(normalizedPath).fileName(), this);
+        document->setProperty("_standaloneLuaPath", normalizedPath);
+        const QByteArray sourceBytes = file.readAll();
+        QString sourceEncoding;
+        document->setScriptText(LuaTextEncoding::decode(sourceBytes, &sourceEncoding));
+        document->setProperty("_sourceEncoding", sourceEncoding);
+        document->setProperty("_sourceEolMode", LuaTextEncoding::detectLineEnding(sourceBytes));
+        document->setDirty(false);
+        m_standaloneLuaDocuments.insert(normalizedPath, document);
+        connect(document, &LuaSubDocument::displayNameChanged, this, [this, document]() {
+            refreshDocumentTab(document);
+        });
+        connect(document, &LuaSubDocument::dirtyChanged, this, [this, document](bool dirty) {
+            refreshDocumentTab(document);
+            if (dirty) emit projectPersistRequested();
+        });
+    }
+
+    const int existingIndex = findTabIndexByDocumentId(document->documentId());
+    if (existingIndex >= 0) {
+        m_tabBar->setCurrentIndex(existingIndex);
+        return;
+    }
+    if (m_documentManager != nullptr) m_documentManager->registerDocument(document);
+    auto *luaEditor = new LuaEditorWidget(document, this);
+    luaEditor->setProperty("documentId", document->documentId());
+    luaEditor->setProperty("tabKind", QStringLiteral("lua"));
+    luaEditor->setProperty("tabClosable", true);
+    connect(luaEditor, &LuaEditorWidget::saveRequested, this, [this, document]() {
+        QString errorMessage;
+        if (!saveStandaloneLuaDocument(document, &errorMessage)) {
+            QMessageBox::warning(this, trs("Save Lua Script Failed"), errorMessage);
+            return;
+        }
+        emit projectSaveRequested();
+    });
+    connect(luaEditor, &LuaEditorWidget::luaHelpRequested,
+            this, &DocumentHostWidget::luaHelpRequested);
+    connect(luaEditor, &LuaEditorWidget::projectFindAllRequested, this,
+            [this, luaEditor](const QString &pattern, const QVariantMap &options) {
+        findInLuaProject(luaEditor, pattern, options);
+    });
+    connect(luaEditor, &LuaEditorWidget::searchResultActivated,
+            this, &DocumentHostWidget::activateLuaSearchResult);
+    const int luaIndex = m_stack->addWidget(luaEditor);
+    m_tabBar->addTab(document->displayName());
+    applyDocumentTabVisuals(m_tabBar, luaEditor, luaIndex);
+    m_tabBar->setCurrentIndex(luaIndex);
+    m_stack->setCurrentIndex(luaIndex);
+}
+
+void DocumentHostWidget::ensureDeviceDetailOpen(const QString &deviceId)
+{
+    if (m_projectDocument == nullptr || deviceId.trimmed().isEmpty()) {
+        return;
+    }
+
+    const QString documentId = QStringLiteral("device.detail.") + deviceId.trimmed();
+    const int existingIndex = findTabIndexByDocumentId(documentId);
+    if (existingIndex >= 0) {
+        m_tabBar->setCurrentIndex(existingIndex);
+        return;
+    }
+
+    auto *detailWidget = new DeviceDetailWidget(m_projectDocument, deviceId.trimmed(), this);
+    detailWidget->setProperty("documentId", documentId);
+    detailWidget->setProperty("tabKind", QStringLiteral("deviceDetail"));
+    detailWidget->setProperty("tabClosable", true);
+    connect(detailWidget, &DeviceDetailWidget::titleChanged, this, [this, detailWidget](const QString &title) {
+        const int index = m_stack->indexOf(detailWidget);
+        if (index >= 0) {
+            m_tabBar->setTabText(index, title);
+            applyDocumentTabVisuals(m_tabBar, detailWidget, index);
+        }
+    });
+    connect(detailWidget, &DeviceDetailWidget::projectPersistRequested, this, &DocumentHostWidget::projectPersistRequested);
+    connect(detailWidget, &DeviceDetailWidget::deviceUpdated, this, &DocumentHostWidget::deviceDetailChanged);
+    const int tabIndex = m_stack->addWidget(detailWidget);
+    m_tabBar->addTab(detailWidget->deviceTitle());
+    applyDocumentTabVisuals(m_tabBar, detailWidget, tabIndex);
+    m_tabBar->setCurrentIndex(tabIndex);
+    m_stack->setCurrentIndex(tabIndex);
+}
+
+CenterManagementWindow *DocumentHostWidget::ensureCenterAcquisitionOpen(
+    CenterSessionService *service, ProjectDocument *projectDocument,
+    bool projectAvailable)
+{
+    if (service == nullptr || m_stack == nullptr || m_tabBar == nullptr) return nullptr;
+    const QString tabId = QStringLiteral("center.acquisition");
+    const int existingIndex = findTabIndexByDocumentId(tabId);
+    if (existingIndex >= 0) {
+        auto *window = qobject_cast<CenterManagementWindow *>(m_stack->widget(existingIndex));
+        if (window != nullptr) {
+            window->setProjectContext(projectDocument, projectAvailable);
+            m_tabBar->setCurrentIndex(existingIndex);
+        }
+        return window;
+    }
+
+    auto *window = new CenterManagementWindow(
+        service, projectDocument, projectAvailable,
+        CenterManagementWindow::Mode::Acquisition, this, true);
+    window->setProperty("documentId", tabId);
+    window->setProperty("tabKind", QStringLiteral("centerAcquisition"));
+    window->setProperty("tabClosable", true);
+    connect(window, &CenterManagementWindow::projectAcquisitionImported,
+            this, &DocumentHostWidget::centerProjectAcquisitionImported);
+    connect(window, &CenterManagementWindow::embeddedCloseRequested,
+            this, &DocumentHostWidget::closeCenterAcquisitionTab,
+            Qt::QueuedConnection);
+
+    const int tabIndex = m_stack->addWidget(window);
+    const QString title = trs("Acquisition Configuration Management");
+    m_tabBar->addTab(title);
+    m_tabBar->setTabToolTip(tabIndex, title);
+    applyDocumentTabVisuals(m_tabBar, window, tabIndex);
+    m_tabBar->setCurrentIndex(tabIndex);
+    m_stack->setCurrentIndex(tabIndex);
+    return window;
+}
+
+void DocumentHostWidget::closeCenterAcquisitionTab()
+{
+    const int tabIndex = findTabIndexByDocumentId(QStringLiteral("center.acquisition"));
+    if (tabIndex >= 0) closeDocumentTab(tabIndex, true);
+}
+
+void DocumentHostWidget::setCenterAcquisitionProjectContext(
+    ProjectDocument *projectDocument, bool projectAvailable)
+{
+    const int tabIndex = findTabIndexByDocumentId(QStringLiteral("center.acquisition"));
+    if (tabIndex < 0) return;
+    if (auto *window = qobject_cast<CenterManagementWindow *>(m_stack->widget(tabIndex))) {
+        window->setProjectContext(projectDocument, projectAvailable);
+    }
+}
+
+bool DocumentHostWidget::closePageDocument(PageDocument *document, bool deletingPage, bool forceClose)
+{
+    if (document == nullptr) {
+        return false;
+    }
+
+    if (!forceClose && !confirmClosePageDocument(document, deletingPage)) {
+        return false;
+    }
+
+    removeDocumentTabById(document->documentId(), deletingPage);
+    if (document->luaDocument() != nullptr) {
+        removeDocumentTabById(document->luaDocument()->documentId(), deletingPage);
+    }
+
+    if (m_documentManager != nullptr) {
+        m_documentManager->unregisterDocument(document);
+        if (document->luaDocument() != nullptr) {
+            m_documentManager->unregisterDocument(document->luaDocument());
+        }
+    }
+
+    updateActiveDocumentFromCurrentTab();
+    return true;
+}
+
+void DocumentHostWidget::closePageDocumentsForProjectReset(const QVector<PageDocument *> &documents)
+{
+    emit projectResetCloseProgress(QStringLiteral("editor-reset: active-state-begin"));
+    // Do not leave MainWindow or a dock pointing at the editor being destroyed.
+    // Removing the tabs is signal-blocked by design, so clear the active state
+    // explicitly before the first synchronous editor destruction.
+    if (m_documentManager != nullptr) {
+        m_documentManager->setActiveDocument(nullptr);
+    }
+    emit activePageEditorChanged(nullptr);
+    emit currentDocumentPathHintChanged(QString());
+    emit projectResetCloseProgress(QStringLiteral("editor-reset: active-state-end"));
+
+    for (PageDocument *document : documents) {
+        if (document == nullptr) {
+            continue;
+        }
+
+        // PageEditorWidget clears scene-backed undo commands in its destructor.
+        // Do it while PageDocument and its command stack are definitely alive,
+        // rather than relying on independent deleteLater() event ordering.
+        emit projectResetCloseProgress(QStringLiteral("editor-reset: page-tab-begin %1").arg(document->documentId()));
+        removeDocumentTabById(document->documentId(), true);
+        emit projectResetCloseProgress(QStringLiteral("editor-reset: page-tab-end %1").arg(document->documentId()));
+        if (document->luaDocument() != nullptr) {
+            emit projectResetCloseProgress(QStringLiteral("editor-reset: lua-tab-begin %1")
+                                               .arg(document->luaDocument()->documentId()));
+            removeDocumentTabById(document->luaDocument()->documentId(), true);
+            emit projectResetCloseProgress(QStringLiteral("editor-reset: lua-tab-end %1")
+                                               .arg(document->luaDocument()->documentId()));
+        }
+
+        if (m_documentManager != nullptr) {
+            emit projectResetCloseProgress(QStringLiteral("editor-reset: unregister-begin %1").arg(document->documentId()));
+            m_documentManager->unregisterDocument(document);
+            if (document->luaDocument() != nullptr) {
+                m_documentManager->unregisterDocument(document->luaDocument());
+            }
+            emit projectResetCloseProgress(QStringLiteral("editor-reset: unregister-end %1").arg(document->documentId()));
+        }
+    }
+
+    updateActiveDocumentFromCurrentTab();
+    emit projectResetCloseProgress(QStringLiteral("editor-reset: completed"));
+}
+
+void DocumentHostWidget::openPageFileDirectory(PageDocument *document, bool selectLuaFile)
+{
+    if (m_projectDocument == nullptr) return;
+    const QString sourceProjectPath =
+        m_projectDocument->sourceProjectDataPath().trimmed();
+    const QString manifestPath =
+        !sourceProjectPath.isEmpty()
+        ? sourceProjectPath
+        : m_projectDocument->projectFilePath().trimmed();
+    if (manifestPath.isEmpty()) return;
+
+    SourceProjectManifest manifest;
+    const QString projectDirectory = QFileInfo(manifestPath).absolutePath();
+    QString pagesDirectory = projectDirectory;
+    if (SourceProjectManifest::load(manifestPath, &manifest)) {
+        pagesDirectory =
+            manifest.resolvePath(manifestPath, manifest.paths.pages);
+    }
+
+    const QString targetFolderId =
+        document != nullptr ? document->pageFolderId().trimmed() : QString();
+    if (!targetFolderId.isEmpty()) {
+        QHash<QString, PageFolderRecord> foldersById;
+        for (const PageFolderRecord &folder :
+             m_projectDocument->pageFolders()) {
+            foldersById.insert(folder.folderId.toCaseFolded(), folder);
+        }
+        QStringList pathParts;
+        QSet<QString> visited;
+        QString folderId = targetFolderId;
+        while (!folderId.isEmpty()) {
+            const QString key = folderId.toCaseFolded();
+            if (visited.contains(key) || !foldersById.contains(key)) {
+                pathParts.clear();
+                break;
+            }
+            visited.insert(key);
+            const PageFolderRecord folder = foldersById.value(key);
+            pathParts.prepend(folder.folderName);
+            folderId = folder.parentFolderId.trimmed();
+        }
+        for (const QString &pathPart : pathParts) {
+            pagesDirectory = QDir(pagesDirectory).filePath(pathPart);
+        }
+    }
+
+    if (!QFileInfo(pagesDirectory).isDir()) pagesDirectory = projectDirectory;
+    QString pageFilePath =
+        document != nullptr
+            && QFileInfo::exists(
+                document->property("_sourcePageUiPath").toString())
+        ? document->property("_sourcePageUiPath").toString()
+        : (document != nullptr && !document->uiCode().trimmed().isEmpty()
+               ? QDir(pagesDirectory).filePath(
+                     document->uiCode().trimmed()
+                     + QStringLiteral(".tui"))
+               : QString());
+    if (selectLuaFile && !pageFilePath.isEmpty()) {
+        const QFileInfo pageFile(pageFilePath);
+        pageFilePath = pageFile.dir().filePath(
+            pageFile.completeBaseName() + QStringLiteral(".lua"));
+    }
+    if (!pageFilePath.isEmpty()) {
+        pagesDirectory = QFileInfo(pageFilePath).absolutePath();
+    }
+
+    openFileDirectory(pageFilePath, pagesDirectory);
+}
+
+void DocumentHostWidget::openFileDirectory(const QString &filePath,
+                                           const QString &fallbackDirectory)
+{
+    bool opened = false;
+#ifdef Q_OS_WIN
+    if (QFileInfo::exists(filePath)) {
+        opened = QProcess::startDetached(
+            QStringLiteral("explorer.exe"),
+            {QStringLiteral("/select,"),
+             QDir::toNativeSeparators(filePath)});
+    }
+#endif
+    if (!opened) {
+        opened = QDesktopServices::openUrl(
+            QUrl::fromLocalFile(QDir::cleanPath(fallbackDirectory)));
+    }
+    if (!opened) {
+        QMessageBox::warning(this,
+                             trs("Open File Directory"),
+                             trs("Failed to open file directory."));
+    }
+}
+
+bool DocumentHostWidget::flushOpenEditorsToDocuments(QString *errorMessage)
+{
+    if (m_stack == nullptr) {
+        return true;
+    }
+
+    for (int index = 0; index < m_stack->count(); ++index) {
+        if (auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(index))) {
+            PageDocument *document = pageEditor->document();
+            if (document != nullptr && document->isDirty()) {
+                pageEditor->flushToDocument();
+            }
+        }
+    }
+    const QList<LuaSubDocument *> standaloneDocuments = m_standaloneLuaDocuments.values();
+    for (LuaSubDocument *document : standaloneDocuments) {
+        if (document != nullptr && document->isDirty()
+            && !saveStandaloneLuaDocument(document, errorMessage)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DocumentHostWidget::saveStandaloneLuaDocument(LuaSubDocument *document, QString *errorMessage)
+{
+    if (document == nullptr) return true;
+    const QString filePath = document->property("_standaloneLuaPath").toString();
+    const QByteArray validationContent = document->scriptText().toUtf8();
+    const SourceProjectDiagnostic diagnostic =
+        SourceProjectValidator::validateLuaSource(filePath, validationContent);
+    if (!diagnostic.code.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Lua syntax error%1: %2")
+                .arg(diagnostic.line > 0
+                         ? QStringLiteral(" at line %1").arg(diagnostic.line)
+                         : QString(),
+                     diagnostic.message);
+        }
+        return false;
+    }
+    bool encodingOk = false;
+    const QString sourceEncoding = document->property("_sourceEncoding").toString();
+    const QByteArray content = LuaTextEncoding::encode(
+        document->scriptText(), sourceEncoding, &encodingOk);
+    if (!encodingOk) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("The script contains characters that cannot be saved using its original encoding.");
+        }
+        return false;
+    }
+    QSaveFile file(filePath);
+    if (filePath.isEmpty() || !file.open(QIODevice::WriteOnly)) {
+        if (errorMessage != nullptr) *errorMessage = file.errorString();
+        return false;
+    }
+    if (file.write(content) != content.size() || !file.commit()) {
+        if (errorMessage != nullptr) *errorMessage = file.errorString();
+        return false;
+    }
+    document->setDirty(false);
+    return true;
+}
+
+void DocumentHostWidget::findInLuaProject(LuaEditorWidget *origin,
+                                          const QString &pattern,
+                                          const QVariantMap &options)
+{
+    if (origin == nullptr || pattern.isEmpty()) return;
+    const QRegularExpression expression = luaSearchExpression(pattern, options);
+    if (!expression.isValid()) {
+        origin->showSearchResults({}, expression.errorString());
+        return;
+    }
+
+    QList<LuaSubDocument *> documents;
+    if (m_projectDocument != nullptr) {
+        for (PageDocument *page : m_projectDocument->pageDocuments()) {
+            if (page != nullptr && page->luaDocument() != nullptr)
+                documents.push_back(page->luaDocument());
+        }
+    }
+    for (LuaSubDocument *document : m_standaloneLuaDocuments) {
+        if (document != nullptr && !documents.contains(document)) documents.push_back(document);
+    }
+
+    QVariantList results;
+    for (LuaSubDocument *document : documents) {
+        const QString source = document->scriptText();
+        auto iterator = expression.globalMatch(source);
+        while (iterator.hasNext() && results.size() < 100000) {
+            const QRegularExpressionMatch match = iterator.next();
+            const int offset = match.capturedStart();
+            const int previousBreak = source.lastIndexOf(QLatin1Char('\n'), offset - 1);
+            const int lineEnd = source.indexOf(QLatin1Char('\n'), offset);
+            QVariantMap result;
+            result.insert(QStringLiteral("documentId"), document->documentId());
+            result.insert(QStringLiteral("displayName"), document->displayName());
+            result.insert(QStringLiteral("line"), source.left(offset).count(QLatin1Char('\n')) + 1);
+            result.insert(QStringLiteral("column"), offset - previousBreak - 1);
+            result.insert(QStringLiteral("length"), match.capturedLength());
+            result.insert(QStringLiteral("text"),
+                          source.mid(previousBreak + 1,
+                                     (lineEnd < 0 ? source.size() : lineEnd) - previousBreak - 1).trimmed());
+            results.push_back(result);
+        }
+        if (results.size() >= 100000) break;
+    }
+    origin->showSearchResults(results, trs("%1 match(es) in %2 script(s)")
+                                           .arg(results.size()).arg(documents.size()));
+}
+
+void DocumentHostWidget::activateLuaSearchResult(const QString &documentId,
+                                                 int line, int column, int length)
+{
+    Q_UNUSED(length)
+    if (m_projectDocument != nullptr) {
+        for (PageDocument *page : m_projectDocument->pageDocuments()) {
+            if (page != nullptr && page->luaDocument() != nullptr
+                && page->luaDocument()->documentId() == documentId) {
+                ensureLuaDocumentOpen(page);
+                if (LuaEditorWidget *editor = activeLuaEditor()) editor->goToPosition(line, column);
+                return;
+            }
+        }
+    }
+    for (auto iterator = m_standaloneLuaDocuments.cbegin();
+         iterator != m_standaloneLuaDocuments.cend(); ++iterator) {
+        LuaSubDocument *document = iterator.value();
+        if (document != nullptr && document->documentId() == documentId) {
+            ensureStandaloneLuaDocumentOpen(iterator.key());
+            if (LuaEditorWidget *editor = activeLuaEditor()) editor->goToPosition(line, column);
+            return;
+        }
+    }
+}
+
+void DocumentHostWidget::closeStandaloneLuaDocuments()
+{
+    const QList<LuaSubDocument *> documents = m_standaloneLuaDocuments.values();
+    for (LuaSubDocument *document : documents) {
+        if (document == nullptr) continue;
+        removeDocumentTabById(document->documentId(), true);
+        if (m_documentManager != nullptr) m_documentManager->unregisterDocument(document);
+        delete document;
+    }
+    m_standaloneLuaDocuments.clear();
+}
+
+void DocumentHostWidget::refreshDocumentTab(DesignerDocument *document)
+{
+    if (document == nullptr) {
+        return;
+    }
+
+    for (int index = 0; index < m_stack->count(); ++index) {
+        QWidget *tabWidget = m_stack->widget(index);
+        if (tabWidget == nullptr || tabWidget->property("documentId").toString() != document->documentId()) {
+            continue;
+        }
+
+        QString title = document->displayName();
+        if (document->isDirty()) {
+            title += QStringLiteral(" *");
+        }
+        m_tabBar->setTabText(index, title);
+        applyDocumentTabVisuals(m_tabBar, tabWidget, index);
+        break;
+    }
+}
+
+void DocumentHostWidget::updateActiveDocumentFromCurrentTab()
+{
+    if (m_documentManager == nullptr || m_stack == nullptr || m_tabBar == nullptr) {
+        emit activePageEditorChanged(nullptr);
+        emit currentDocumentPathHintChanged(QString());
+        return;
+    }
+
+    const int index = m_tabBar->currentIndex();
+    if (index < 0) {
+        m_documentManager->setActiveDocument(nullptr);
+        emit activePageEditorChanged(nullptr);
+        emit currentDocumentPathHintChanged(QString());
+        return;
+    }
+
+    if (auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(index))) {
+        m_documentManager->setActiveDocument(pageEditor->document());
+        emit activePageEditorChanged(pageEditor);
+        emit currentDocumentPathHintChanged(currentDocumentPathHint());
+        return;
+    }
+
+    if (auto *luaEditor = qobject_cast<LuaEditorWidget *>(m_stack->widget(index))) {
+        m_documentManager->setActiveDocument(luaEditor->document());
+        emit activePageEditorChanged(nullptr);
+        emit currentDocumentPathHintChanged(currentDocumentPathHint());
+        return;
+    }
+
+    m_documentManager->setActiveDocument(nullptr);
+    emit activePageEditorChanged(nullptr);
+    emit currentDocumentPathHintChanged(QString());
+}
+
+int DocumentHostWidget::findTabIndexByDocumentId(const QString &documentId) const
+{
+    if (documentId.isEmpty() || m_stack == nullptr) {
+        return -1;
+    }
+
+    for (int index = 0; index < m_stack->count(); ++index) {
+        if (auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(index))) {
+            if (pageEditor->property("documentId").toString() == documentId) {
+                return index;
+            }
+        }
+        QWidget *tabWidget = m_stack->widget(index);
+        if (tabWidget != nullptr && tabWidget->property("documentId").toString() == documentId) {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+PageDocument *DocumentHostWidget::pageDocumentForTab(int index) const
+{
+    if (index < 0 || m_stack == nullptr || m_projectDocument == nullptr) {
+        return nullptr;
+    }
+
+    if (auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(index))) {
+        return pageEditor->document();
+    }
+
+    if (auto *luaEditor = qobject_cast<LuaEditorWidget *>(m_stack->widget(index))) {
+        for (PageDocument *pageDocument : m_projectDocument->pageDocuments()) {
+            if (pageDocument != nullptr && pageDocument->luaDocument() == luaEditor->document()) {
+                return pageDocument;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+DesignerDocument *DocumentHostWidget::documentForTab(int index) const
+{
+    if (index < 0 || m_stack == nullptr) {
+        return nullptr;
+    }
+
+    if (auto *pageEditor = qobject_cast<PageEditorWidget *>(m_stack->widget(index))) {
+        return pageEditor->document();
+    }
+
+    if (auto *luaEditor = qobject_cast<LuaEditorWidget *>(m_stack->widget(index))) {
+        return luaEditor->document();
+    }
+
+    return nullptr;
+}
+
+void DocumentHostWidget::removeDocumentTabById(const QString &documentId, bool destroyImmediately)
+{
+    if (documentId.isEmpty() || m_stack == nullptr || m_tabBar == nullptr) {
+        return;
+    }
+
+    const int tabIndex = findTabIndexByDocumentId(documentId);
+    if (tabIndex < 0) {
+        return;
+    }
+
+    removeDocumentTabAt(tabIndex, destroyImmediately);
+}
+
+void DocumentHostWidget::removeDocumentTabAt(int index, bool destroyImmediately)
+{
+    if (m_stack == nullptr || m_tabBar == nullptr || index < 0 || index >= m_stack->count()) {
+        return;
+    }
+
+    QWidget *tabWidget = m_stack->widget(index);
+    // The tab bar and stacked widget use the same positional index.  Do not
+    // let QTabBar::currentChanged observe the transient state where only one
+    // of them has been updated: that previously made the active-editor path
+    // dereference the editor belonging to a different (and often closing)
+    // tab.
+    {
+        const QSignalBlocker tabBarBlocker(m_tabBar);
+        m_stack->removeWidget(tabWidget);
+        m_tabBar->removeTab(index);
+
+        const int currentIndex = m_tabBar->currentIndex();
+        if (currentIndex >= 0 && currentIndex < m_stack->count()) {
+            m_stack->setCurrentIndex(currentIndex);
+        }
+    }
+
+    if (tabWidget != nullptr) {
+        if (destroyImmediately) {
+            delete tabWidget;
+        } else {
+            tabWidget->deleteLater();
+        }
+    }
+}
+
+void DocumentHostWidget::closeAuxiliaryTabs()
+{
+    if (m_stack == nullptr) {
+        return;
+    }
+
+    for (int index = m_stack->count() - 1; index >= 0; --index) {
+        QWidget *widget = m_stack->widget(index);
+        if (documentForTab(index) == nullptr
+            && (widget == nullptr || widget->property("tabKind").toString()
+                    != QStringLiteral("centerAcquisition"))) {
+            closeDocumentTab(index, true);
+        }
+    }
+}
+
+bool DocumentHostWidget::closeDocumentTab(int index, bool forceClose)
+{
+    if (m_isClosingTab || index < 0 || m_stack == nullptr || m_tabBar == nullptr || index >= m_stack->count()) {
+        return false;
+    }
+
+    const QScopedValueRollback<bool> closingGuard(m_isClosingTab, true);
+
+    DesignerDocument *document = documentForTab(index);
+    if (document == nullptr) {
+        removeDocumentTabAt(index);
+        updateActiveDocumentFromCurrentTab();
+        return true;
+    }
+
+    if (!forceClose) {
+        PageDocument *pageDocument = pageDocumentForTab(index);
+        if (pageDocument != nullptr
+            ? !confirmClosePageDocument(pageDocument, false)
+            : !confirmCloseDocument(document)) {
+            return false;
+        }
+    }
+
+    const QString documentId = document->documentId();
+    removeDocumentTabAt(index);
+
+    if (m_documentManager != nullptr) {
+        const bool documentStillOpen = findTabIndexByDocumentId(documentId) >= 0;
+        if (!documentStillOpen) {
+            m_documentManager->unregisterDocument(document);
+        }
+    }
+
+    const QString standalonePath = document->property("_standaloneLuaPath").toString();
+    if (!standalonePath.isEmpty()) {
+        m_standaloneLuaDocuments.remove(standalonePath);
+        document->deleteLater();
+    }
+
+    updateActiveDocumentFromCurrentTab();
+    return true;
+}
+
+bool DocumentHostWidget::confirmClosePageDocument(PageDocument *document, bool deletingPage)
+{
+    if (document == nullptr) {
+        return false;
+    }
+
+    QStringList dirtyDocuments;
+    if (document->isDirty()) {
+        dirtyDocuments.append(document->displayName());
+    }
+    if (document->luaDocument() != nullptr && document->luaDocument()->isDirty()) {
+        dirtyDocuments.append(document->luaDocument()->displayName());
+    }
+    if (dirtyDocuments.isEmpty()) {
+        return true;
+    }
+
+    QMessageBox messageBox(this);
+    messageBox.setIcon(QMessageBox::Warning);
+    messageBox.setWindowTitle(trs("Unsaved Changes"));
+    messageBox.setText(deletingPage
+                           ? trs("The selected page or script has unsaved changes. Delete the page and discard the changes?")
+                           : trs("The selected page or script has unsaved changes. Save before closing?"));
+    messageBox.setInformativeText(trs("Unsaved Documents") + QStringLiteral(": ") + dirtyDocuments.join(QStringLiteral(", ")));
+    messageBox.setStandardButtons(deletingPage
+                                      ? QMessageBox::Yes | QMessageBox::Cancel
+                                      : QMessageBox::Discard | QMessageBox::Cancel);
+    messageBox.setDefaultButton(QMessageBox::Cancel);
+    QAbstractButton *saveAndCloseButton = nullptr;
+    if (deletingPage) {
+        messageBox.button(QMessageBox::Yes)->setText(trs("Delete"));
+    } else {
+        saveAndCloseButton = messageBox.addButton(trs("Save and Close"), QMessageBox::AcceptRole);
+        messageBox.button(QMessageBox::Discard)->setText(trs("Discard"));
+    }
+    messageBox.button(QMessageBox::Cancel)->setText(trs("Cancel"));
+    const int result = messageBox.exec();
+    if (deletingPage) {
+        return result == QMessageBox::Yes;
+    }
+    if (result == QMessageBox::Discard) {
+        return true;
+    }
+    if (messageBox.clickedButton() != saveAndCloseButton) {
+        return false;
+    }
+
+    emit projectSaveRequested();
+    return !document->isDirty()
+        && (document->luaDocument() == nullptr || !document->luaDocument()->isDirty());
+}
+
+bool DocumentHostWidget::confirmCloseDocument(DesignerDocument *document) const
+{
+    if (document == nullptr || !document->isDirty()) {
+        return true;
+    }
+
+    QMessageBox messageBox(const_cast<DocumentHostWidget *>(this));
+    messageBox.setIcon(QMessageBox::Warning);
+    messageBox.setWindowTitle(trs("Unsaved Changes"));
+    messageBox.setText(trs("The selected document has unsaved changes. Close the tab and discard the changes?"));
+    messageBox.setInformativeText(trs("Unsaved Document") + QStringLiteral(": ") + document->displayName());
+    messageBox.setStandardButtons(QMessageBox::Yes | QMessageBox::Cancel);
+    messageBox.setDefaultButton(QMessageBox::Cancel);
+    messageBox.button(QMessageBox::Yes)->setText(trs("Close"));
+    messageBox.button(QMessageBox::Cancel)->setText(trs("Cancel"));
+    return messageBox.exec() == QMessageBox::Yes;
+}

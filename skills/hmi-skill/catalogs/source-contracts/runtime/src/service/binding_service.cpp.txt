@@ -1,0 +1,2642 @@
+#include "service/binding_service.h"
+
+#include "app/runtime_service_registry.h"
+#include "app/runtime_build_info.h"
+#include "app/platform_serial_number.h"
+#include "common/TranslationManager.h"
+#include "database/project_db.h"
+#include "document/runtime_page.h"
+#include "document/runtime_project.h"
+#include "document/runtime_variable_result.h"
+#include "print/runtime_print_settings_store.h"
+#include "runtime/runtime_action_executor.h"
+#include "runtime/runtime_audio_service.h"
+#include "runtime/runtime_kernel.h"
+#include "runtime/runtime_page_host.h"
+#include "runtime/runtime_user_session.h"
+#include "service/collected_io_runtime_service.h"
+#include "service/collected_variable_registry.h"
+#include "service/event_runtime_service.h"
+#include "service/recipe_runtime_service.h"
+#include "service/runtime_time_sync_service.h"
+#include "service/virtual_plc_runtime.h"
+#include "service/virtual_plc_service.h"
+#include "widget_factory/widget_factory.h"
+
+#include <algorithm>
+#include <QApplication>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QDebug>
+#include <QFile>
+#include <QFileInfo>
+#include <QNetworkAddressEntry>
+#include <QNetworkInterface>
+#include <QRegularExpression>
+#include <QSet>
+#include <QStorageInfo>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QTextStream>
+#include <QTimeZone>
+#include <QSysInfo>
+#include <map>
+
+namespace
+{
+
+constexpr int kBindingBatchIntervalMs = 50;
+constexpr int kSystemVariableRefreshIntervalMs = 1000;
+const QString kSystemVariablePrefix = QStringLiteral("LSYSVAR.");
+
+bool isSystemVariableAddress(const QString& rawText)
+{
+    return rawText.trimmed().startsWith(kSystemVariablePrefix, Qt::CaseInsensitive);
+}
+
+bool parseSystemVariableAddress(const QString& rawText, QString& outVariableId)
+{
+    outVariableId.clear();
+    if (!isSystemVariableAddress(rawText))
+    {
+        return false;
+    }
+
+    outVariableId = rawText.trimmed().mid(kSystemVariablePrefix.size()).trimmed();
+    return !outVariableId.isEmpty();
+}
+
+QVariant applicationPropertyIgnoreCase(const QString& name)
+{
+    if (qApp == NULL || name.trimmed().isEmpty())
+    {
+        return QVariant();
+    }
+
+    const QByteArray exactName = name.toUtf8();
+    const QVariant exactValue = qApp->property(exactName.constData());
+    if (exactValue.isValid())
+    {
+        return exactValue;
+    }
+
+    const QList<QByteArray> propertyNames = qApp->dynamicPropertyNames();
+    for (int index = 0; index < propertyNames.size(); ++index)
+    {
+        if (QString::fromUtf8(propertyNames.at(index)).compare(name, Qt::CaseInsensitive) == 0)
+        {
+            return qApp->property(propertyNames.at(index).constData());
+        }
+    }
+    return QVariant();
+}
+
+QDateTime runtimeStartDateTime()
+{
+    static const QDateTime startDateTime = QDateTime::currentDateTime();
+    return startDateTime;
+}
+
+struct RuntimeExternalSettingsSnapshot
+{
+    QString projectPath;
+    QString dcLocId;
+    bool centerEnabled = false;
+    QString centerServer;
+    int centerPort = 0;
+    qint64 loadedAtMs = 0;
+};
+
+RuntimeExternalSettingsSnapshot runtimeExternalSettings()
+{
+    static RuntimeExternalSettingsSnapshot cached;
+    const CRuntimeProject* project = CWidgetFactory::sharedProject();
+    const QString projectPath =
+        project == NULL ? QString() : QString::fromStdString(project->projectPath());
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (cached.projectPath == projectPath
+        && cached.loadedAtMs > 0
+        && nowMs - cached.loadedAtMs < 500)
+    {
+        return cached;
+    }
+
+    cached = RuntimeExternalSettingsSnapshot();
+    cached.projectPath = projectPath;
+    cached.loadedAtMs = nowMs;
+    if (projectPath.isEmpty())
+    {
+        return cached;
+    }
+
+    CProjectDb projectDb;
+    if (!projectDb.open(projectPath.toStdString()))
+    {
+        return cached;
+    }
+    const auto setting = [&projectDb](const char* name) {
+        std::string value;
+        std::string error;
+        return projectDb.loadSiteSetting(name, value, error)
+            ? QString::fromStdString(value).trimmed()
+            : QString();
+    };
+    cached.dcLocId = setting("dc_loc_id");
+    cached.centerEnabled = setting("remote_db_enabled") == QStringLiteral("1");
+    cached.centerServer = setting("remote_db_server");
+    bool portOk = false;
+    cached.centerPort = setting("remote_db_port").toInt(&portOk);
+    if (!portOk)
+    {
+        cached.centerPort = 0;
+    }
+    projectDb.close();
+    return cached;
+}
+
+QVariant centerServiceSystemVariableValue(const QString& normalizedId)
+{
+    const RuntimeExternalSettingsSnapshot settings = runtimeExternalSettings();
+    if (normalizedId == QStringLiteral("system.center_service.endpoint"))
+    {
+        return settings.centerServer.isEmpty() || settings.centerPort <= 0
+            ? settings.centerServer
+            : QStringLiteral("%1:%2").arg(settings.centerServer).arg(settings.centerPort);
+    }
+    if (normalizedId == QStringLiteral("system.center_service.state"))
+    {
+        const QVariant state = applicationPropertyIgnoreCase(
+            QStringLiteral("centerService.state"));
+        if (state.isValid() && !state.toString().trimmed().isEmpty())
+        {
+            return state.toString().trimmed();
+        }
+        if (!settings.centerEnabled)
+        {
+            return QStringLiteral("disabled");
+        }
+        return settings.centerServer.isEmpty() || settings.centerPort <= 0
+            ? QStringLiteral("error")
+            : QStringLiteral("disconnected");
+    }
+    if (normalizedId == QStringLiteral("system.center_service.last_success_time"))
+    {
+        return applicationPropertyIgnoreCase(
+            QStringLiteral("centerService.lastSuccessTime"));
+    }
+    if (normalizedId == QStringLiteral("system.center_service.last_error_code"))
+    {
+        return applicationPropertyIgnoreCase(
+            QStringLiteral("centerService.lastErrorCode")).toInt();
+    }
+    if (normalizedId == QStringLiteral("system.center_service.last_error_text"))
+    {
+        return applicationPropertyIgnoreCase(
+            QStringLiteral("centerService.lastErrorText")).toString();
+    }
+    return QVariant();
+}
+
+QNetworkInterface productNetworkInterface(const QString& key)
+{
+    QStringList candidates;
+    if (key == QStringLiteral("ethernet1"))
+        candidates << QStringLiteral("eth0") << QStringLiteral("end0");
+    else if (key == QStringLiteral("ethernet2"))
+        candidates << QStringLiteral("eth1") << QStringLiteral("end1");
+    else if (key == QStringLiteral("wifi"))
+        candidates << QStringLiteral("wlan0") << QStringLiteral("wifi");
+    for (const QString& name : candidates)
+    {
+        const QNetworkInterface interface =
+            QNetworkInterface::interfaceFromName(name);
+        if (interface.isValid())
+            return interface;
+    }
+    return QNetworkInterface();
+}
+
+QString interfaceDefaultGateway(const QString& interfaceName)
+{
+#ifdef Q_OS_LINUX
+    QFile routes(QStringLiteral("/proc/net/route"));
+    if (!routes.open(QIODevice::ReadOnly))
+        return QString();
+    const QStringList lines =
+        QString::fromLatin1(routes.readAll()).split(QLatin1Char('\n'));
+    for (const QString& line : lines)
+    {
+        const QStringList fields =
+            line.simplified().split(QLatin1Char(' '));
+        if (fields.size() < 3 || fields.at(0) != interfaceName
+            || fields.at(1) != QStringLiteral("00000000"))
+            continue;
+        bool ok = false;
+        const quint32 gateway = fields.at(2).toUInt(&ok, 16);
+        if (!ok)
+            return QString();
+        return QStringLiteral("%1.%2.%3.%4")
+            .arg(gateway & 0xff)
+            .arg((gateway >> 8) & 0xff)
+            .arg((gateway >> 16) & 0xff)
+            .arg((gateway >> 24) & 0xff);
+    }
+#else
+    Q_UNUSED(interfaceName);
+#endif
+    return QString();
+}
+
+QStringList systemDnsServers()
+{
+    QFile resolvConf(QStringLiteral("/etc/resolv.conf"));
+    if (!resolvConf.open(QIODevice::ReadOnly))
+        return {};
+    QStringList result;
+    const QStringList lines =
+        QString::fromLocal8Bit(resolvConf.readAll()).split(QLatin1Char('\n'));
+    static const QRegularExpression pattern(
+        QStringLiteral("^\\s*nameserver\\s+([^\\s#]+)"));
+    for (const QString& line : lines)
+    {
+        const QRegularExpressionMatch match = pattern.match(line);
+        if (match.hasMatch())
+            result.push_back(match.captured(1));
+    }
+    return result;
+}
+
+QVariant printSystemVariableValue(const QString& normalizedId)
+{
+    static RuntimePrintSettings cachedSettings;
+    static qint64 loadedAtMs = 0;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (loadedAtMs == 0 || nowMs - loadedAtMs >= 250)
+    {
+        cachedSettings = RuntimePrintSettingsStore::load();
+        loadedAtMs = nowMs;
+    }
+
+    const bool labelPrinter =
+        normalizedId.startsWith(QStringLiteral("system.print.label."));
+    const QString field = normalizedId.section(QLatin1Char('.'), -1);
+    bool enabled = false;
+    bool valid = false;
+    QString printerName;
+    if (labelPrinter)
+    {
+        RuntimeLabelPrinterProfile profile;
+        QString error;
+        const bool found = RuntimePrintSettingsStore::activeLabelPrinter(
+            cachedSettings, &profile, &error);
+        enabled = found && profile.enabled;
+        valid = found && RuntimeLabelPrintService::validateProfile(
+                             profile, &error);
+        printerName = profile.displayName.trimmed();
+        if (printerName.isEmpty())
+            printerName = profile.endpoint.trimmed();
+    }
+    else
+    {
+        const RuntimePagePrinterProfile& profile =
+            cachedSettings.pagePrinter;
+        QString error;
+        enabled = profile.enabled;
+        valid = RuntimePagePrintService::validateProfile(profile, &error);
+        printerName = profile.queueName.trimmed();
+    }
+
+    if (field == QStringLiteral("state"))
+        return !enabled ? 0 : (valid ? 2 : 3);
+    if (field == QStringLiteral("printer_name"))
+        return printerName;
+    if (field == QStringLiteral("queue_depth"))
+        return 0;
+    if (field == QStringLiteral("last_error_code"))
+        return enabled && !valid ? 1 : 0;
+    return QVariant();
+}
+
+struct StorageVariableSnapshot
+{
+    bool mounted = false;
+    bool readOnly = false;
+    quint64 totalBytes = 0;
+    quint64 freeBytes = 0;
+    double usedPercent = 0.0;
+    bool lowSpace = false;
+};
+
+StorageVariableSnapshot storageSnapshot(const QStorageInfo& storage)
+{
+    StorageVariableSnapshot result;
+    result.mounted = storage.isValid() && storage.isReady();
+    if (!result.mounted)
+        return result;
+
+    result.readOnly = storage.isReadOnly();
+    result.totalBytes = storage.bytesTotal();
+    result.freeBytes = storage.bytesAvailable();
+    if (result.totalBytes > 0)
+    {
+        result.usedPercent =
+            100.0 * static_cast<double>(result.totalBytes - result.freeBytes)
+            / static_cast<double>(result.totalBytes);
+        result.lowSpace =
+            result.freeBytes < 512ULL * 1024ULL * 1024ULL
+            || result.freeBytes * 20ULL < result.totalBytes;
+    }
+    return result;
+}
+
+QStringList externalStorageMountPoints()
+{
+    QStringList result;
+    const QString internalRoot =
+        QDir::cleanPath(QStorageInfo(QCoreApplication::applicationDirPath()).rootPath());
+    for (const QStorageInfo& storage : QStorageInfo::mountedVolumes())
+    {
+        if (!storage.isValid() || !storage.isReady())
+            continue;
+        const QString root = QDir::cleanPath(storage.rootPath());
+        if (root.isEmpty()
+            || root.compare(internalRoot, Qt::CaseInsensitive) == 0)
+            continue;
+#ifdef Q_OS_WIN
+        result.push_back(root);
+#else
+        if (root.startsWith(QStringLiteral("/media/"))
+            || root.startsWith(QStringLiteral("/mnt/"))
+            || root.startsWith(QStringLiteral("/run/media/")))
+            result.push_back(root);
+#endif
+    }
+    result.removeDuplicates();
+    std::sort(result.begin(), result.end(),
+              [](const QString& left, const QString& right) {
+                  return left.compare(right, Qt::CaseInsensitive) < 0;
+              });
+    return result;
+}
+
+QStorageInfo storageForLogicalSlot(const QString& slot)
+{
+    if (slot == QStringLiteral("internal"))
+        return QStorageInfo(QCoreApplication::applicationDirPath());
+
+    const QStringList roots = externalStorageMountPoints();
+    const int index = slot == QStringLiteral("usb2") ? 1 : 0;
+    return index >= 0 && index < roots.size()
+        ? QStorageInfo(roots.at(index))
+        : QStorageInfo();
+}
+
+QVariant storageSystemVariableValue(const QString& normalizedId)
+{
+    const QString programDirectory =
+        QDir::cleanPath(QCoreApplication::applicationDirPath());
+    if (normalizedId == QStringLiteral("system.storage.program_directory"))
+        return programDirectory;
+    if (normalizedId == QStringLiteral("system.storage.data_directory"))
+        return QDir::cleanPath(QDir(programDirectory).filePath(QStringLiteral("data")));
+
+    static const QRegularExpression pattern(
+        QStringLiteral(
+            "^system\\.storage\\.(internal|usb1|usb2)\\."
+            "(mount_state|readonly|total_bytes|free_bytes|used_percent|low_space_state)$"));
+    const QRegularExpressionMatch match = pattern.match(normalizedId);
+    if (!match.hasMatch())
+        return QVariant();
+
+    const StorageVariableSnapshot storage =
+        storageSnapshot(storageForLogicalSlot(match.captured(1)));
+    const QString field = match.captured(2);
+    if (field == QStringLiteral("mount_state"))
+        return storage.mounted;
+    if (field == QStringLiteral("readonly"))
+        return storage.readOnly;
+    if (field == QStringLiteral("total_bytes"))
+        return QVariant::fromValue<qulonglong>(storage.totalBytes);
+    if (field == QStringLiteral("free_bytes"))
+        return QVariant::fromValue<qulonglong>(storage.freeBytes);
+    if (field == QStringLiteral("used_percent"))
+        return storage.usedPercent;
+    return storage.lowSpace;
+}
+
+QVariant systemVariableValue(const QString& variableId)
+{
+    const QString trimmedId = variableId.trimmed();
+    const QVariant explicitValue = applicationPropertyIgnoreCase(
+        QStringLiteral("systemVariable.%1").arg(trimmedId));
+    if (explicitValue.isValid())
+    {
+        return explicitValue;
+    }
+
+    const QString id = trimmedId.toUpper();
+    const QDateTime now = QDateTime::currentDateTime();
+    const QString normalizedId = trimmedId.toLower();
+    if (normalizedId == QStringLiteral("system.time.local.datetime"))
+        return now.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    if (normalizedId == QStringLiteral("system.time.utc.datetime"))
+        return now.toUTC().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    if (normalizedId == QStringLiteral("system.time.local.year")) return now.date().year();
+    if (normalizedId == QStringLiteral("system.time.local.month")) return now.date().month();
+    if (normalizedId == QStringLiteral("system.time.local.day")) return now.date().day();
+    if (normalizedId == QStringLiteral("system.time.local.hour")) return now.time().hour();
+    if (normalizedId == QStringLiteral("system.time.local.minute")) return now.time().minute();
+    if (normalizedId == QStringLiteral("system.time.local.second")) return now.time().second();
+    if (normalizedId == QStringLiteral("system.time.local.weekday")) return now.date().dayOfWeek();
+    if (normalizedId == QStringLiteral("system.time.epoch_ms")) return now.toMSecsSinceEpoch();
+    if (normalizedId == QStringLiteral("system.time.timezone.name"))
+        return QString::fromUtf8(QTimeZone::systemTimeZoneId());
+    if (normalizedId == QStringLiteral("system.time.timezone.offset_min"))
+        return QTimeZone::systemTimeZone().offsetFromUtc(now) / 60;
+    if (normalizedId.startsWith(QStringLiteral("system.time.sync.")))
+    {
+        CRuntimeServiceRegistry* registry = CWidgetFactory::sharedServiceRegistry();
+        CRuntimeTimeSyncService* service = registry == NULL
+            ? NULL
+            : static_cast<CRuntimeTimeSyncService*>(
+                  registry->service("runtime_time_sync_service"));
+        if (service != NULL)
+        {
+            const QVariant value = service->systemVariableValue(normalizedId);
+            if (value.isValid())
+            {
+                return value;
+            }
+        }
+    }
+
+    const CRuntimeProject* project = CWidgetFactory::sharedProject();
+    const bool projectLoaded = project != NULL && project->isLoaded();
+    CRuntimeServiceRegistry* registry = CWidgetFactory::sharedServiceRegistry();
+    CRuntimeKernel* kernel = registry == NULL
+        ? NULL
+        : static_cast<CRuntimeKernel*>(registry->service("runtime_kernel"));
+    CCollectedIoRuntimeService* collectedIoService = registry == NULL
+        ? NULL
+        : static_cast<CCollectedIoRuntimeService*>(
+              registry->service("collected_io_runtime_service"));
+    CEventRuntimeService* eventService = registry == NULL
+        ? NULL
+        : static_cast<CEventRuntimeService*>(
+              registry->service("event_runtime_service"));
+    if (normalizedId == QStringLiteral("system.runtime.state"))
+        return kernel != NULL && kernel->isRunning() ? 2 : (projectLoaded ? 1 : 0);
+    if (normalizedId == QStringLiteral("system.runtime.start_time"))
+        return runtimeStartDateTime();
+    if (normalizedId == QStringLiteral("system.runtime.uptime_ms"))
+        return runtimeStartDateTime().msecsTo(now);
+    if (normalizedId == QStringLiteral("system.runtime.last_error_text"))
+    {
+        return kernel == NULL
+            ? QString()
+            : QString::fromStdString(kernel->lastError()).trimmed();
+    }
+    if (normalizedId == QStringLiteral("system.runtime.app_version"))
+        return QString::fromLatin1(RuntimeBuildInfo::kAppVersion);
+    if (normalizedId == QStringLiteral("system.runtime.app_build_time"))
+        return RuntimeBuildInfo::appBuildDateTime();
+    if (normalizedId == QStringLiteral("system.terminal.dc_loc_id"))
+        return runtimeExternalSettings().dcLocId;
+    if (normalizedId == QStringLiteral("system.project.name"))
+        return project == NULL ? QVariant(QString()) : QVariant(QString::fromStdString(project->projectName()));
+    if (normalizedId == QStringLiteral("system.project.version"))
+        return project == NULL ? QVariant(QString()) : QVariant(QString::fromStdString(project->projectVersion()));
+    if (normalizedId == QStringLiteral("system.project.build_time"))
+    {
+        if (project == NULL)
+            return QVariant(QDateTime());
+        QDateTime buildTime = QDateTime::fromString(
+            QString::fromStdString(project->projectBuildTime()),
+            Qt::ISODateWithMs);
+        if (!buildTime.isValid())
+            buildTime = QDateTime::fromString(
+                QString::fromStdString(project->projectBuildTime()),
+                Qt::ISODate);
+        if (!buildTime.isValid())
+            buildTime = QFileInfo(QString::fromStdString(project->projectPath())).lastModified();
+        return buildTime;
+    }
+    if (normalizedId == QStringLiteral("system.platform.model"))
+        return project == NULL ? QVariant(QString()) : QVariant(QString::fromStdString(project->platformModel()));
+    if (normalizedId == QStringLiteral("system.page.script.last_state"))
+        return runtimeLastScriptExecutionState();
+    if (normalizedId == QStringLiteral("system.page.script.last_error_text"))
+        return runtimeLastScriptErrorText();
+    if (normalizedId == QStringLiteral("system.platform.serial_number"))
+    {
+        const QVariant configuredSerial = applicationPropertyIgnoreCase(
+            QStringLiteral("deviceAuthorizationId"));
+        const QString serial = configuredSerial.isValid()
+            && !configuredSerial.toString().trimmed().isEmpty()
+            ? configuredSerial.toString().trimmed()
+            : platformSerialNumber();
+#ifdef Q_OS_WIN
+        // The Windows machine GUID is not a display serial number.  Keep the
+        // HMI-facing value compact while the full identity remains available
+        // to the authorization subsystem.
+        return serial.left(12);
+#else
+        return serial;
+#endif
+    }
+    if (normalizedId.startsWith(QStringLiteral("system.center_service.")))
+        return centerServiceSystemVariableValue(normalizedId);
+    if (normalizedId.startsWith(QStringLiteral("system.barcode.")))
+    {
+        if (normalizedId == QStringLiteral("system.barcode.state"))
+            return qApp->property("tn_barcode_state").isValid()
+                ? qApp->property("tn_barcode_state")
+                : QVariant(QStringLiteral("idle"));
+        if (normalizedId == QStringLiteral("system.barcode.last_value"))
+            return qApp->property("tn_barcode_last_value");
+        if (normalizedId == QStringLiteral("system.barcode.last_time"))
+            return qApp->property("tn_barcode_last_time");
+        if (normalizedId == QStringLiteral("system.barcode.last_error_text"))
+            return qApp->property("tn_barcode_last_error_text");
+        return QString();
+    }
+    if (normalizedId.startsWith(QStringLiteral("system.rfid.")))
+    {
+        if (normalizedId == QStringLiteral("system.rfid.state"))
+            return qApp->property("tn_rfid_state").isValid()
+                ? qApp->property("tn_rfid_state")
+                : QVariant(QStringLiteral("idle"));
+        if (normalizedId == QStringLiteral("system.rfid.last_value"))
+            return qApp->property("tn_rfid_last_value");
+        if (normalizedId == QStringLiteral("system.rfid.last_time"))
+            return qApp->property("tn_rfid_last_time");
+        if (normalizedId == QStringLiteral("system.rfid.last_error_text"))
+            return qApp->property("tn_rfid_last_error_text");
+        return QString();
+    }
+    static const QRegularExpression networkInterfacePattern(
+        QStringLiteral(
+            "^system\\.network\\.(ethernet1|ethernet2|wifi)\\."
+            "(enabled|mac_address|ip_address|subnet_mask|gateway)$"));
+    const QRegularExpressionMatch networkMatch =
+        networkInterfacePattern.match(normalizedId);
+    if (networkMatch.hasMatch())
+    {
+        const QNetworkInterface interface =
+            productNetworkInterface(networkMatch.captured(1));
+        const QString field = networkMatch.captured(2);
+        if (field == QStringLiteral("enabled"))
+        {
+            return interface.isValid()
+                && interface.flags().testFlag(QNetworkInterface::IsUp);
+        }
+        if (!interface.isValid())
+            return QString();
+        if (field == QStringLiteral("mac_address"))
+            return interface.hardwareAddress();
+        if (field == QStringLiteral("gateway"))
+            return interfaceDefaultGateway(interface.name());
+        for (const QNetworkAddressEntry& entry : interface.addressEntries())
+        {
+            if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol
+                || entry.ip().isLoopback())
+                continue;
+            return field == QStringLiteral("subnet_mask")
+                ? entry.netmask().toString()
+                : entry.ip().toString();
+        }
+        return QString();
+    }
+    if (normalizedId.startsWith(QStringLiteral("system.network.dns.")))
+    {
+        const QStringList dnsServers = systemDnsServers();
+        if (normalizedId == QStringLiteral("system.network.dns.enabled"))
+            return !dnsServers.isEmpty();
+        if (normalizedId == QStringLiteral("system.network.dns.ip1"))
+            return dnsServers.value(0);
+        if (normalizedId == QStringLiteral("system.network.dns.ip2"))
+            return dnsServers.value(1);
+    }
+    if (normalizedId.startsWith(QStringLiteral("system.storage.")))
+        return storageSystemVariableValue(normalizedId);
+    if (normalizedId.startsWith(QStringLiteral("system.print.normal."))
+        || normalizedId.startsWith(QStringLiteral("system.print.label.")))
+        return printSystemVariableValue(normalizedId);
+    if (normalizedId == QStringLiteral("system.device.count"))
+        return project == NULL
+            ? 0
+            : project->collectedDeviceRecords().size();
+    static const QRegularExpression deviceMonitorPattern(
+        QStringLiteral(
+            "^system\\.device\\[(\\d+)\\]\\."
+            "(id|name|driver_id|protocol|state|error_code|error_text|"
+            "retry_count|consecutive_abnormal_count)$"));
+    const QRegularExpressionMatch deviceMonitorMatch =
+        deviceMonitorPattern.match(normalizedId);
+    if (deviceMonitorMatch.hasMatch())
+    {
+        const int deviceIndex = deviceMonitorMatch.captured(1).toInt();
+        if (project == NULL
+            || deviceIndex < 0
+            || deviceIndex >= project->collectedDeviceRecords().size())
+            return QVariant();
+        const RuntimeCollectedDeviceRecord& device =
+            project->collectedDeviceRecords().at(deviceIndex);
+        const std::string deviceId = device.deviceId.trimmed().toStdString();
+        const QString field = deviceMonitorMatch.captured(2);
+        if (field == QStringLiteral("id"))
+            return device.deviceId.trimmed();
+        if (field == QStringLiteral("name"))
+        {
+            if (!device.description.trimmed().isEmpty()) return device.description.trimmed();
+            if (!device.deviceCode.trimmed().isEmpty()) return device.deviceCode.trimmed();
+            if (!device.deviceModelName.trimmed().isEmpty()) return device.deviceModelName.trimmed();
+            return device.deviceId.trimmed();
+        }
+        if (field == QStringLiteral("driver_id"))
+            return device.pluginFile.trimmed();
+        if (field == QStringLiteral("protocol"))
+        {
+            return !device.deviceModelCode.trimmed().isEmpty()
+                ? device.deviceModelCode.trimmed()
+                : device.commMode.trimmed();
+        }
+        if (!device.enabled)
+            return field == QStringLiteral("error_text")
+                ? QVariant(QStringLiteral("device_disabled")) : QVariant(0);
+        if (collectedIoService == NULL)
+            return field == QStringLiteral("error_text")
+                ? QVariant(QString())
+                : QVariant(0);
+        if (field == QStringLiteral("state"))
+            return collectedIoService->deviceSessionConnectionState(deviceId);
+        if (field == QStringLiteral("error_code"))
+            return collectedIoService->deviceSessionLastErrorCode(deviceId);
+        if (field == QStringLiteral("error_text"))
+            return collectedIoService->deviceSessionLastErrorText(deviceId);
+        if (field == QStringLiteral("retry_count"))
+            return collectedIoService->deviceSessionReconnectFailureCount(deviceId);
+        return collectedIoService->deviceSessionConsecutiveAbnormalCount(deviceId);
+    }
+    if (normalizedId.startsWith(QStringLiteral("system.recipe.")))
+    {
+        CRecipeRuntimeService* recipeService = registry == NULL
+            ? NULL
+            : static_cast<CRecipeRuntimeService*>(
+                  registry->service("recipe_runtime_service"));
+        const RuntimeRecipeSnapshot* snapshot = recipeService == NULL
+            ? NULL
+            : &recipeService->snapshot();
+        if (normalizedId == QStringLiteral("system.recipe.state"))
+            return recipeService != NULL && recipeService->isLoaded() ? 1 : 0;
+        if (normalizedId == QStringLiteral("system.recipe.count"))
+            return snapshot == NULL ? 0 : snapshot->definitions.size();
+
+        QString currentId;
+        QString currentName;
+        int currentIndex = -1;
+        if (snapshot != NULL)
+        {
+            for (int index = 0; index < snapshot->records.size(); ++index)
+            {
+                if (!snapshot->records.at(index).isSelected)
+                    continue;
+                currentId =
+                    QString::fromStdString(snapshot->records.at(index).recipeId);
+                currentIndex = index;
+                break;
+            }
+            if (currentId.isEmpty() && !snapshot->definitions.isEmpty())
+                currentId =
+                    QString::fromStdString(snapshot->definitions.first().recipeId);
+            for (const RuntimeRecipeDefinitionRecord& definition :
+                 snapshot->definitions)
+            {
+                if (QString::fromStdString(definition.recipeId) == currentId)
+                {
+                    currentName =
+                        QString::fromStdString(definition.recipeName);
+                    break;
+                }
+            }
+        }
+        if (normalizedId == QStringLiteral("system.recipe.current_id"))
+            return currentId;
+        if (normalizedId == QStringLiteral("system.recipe.current_name"))
+            return currentName;
+        if (normalizedId == QStringLiteral("system.recipe.current_index"))
+            return currentIndex;
+    }
+    if (normalizedId == QStringLiteral("system.variable.count"))
+        return project == NULL
+            ? 0
+            : project->collectedVariableRecords().size();
+    if (normalizedId == QStringLiteral("system.alarm.active_count"))
+        return eventService == NULL ? -1 : eventService->activeCount();
+    if (normalizedId == QStringLiteral("system.alarm.unack_count"))
+        return eventService == NULL ? -1 : eventService->unconfirmedCount();
+    if (normalizedId.startsWith(QStringLiteral("system.alarm.")))
+    {
+        std::vector<RuntimeEventLogRecord> activeRecords;
+        std::vector<RuntimeEventLogRecord> resolvedRecords;
+        if (eventService != NULL)
+        {
+            activeRecords = eventService->queryLogs(true);
+            resolvedRecords = eventService->queryLogs(false);
+        }
+
+        if (normalizedId == QStringLiteral("system.alarm.highest_severity"))
+        {
+            int highest = -1;
+            for (const RuntimeEventLogRecord& record : activeRecords)
+                highest = std::max(highest, record.level);
+            return highest;
+        }
+
+        RuntimeEventLogRecord latest;
+        bool hasLatest = false;
+        if (!activeRecords.empty())
+        {
+            latest = activeRecords.front();
+            hasLatest = true;
+        }
+        if (!resolvedRecords.empty()
+            && (!hasLatest
+                || resolvedRecords.front().eventTime > latest.eventTime))
+        {
+            latest = resolvedRecords.front();
+            hasLatest = true;
+        }
+        if (normalizedId == QStringLiteral("system.alarm.last_event.id"))
+            return hasLatest ? QVariant(latest.eventId) : QVariant(QString());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.text"))
+            return hasLatest
+                ? QVariant(latest.nativeText.trimmed().isEmpty()
+                      ? latest.eventName : latest.nativeText)
+                : QVariant(QString());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.severity"))
+            return hasLatest ? latest.level : -1;
+        if (normalizedId == QStringLiteral("system.alarm.last_event.time"))
+            return hasLatest
+                ? QVariant(QDateTime::fromString(
+                      latest.eventTime, Qt::ISODateWithMs))
+                : QVariant(QDateTime());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.source"))
+            return hasLatest ? QVariant(latest.objectId) : QVariant(QString());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.category"))
+            return hasLatest
+                ? QVariant(latest.eventTypeName) : QVariant(QString());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.current_value"))
+            return hasLatest ? QVariant(latest.nativeText) : QVariant(QString());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.limit_value"))
+            return hasLatest ? QVariant(latest.conditionValue) : QVariant(QString());
+        if (normalizedId == QStringLiteral("system.alarm.last_event.state"))
+            return hasLatest
+                ? (latest.handledAt.trimmed().isEmpty() ? 0 : 1) : -1;
+
+        static const QRegularExpression groupPattern(
+            QStringLiteral(
+                "^system\\.alarm\\.group\\[(\\d+)\\]\\."
+                "(active_count|unack_count|highest_severity)$"));
+        const QRegularExpressionMatch match =
+            groupPattern.match(normalizedId);
+        if (match.hasMatch())
+        {
+            if (eventService == NULL)
+                return -1;
+            const int eventTypeId = match.captured(1).toInt();
+            const std::vector<RuntimeEventLogRecord> groupRecords =
+                eventService->queryLogs(true, eventTypeId);
+            const QString field = match.captured(2);
+            if (field == QStringLiteral("active_count"))
+                return static_cast<int>(groupRecords.size());
+            int value = field == QStringLiteral("highest_severity") ? -1 : 0;
+            for (const RuntimeEventLogRecord& record : groupRecords)
+            {
+                if (field == QStringLiteral("unack_count"))
+                    value += record.handledAt.isEmpty() ? 1 : 0;
+                else
+                    value = std::max(value, record.level);
+            }
+            return value;
+        }
+    }
+    if (normalizedId == QStringLiteral("session.ui.current_page.id"))
+    {
+        const CRuntimePageHost* host =
+            kernel == NULL ? NULL : kernel->currentPageHost();
+        return host == NULL || host->page() == NULL
+            ? QVariant(QString())
+            : QVariant(QString::fromStdString(host->page()->uiCode()));
+    }
+    if (normalizedId == QStringLiteral("session.ui.current_page.name"))
+    {
+        const CRuntimePageHost* host =
+            kernel == NULL ? NULL : kernel->currentPageHost();
+        return host == NULL || host->page() == NULL
+            ? QVariant(QString())
+            : QVariant(QString::fromStdString(host->page()->pageName()));
+    }
+    if (normalizedId == QStringLiteral("session.ui.screen_saver.state")
+        || normalizedId == QStringLiteral("session.ui.screen_saver.timeout_min"))
+        return -1;
+    if (normalizedId == QStringLiteral("system.audio.volume_percent"))
+        return RuntimeAudioService::volumePercent();
+    if (normalizedId == QStringLiteral("system.audio.mute_state"))
+        return RuntimeAudioService::muted();
+    if (normalizedId == QStringLiteral("system.audio.enabled"))
+        return RuntimeAudioService::backendAvailable();
+    if (normalizedId == QStringLiteral("session.user.id"))
+        return RuntimeUserSession::currentUserId();
+    if (normalizedId == QStringLiteral("session.user.name"))
+        return RuntimeUserSession::currentUserName();
+    if (normalizedId == QStringLiteral("session.user.level"))
+        return RuntimeUserSession::currentRightLevel();
+    if (normalizedId == QStringLiteral("session.user.login_state"))
+        return !RuntimeUserSession::currentUserName().isEmpty();
+    if (normalizedId == QStringLiteral("session.user.login_time"))
+        return RuntimeUserSession::currentLoginTime();
+    if (normalizedId == QStringLiteral("session.user.idle_ms"))
+        return RuntimeUserSession::currentIdleMs();
+    if (normalizedId == QStringLiteral("session.language.code"))
+        return TranslationManager::instance().currentLanguage();
+    if (normalizedId == QStringLiteral("system.security.auto_logout_enabled"))
+        return RuntimeUserSession::autoLogoutEnabled();
+    if (normalizedId == QStringLiteral("system.security.auto_logout_minutes"))
+        return RuntimeUserSession::autoLogoutMinutes();
+
+    if (id == QStringLiteral("DATETIME")) return now.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    if (id == QStringLiteral("YEAR")) return now.date().year();
+    if (id == QStringLiteral("MONTH")) return now.date().month();
+    if (id == QStringLiteral("DAY")) return now.date().day();
+    if (id == QStringLiteral("HOUR")) return now.time().hour();
+    if (id == QStringLiteral("MINUTE")) return now.time().minute();
+    if (id == QStringLiteral("SECOND")) return now.time().second();
+    if (id == QStringLiteral("WEEK")) return now.date().weekNumber();
+    if (id == QStringLiteral("WEEKDAY")) return now.date().dayOfWeek();
+
+    if (id == QStringLiteral("USERNAME") || id == QStringLiteral("CURRENTUSER"))
+    {
+        return applicationPropertyIgnoreCase(QStringLiteral("currentUserName"));
+    }
+    if (id == QStringLiteral("USERLEVEL")
+        || id == QStringLiteral("ACCESSLEVEL"))
+    {
+        const QVariant rightLevel = applicationPropertyIgnoreCase(QStringLiteral("currentRightLevel"));
+        return rightLevel.isValid() ? rightLevel : QVariant(0);
+    }
+    if (id == QStringLiteral("LANGUAGE")) return TranslationManager::instance().currentLanguage();
+    if (id == QStringLiteral("VERSION")) return QCoreApplication::applicationVersion();
+    if (id == QStringLiteral("PROJECTNAME"))
+    {
+        const CRuntimeProject* project = CWidgetFactory::sharedProject();
+        return project == NULL ? QVariant(QString()) : QVariant(QString::fromStdString(project->projectName()));
+    }
+    if (id == QStringLiteral("STARTTIME"))
+    {
+        return runtimeStartDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    }
+    if (id == QStringLiteral("RUNTIME"))
+    {
+        return runtimeStartDateTime().secsTo(now);
+    }
+    if (id == QStringLiteral("RUNHOURS"))
+    {
+        return runtimeStartDateTime().secsTo(now) / 3600;
+    }
+
+    const QVariant directValue = applicationPropertyIgnoreCase(trimmedId);
+    if (directValue.isValid())
+    {
+        return directValue;
+    }
+    if (trimmedId.contains(QLatin1Char('.')))
+    {
+        return QVariant();
+    }
+    return QVariant(0);
+}
+
+std::string normalizedVariableId(const std::string& variableId)
+{
+    return QString::fromStdString(variableId).trimmed().toUpper().toStdString();
+}
+
+QString canonicalRecipeAddress(const QString& address)
+{
+    QString normalizedAddress = address.trimmed();
+    if (normalizedAddress.startsWith(QLatin1Char('.')))
+    {
+        normalizedAddress.prepend(QStringLiteral("RECIPE"));
+    }
+    else
+    {
+        const QStringList parts = normalizedAddress.split(
+            QLatin1Char('.'),
+            Qt::SkipEmptyParts);
+        const bool isCanonical =
+            parts.size() >= 4
+            && parts.first().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0;
+        if (!isCanonical)
+        {
+            normalizedAddress = QStringLiteral("RECIPE.%1").arg(normalizedAddress);
+        }
+    }
+    return normalizedAddress;
+}
+
+std::string normalizedVariableId(const QString& segment, const QString& address)
+{
+    const QString normalizedSegment = segment.trimmed().toUpper();
+    QString normalizedAddress = address.trimmed();
+    if (normalizedSegment == QStringLiteral("RECIPE"))
+    {
+        normalizedAddress = canonicalRecipeAddress(normalizedAddress);
+        return normalizedAddress.trimmed().toUpper().toStdString();
+    }
+
+    if (normalizedAddress.startsWith(normalizedSegment, Qt::CaseInsensitive))
+    {
+        return normalizedAddress.trimmed().toUpper().toStdString();
+    }
+
+    return QStringLiteral("%1%2")
+        .arg(normalizedSegment, normalizedAddress.trimmed().toUpper())
+        .toStdString();
+}
+
+std::string valueTypeForSegmentText(const QString& segment)
+{
+    if (segment == QStringLiteral("LB")
+        || segment == QStringLiteral("LW_BIT")
+        || segment == QStringLiteral("RW_BIT"))
+    {
+        return "bool";
+    }
+    return "variant";
+}
+
+QVariant defaultBindingValueForType(const QString& dataType)
+{
+    const QString normalized = dataType.trimmed().toUpper();
+    if (normalized == QStringLiteral("BOOL"))
+    {
+        return QVariant(false);
+    }
+    if (normalized == QStringLiteral("REAL32") || normalized == QStringLiteral("REAL64"))
+    {
+        return QVariant(0.0);
+    }
+    if (normalized == QStringLiteral("STRING") || normalized == QStringLiteral("RAW"))
+    {
+        return QVariant(QString());
+    }
+    return QVariant(static_cast<qlonglong>(0));
+}
+
+struct ExternalBindingDescriptor
+{
+    QString deviceId;
+    QString segment;
+    QString address;
+    QString dataType;
+    int dataLength = 0;
+    int bitStart = -1;
+};
+
+int externalBindingIntegerTypeBits(const QString& dataType)
+{
+    const QString type = dataType.trimmed().toUpper();
+    if (type == QStringLiteral("INT8") || type == QStringLiteral("UINT8")) return 8;
+    if (type == QStringLiteral("INT16") || type == QStringLiteral("UINT16")) return 16;
+    if (type == QStringLiteral("INT32") || type == QStringLiteral("UINT32")) return 32;
+    if (type == QStringLiteral("INT64") || type == QStringLiteral("UINT64")) return 64;
+    return 0;
+}
+
+bool extractExternalBitField(const ExternalBindingDescriptor& descriptor,
+                             const QVariant& rawValue, QVariant& outValue)
+{
+    if (descriptor.bitStart < 0)
+    {
+        outValue = rawValue;
+        return true;
+    }
+    const int width = descriptor.dataLength;
+    const int typeBits = externalBindingIntegerTypeBits(descriptor.dataType);
+    if (typeBits <= 0 || width <= 0 || descriptor.bitStart < 0
+        || descriptor.bitStart >= typeBits || width > typeBits - descriptor.bitStart)
+    {
+        return false;
+    }
+    bool ok = false;
+    qulonglong raw = rawValue.toULongLong(&ok);
+    if (!ok)
+    {
+        const qlonglong signedRaw = rawValue.toLongLong(&ok);
+        raw = static_cast<qulonglong>(signedRaw);
+    }
+    if (!ok) return false;
+    const qulonglong mask = width == 64
+        ? ~qulonglong(0) : ((qulonglong(1) << width) - 1);
+    const qulonglong projected = (raw >> descriptor.bitStart) & mask;
+    outValue = width == 1 ? QVariant(projected != 0)
+                          : QVariant::fromValue(projected);
+    return true;
+}
+
+bool isSystemVariableDescriptor(const ExternalBindingDescriptor& descriptor)
+{
+    return descriptor.deviceId.trimmed() == QStringLiteral("0")
+        && descriptor.segment.trimmed().compare(QStringLiteral("LSYSVAR"), Qt::CaseInsensitive) == 0;
+}
+
+bool isRecipeDescriptor(const ExternalBindingDescriptor& descriptor)
+{
+    return descriptor.deviceId.trimmed() == QStringLiteral("0")
+        && descriptor.segment.trimmed().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0;
+}
+
+QString buildExternalBindingVariableId(const ExternalBindingDescriptor& descriptor)
+{
+    const QString base = QStringLiteral("EXTERNAL:%1|%2|%3|%4|%5")
+        .arg(descriptor.deviceId.trimmed(),
+             descriptor.segment.trimmed(),
+             descriptor.address.trimmed(),
+             descriptor.dataType.trimmed().toUpper(),
+             QString::number(descriptor.dataLength));
+    return descriptor.bitStart >= 0
+        ? base + QStringLiteral("|%1").arg(descriptor.bitStart) : base;
+}
+
+bool parseExternalBindingVariableId(
+    const QString& rawText,
+    ExternalBindingDescriptor& outDescriptor)
+{
+    outDescriptor = ExternalBindingDescriptor();
+
+    const QString trimmedText = rawText.trimmed();
+    if (!trimmedText.startsWith(QStringLiteral("EXTERNAL:"), Qt::CaseInsensitive))
+    {
+        return false;
+    }
+
+    const QString payload = trimmedText.mid(QStringLiteral("EXTERNAL:").size()).trimmed();
+    const QStringList parts = payload.split(QLatin1Char('|'));
+    if (parts.size() != 5 && parts.size() != 6)
+    {
+        return false;
+    }
+
+    bool lengthOk = false;
+    const int dataLength = parts.at(4).trimmed().toInt(&lengthOk);
+    if (!lengthOk || dataLength <= 0)
+    {
+        return false;
+    }
+
+    outDescriptor.deviceId = parts.at(0).trimmed();
+    outDescriptor.segment = parts.at(1).trimmed();
+    outDescriptor.address = parts.at(2).trimmed();
+    outDescriptor.dataType = parts.at(3).trimmed().toUpper();
+    outDescriptor.dataLength = dataLength;
+    if (parts.size() == 6)
+    {
+        bool bitStartOk = false;
+        outDescriptor.bitStart = parts.at(5).trimmed().toInt(&bitStartOk);
+        const int typeBits = externalBindingIntegerTypeBits(outDescriptor.dataType);
+        if (!bitStartOk || typeBits <= 0 || outDescriptor.bitStart < 0
+            || outDescriptor.bitStart >= typeBits
+            || dataLength > typeBits - outDescriptor.bitStart) return false;
+    }
+    return !outDescriptor.deviceId.isEmpty()
+        && !outDescriptor.segment.isEmpty()
+        && !outDescriptor.address.isEmpty()
+        && !outDescriptor.dataType.isEmpty();
+}
+
+QVariantMap externalDescriptorAddressInfo(const ExternalBindingDescriptor& descriptor)
+{
+    QVariantMap addressInfo;
+    addressInfo.insert(QStringLiteral("deviceId"), descriptor.deviceId);
+    addressInfo.insert(QStringLiteral("segment"), descriptor.segment);
+    addressInfo.insert(QStringLiteral("address"), descriptor.address);
+    addressInfo.insert(QStringLiteral("type"), descriptor.dataType);
+    addressInfo.insert(QStringLiteral("length"), descriptor.dataLength);
+    addressInfo.insert(QStringLiteral("bitStart"), descriptor.bitStart);
+    return addressInfo;
+}
+
+std::vector<std::string> bindingLookupKeys(
+    const std::string& variableId,
+    CRuntimeServiceRegistry* serviceRegistry)
+{
+    std::vector<std::string> result;
+    QSet<QString> uniqueKeys;
+
+    const QString rawVariableId = QString::fromStdString(variableId).trimmed();
+    const QString primaryKey = QString::fromStdString(normalizedVariableId(variableId));
+    if (!primaryKey.isEmpty() && !uniqueKeys.contains(primaryKey))
+    {
+        uniqueKeys.insert(primaryKey);
+        result.push_back(primaryKey.toStdString());
+    }
+
+    ExternalBindingDescriptor descriptor;
+    if (!parseExternalBindingVariableId(rawVariableId, descriptor) || serviceRegistry == NULL)
+    {
+        return result;
+    }
+    if (descriptor.deviceId.trimmed() == QStringLiteral("0"))
+    {
+        const QString aliasKey = QString::fromStdString(normalizedVariableId(
+            descriptor.segment,
+            descriptor.address));
+        if (!aliasKey.isEmpty() && !uniqueKeys.contains(aliasKey))
+        {
+            uniqueKeys.insert(aliasKey);
+            result.push_back(aliasKey.toStdString());
+        }
+        return result;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        serviceRegistry->service("collected_variable_registry"));
+    if (registry == NULL)
+    {
+        return result;
+    }
+
+    RuntimeCollectedVariableRecord record;
+    if (!registry->findVariableByDeviceAddress(
+            descriptor.deviceId.trimmed().toStdString(),
+            descriptor.segment.trimmed().toStdString(),
+            descriptor.address.trimmed().toStdString(),
+            descriptor.dataType.trimmed().toStdString(),
+            descriptor.dataLength,
+            descriptor.bitStart,
+            record))
+    {
+        return result;
+    }
+
+    const QString aliasKey = QString::fromStdString(normalizedVariableId(
+        record.virtualSegment,
+        record.virtualAddress));
+    if (!aliasKey.isEmpty() && !uniqueKeys.contains(aliasKey))
+    {
+        uniqueKeys.insert(aliasKey);
+        result.push_back(aliasKey.toStdString());
+    }
+
+    return result;
+}
+
+std::vector<std::string> bindingRuntimeUniqueKeys(
+    const std::string& variableId,
+    CRuntimeServiceRegistry* serviceRegistry)
+{
+    std::vector<std::string> result;
+    const QString rawVariableId = QString::fromStdString(variableId).trimmed();
+    if (isSystemVariableAddress(rawVariableId))
+    {
+        return result;
+    }
+
+    ExternalBindingDescriptor systemVariableDescriptor;
+    if (parseExternalBindingVariableId(rawVariableId, systemVariableDescriptor)
+        && isSystemVariableDescriptor(systemVariableDescriptor))
+    {
+        return result;
+    }
+
+    if (serviceRegistry == NULL)
+    {
+        return result;
+    }
+
+    CVirtualPlcRuntime* virtualPlcRuntime = static_cast<CVirtualPlcRuntime*>(
+        serviceRegistry->service("virtual_plc_runtime"));
+    if (virtualPlcRuntime == NULL)
+    {
+        return result;
+    }
+
+    CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+        serviceRegistry->service("collected_variable_registry"));
+    if (registry != NULL)
+    {
+        RuntimeCollectedVariableRecord collectedRecord;
+        if (registry->findVariable(normalizedVariableId(variableId), collectedRecord))
+        {
+            const std::string uniqueKey = virtualPlcRuntime->buildUniqueKey(
+                collectedRecord.deviceId.trimmed().toStdString(),
+                collectedRecord.segment.trimmed().toStdString(),
+                collectedRecord.address.trimmed().toStdString(),
+                collectedRecord.dataType.trimmed().toStdString(),
+                collectedRecord.dataLength,
+                collectedRecord.bitStart);
+            if (!uniqueKey.empty())
+            {
+                result.push_back(uniqueKey);
+                return result;
+            }
+        }
+    }
+
+    ExternalBindingDescriptor descriptor;
+    if (!parseExternalBindingVariableId(rawVariableId, descriptor))
+    {
+        return result;
+    }
+
+    const std::string uniqueKey = virtualPlcRuntime->buildUniqueKey(
+        descriptor.deviceId.toStdString(),
+        descriptor.segment.toStdString(),
+        descriptor.address.toStdString(),
+        descriptor.dataType.toStdString(),
+        descriptor.dataLength,
+        descriptor.bitStart);
+    if (!uniqueKey.empty())
+    {
+        result.push_back(uniqueKey);
+    }
+    return result;
+}
+
+bool resolveVirtualPlcParts(
+    const QString& rawText,
+    QString& outSegment,
+    QString& outAddress)
+{
+    const QString trimmedText = rawText.trimmed();
+    if (trimmedText.startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive))
+    {
+        outSegment = QStringLiteral("RECIPE");
+        outAddress = trimmedText;
+        return true;
+    }
+
+    const QString upperText = trimmedText.toUpper();
+    if (upperText.size() < 3)
+    {
+        return false;
+    }
+
+    static const QStringList localSegments = {
+        QStringLiteral("LW_BIT"),
+        QStringLiteral("RW_BIT"),
+        QStringLiteral("LB"),
+        QStringLiteral("LW"),
+        QStringLiteral("RW")
+    };
+    QString segment;
+    for (const QString& candidate : localSegments)
+    {
+        if (upperText.startsWith(candidate))
+        {
+            segment = candidate;
+            break;
+        }
+    }
+    if (segment.isEmpty())
+    {
+        return false;
+    }
+
+    const QString address = trimmedText.mid(segment.size()).trimmed();
+    if (address.isEmpty())
+    {
+        return false;
+    }
+
+    outSegment = segment;
+    outAddress = address.toUpper();
+    return true;
+}
+
+bool bindingTraceEnabled()
+{
+    const QString rawValue = qEnvironmentVariable("TN_APP_V2_UI_IO_TRACE_LOG").trimmed();
+    if (rawValue.isEmpty())
+    {
+        return true;
+    }
+
+    const QString normalizedValue = rawValue.toLower();
+    return normalizedValue != QStringLiteral("0")
+        && normalizedValue != QStringLiteral("false")
+        && normalizedValue != QStringLiteral("off")
+        && normalizedValue != QStringLiteral("no");
+}
+
+bool runtimeBindingDebugEnabled()
+{
+    const QString rawValue = qEnvironmentVariable("TN_APP_V2_RUNTIME_BINDING_DEBUG").trimmed();
+    if (rawValue.isEmpty())
+    {
+        return false;
+    }
+
+    const QString normalizedValue = rawValue.toLower();
+    return normalizedValue != QStringLiteral("0")
+        && normalizedValue != QStringLiteral("false")
+        && normalizedValue != QStringLiteral("off")
+        && normalizedValue != QStringLiteral("no");
+}
+
+void bindingTraceLog(const QString& message)
+{
+    if (!qEnvironmentVariableIsSet("TN_APP_V2_BINDING_TRACE"))
+    {
+        return;
+    }
+
+    QFile file(QDir::temp().filePath(QStringLiteral("tn_app_v2-binding-trace.log")));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+    {
+        QTextStream(&file) << QDateTime::currentDateTime().toString(Qt::ISODateWithMs)
+                           << QStringLiteral(" | ") << message << Qt::endl;
+    }
+}
+
+}
+
+QVariant runtimeSystemVariableValue(const QString& variableId)
+{
+    return systemVariableValue(variableId);
+}
+
+CBindingService::CBindingService(QObject* parent)
+    : QObject(parent)
+    , m_pServiceRegistry(NULL)
+    , m_pBindingBatchTimer(NULL)
+    , m_pSystemVariableRefreshTimer(NULL)
+    , m_bBindingInited(false)
+    , m_bVirtualPlcConnected(false)
+{
+}
+
+CBindingService::~CBindingService()
+{
+    shutdownBindingService();
+}
+
+bool CBindingService::initBindingService()
+{
+    m_sLastError.clear();
+    if (m_pBindingBatchTimer == NULL)
+    {
+        m_pBindingBatchTimer = new QTimer(this);
+        m_pBindingBatchTimer->setSingleShot(true);
+        m_pBindingBatchTimer->setInterval(kBindingBatchIntervalMs);
+        QObject::connect(
+            m_pBindingBatchTimer,
+            &QTimer::timeout,
+            this,
+            &CBindingService::flushPendingBindingResults);
+    }
+    else
+    {
+        m_pBindingBatchTimer->stop();
+    }
+    if (m_pSystemVariableRefreshTimer == NULL)
+    {
+        m_pSystemVariableRefreshTimer = new QTimer(this);
+        m_pSystemVariableRefreshTimer->setInterval(kSystemVariableRefreshIntervalMs);
+        QObject::connect(
+            m_pSystemVariableRefreshTimer,
+            &QTimer::timeout,
+            this,
+            &CBindingService::refreshSystemVariableBindings);
+    }
+    else
+    {
+        m_pSystemVariableRefreshTimer->stop();
+    }
+    m_mapPageHosts.clear();
+    m_mapBindings.clear();
+    m_mapBindingResults.clear();
+    m_mapPageSubscribedKeys.clear();
+    m_mapPageVarConsumerMap.clear();
+    m_mapPageInstanceBindings.clear();
+    m_mapWidgetBindings.clear();
+    m_mapVariableBindings.clear();
+    m_bVirtualPlcConnected = false;
+    m_bBindingInited = true;
+    if (qApp != NULL)
+        qApp->setProperty("tnBindingService", QVariant::fromValue(static_cast<QObject*>(this)));
+    return true;
+}
+
+bool CBindingService::shutdownBindingService()
+{
+    m_sLastError.clear();
+    if (m_pBindingBatchTimer != NULL)
+    {
+        m_pBindingBatchTimer->stop();
+    }
+    if (m_pSystemVariableRefreshTimer != NULL)
+    {
+        m_pSystemVariableRefreshTimer->stop();
+    }
+    m_mapPageHosts.clear();
+    m_mapBindings.clear();
+    m_mapBindingResults.clear();
+    m_mapPageSubscribedKeys.clear();
+    m_mapPageVarConsumerMap.clear();
+    m_mapPageInstanceBindings.clear();
+    m_mapWidgetBindings.clear();
+    m_mapVariableBindings.clear();
+    m_bBindingInited = false;
+    m_bVirtualPlcConnected = false;
+    if (qApp != NULL
+        && qApp->property("tnBindingService").value<QObject*>() == this)
+        qApp->setProperty("tnBindingService", QVariant());
+    return true;
+}
+
+void CBindingService::setServiceRegistry(CRuntimeServiceRegistry* serviceRegistry)
+{
+    m_pServiceRegistry = serviceRegistry;
+}
+
+bool CBindingService::registerPageBindings(
+    const std::string& pageInstanceId,
+    const CRuntimePage& page)
+{
+    m_sLastError.clear();
+
+    if (!m_bBindingInited)
+    {
+        m_sLastError = "binding_service_not_inited";
+        return false;
+    }
+
+    if (pageInstanceId.empty())
+    {
+        m_sLastError = "empty_page_instance_id";
+        return false;
+    }
+
+    if (!ensureVirtualPlcConnection())
+    {
+        return false;
+    }
+
+    bindingTraceLog(QStringLiteral("registerPageBindings | pageInstanceId=%1 bindingCount=%2")
+        .arg(QString::fromStdString(pageInstanceId))
+        .arg(page.bindings().size()));
+
+    removePageInstanceBindings(pageInstanceId);
+
+    const std::vector<CRuntimeBinding> bindings = page.bindings();
+    for (std::size_t i = 0; i < bindings.size(); ++i)
+    {
+        const std::string widgetId = bindings[i].controlId();
+        if (page.widget(widgetId) == NULL)
+        {
+            m_sLastError = "binding_widget_not_found";
+            removePageInstanceBindings(pageInstanceId);
+            return false;
+        }
+
+        if (!registerWidgetBinding(pageInstanceId, widgetId, bindings[i]))
+        {
+            removePageInstanceBindings(pageInstanceId);
+            return false;
+        }
+    }
+
+    if (m_pServiceRegistry != NULL)
+    {
+        CVirtualPlcRuntime* virtualPlcRuntime = static_cast<CVirtualPlcRuntime*>(
+            m_pServiceRegistry->service("virtual_plc_runtime"));
+        CCollectedIoRuntimeService* collectedRuntimeService = static_cast<CCollectedIoRuntimeService*>(
+            m_pServiceRegistry->service("collected_io_runtime_service"));
+        std::vector<std::string> runtimeUniqueKeys;
+        if (virtualPlcRuntime != NULL)
+        {
+            for (std::size_t i = 0; i < bindings.size(); ++i)
+            {
+                const std::vector<std::string> bindingKeys =
+                    bindingRuntimeUniqueKeys(bindings[i].variableId(), m_pServiceRegistry);
+                runtimeUniqueKeys.insert(runtimeUniqueKeys.end(), bindingKeys.begin(), bindingKeys.end());
+            }
+            if (!virtualPlcRuntime->updatePageSubscriptions(pageInstanceId, runtimeUniqueKeys))
+            {
+                m_sLastError = "virtual_plc_runtime_update_page_subscriptions_failed";
+                removePageInstanceBindings(pageInstanceId);
+                return false;
+            }
+        }
+        if (collectedRuntimeService != NULL && !collectedRuntimeService->syncActiveVariablesFromRuntime())
+        {
+            m_sLastError = collectedRuntimeService->lastError();
+            removePageInstanceBindings(pageInstanceId);
+            return false;
+        }
+    }
+
+    updateSystemVariableRefreshTimer();
+    return true;
+}
+
+bool CBindingService::registerWidgetBinding(
+    const std::string& pageInstanceId,
+    const std::string& widgetId,
+    const CRuntimeBinding& binding)
+{
+    m_sLastError.clear();
+
+    if (!m_bBindingInited)
+    {
+        m_sLastError = "binding_service_not_inited";
+        return false;
+    }
+
+    if (pageInstanceId.empty())
+    {
+        m_sLastError = "empty_page_instance_id";
+        return false;
+    }
+
+    const std::string targetWidgetId = widgetId.empty() ? binding.controlId() : widgetId;
+    if (targetWidgetId.empty())
+    {
+        m_sLastError = "empty_widget_id";
+        return false;
+    }
+
+    if (binding.propertyName().empty())
+    {
+        m_sLastError = "empty_binding_property";
+        return false;
+    }
+
+    if (binding.variableId().empty())
+    {
+        m_sLastError = "empty_binding_variable";
+        return false;
+    }
+
+    const std::string key = bindingKey(pageInstanceId, targetWidgetId, binding.propertyName());
+    const std::string routeKey = widgetRouteKey(pageInstanceId, targetWidgetId);
+    const std::vector<std::string> variableKeys =
+        bindingLookupKeys(binding.variableId(), m_pServiceRegistry);
+    const std::vector<std::string> runtimeUniqueKeys =
+        bindingRuntimeUniqueKeys(binding.variableId(), m_pServiceRegistry);
+
+    m_mapBindings[key] = binding;
+    m_mapPageInstanceBindings.insert(std::make_pair(pageInstanceId, key));
+    m_mapWidgetBindings.insert(std::make_pair(routeKey, key));
+    for (std::size_t i = 0; i < variableKeys.size(); ++i)
+    {
+        m_mapVariableBindings.insert(std::make_pair(variableKeys[i], key));
+    }
+    addBindingToPageMaps(pageInstanceId, key, runtimeUniqueKeys);
+    updateSystemVariableRefreshTimer();
+    return true;
+}
+
+bool CBindingService::registerPageHost(
+    const std::string& pageInstanceId,
+    CRuntimePageHost* pageHost)
+{
+    m_sLastError.clear();
+
+    if (pageInstanceId.empty())
+    {
+        m_sLastError = "empty_page_instance_id";
+        return false;
+    }
+
+    if (pageHost == NULL)
+    {
+        m_sLastError = "page_host_null";
+        return false;
+    }
+
+    m_mapPageHosts[pageInstanceId] = pageHost;
+    std::vector<CRuntimeBindingResult> initialResults;
+    if (!evaluatePageBindings(pageInstanceId, initialResults))
+    {
+        m_mapPageHosts.erase(pageInstanceId);
+        return false;
+    }
+    dispatchBindingResults(pageInstanceId, initialResults);
+    return true;
+}
+
+bool CBindingService::removePageHost(const std::string& pageInstanceId)
+{
+    if (!pageInstanceId.empty())
+    {
+        m_mapPageHosts.erase(pageInstanceId);
+    }
+    return true;
+}
+
+CRuntimePageHost* CBindingService::pageHostByName(const std::string& pageName) const
+{
+    const QString expectedName = QString::fromStdString(pageName).trimmed();
+    if (expectedName.isEmpty())
+    {
+        return NULL;
+    }
+
+    for (std::map<std::string, CRuntimePageHost*>::const_iterator it = m_mapPageHosts.begin();
+         it != m_mapPageHosts.end(); ++it)
+    {
+        CRuntimePageHost* pageHost = it->second;
+        if (QString::fromStdString(it->first).trimmed() == expectedName)
+        {
+            return pageHost;
+        }
+        if (pageHost == NULL || pageHost->page() == NULL)
+        {
+            continue;
+        }
+        const CRuntimePage* page = pageHost->page();
+        if (QString::fromStdString(page->uiCode()).trimmed() == expectedName
+            || QString::fromStdString(page->pageName()).trimmed() == expectedName)
+        {
+            return pageHost;
+        }
+    }
+    return NULL;
+}
+
+bool CBindingService::hasPageHost(const std::string& pageInstanceId) const
+{
+    return !pageInstanceId.empty()
+        && m_mapPageHosts.find(pageInstanceId) != m_mapPageHosts.end();
+}
+
+bool CBindingService::removePageInstanceBindings(const std::string& pageInstanceId)
+{
+    m_sLastError.clear();
+
+    if (pageInstanceId.empty())
+    {
+        return true;
+    }
+
+    if (m_pServiceRegistry != NULL)
+    {
+        CVirtualPlcRuntime* virtualPlcRuntime = static_cast<CVirtualPlcRuntime*>(
+            m_pServiceRegistry->service("virtual_plc_runtime"));
+        CCollectedIoRuntimeService* collectedRuntimeService = static_cast<CCollectedIoRuntimeService*>(
+            m_pServiceRegistry->service("collected_io_runtime_service"));
+        if (virtualPlcRuntime != NULL)
+        {
+            virtualPlcRuntime->unregisterPage(pageInstanceId);
+        }
+        if (collectedRuntimeService != NULL)
+        {
+            collectedRuntimeService->syncActiveVariablesFromRuntime();
+        }
+    }
+
+    removePageHost(pageInstanceId);
+
+    std::pair<
+        std::multimap<std::string, std::string>::iterator,
+        std::multimap<std::string, std::string>::iterator> pageRange =
+        m_mapPageInstanceBindings.equal_range(pageInstanceId);
+    for (std::multimap<std::string, std::string>::iterator it = pageRange.first;
+         it != pageRange.second;
+         ++it)
+    {
+        const std::map<std::string, CRuntimeBinding>::iterator bindingIt = m_mapBindings.find(it->second);
+        if (bindingIt != m_mapBindings.end())
+        {
+            const std::vector<std::string> variableKeys =
+                bindingLookupKeys(bindingIt->second.variableId(), m_pServiceRegistry);
+            const std::vector<std::string> runtimeUniqueKeys =
+                bindingRuntimeUniqueKeys(bindingIt->second.variableId(), m_pServiceRegistry);
+            removeBindingFromPageMaps(pageInstanceId, it->second, runtimeUniqueKeys);
+            for (std::multimap<std::string, std::string>::iterator variableIt = m_mapVariableBindings.begin();
+                 variableIt != m_mapVariableBindings.end();)
+            {
+                if (variableIt->second == it->second
+                    && std::find(variableKeys.begin(), variableKeys.end(), variableIt->first) != variableKeys.end())
+                {
+                    variableIt = m_mapVariableBindings.erase(variableIt);
+                }
+                else
+                {
+                    ++variableIt;
+                }
+            }
+        }
+
+        m_mapBindings.erase(it->second);
+        m_mapBindingResults.erase(it->second);
+
+        for (std::multimap<std::string, std::string>::iterator widgetIt = m_mapWidgetBindings.begin();
+             widgetIt != m_mapWidgetBindings.end();)
+        {
+            if (widgetIt->second == it->second)
+            {
+                widgetIt = m_mapWidgetBindings.erase(widgetIt);
+            }
+            else
+            {
+                ++widgetIt;
+            }
+        }
+    }
+
+    m_mapPageInstanceBindings.erase(pageRange.first, pageRange.second);
+    m_mapPageSubscribedKeys.erase(pageInstanceId);
+    m_mapPageVarConsumerMap.erase(pageInstanceId);
+    updateSystemVariableRefreshTimer();
+    return true;
+}
+
+bool CBindingService::removeWidgetBindings(
+    const std::string& pageInstanceId,
+    const std::string& widgetId)
+{
+    m_sLastError.clear();
+
+    if (pageInstanceId.empty() || widgetId.empty())
+    {
+        return true;
+    }
+
+    const std::string routeKey = widgetRouteKey(pageInstanceId, widgetId);
+    std::pair<
+        std::multimap<std::string, std::string>::iterator,
+        std::multimap<std::string, std::string>::iterator> widgetRange =
+        m_mapWidgetBindings.equal_range(routeKey);
+    for (std::multimap<std::string, std::string>::iterator it = widgetRange.first;
+         it != widgetRange.second;
+         ++it)
+    {
+        const std::map<std::string, CRuntimeBinding>::iterator bindingIt = m_mapBindings.find(it->second);
+        if (bindingIt != m_mapBindings.end())
+        {
+            const std::vector<std::string> variableKeys =
+                bindingLookupKeys(bindingIt->second.variableId(), m_pServiceRegistry);
+            const std::vector<std::string> runtimeUniqueKeys =
+                bindingRuntimeUniqueKeys(bindingIt->second.variableId(), m_pServiceRegistry);
+            removeBindingFromPageMaps(pageInstanceId, it->second, runtimeUniqueKeys);
+            for (std::multimap<std::string, std::string>::iterator variableIt = m_mapVariableBindings.begin();
+                 variableIt != m_mapVariableBindings.end();)
+            {
+                if (variableIt->second == it->second
+                    && std::find(variableKeys.begin(), variableKeys.end(), variableIt->first) != variableKeys.end())
+                {
+                    variableIt = m_mapVariableBindings.erase(variableIt);
+                }
+                else
+                {
+                    ++variableIt;
+                }
+            }
+        }
+
+        m_mapBindings.erase(it->second);
+        m_mapBindingResults.erase(it->second);
+
+        for (std::multimap<std::string, std::string>::iterator pageIt = m_mapPageInstanceBindings.begin();
+             pageIt != m_mapPageInstanceBindings.end();)
+        {
+            if (pageIt->second == it->second)
+            {
+                pageIt = m_mapPageInstanceBindings.erase(pageIt);
+            }
+            else
+            {
+                ++pageIt;
+            }
+        }
+    }
+
+    m_mapWidgetBindings.erase(widgetRange.first, widgetRange.second);
+    updateSystemVariableRefreshTimer();
+    return true;
+}
+
+bool CBindingService::evaluatePageBindings(
+    const std::string& pageInstanceId,
+    std::vector<CRuntimeBindingResult>& outResults)
+{
+    m_sLastError.clear();
+    outResults.clear();
+
+    if (!m_bBindingInited)
+    {
+        m_sLastError = "binding_service_not_inited";
+        return false;
+    }
+
+    if (pageInstanceId.empty())
+    {
+        m_sLastError = "empty_page_instance_id";
+        return false;
+    }
+
+    const std::pair<
+        std::multimap<std::string, std::string>::iterator,
+        std::multimap<std::string, std::string>::iterator> pageRange =
+        m_mapPageInstanceBindings.equal_range(pageInstanceId);
+    QStringList bindingErrors;
+    int bindingErrorCount = 0;
+    for (std::multimap<std::string, std::string>::iterator it = pageRange.first;
+         it != pageRange.second;
+         ++it)
+    {
+        CRuntimeBindingResult result;
+        if (!buildBindingResult(pageInstanceId, it->second, result))
+        {
+            ++bindingErrorCount;
+            if (bindingErrors.size() < 5)
+            {
+                const std::map<std::string, CRuntimeBinding>::const_iterator bindingIt =
+                    m_mapBindings.find(it->second);
+                const QString variableId = bindingIt == m_mapBindings.end()
+                    ? QString::fromStdString(it->second)
+                    : QString::fromStdString(bindingIt->second.variableId());
+                bindingErrors.push_back(
+                    QStringLiteral("%1: %2")
+                        .arg(variableId, QString::fromStdString(m_sLastError)));
+            }
+            continue;
+        }
+
+        if (result.isFallbackValue()
+            && result.diagnosticSummary() == "runtime_address_value_missing")
+        {
+            continue;
+        }
+
+        m_mapBindingResults[it->second] = result;
+        outResults.push_back(result);
+    }
+
+    if (bindingErrorCount > 0)
+    {
+        if (bindingErrorCount > bindingErrors.size())
+        {
+            bindingErrors.push_back(
+                QStringLiteral("... (+%1)")
+                    .arg(bindingErrorCount - bindingErrors.size()));
+        }
+        m_sLastError = QStringLiteral("binding_read_failed | %1")
+                           .arg(bindingErrors.join(QStringLiteral("; ")))
+                           .toStdString();
+    }
+    return true;
+}
+
+std::vector<CRuntimeBindingResult> CBindingService::bindingResultsForPageInstance(
+    const std::string& pageInstanceId) const
+{
+    std::vector<CRuntimeBindingResult> results;
+
+    const std::pair<
+        std::multimap<std::string, std::string>::const_iterator,
+        std::multimap<std::string, std::string>::const_iterator> pageRange =
+        m_mapPageInstanceBindings.equal_range(pageInstanceId);
+    for (std::multimap<std::string, std::string>::const_iterator it = pageRange.first;
+         it != pageRange.second;
+         ++it)
+    {
+        const std::map<std::string, CRuntimeBindingResult>::const_iterator resultIt =
+            m_mapBindingResults.find(it->second);
+        if (resultIt != m_mapBindingResults.end())
+        {
+            results.push_back(resultIt->second);
+        }
+    }
+
+    return results;
+}
+
+bool CBindingService::hasPageInstanceBindings(const std::string& pageInstanceId) const
+{
+    return m_mapPageInstanceBindings.find(pageInstanceId) != m_mapPageInstanceBindings.end();
+}
+
+std::size_t CBindingService::bindingCountForPageInstance(const std::string& pageInstanceId) const
+{
+    std::size_t count = 0;
+    const std::pair<
+        std::multimap<std::string, std::string>::const_iterator,
+        std::multimap<std::string, std::string>::const_iterator> pageRange =
+        m_mapPageInstanceBindings.equal_range(pageInstanceId);
+    for (std::multimap<std::string, std::string>::const_iterator it = pageRange.first;
+         it != pageRange.second;
+         ++it)
+    {
+        ++count;
+    }
+
+    return count;
+}
+
+std::string CBindingService::lastError() const
+{
+    return m_sLastError;
+}
+
+bool CBindingService::buildBindingResult(
+    const std::string& pageInstanceId,
+    const std::string& bindingKeyText,
+    CRuntimeBindingResult& outResult)
+{
+    if (m_pServiceRegistry == NULL)
+    {
+        m_sLastError = "service_registry_not_ready";
+        return false;
+    }
+
+    const std::map<std::string, CRuntimeBinding>::iterator bindingIt =
+        m_mapBindings.find(bindingKeyText);
+    if (bindingIt == m_mapBindings.end())
+    {
+        m_sLastError = "binding_not_found";
+        return false;
+    }
+
+    CRuntimeVariableResult variableResult;
+    variableResult.reset();
+    variableResult.setSourceKey(bindingIt->second.variableId());
+    variableResult.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+    variableResult.setRetainValue(false);
+
+    const QString rawVariableId = QString::fromStdString(bindingIt->second.variableId()).trimmed();
+    ExternalBindingDescriptor externalDescriptor;
+    const bool hasExternalDescriptor = parseExternalBindingVariableId(rawVariableId, externalDescriptor);
+    const bool isExternalSystemVariable = hasExternalDescriptor
+        && isSystemVariableDescriptor(externalDescriptor);
+    const bool isExternalRecipe = hasExternalDescriptor
+        && isRecipeDescriptor(externalDescriptor);
+    QString systemVariableId;
+    if (isSystemVariableAddress(rawVariableId) || isExternalSystemVariable)
+    {
+        if (isExternalSystemVariable)
+        {
+            systemVariableId = externalDescriptor.address.trimmed();
+        }
+        else if (!parseSystemVariableAddress(rawVariableId, systemVariableId))
+        {
+            m_sLastError = "system_variable_id_missing";
+            return false;
+        }
+
+        if (systemVariableId.isEmpty())
+        {
+            m_sLastError = "system_variable_id_missing";
+            return false;
+        }
+
+        variableResult.setSourceType("system_variable");
+        variableResult.setDeviceId(0);
+        variableResult.setSegment("LSYSVAR");
+        variableResult.setAddress(systemVariableId.toStdString());
+        variableResult.setValueType("variant");
+        variableResult.setValue(systemVariableValue(systemVariableId));
+        variableResult.setQuality(kRuntimeValueQualityGood);
+        variableResult.setDiagnosticSummary("");
+    }
+    else if (isExternalRecipe
+             || rawVariableId.startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive))
+    {
+        const QString recipeVariableId = isExternalRecipe
+            ? canonicalRecipeAddress(externalDescriptor.address)
+            : rawVariableId;
+        CRecipeRuntimeService* recipeRuntimeService = static_cast<CRecipeRuntimeService*>(
+            m_pServiceRegistry->service("recipe_runtime_service"));
+        if (recipeRuntimeService == NULL)
+        {
+            m_sLastError = "recipe_runtime_service_not_ready";
+            return false;
+        }
+
+        RuntimeRecipeFieldEntry recipeEntry;
+        if (!recipeRuntimeService->resolveField(recipeVariableId.toStdString(), recipeEntry))
+        {
+            m_sLastError = recipeRuntimeService->lastError();
+            if (m_sLastError.empty())
+            {
+                m_sLastError = "recipe_runtime_field_not_found";
+            }
+            return false;
+        }
+
+        variableResult.setSourceType("recipe");
+        variableResult.setDeviceId(0);
+        variableResult.setSegment("RECIPE");
+        variableResult.setAddress(recipeEntry.canonicalAddress);
+        variableResult.setValueType(recipeEntry.dataType.empty() ? "variant" : recipeEntry.dataType);
+        variableResult.setValue(recipeEntry.value);
+        variableResult.setQuality(kRuntimeValueQualityGood);
+        variableResult.setDiagnosticSummary("");
+    }
+    else if (hasExternalDescriptor)
+    {
+        if (externalDescriptor.deviceId.trimmed() == QStringLiteral("0"))
+        {
+            CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+                m_pServiceRegistry->service("virtual_plc_service"));
+            if (virtualPlcService == NULL)
+            {
+                m_sLastError = "virtual_plc_service_not_ready";
+                return false;
+            }
+
+            QVariant value;
+            const QVariantMap localAddress{
+                {QStringLiteral("deviceId"), QStringLiteral("0")},
+                {QStringLiteral("segment"), externalDescriptor.segment},
+                {QStringLiteral("address"), externalDescriptor.address},
+                {QStringLiteral("type"), externalDescriptor.dataType},
+                {QStringLiteral("length"), externalDescriptor.bitStart >= 0
+                                               ? 1 : externalDescriptor.dataLength},
+                {QStringLiteral("bitStart"), -1}};
+            std::string simulationSegment;
+            std::string simulationAddress;
+            const bool simulationValue = virtualPlcService->simulationEnabled()
+                && virtualPlcService->resolveSimulationAddress(
+                    (externalDescriptor.segment + externalDescriptor.address).toUpper().toStdString(),
+                    simulationSegment, simulationAddress, NULL);
+            if (!(simulationValue
+                      ? virtualPlcService->readValue(externalDescriptor.segment.toStdString(),
+                                                    externalDescriptor.address.toStdString(), value)
+                      : virtualPlcService->readRuntimeAddress(localAddress, value)))
+            {
+                m_sLastError = virtualPlcService->lastError();
+                if (m_sLastError.empty())
+                {
+                    m_sLastError = "virtual_plc_read_failed";
+                }
+                return false;
+            }
+            QVariant extractedValue;
+            if (!extractExternalBitField(externalDescriptor, value, extractedValue)) {
+                m_sLastError = "binding_bit_field_invalid";
+                return false;
+            }
+            variableResult.setSourceType("virtual_plc");
+            variableResult.setDeviceId(0);
+            variableResult.setSegment(externalDescriptor.segment.toStdString());
+            variableResult.setAddress(externalDescriptor.address.toStdString());
+            variableResult.setValueType(externalDescriptor.dataType.toStdString());
+            variableResult.setValue(extractedValue);
+            variableResult.setQuality(kRuntimeValueQualityGood);
+            variableResult.setDiagnosticSummary("");
+        }
+        else
+        {
+        CVirtualPlcRuntime* virtualPlcRuntime = static_cast<CVirtualPlcRuntime*>(
+            m_pServiceRegistry->service("virtual_plc_runtime"));
+        if (virtualPlcRuntime == NULL)
+        {
+            m_sLastError = "virtual_plc_runtime_not_ready";
+            return false;
+        }
+
+        std::string uniqueKey;
+        CCollectedVariableRegistry* registry = static_cast<CCollectedVariableRegistry*>(
+            m_pServiceRegistry->service("collected_variable_registry"));
+        RuntimeCollectedVariableRecord collectedRecord;
+        if (registry != NULL && registry->findVariableByDeviceAddress(
+                externalDescriptor.deviceId.trimmed().toStdString(),
+                externalDescriptor.segment.trimmed().toStdString(),
+                externalDescriptor.address.trimmed().toStdString(),
+                externalDescriptor.dataType.trimmed().toStdString(),
+                externalDescriptor.dataLength,
+                externalDescriptor.bitStart,
+                collectedRecord))
+        {
+            uniqueKey = virtualPlcRuntime->buildUniqueKey(
+                collectedRecord.deviceId.trimmed().toStdString(),
+                collectedRecord.segment.trimmed().toStdString(),
+                collectedRecord.address.trimmed().toStdString(),
+                collectedRecord.dataType.trimmed().toStdString(),
+                collectedRecord.dataLength,
+                collectedRecord.bitStart);
+        }
+        if (uniqueKey.empty())
+        {
+            uniqueKey = virtualPlcRuntime->buildUniqueKey(
+                externalDescriptor.deviceId.toStdString(),
+                externalDescriptor.segment.toStdString(),
+                externalDescriptor.address.toStdString(),
+                externalDescriptor.dataType.toStdString(),
+                externalDescriptor.dataLength,
+                externalDescriptor.bitStart);
+        }
+        const RuntimeReadResult readResult = virtualPlcRuntime->readValueOther(uniqueKey);
+        if (!readResult.found)
+        {
+            if (runtimeBindingDebugEnabled())
+            {
+                qWarning().noquote()
+                    << QStringLiteral("binding external fallback | page=%1 widget=%2 property=%3 variableId=%4 reason=runtime_address_value_missing")
+                           .arg(QString::fromStdString(pageInstanceId),
+                                QString::fromStdString(bindingIt->second.controlId()),
+                                QString::fromStdString(bindingIt->second.propertyName()),
+                                rawVariableId);
+            }
+            variableResult.setSourceType("external_device");
+            variableResult.setDeviceId(0);
+            variableResult.setSegment(externalDescriptor.segment.toStdString());
+            variableResult.setAddress(externalDescriptor.address.toStdString());
+            variableResult.setValueType(externalDescriptor.dataType.toStdString());
+            variableResult.setValue(defaultBindingValueForType(externalDescriptor.dataType));
+            variableResult.setQuality(kRuntimeValueQualityUncertain);
+            variableResult.setDiagnosticSummary("runtime_address_value_missing");
+
+            outResult.reset();
+            outResult.setBindingId(bindingKeyText);
+            outResult.setPageInstanceId(pageInstanceId);
+            outResult.setWidgetId(bindingIt->second.controlId());
+            outResult.setPropertyName(bindingIt->second.propertyName());
+            outResult.setVariableId(bindingIt->second.variableId());
+            outResult.setFallbackValue(true);
+            outResult.setDiagnosticSummary("runtime_address_value_missing");
+            outResult.setVariableResult(variableResult);
+            return true;
+        }
+
+        variableResult.setSourceType("external_device");
+        variableResult.setDeviceId(0);
+        variableResult.setSegment(externalDescriptor.segment.toStdString());
+        variableResult.setAddress(externalDescriptor.address.toStdString());
+        variableResult.setValueType(externalDescriptor.dataType.toStdString());
+        variableResult.setTimestamp(readResult.lastSampleTimeMs);
+        if (!readResult.hasSampledSuccess)
+        {
+            variableResult.setValue(QVariant());
+            variableResult.setQuality(kRuntimeValueQualityBad);
+            variableResult.setDiagnosticSummary("runtime_address_read_timeout");
+        }
+        else
+        {
+            variableResult.setValue(readResult.value);
+            variableResult.setQuality(kRuntimeValueQualityGood);
+            variableResult.setDiagnosticSummary("");
+        }
+        }
+    }
+    else
+    {
+        CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+            m_pServiceRegistry->service("virtual_plc_service"));
+        if (virtualPlcService == NULL)
+        {
+            m_sLastError = "virtual_plc_service_not_ready";
+            return false;
+        }
+
+        QString segment;
+        QString address;
+        std::string valueType;
+        if (!resolveVirtualPlcParts(rawVariableId, segment, address))
+        {
+            std::string simulationSegment;
+            std::string simulationAddress;
+            if (!virtualPlcService->resolveSimulationAddress(
+                    rawVariableId.toStdString(),
+                    simulationSegment,
+                    simulationAddress,
+                    &valueType))
+            {
+                m_sLastError = "binding_variable_not_supported";
+                return false;
+            }
+            segment = QString::fromStdString(simulationSegment);
+            address = QString::fromStdString(simulationAddress);
+        }
+
+        QVariant value;
+        if (!virtualPlcService->readValue(segment.toStdString(), address.toStdString(), value))
+        {
+            m_sLastError = virtualPlcService->lastError();
+            if (m_sLastError.empty())
+            {
+                m_sLastError = "virtual_plc_read_failed";
+            }
+            return false;
+        }
+
+        variableResult.setSourceType("virtual_plc");
+        variableResult.setDeviceId(0);
+        variableResult.setSegment(segment.toStdString());
+        variableResult.setAddress(address.toStdString());
+        variableResult.setValueType(valueType.empty() ? valueTypeForSegmentText(segment) : valueType);
+        variableResult.setValue(value);
+        variableResult.setQuality(kRuntimeValueQualityGood);
+        variableResult.setDiagnosticSummary("");
+    }
+
+    outResult.reset();
+    outResult.setBindingId(bindingKeyText);
+    outResult.setPageInstanceId(pageInstanceId);
+    outResult.setWidgetId(bindingIt->second.controlId());
+    outResult.setPropertyName(bindingIt->second.propertyName());
+    outResult.setVariableId(bindingIt->second.variableId());
+    outResult.setFallbackValue(false);
+    outResult.setVariableResult(variableResult);
+    return true;
+}
+
+bool CBindingService::ensureVirtualPlcConnection()
+{
+    if (m_bVirtualPlcConnected)
+    {
+        return true;
+    }
+
+    if (m_pServiceRegistry == NULL)
+    {
+        m_sLastError = "service_registry_not_ready";
+        return false;
+    }
+
+    CVirtualPlcService* virtualPlcService = static_cast<CVirtualPlcService*>(
+        m_pServiceRegistry->service("virtual_plc_service"));
+    if (virtualPlcService == NULL)
+    {
+        m_sLastError = "virtual_plc_service_not_ready";
+        return false;
+    }
+
+    QObject::connect(
+        virtualPlcService,
+        &CVirtualPlcService::valueChanged,
+        this,
+        &CBindingService::onVirtualPlcValueChanged,
+        Qt::QueuedConnection);
+    QObject::connect(
+        virtualPlcService,
+        &CVirtualPlcService::runtimeBindingRefreshRequested,
+        this,
+        &CBindingService::onRuntimeBindingRefreshRequested,
+        Qt::QueuedConnection);
+    m_bVirtualPlcConnected = true;
+    bindingTraceLog(QStringLiteral("virtual plc valueChanged/runtimeBindingRefreshRequested connected"));
+    return true;
+}
+
+void CBindingService::dispatchBindingResults(
+    const std::string& pageInstanceId,
+    const std::vector<CRuntimeBindingResult>& bindingResults)
+{
+    if (bindingResults.empty())
+    {
+        return;
+    }
+
+    const std::map<std::string, CRuntimePageHost*>::iterator hostIt = m_mapPageHosts.find(pageInstanceId);
+    if (hostIt == m_mapPageHosts.end() || hostIt->second == NULL)
+    {
+        return;
+    }
+
+    bindingTraceLog(QStringLiteral("dispatchBindingResults | pageInstanceId=%1 count=%2")
+        .arg(QString::fromStdString(pageInstanceId))
+        .arg(bindingResults.size()));
+    hostIt->second->queueBindingResults(bindingResults);
+}
+
+void CBindingService::queueBindingResultBatch()
+{
+    if (m_pBindingBatchTimer != NULL)
+    {
+        if (!m_pBindingBatchTimer->isActive())
+        {
+            m_pBindingBatchTimer->start();
+        }
+    }
+    else
+    {
+        flushPendingBindingResults();
+    }
+}
+
+void CBindingService::flushPendingBindingResults()
+{
+    if (m_pServiceRegistry == NULL)
+    {
+        return;
+    }
+
+    CVirtualPlcRuntime* virtualPlcRuntime = static_cast<CVirtualPlcRuntime*>(
+        m_pServiceRegistry->service("virtual_plc_runtime"));
+    if (virtualPlcRuntime == NULL)
+    {
+        return;
+    }
+
+    const std::map<std::string, std::vector<std::string> > pageChangedKeys =
+        virtualPlcRuntime->takePendingPublishPageKeys();
+    for (std::map<std::string, std::vector<std::string> >::const_iterator pageIt = pageChangedKeys.begin();
+         pageIt != pageChangedKeys.end();
+         ++pageIt)
+    {
+        const std::map<std::string, std::multimap<std::string, std::string> >::const_iterator pageVarIt =
+            m_mapPageVarConsumerMap.find(pageIt->first);
+        if (pageVarIt == m_mapPageVarConsumerMap.end())
+        {
+            continue;
+        }
+
+        std::map<std::string, CRuntimeBindingResult> latestResults;
+        for (std::size_t keyIndex = 0; keyIndex < pageIt->second.size(); ++keyIndex)
+        {
+            const std::pair<
+                std::multimap<std::string, std::string>::const_iterator,
+                std::multimap<std::string, std::string>::const_iterator> range =
+                pageVarIt->second.equal_range(pageIt->second[keyIndex]);
+            for (std::multimap<std::string, std::string>::const_iterator bindingIt = range.first;
+                 bindingIt != range.second;
+                 ++bindingIt)
+            {
+                CRuntimeBindingResult result;
+                if (!buildBindingResult(pageIt->first, bindingIt->second, result))
+                {
+                    continue;
+                }
+
+                m_mapBindingResults[bindingIt->second] = result;
+                latestResults[bindingIt->second] = result;
+            }
+        }
+
+        if (latestResults.empty())
+        {
+            continue;
+        }
+
+        std::vector<CRuntimeBindingResult> bindingResults;
+        bindingResults.reserve(latestResults.size());
+        for (std::map<std::string, CRuntimeBindingResult>::const_iterator resultIt = latestResults.begin();
+             resultIt != latestResults.end();
+             ++resultIt)
+        {
+            bindingResults.push_back(resultIt->second);
+        }
+        dispatchBindingResults(pageIt->first, bindingResults);
+    }
+}
+
+void CBindingService::updateSystemVariableRefreshTimer()
+{
+    if (m_pSystemVariableRefreshTimer == NULL)
+    {
+        return;
+    }
+
+    bool hasSystemVariableBinding = false;
+    for (std::map<std::string, CRuntimeBinding>::const_iterator it = m_mapBindings.begin();
+         it != m_mapBindings.end();
+         ++it)
+    {
+        QString variableId;
+        const QString rawVariableId = QString::fromStdString(it->second.variableId());
+        ExternalBindingDescriptor descriptor;
+        if (parseSystemVariableAddress(rawVariableId, variableId)
+            || (parseExternalBindingVariableId(rawVariableId, descriptor)
+                && isSystemVariableDescriptor(descriptor)))
+        {
+            hasSystemVariableBinding = true;
+            break;
+        }
+    }
+
+    if (hasSystemVariableBinding)
+    {
+        if (!m_pSystemVariableRefreshTimer->isActive())
+        {
+            m_pSystemVariableRefreshTimer->start();
+        }
+    }
+    else
+    {
+        m_pSystemVariableRefreshTimer->stop();
+    }
+}
+
+void CBindingService::refreshSystemVariableBindings()
+{
+    if (!m_bBindingInited)
+    {
+        return;
+    }
+
+    std::map<std::string, std::vector<CRuntimeBindingResult> > pageResults;
+    for (std::multimap<std::string, std::string>::const_iterator it = m_mapPageInstanceBindings.begin();
+         it != m_mapPageInstanceBindings.end();
+         ++it)
+    {
+        const std::map<std::string, CRuntimeBinding>::const_iterator bindingIt =
+            m_mapBindings.find(it->second);
+        if (bindingIt == m_mapBindings.end())
+        {
+            continue;
+        }
+
+        const QString rawVariableId = QString::fromStdString(bindingIt->second.variableId());
+        ExternalBindingDescriptor descriptor;
+        if (!isSystemVariableAddress(rawVariableId)
+            && (!parseExternalBindingVariableId(rawVariableId, descriptor)
+                || !isSystemVariableDescriptor(descriptor)))
+        {
+            continue;
+        }
+
+        CRuntimeBindingResult result;
+        if (!buildBindingResult(it->first, it->second, result))
+        {
+            continue;
+        }
+        m_mapBindingResults[it->second] = result;
+        pageResults[it->first].push_back(result);
+    }
+
+    for (std::map<std::string, std::vector<CRuntimeBindingResult> >::const_iterator it =
+             pageResults.begin();
+         it != pageResults.end();
+         ++it)
+    {
+        dispatchBindingResults(it->first, it->second);
+    }
+}
+
+void CBindingService::addBindingToPageMaps(
+    const std::string& pageInstanceId,
+    const std::string& bindingKeyText,
+    const std::vector<std::string>& variableKeys)
+{
+    if (pageInstanceId.empty() || bindingKeyText.empty())
+    {
+        return;
+    }
+
+    std::multimap<std::string, std::string>& pageVarConsumers =
+        m_mapPageVarConsumerMap[pageInstanceId];
+    std::set<std::string>& pageSubscribedKeys = m_mapPageSubscribedKeys[pageInstanceId];
+    for (std::size_t i = 0; i < variableKeys.size(); ++i)
+    {
+        if (variableKeys[i].empty())
+        {
+            continue;
+        }
+
+        pageVarConsumers.insert(std::make_pair(variableKeys[i], bindingKeyText));
+        pageSubscribedKeys.insert(variableKeys[i]);
+    }
+}
+
+void CBindingService::removeBindingFromPageMaps(
+    const std::string& pageInstanceId,
+    const std::string& bindingKeyText,
+    const std::vector<std::string>& variableKeys)
+{
+    if (pageInstanceId.empty() || bindingKeyText.empty())
+    {
+        return;
+    }
+
+    std::map<std::string, std::multimap<std::string, std::string> >::iterator pageVarIt =
+        m_mapPageVarConsumerMap.find(pageInstanceId);
+    if (pageVarIt == m_mapPageVarConsumerMap.end())
+    {
+        return;
+    }
+
+    for (std::size_t i = 0; i < variableKeys.size(); ++i)
+    {
+        const std::string& variableKey = variableKeys[i];
+        if (variableKey.empty())
+        {
+            continue;
+        }
+
+        std::pair<
+            std::multimap<std::string, std::string>::iterator,
+            std::multimap<std::string, std::string>::iterator> range =
+            pageVarIt->second.equal_range(variableKey);
+        for (std::multimap<std::string, std::string>::iterator it = range.first;
+             it != range.second;)
+        {
+            if (it->second == bindingKeyText)
+            {
+                it = pageVarIt->second.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        if (pageVarIt->second.find(variableKey) == pageVarIt->second.end())
+        {
+            std::map<std::string, std::set<std::string> >::iterator pageSubscribedIt =
+                m_mapPageSubscribedKeys.find(pageInstanceId);
+            if (pageSubscribedIt != m_mapPageSubscribedKeys.end())
+            {
+                pageSubscribedIt->second.erase(variableKey);
+                if (pageSubscribedIt->second.empty())
+                {
+                    m_mapPageSubscribedKeys.erase(pageSubscribedIt);
+                }
+            }
+        }
+    }
+
+    if (pageVarIt->second.empty())
+    {
+        m_mapPageVarConsumerMap.erase(pageVarIt);
+    }
+}
+
+std::string CBindingService::bindingKey(
+    const std::string& pageInstanceId,
+    const std::string& widgetId,
+    const std::string& propertyName) const
+{
+    return pageInstanceId + "|" + widgetId + "|" + propertyName;
+}
+
+std::string CBindingService::widgetRouteKey(
+    const std::string& pageInstanceId,
+    const std::string& widgetId) const
+{
+    return pageInstanceId + "|" + widgetId;
+}
+
+void CBindingService::onVirtualPlcValueChanged(
+    const QString& segment,
+    const QString& address,
+    const QVariant& value,
+    qint64 timestamp)
+{
+    if (!m_bBindingInited)
+    {
+        return;
+    }
+
+    const std::string variableKey = normalizedVariableId(segment, address);
+    const std::pair<
+        std::multimap<std::string, std::string>::iterator,
+        std::multimap<std::string, std::string>::iterator> range =
+        m_mapVariableBindings.equal_range(variableKey);
+    if (range.first == range.second)
+    {
+        bindingTraceLog(QStringLiteral("valueChanged ignored | key=%1%2 value=%3")
+            .arg(segment, address, value.toString()));
+        return;
+    }
+
+    bindingTraceLog(QStringLiteral("valueChanged | key=%1%2 value=%3 timestamp=%4")
+        .arg(segment, address, value.toString(), QString::number(timestamp)));
+
+    bindingTraceLog(QStringLiteral("page binding refresh scheduled | key=%1%2")
+        .arg(segment, address));
+    Q_UNUSED(value);
+    Q_UNUSED(timestamp);
+
+    std::map<std::string, std::vector<CRuntimeBindingResult> > pageResults;
+    for (std::multimap<std::string, std::string>::const_iterator it = range.first;
+         it != range.second;
+         ++it)
+    {
+        const std::map<std::string, CRuntimeBindingResult>::const_iterator cachedIt =
+            m_mapBindingResults.find(it->second);
+        if (cachedIt == m_mapBindingResults.end())
+        {
+            continue;
+        }
+
+        const std::string pageInstanceId = cachedIt->second.pageInstanceId();
+        CRuntimeBindingResult result;
+        if (pageInstanceId.empty()
+            || !buildBindingResult(pageInstanceId, it->second, result))
+        {
+            continue;
+        }
+        m_mapBindingResults[it->second] = result;
+        pageResults[pageInstanceId].push_back(result);
+    }
+    for (std::map<std::string, std::vector<CRuntimeBindingResult> >::const_iterator it =
+             pageResults.begin();
+         it != pageResults.end();
+         ++it)
+    {
+        dispatchBindingResults(it->first, it->second);
+    }
+}
+
+void CBindingService::onRuntimeBindingRefreshRequested()
+{
+    queueBindingResultBatch();
+}

@@ -1,0 +1,754 @@
+#include "workspace/ModifyDeviceIpDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMap>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QTabWidget>
+#include <QThread>
+#include <QVBoxLayout>
+#include <QCloseEvent>
+
+namespace {
+
+struct InterfaceTabInfo
+{
+    QString name;
+    QString ip;
+    QString mac;
+    QString connection;
+    QString gateway;
+    QString prefix;
+    QString netmask;
+    QString method;
+    QString objectPrefix;
+    QString outputPrefix;
+    QString ifaceName;
+    QString ssid;
+    QString password;
+    QString security;
+    QString hidden;
+    bool enabledByDefault = true;
+    bool isWireless = false;
+};
+
+QLineEdit *createReadOnlyEdit(const QString &value, const QString &objectName, QWidget *parent)
+{
+    auto *edit = new QLineEdit(value, parent);
+    edit->setObjectName(objectName);
+    edit->setReadOnly(true);
+    return edit;
+}
+
+bool parseInterfaceEnabled(const QString &rawValue, bool defaultValue)
+{
+    const QString lowered = rawValue.trimmed().toLower();
+    if (lowered.isEmpty()) {
+        return defaultValue;
+    }
+    if (lowered == QStringLiteral("1")
+        || lowered == QStringLiteral("true")
+        || lowered == QStringLiteral("yes")
+        || lowered == QStringLiteral("on")
+        || lowered == QStringLiteral("enable")
+        || lowered == QStringLiteral("enabled")) {
+        return true;
+    }
+    if (lowered == QStringLiteral("0")
+        || lowered == QStringLiteral("false")
+        || lowered == QStringLiteral("no")
+        || lowered == QStringLiteral("off")
+        || lowered == QStringLiteral("disable")
+        || lowered == QStringLiteral("disabled")) {
+        return false;
+    }
+    return defaultValue;
+}
+
+QStringList parseSystemDns(const QMap<QString, QString> &fields)
+{
+    const auto shouldDisplayDns = [](const QString &value) {
+        const QString dns = value.trimmed();
+        return !dns.isEmpty() && !dns.startsWith(QStringLiteral("127.0"), Qt::CaseInsensitive);
+    };
+
+    QStringList values;
+    const QString rawSystemDns = fields.value(QStringLiteral("system_dns")).trimmed();
+    if (!rawSystemDns.isEmpty()) {
+        const QStringList parts = rawSystemDns.split(',', Qt::SkipEmptyParts);
+        for (const QString &part : parts) {
+            const QString dns = part.trimmed();
+            if (shouldDisplayDns(dns) && !values.contains(dns, Qt::CaseInsensitive)) {
+                values.append(dns);
+            }
+        }
+    }
+    for (const QString &key : {QStringLiteral("dns1"), QStringLiteral("dns2")}) {
+        const QString dns = fields.value(key).trimmed();
+        if (shouldDisplayDns(dns) && !values.contains(dns, Qt::CaseInsensitive)) {
+            values.append(dns);
+        }
+    }
+    return values;
+}
+
+bool isWirelessInterfaceName(const QString &name)
+{
+    const QString lowered = name.trimmed().toLower();
+    return lowered.contains(QStringLiteral("wlan")) || lowered.contains(QStringLiteral("wifi"));
+}
+
+QString normalizeInterfaceOutputPrefix(const QString &name)
+{
+    return isWirelessInterfaceName(name) ? QStringLiteral("wifi") : name.trimmed();
+}
+
+QString defaultTargetIp(const TerminalDeviceRecord &device)
+{
+    for (const QString &candidate : {device.lastConnectedIp,
+                                     device.ip1,
+                                     device.ip2,
+                                     device.wifiIp,
+                                     device.sourceIp}) {
+        const QString ip = candidate.trimmed();
+        if (!ip.isEmpty()) {
+            return ip;
+        }
+    }
+    return {};
+}
+
+QString joinCsvValues(const QStringList &values)
+{
+    QStringList normalized;
+    for (const QString &value : values) {
+        const QString trimmed = value.trimmed();
+        if (!trimmed.isEmpty() && !normalized.contains(trimmed, Qt::CaseInsensitive)) {
+            normalized.append(trimmed);
+        }
+    }
+    return normalized.join(QStringLiteral(","));
+}
+
+QString netmaskFromPrefix(const QString &prefixText)
+{
+    bool ok = false;
+    const int prefix = prefixText.trimmed().toInt(&ok);
+    if (!ok || prefix < 0 || prefix > 32) {
+        return {};
+    }
+
+    quint32 mask = 0;
+    if (prefix > 0) {
+        mask = 0xFFFFFFFFu << (32 - prefix);
+    }
+
+    return QStringLiteral("%1.%2.%3.%4")
+        .arg((mask >> 24) & 0xFFu)
+        .arg((mask >> 16) & 0xFFu)
+        .arg((mask >> 8) & 0xFFu)
+        .arg(mask & 0xFFu);
+}
+
+int prefixFromNetmask(const QString &netmask)
+{
+    const QStringList parts = netmask.trimmed().split('.');
+    if (parts.size() != 4) {
+        return -1;
+    }
+
+    int prefix = 0;
+    bool seenZero = false;
+    for (const QString &part : parts) {
+        bool ok = false;
+        const int value = part.toInt(&ok);
+        if (!ok || value < 0 || value > 255) {
+            return -1;
+        }
+
+        for (int bit = 7; bit >= 0; --bit) {
+            const bool set = ((value >> bit) & 0x1) != 0;
+            if (set && seenZero) {
+                return -1;
+            }
+            if (set) {
+                ++prefix;
+            } else {
+                seenZero = true;
+            }
+        }
+    }
+    return prefix;
+}
+
+QList<InterfaceTabInfo> collectInterfaceTabs(const TerminalDeviceRecord &device)
+{
+    QList<InterfaceTabInfo> tabs;
+    QStringList names;
+    for (auto it = device.discoveryFields.cbegin(); it != device.discoveryFields.cend(); ++it) {
+        const QString key = it.key();
+        const int separatorIndex = key.lastIndexOf(QLatin1Char('_'));
+        if (separatorIndex <= 0) {
+            continue;
+        }
+
+        const QString suffix = key.mid(separatorIndex + 1);
+        if (suffix != QStringLiteral("iface")
+            && suffix != QStringLiteral("enabled")
+            && suffix != QStringLiteral("method")
+            && suffix != QStringLiteral("dhcp")
+            && suffix != QStringLiteral("ipv4")
+            && suffix != QStringLiteral("prefix")
+            && suffix != QStringLiteral("gateway")
+            && suffix != QStringLiteral("mac")) {
+            continue;
+        }
+
+        const QString rawName = key.left(separatorIndex).trimmed();
+        const QString name = isWirelessInterfaceName(rawName) ? QStringLiteral("wifi") : rawName;
+        if (!name.isEmpty() && !names.contains(name, Qt::CaseInsensitive)) {
+            names.append(name);
+        }
+    }
+
+    for (const QString &name : names) {
+        InterfaceTabInfo tab;
+        tab.isWireless = isWirelessInterfaceName(name);
+        const QString fieldPrefix = tab.isWireless ? QStringLiteral("wifi") : name;
+        tab.name = name;
+        tab.ip = device.discoveryFields.value(fieldPrefix + QStringLiteral("_ipv4")).trimmed();
+        tab.mac = device.discoveryFields.value(fieldPrefix + QStringLiteral("_mac")).trimmed();
+        tab.gateway = device.discoveryFields.value(fieldPrefix + QStringLiteral("_gateway")).trimmed();
+        tab.prefix = device.discoveryFields.value(fieldPrefix + QStringLiteral("_prefix")).trimmed();
+        tab.netmask = device.discoveryFields.value(fieldPrefix + QStringLiteral("_netmask")).trimmed();
+        if (tab.netmask.isEmpty()) {
+            tab.netmask = netmaskFromPrefix(tab.prefix);
+        }
+        tab.method = device.discoveryFields.value(fieldPrefix + QStringLiteral("_method")).trimmed();
+        if (tab.method.isEmpty()) {
+            const QString dhcpValue = device.discoveryFields.value(fieldPrefix + QStringLiteral("_dhcp")).trimmed();
+            if (dhcpValue == QStringLiteral("1")) {
+                tab.method = QStringLiteral("auto");
+            } else if (dhcpValue == QStringLiteral("0")) {
+                tab.method = QStringLiteral("manual");
+            }
+        }
+        tab.objectPrefix = QStringLiteral("modifyDeviceIp") + name;
+        tab.outputPrefix = normalizeInterfaceOutputPrefix(name);
+        const QString ifaceFieldPrefix = tab.isWireless ? tab.outputPrefix : name;
+        tab.ifaceName = device.discoveryFields.value(ifaceFieldPrefix + QStringLiteral("_iface")).trimmed();
+        if (tab.ifaceName.isEmpty()) {
+            tab.ifaceName = name;
+        }
+        tab.connection = device.discoveryFields.value(tab.outputPrefix + QStringLiteral("_connection")).trimmed();
+        tab.ssid = device.discoveryFields.value(tab.outputPrefix + QStringLiteral("_ssid")).trimmed();
+        tab.password = device.discoveryFields.value(tab.outputPrefix + QStringLiteral("_password")).trimmed();
+        tab.security = device.discoveryFields.value(tab.outputPrefix + QStringLiteral("_security")).trimmed();
+        tab.hidden = device.discoveryFields.value(tab.outputPrefix + QStringLiteral("_hidden")).trimmed();
+        tab.enabledByDefault =
+            parseInterfaceEnabled(device.discoveryFields.value(ifaceFieldPrefix + QStringLiteral("_enabled")), true);
+        tabs.append(tab);
+    }
+    return tabs;
+}
+
+bool findInterfaceTab(const TerminalDeviceRecord &device,
+                      const QString &objectPrefix,
+                      InterfaceTabInfo *tabInfo)
+{
+    const QList<InterfaceTabInfo> tabs = collectInterfaceTabs(device);
+    for (const InterfaceTabInfo &tab : tabs) {
+        if (tab.objectPrefix == objectPrefix) {
+            if (tabInfo != nullptr) {
+                *tabInfo = tab;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+TerminalDeviceNetworkConfig createBaseConfig(const TerminalDeviceRecord &device)
+{
+    TerminalDeviceNetworkConfig config;
+    config.targetIp = defaultTargetIp(device);
+    config.fields.insert(QStringLiteral("cmd"), QStringLiteral("set_network_config"));
+    config.fields.insert(QStringLiteral("password"), QStringLiteral("touchnet"));
+    config.fields.insert(QStringLiteral("device_id"), device.deviceId.trimmed());
+    return config;
+}
+
+} // namespace
+
+ModifyDeviceIpDialog::ModifyDeviceIpDialog(const TerminalDeviceRecord &device,
+                                           ApplyNetworkConfigFn applyNetworkConfigFn,
+                                           ApplySucceededFn applySucceededFn,
+                                           QWidget *parent)
+    : QDialog(parent)
+    , m_device(device)
+    , m_applyNetworkConfigFn(std::move(applyNetworkConfigFn))
+    , m_applySucceededFn(std::move(applySucceededFn))
+{
+    buildUi(device);
+}
+
+bool ModifyDeviceIpDialog::hasSubmittedConfig() const
+{
+    return m_hasSubmittedConfig;
+}
+
+TerminalDeviceNetworkConfig ModifyDeviceIpDialog::submittedConfig() const
+{
+    return m_submittedConfig;
+}
+
+void ModifyDeviceIpDialog::reject()
+{
+    if (m_applyInProgress) {
+        return;
+    }
+    QDialog::reject();
+}
+
+void ModifyDeviceIpDialog::closeEvent(QCloseEvent *event)
+{
+    if (m_applyInProgress) {
+        event->ignore();
+        return;
+    }
+    QDialog::closeEvent(event);
+}
+
+void ModifyDeviceIpDialog::buildUi(const TerminalDeviceRecord &device)
+{
+    setWindowTitle(trs("Modify IP"));
+    resize(UiScale::size(720, 520, this));
+
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(10, this),
+                               UiScale::px(10, this),
+                               UiScale::px(10, this),
+                               UiScale::px(10, this));
+    layout->setSpacing(UiScale::px(8, this));
+
+    auto *summaryGroup = new QGroupBox(trs("Device Summary"), this);
+    summaryGroup->setObjectName(QStringLiteral("modifyDeviceIpSummaryGroup"));
+    auto *summaryLayout = new QGridLayout(summaryGroup);
+    summaryLayout->setContentsMargins(UiScale::px(8, this),
+                                      UiScale::px(8, this),
+                                      UiScale::px(8, this),
+                                      UiScale::px(8, this));
+    summaryLayout->setSpacing(UiScale::px(6, this));
+    const QStringList systemDns = parseSystemDns(device.discoveryFields);
+    m_dns1Edit = new QLineEdit(systemDns.value(0), summaryGroup);
+    m_dns1Edit->setObjectName(QStringLiteral("modifyDeviceIpDns1Edit"));
+    m_dns2Edit = new QLineEdit(systemDns.value(1), summaryGroup);
+    m_dns2Edit->setObjectName(QStringLiteral("modifyDeviceIpDns2Edit"));
+
+    summaryLayout->addWidget(new QLabel(trs("device_id"), summaryGroup), 0, 0);
+    summaryLayout->addWidget(createReadOnlyEdit(device.deviceId,
+                                                QStringLiteral("modifyDeviceIpDeviceIdEdit"),
+                                                summaryGroup),
+                             0,
+                             1);
+    summaryLayout->addWidget(new QLabel(trs("dc_time"), summaryGroup), 0, 2);
+    summaryLayout->addWidget(createReadOnlyEdit(device.dcTime,
+                                                QStringLiteral("modifyDeviceIpDcTimeEdit"),
+                                                summaryGroup),
+                             0,
+                             3);
+    summaryLayout->addWidget(new QLabel(trs("cpu_model"), summaryGroup), 0, 4);
+    summaryLayout->addWidget(createReadOnlyEdit(device.cpuModel,
+                                                QStringLiteral("modifyDeviceIpCpuModelEdit"),
+                                                summaryGroup),
+                             0,
+                             5);
+    summaryLayout->addWidget(new QLabel(trs("DNS 1"), summaryGroup), 1, 0);
+    summaryLayout->addWidget(m_dns1Edit, 1, 1);
+    summaryLayout->addWidget(new QLabel(trs("DNS 2"), summaryGroup), 1, 2);
+    summaryLayout->addWidget(m_dns2Edit, 1, 3);
+    auto *dnsModifyButton = new QPushButton(trs("Modify"), summaryGroup);
+    dnsModifyButton->setObjectName(QStringLiteral("modifyDeviceIpDnsModifyButton"));
+    connect(dnsModifyButton, &QPushButton::clicked, this, [this]() {
+        collectDnsAndAccept();
+    });
+    summaryLayout->addWidget(dnsModifyButton, 1, 4, 1, 2);
+    summaryLayout->setColumnStretch(1, 1);
+    summaryLayout->setColumnStretch(3, 1);
+    summaryLayout->setColumnStretch(5, 1);
+    layout->addWidget(summaryGroup);
+
+    auto *tabWidget = new QTabWidget(this);
+    tabWidget->setObjectName(QStringLiteral("modifyDeviceIpTabWidget"));
+    const QList<InterfaceTabInfo> tabs = collectInterfaceTabs(device);
+    for (const InterfaceTabInfo &tab : tabs) {
+        tabWidget->addTab(createInterfacePage(tab.ip,
+                                              tab.mac,
+                                              tab.gateway,
+                                              tab.netmask,
+                                              tab.objectPrefix,
+                                              tab.method.compare(QStringLiteral("manual"), Qt::CaseInsensitive) != 0,
+                                              tab.isWireless,
+                                              tab.connection,
+                                              tab.ssid,
+                                              tab.password,
+                                              tab.security,
+                                              tab.hidden,
+                                              tab.name.compare(QStringLiteral("eth0"), Qt::CaseInsensitive) == 0
+                                                  ? true
+                                                  : tab.enabledByDefault,
+                                              tab.name.compare(QStringLiteral("eth0"), Qt::CaseInsensitive) != 0),
+                          tab.name);
+    }
+    layout->addWidget(tabWidget, 1);
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    m_buttonBox->setObjectName(QStringLiteral("modifyDeviceIpButtonBox"));
+    if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+        closeButton->setText(trs("Close"));
+        connect(closeButton, &QPushButton::clicked, this, &QDialog::reject);
+    }
+    layout->addWidget(m_buttonBox);
+    updateActionState();
+}
+
+QWidget *ModifyDeviceIpDialog::createInterfacePage(const QString &currentIp,
+                                                   const QString &macAddress,
+                                                   const QString &currentGateway,
+                                                   const QString &currentNetmask,
+                                                   const QString &objectPrefix,
+                                                   bool useDhcpByDefault,
+                                                   bool isWireless,
+                                                   const QString &wifiConnection,
+                                                   const QString &wifiSsid,
+                                                   const QString &wifiPassword,
+                                                   const QString &wifiSecurity,
+                                                   const QString &wifiHidden,
+                                                   bool enabledByDefault,
+                                                   bool allowDisable)
+{
+    Q_UNUSED(wifiConnection);
+    Q_UNUSED(wifiHidden);
+
+    auto *page = new QWidget(this);
+    page->setObjectName(objectPrefix + QStringLiteral("Page"));
+
+    auto *pageLayout = new QVBoxLayout(page);
+    pageLayout->setContentsMargins(UiScale::px(8, this),
+                                   UiScale::px(8, this),
+                                   UiScale::px(8, this),
+                                   UiScale::px(8, this));
+    pageLayout->setSpacing(UiScale::px(8, this));
+
+    auto *stateGroup = new QGroupBox(trs("Interface State"), page);
+    stateGroup->setObjectName(objectPrefix + QStringLiteral("StateGroup"));
+    auto *stateLayout = new QHBoxLayout(stateGroup);
+    auto *enableRadio = new QRadioButton(trs("Enable"), stateGroup);
+    enableRadio->setObjectName(objectPrefix + QStringLiteral("EnableRadio"));
+    auto *disableRadio = new QRadioButton(trs("Disable"), stateGroup);
+    disableRadio->setObjectName(objectPrefix + QStringLiteral("DisableRadio"));
+    disableRadio->setEnabled(allowDisable);
+    if (enabledByDefault) {
+        enableRadio->setChecked(true);
+    } else {
+        disableRadio->setChecked(true);
+    }
+    stateLayout->addWidget(enableRadio);
+    stateLayout->addWidget(disableRadio);
+    stateLayout->addStretch(1);
+    pageLayout->addWidget(stateGroup);
+
+    auto *formGroup = new QGroupBox(trs("Interface Configuration"), page);
+    formGroup->setObjectName(objectPrefix + QStringLiteral("Group"));
+    auto *formLayout = new QFormLayout(formGroup);
+    formLayout->setContentsMargins(UiScale::px(8, this),
+                                   UiScale::px(8, this),
+                                   UiScale::px(8, this),
+                                   UiScale::px(8, this));
+    formLayout->setSpacing(UiScale::px(6, this));
+
+    auto *modeCombo = new QComboBox(formGroup);
+    modeCombo->setObjectName(objectPrefix + QStringLiteral("ModeCombo"));
+    modeCombo->addItem(trs("DHCP"));
+    modeCombo->addItem(trs("Static"));
+    modeCombo->setCurrentIndex(useDhcpByDefault ? 0 : 1);
+
+    auto *macEdit = new QLineEdit(macAddress, formGroup);
+    macEdit->setObjectName(objectPrefix + QStringLiteral("MacEdit"));
+    macEdit->setReadOnly(true);
+    formLayout->addRow(trs("MAC"), macEdit);
+
+    formLayout->addRow(trs("Mode"), modeCombo);
+
+    auto *ipEdit = new QLineEdit(currentIp, formGroup);
+    ipEdit->setObjectName(objectPrefix + QStringLiteral("IpEdit"));
+    formLayout->addRow(trs("IP"), ipEdit);
+
+    auto *maskEdit = new QLineEdit(formGroup);
+    maskEdit->setObjectName(objectPrefix + QStringLiteral("MaskEdit"));
+    maskEdit->setText(currentNetmask);
+    formLayout->addRow(trs("Subnet Mask"), maskEdit);
+
+    auto *gatewayEdit = new QLineEdit(formGroup);
+    gatewayEdit->setObjectName(objectPrefix + QStringLiteral("GatewayEdit"));
+    gatewayEdit->setText(currentGateway);
+    formLayout->addRow(trs("Gateway"), gatewayEdit);
+
+    QLineEdit *wifiPasswordEdit = nullptr;
+    if (isWireless) {
+        auto *ssidEdit = new QLineEdit(wifiSsid, formGroup);
+        ssidEdit->setObjectName(objectPrefix + QStringLiteral("SsidEdit"));
+        formLayout->addRow(trs("SSID"), ssidEdit);
+
+        auto *securityCombo = new QComboBox(formGroup);
+        securityCombo->setObjectName(objectPrefix + QStringLiteral("SecurityCombo"));
+        securityCombo->addItem(trs("Open Network"), QStringLiteral("open"));
+        securityCombo->addItem(trs("WPA-PSK"), QStringLiteral("wpa-psk"));
+        const QString normalizedSecurity = wifiSecurity.trimmed().isEmpty()
+            ? QStringLiteral("open")
+            : wifiSecurity.trimmed().toLower();
+        const int securityIndex = securityCombo->findData(normalizedSecurity);
+        securityCombo->setCurrentIndex(securityIndex >= 0 ? securityIndex : 0);
+        formLayout->addRow(trs("Security"), securityCombo);
+
+        wifiPasswordEdit = new QLineEdit(wifiPassword, formGroup);
+        wifiPasswordEdit->setObjectName(objectPrefix + QStringLiteral("WifiPasswordEdit"));
+        wifiPasswordEdit->setEchoMode(QLineEdit::Password);
+        formLayout->addRow(trs("WiFi Password"), wifiPasswordEdit);
+
+        const auto updateWifiFieldState = [securityCombo, wifiPasswordEdit]() {
+            if (securityCombo == nullptr || wifiPasswordEdit == nullptr) {
+                return;
+            }
+            const bool needsPassword =
+                securityCombo->currentData().toString().compare(QStringLiteral("wpa-psk"), Qt::CaseInsensitive) == 0;
+            wifiPasswordEdit->setEnabled(needsPassword);
+            if (!needsPassword) {
+                wifiPasswordEdit->clear();
+            }
+        };
+        QObject::connect(securityCombo,
+                         &QComboBox::currentTextChanged,
+                         page,
+                         [updateWifiFieldState](const QString &) {
+                             updateWifiFieldState();
+                         });
+        updateWifiFieldState();
+    }
+
+    const auto updateFieldState = [modeCombo, ipEdit, maskEdit, gatewayEdit]() {
+        const bool isStatic = modeCombo->currentIndex() == 1;
+        ipEdit->setEnabled(isStatic);
+        maskEdit->setEnabled(isStatic);
+        gatewayEdit->setEnabled(isStatic);
+    };
+    QObject::connect(modeCombo,
+                     &QComboBox::currentTextChanged,
+                     page,
+                     [updateFieldState](const QString &) {
+                         updateFieldState();
+                     });
+    updateFieldState();
+
+    pageLayout->addWidget(formGroup);
+    auto *buttonLayout = new QHBoxLayout();
+    buttonLayout->addStretch(1);
+    auto *modifyButton = new QPushButton(trs("Modify"), page);
+    modifyButton->setObjectName(objectPrefix + QStringLiteral("ModifyButton"));
+    QObject::connect(modifyButton, &QPushButton::clicked, this, [this, objectPrefix]() {
+        collectInterfaceAndAccept(objectPrefix);
+    });
+    buttonLayout->addWidget(modifyButton);
+    pageLayout->addLayout(buttonLayout);
+    pageLayout->addStretch(1);
+    return page;
+}
+
+void ModifyDeviceIpDialog::collectDnsAndAccept()
+{
+    TerminalDeviceNetworkConfig config = createBaseConfig(m_device);
+
+    QStringList dnsValues;
+    if (m_dns1Edit != nullptr) {
+        dnsValues.append(m_dns1Edit->text().trimmed());
+    }
+    if (m_dns2Edit != nullptr) {
+        dnsValues.append(m_dns2Edit->text().trimmed());
+    }
+    config.fields.insert(QStringLiteral("system_dns"), joinCsvValues(dnsValues));
+
+    m_submittedConfig = config;
+    m_hasSubmittedConfig = true;
+    startApplyConfiguration(config);
+}
+
+void ModifyDeviceIpDialog::collectInterfaceAndAccept(const QString &objectPrefix)
+{
+    InterfaceTabInfo tab;
+    if (!findInterfaceTab(m_device, objectPrefix, &tab)) {
+        return;
+    }
+
+    TerminalDeviceNetworkConfig config = createBaseConfig(m_device);
+
+    QRadioButton *enableRadio =
+        findChild<QRadioButton *>(objectPrefix + QStringLiteral("EnableRadio"));
+    QComboBox *modeCombo =
+        findChild<QComboBox *>(objectPrefix + QStringLiteral("ModeCombo"));
+    QLineEdit *ipEdit =
+        findChild<QLineEdit *>(objectPrefix + QStringLiteral("IpEdit"));
+    QLineEdit *maskEdit =
+        findChild<QLineEdit *>(objectPrefix + QStringLiteral("MaskEdit"));
+    QLineEdit *gatewayEdit =
+        findChild<QLineEdit *>(objectPrefix + QStringLiteral("GatewayEdit"));
+    QLineEdit *ssidEdit =
+        findChild<QLineEdit *>(objectPrefix + QStringLiteral("SsidEdit"));
+    QLineEdit *wifiPasswordEdit =
+        findChild<QLineEdit *>(objectPrefix + QStringLiteral("WifiPasswordEdit"));
+    QComboBox *securityCombo =
+        findChild<QComboBox *>(objectPrefix + QStringLiteral("SecurityCombo"));
+
+    const QString prefix = tab.outputPrefix;
+    const bool enabled = enableRadio != nullptr ? enableRadio->isChecked() : tab.enabledByDefault;
+    const bool isDhcp = modeCombo == nullptr || modeCombo->currentIndex() == 0;
+    const QString ip = isDhcp || ipEdit == nullptr ? QString() : ipEdit->text().trimmed();
+    const QString gateway = isDhcp || gatewayEdit == nullptr ? QString() : gatewayEdit->text().trimmed();
+    QString prefixValue;
+    if (!isDhcp && maskEdit != nullptr) {
+        const int prefixNumber = prefixFromNetmask(maskEdit->text());
+        if (prefixNumber >= 0) {
+            prefixValue = QString::number(prefixNumber);
+        }
+    }
+    if (prefixValue.isEmpty() && !isDhcp) {
+        prefixValue = tab.prefix.trimmed();
+    }
+
+    config.fields.insert(prefix + QStringLiteral("_iface"), tab.ifaceName);
+    config.fields.insert(prefix + QStringLiteral("_enabled"), enabled ? QStringLiteral("1") : QStringLiteral("0"));
+    config.fields.insert(prefix + QStringLiteral("_method"), isDhcp ? QStringLiteral("auto")
+                                                                    : QStringLiteral("manual"));
+    config.fields.insert(prefix + QStringLiteral("_dhcp"), isDhcp ? QStringLiteral("1")
+                                                                  : QStringLiteral("0"));
+    config.fields.insert(prefix + QStringLiteral("_ipv4"), ip);
+    config.fields.insert(prefix + QStringLiteral("_prefix"), isDhcp ? QString() : prefixValue);
+    config.fields.insert(prefix + QStringLiteral("_gateway"), gateway);
+
+    if (tab.isWireless) {
+        const QString security =
+            securityCombo != nullptr ? securityCombo->currentData().toString().trimmed().toLower()
+                                     : tab.security.trimmed().toLower();
+        const QString wifiPassword = security == QStringLiteral("wpa-psk") && wifiPasswordEdit != nullptr
+            ? wifiPasswordEdit->text()
+            : QString();
+        config.fields.insert(prefix + QStringLiteral("_ssid"),
+                             ssidEdit != nullptr ? ssidEdit->text().trimmed() : tab.ssid);
+        config.fields.insert(prefix + QStringLiteral("_security"),
+                             security.isEmpty() ? QStringLiteral("open") : security);
+        if (!wifiPassword.isEmpty()) {
+            config.fields.insert(prefix + QStringLiteral("_password"), wifiPassword);
+        }
+    }
+
+    m_submittedConfig = config;
+    m_hasSubmittedConfig = true;
+    startApplyConfiguration(config);
+}
+
+void ModifyDeviceIpDialog::startApplyConfiguration(const TerminalDeviceNetworkConfig &config)
+{
+    if (m_applyInProgress) {
+        return;
+    }
+    if (!m_applyNetworkConfigFn) {
+        QMessageBox::warning(this,
+                             trs("Modify IP"),
+                             trs("UDP network configuration sender is not configured."));
+        return;
+    }
+
+    m_applyInProgress = true;
+    updateActionState();
+
+    const ApplyNetworkConfigFn applyNetworkConfigFn = m_applyNetworkConfigFn;
+    QPointer<ModifyDeviceIpDialog> guard(this);
+    m_applyThread = QThread::create([guard, applyNetworkConfigFn, config]() {
+        QString errorMessage;
+        QMap<QString, QString> responseFields;
+        const bool success = applyNetworkConfigFn(config, &responseFields, &errorMessage);
+        if (guard.isNull()) {
+            return;
+        }
+
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, success, config, responseFields, errorMessage]() {
+                if (!guard.isNull()) {
+                    guard->finishApplyConfiguration(success, config, responseFields, errorMessage);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(m_applyThread, &QThread::finished, this, [this]() {
+        m_applyThread = nullptr;
+    });
+    connect(m_applyThread, &QThread::finished, m_applyThread, &QObject::deleteLater);
+    m_applyThread->start();
+}
+
+void ModifyDeviceIpDialog::finishApplyConfiguration(bool success,
+                                                    const TerminalDeviceNetworkConfig &config,
+                                                    const QMap<QString, QString> &responseFields,
+                                                    const QString &errorMessage)
+{
+    m_applyInProgress = false;
+    updateActionState();
+
+    if (!success) {
+        const QString responseError = responseFields.value(QStringLiteral("error")).trimmed();
+        const QString messageDetail = !errorMessage.trimmed().isEmpty()
+            ? errorMessage.trimmed()
+            : (!responseError.isEmpty() ? responseError : trs("Unknown error"));
+        QMessageBox::warning(this,
+                             trs("Modify IP"),
+                             trs("Failed to apply configuration: %1").arg(messageDetail));
+        return;
+    }
+
+    if (m_applySucceededFn) {
+        m_applySucceededFn(config, responseFields);
+    }
+    QMessageBox::information(this, trs("Modify IP"), trs("Configuration applied successfully."));
+}
+
+void ModifyDeviceIpDialog::updateActionState()
+{
+    const QList<QPushButton *> pushButtons = findChildren<QPushButton *>();
+    for (QPushButton *button : pushButtons) {
+        if (button == nullptr) {
+            continue;
+        }
+        if (button->objectName() == QStringLiteral("modifyDeviceIpDnsModifyButton")
+            || button->objectName().endsWith(QStringLiteral("ModifyButton"))
+            || button->objectName() == QStringLiteral("qt_msgbox_buttonbox")) {
+            button->setEnabled(!m_applyInProgress);
+        }
+    }
+    if (m_buttonBox != nullptr) {
+        if (QPushButton *closeButton = m_buttonBox->button(QDialogButtonBox::Close); closeButton != nullptr) {
+            closeButton->setEnabled(!m_applyInProgress);
+        }
+    }
+}

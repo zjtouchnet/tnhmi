@@ -1,0 +1,327 @@
+#include "ai/ProjectDataCapabilityCatalog.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSet>
+#include <QStringList>
+
+namespace {
+
+QByteArray readSchema(const QString &fileName)
+{
+    QFile resource(QStringLiteral(":/app/schemas/") + fileName);
+    if (resource.open(QIODevice::ReadOnly)) return resource.readAll();
+#ifdef TN_HMI_SOURCE_DIR
+    QFile source(QDir(QStringLiteral(TN_HMI_SOURCE_DIR))
+                     .filePath(QStringLiteral("assets/schemas/") + fileName));
+    if (source.open(QIODevice::ReadOnly)) return source.readAll();
+#endif
+    return {};
+}
+
+QByteArray readConfig(const QString &fileName)
+{
+    QFile resource(QStringLiteral(":/app/config/") + fileName);
+    if (resource.open(QIODevice::ReadOnly)) return resource.readAll();
+#ifdef TN_HMI_SOURCE_DIR
+    QFile source(QDir(QStringLiteral(TN_HMI_SOURCE_DIR))
+                     .filePath(QStringLiteral("assets/config/") + fileName));
+    if (source.open(QIODevice::ReadOnly)) return source.readAll();
+#endif
+    return {};
+}
+
+QJsonObject schemaDocument(const QString &fileName)
+{
+    QJsonParseError error;
+    const QJsonDocument document = QJsonDocument::fromJson(readSchema(fileName), &error);
+    return error.error == QJsonParseError::NoError && document.isObject()
+        ? document.object() : QJsonObject{};
+}
+
+QJsonObject configDocument(const QString &fileName)
+{
+    QJsonParseError error;
+    const QJsonDocument document = QJsonDocument::fromJson(readConfig(fileName), &error);
+    return error.error == QJsonParseError::NoError && document.isObject()
+        ? document.object() : QJsonObject{};
+}
+
+QJsonValue resolveSchemaValue(const QJsonValue &value, const QJsonObject &definitions,
+                              QSet<QString> *activeReferences)
+{
+    if (value.isArray()) {
+        QJsonArray result;
+        for (const QJsonValue &item : value.toArray())
+            result.append(resolveSchemaValue(item, definitions, activeReferences));
+        return result;
+    }
+    if (!value.isObject()) return value;
+
+    const QJsonObject object = value.toObject();
+    const QString reference = object.value(QStringLiteral("$ref")).toString();
+    if (reference.startsWith(QStringLiteral("#/$defs/"))) {
+        const QString definitionName = reference.mid(8);
+        if (definitions.contains(definitionName)
+            && !activeReferences->contains(definitionName)) {
+            activeReferences->insert(definitionName);
+            QJsonObject resolved = resolveSchemaValue(
+                definitions.value(definitionName), definitions, activeReferences).toObject();
+            activeReferences->remove(definitionName);
+            for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+                if (it.key() != QStringLiteral("$ref"))
+                    resolved.insert(it.key(), resolveSchemaValue(it.value(), definitions, activeReferences));
+            }
+            return resolved;
+        }
+    }
+
+    QJsonObject result;
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        if (it.key() == QStringLiteral("$defs")) continue;
+        result.insert(it.key(), resolveSchemaValue(it.value(), definitions, activeReferences));
+    }
+    return result;
+}
+
+QJsonObject resolvedDocument(const QString &fileName)
+{
+    const QJsonObject document = schemaDocument(fileName);
+    QSet<QString> activeReferences;
+    return resolveSchemaValue(document, document.value(QStringLiteral("$defs")).toObject(),
+                              &activeReferences).toObject();
+}
+
+QJsonObject resolvedDefinition(const QString &fileName, const QString &definitionName)
+{
+    const QJsonObject document = schemaDocument(fileName);
+    const QJsonObject definitions = document.value(QStringLiteral("$defs")).toObject();
+    QSet<QString> activeReferences{definitionName};
+    return resolveSchemaValue(definitions.value(definitionName), definitions,
+                              &activeReferences).toObject();
+}
+
+QJsonObject resolvedConfigDocument(const QString &fileName)
+{
+    const QJsonObject document = configDocument(fileName);
+    QSet<QString> activeReferences;
+    return resolveSchemaValue(document, document.value(QStringLiteral("$defs")).toObject(),
+                              &activeReferences).toObject();
+}
+
+QJsonObject resolvedConfigDefinition(const QString &fileName,
+                                     const QString &definitionName)
+{
+    const QJsonObject document = configDocument(fileName);
+    const QJsonObject definitions = document.value(QStringLiteral("$defs")).toObject();
+    QSet<QString> activeReferences{definitionName};
+    return resolveSchemaValue(definitions.value(definitionName), definitions,
+                              &activeReferences).toObject();
+}
+
+QJsonObject propertySchema(const QString &fileName, const QString &propertyName)
+{
+    const QJsonObject document = schemaDocument(fileName);
+    const QJsonObject definitions = document.value(QStringLiteral("$defs")).toObject();
+    QSet<QString> activeReferences;
+    return resolveSchemaValue(document.value(QStringLiteral("properties")).toObject()
+                                  .value(propertyName), definitions, &activeReferences).toObject();
+}
+
+QJsonObject capabilities(const QString &domain, const QJsonObject &documentSchema,
+                         const QJsonObject &itemSchema)
+{
+    return QJsonObject{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("catalogVersion"), ProjectDataCapabilityCatalog::catalogVersion()},
+        {QStringLiteral("domain"), domain},
+        {QStringLiteral("source"), QStringLiteral("embedded runtime source-project JSON Schema")},
+        {QStringLiteral("documentSchema"), documentSchema},
+        {QStringLiteral("itemSchema"), itemSchema}};
+}
+
+QJsonObject withRequired(QJsonObject schema, const QStringList &fields)
+{
+    schema.insert(QStringLiteral("required"), QJsonArray::fromStringList(fields));
+    return schema;
+}
+
+QJsonObject replaceProperty(QJsonObject schema, const QString &name,
+                            const QJsonObject &propertySchema)
+{
+    QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
+    properties.insert(name, propertySchema);
+    schema.insert(QStringLiteral("properties"), properties);
+    return schema;
+}
+
+QJsonObject replaceArrayItem(QJsonObject schema, const QString &name,
+                             const QJsonObject &itemSchema)
+{
+    QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
+    QJsonObject arraySchema = properties.value(name).toObject();
+    arraySchema.insert(QStringLiteral("items"), itemSchema);
+    properties.insert(name, arraySchema);
+    schema.insert(QStringLiteral("properties"), properties);
+    return schema;
+}
+
+} // namespace
+
+QString ProjectDataCapabilityCatalog::catalogVersion()
+{
+    const QByteArray content = readSchema(QStringLiteral("tnp-events.schema.json"))
+        + readSchema(QStringLiteral("tnp-project-data.schema.json"))
+        + readConfig(QStringLiteral("interaction_model_v2.schema.json"));
+    return QStringLiteral("tn-hmi-project-data-")
+        + QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256)
+                                 .toHex().left(16));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::interactionModelSchema()
+{
+    return resolvedConfigDocument(QStringLiteral("interaction_model_v2.schema.json"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::interactionEventSchema()
+{
+    const QJsonObject document = configDocument(QStringLiteral("interaction_model_v2.schema.json"));
+    QJsonObject event = resolvedConfigDefinition(
+        QStringLiteral("interaction_model_v2.schema.json"), QStringLiteral("event"));
+    // Interaction steps can recursively contain error-branch steps. Keep the
+    // authoritative definitions beside the expanded event schema so every
+    // retained recursive $ref remains resolvable by consumers.
+    event.insert(QStringLiteral("$defs"), document.value(QStringLiteral("$defs")));
+    return event;
+}
+
+QJsonObject ProjectDataCapabilityCatalog::alarmDocumentSchema()
+{
+    return resolvedDocument(QStringLiteral("tnp-events.schema.json"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::alarmItemSchema()
+{
+    return resolvedDefinition(QStringLiteral("tnp-events.schema.json"), QStringLiteral("event"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::historyDocumentSchema()
+{
+    return propertySchema(QStringLiteral("tnp-project-data.schema.json"), QStringLiteral("history"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::historyGroupSchema()
+{
+    return resolvedDefinition(QStringLiteral("tnp-project-data.schema.json"), QStringLiteral("historyGroup"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::recipeItemSchema()
+{
+    return resolvedDefinition(QStringLiteral("tnp-project-data.schema.json"), QStringLiteral("recipe"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::projectDataDocumentSchema()
+{
+    return resolvedDocument(QStringLiteral("tnp-project-data.schema.json"));
+}
+
+QJsonObject ProjectDataCapabilityCatalog::formalAlarmDocumentSchema()
+{
+    QJsonObject root = alarmDocumentSchema();
+    QJsonObject settings = root.value(QStringLiteral("properties")).toObject()
+                               .value(QStringLiteral("settings")).toObject();
+    QJsonObject history = settings.value(QStringLiteral("properties")).toObject()
+                              .value(QStringLiteral("history")).toObject();
+    QJsonObject presentation = settings.value(QStringLiteral("properties")).toObject()
+                                   .value(QStringLiteral("presentation")).toObject();
+    history = withRequired(history, {QStringLiteral("enabled"), QStringLiteral("retentionDays")});
+    presentation = withRequired(presentation, {QStringLiteral("defaultLevel")});
+    settings = replaceProperty(settings, QStringLiteral("history"), history);
+    settings = replaceProperty(settings, QStringLiteral("presentation"), presentation);
+    root = replaceProperty(root, QStringLiteral("settings"), settings);
+    return root;
+}
+
+QJsonObject ProjectDataCapabilityCatalog::formalHistoryDocumentSchema()
+{
+    QJsonObject group = historyGroupSchema();
+    QJsonObject storage = group.value(QStringLiteral("properties")).toObject()
+                              .value(QStringLiteral("storage")).toObject();
+    storage = withRequired(storage, {QStringLiteral("directory"), QStringLiteral("retentionDays")});
+    group = replaceProperty(group, QStringLiteral("storage"), storage);
+    group = withRequired(group, {
+        QStringLiteral("groupId"), QStringLiteral("name"), QStringLiteral("enabled"),
+        QStringLiteral("sampleMode"), QStringLiteral("samplePeriodMs"),
+        QStringLiteral("storage"), QStringLiteral("points")});
+    QJsonObject root = historyDocumentSchema();
+    return replaceArrayItem(root, QStringLiteral("groups"), group);
+}
+
+QJsonObject ProjectDataCapabilityCatalog::formalRecipeItemSchema()
+{
+    QJsonObject recipe = recipeItemSchema();
+    const QJsonObject recipeProperties = recipe.value(QStringLiteral("properties")).toObject();
+
+    QJsonObject parameter = recipeProperties.value(QStringLiteral("parameters")).toObject()
+                                .value(QStringLiteral("items")).toObject();
+    parameter = withRequired(parameter, {
+        QStringLiteral("fieldName"), QStringLiteral("dataType"), QStringLiteral("dataLength"),
+        QStringLiteral("displayWidth"), QStringLiteral("decimalPlaces"), QStringLiteral("alignment")});
+
+    QJsonObject record = recipeProperties.value(QStringLiteral("records")).toObject()
+                             .value(QStringLiteral("items")).toObject();
+    record = withRequired(record, {
+        QStringLiteral("recordName"), QStringLiteral("values"), QStringLiteral("selected")});
+
+    QJsonObject target = recipeProperties.value(QStringLiteral("plcTargets")).toObject()
+                             .value(QStringLiteral("items")).toObject();
+    QJsonObject mapping = target.value(QStringLiteral("properties")).toObject()
+                              .value(QStringLiteral("mappings")).toObject()
+                              .value(QStringLiteral("items")).toObject();
+    mapping = withRequired(mapping, {
+        QStringLiteral("fieldName"), QStringLiteral("segment"), QStringLiteral("address"),
+        QStringLiteral("dataLength"), QStringLiteral("direction"), QStringLiteral("scale")});
+    target = replaceArrayItem(target, QStringLiteral("mappings"), mapping);
+    target = withRequired(target, {
+        QStringLiteral("deviceId"), QStringLiteral("addressMode"),
+        QStringLiteral("addressUnitBytes"), QStringLiteral("transferMode"),
+        QStringLiteral("timeoutSeconds"), QStringLiteral("verifyAfterWrite"),
+        QStringLiteral("mappings")});
+
+    recipe = replaceArrayItem(recipe, QStringLiteral("parameters"), parameter);
+    recipe = replaceArrayItem(recipe, QStringLiteral("records"), record);
+    recipe = replaceArrayItem(recipe, QStringLiteral("plcTargets"), target);
+    return recipe;
+}
+
+QJsonObject ProjectDataCapabilityCatalog::alarmCapabilities()
+{
+    QJsonObject result = capabilities(QStringLiteral("alarms"), alarmDocumentSchema(), alarmItemSchema());
+    result.insert(QStringLiteral("formalGenerationDocumentSchema"), formalAlarmDocumentSchema());
+    return result;
+}
+
+QJsonObject ProjectDataCapabilityCatalog::historyCapabilities()
+{
+    QJsonObject result = capabilities(QStringLiteral("history"), historyDocumentSchema(), historyGroupSchema());
+    const QJsonObject formal = formalHistoryDocumentSchema();
+    result.insert(QStringLiteral("formalGenerationDocumentSchema"), formal);
+    result.insert(QStringLiteral("formalGenerationItemSchema"),
+                  formal.value(QStringLiteral("properties")).toObject()
+                      .value(QStringLiteral("groups")).toObject()
+                      .value(QStringLiteral("items")).toObject());
+    return result;
+}
+
+QJsonObject ProjectDataCapabilityCatalog::recipeCapabilities()
+{
+    const QJsonObject documentSchema{
+        {QStringLiteral("type"), QStringLiteral("array")},
+        {QStringLiteral("items"), recipeItemSchema()}};
+    QJsonObject result = capabilities(QStringLiteral("recipes"), documentSchema, recipeItemSchema());
+    result.insert(QStringLiteral("formalGenerationItemSchema"), formalRecipeItemSchema());
+    return result;
+}

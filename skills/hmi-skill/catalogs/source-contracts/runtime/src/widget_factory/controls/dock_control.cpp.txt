@@ -1,0 +1,407 @@
+#include "widget_factory/controls/control_builders.h"
+
+#include "document/runtime_widget.h"
+#include "runtime/runtime_action_dispatcher.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/widget_style_utils.h"
+
+#include <QDynamicPropertyChangeEvent>
+#include <QLinearGradient>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QTimer>
+#include <QWidget>
+
+namespace {
+
+void setObjectPropertyIfChanged(QObject* object, const char* name, const QVariant& value)
+{
+    if (object != NULL && object->property(name) != value)
+    {
+        object->setProperty(name, value);
+    }
+}
+
+QPixmap makeMirror(const QPixmap& icon)
+{
+    if (icon.isNull()) return QPixmap();
+    const QPixmap mirrored = QPixmap::fromImage(icon.toImage().mirrored(false, true));
+    const int reflectionHeight = qMax(1, qRound(mirrored.height() * 0.25));
+    QPixmap result(mirrored.width(), reflectionHeight);
+    result.fill(Qt::transparent);
+    QPainter painter(&result);
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.drawPixmap(result.rect(), mirrored,
+                       QRect(0, 0, mirrored.width(), reflectionHeight));
+    painter.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+    QLinearGradient fade(0, 0, 0, reflectionHeight);
+    fade.setColorAt(0.0, QColor(0, 0, 0, qRound(0.20 * 255.0)));
+    fade.setColorAt(1.0, Qt::transparent);
+    painter.fillRect(result.rect(), fade);
+    return result;
+}
+
+class CLegacyDockWidget : public QWidget
+{
+public:
+    explicit CLegacyDockWidget(const CRuntimeWidget& widget, QWidget* parent = NULL)
+        : QWidget(parent)
+        , m_widget(widget)
+        , m_jumpTimer(new QTimer(this))
+    {
+        setMouseTracking(true);
+        setCursor(Qt::PointingHandCursor);
+        connect(m_jumpTimer, &QTimer::timeout, this, [this]() { onJumpStep(); });
+        reload();
+    }
+
+    QSize sizeHint() const override
+    {
+        const int count = m_items.size();
+        const int width = m_dockLeft + m_dockRight
+            + count * m_iconSize + qMax(0, count - 1) * m_iconSpacing;
+        const int reflectionReserve = qCeil(m_iconSize * m_iconScale * 0.25);
+        const int height = m_dockTop + m_iconSize
+            + qMax(m_dockBottom, reflectionReserve);
+        return QSize(qMax(1, width), qMax(1, height));
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        if (event != NULL && event->type() == QEvent::DynamicPropertyChange && !m_reloading)
+        {
+            const QByteArray propertyName = static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName();
+            QVariantMap props = m_widget.props();
+            props.insert(QString::fromUtf8(propertyName), property(propertyName.constData()));
+            m_widget.setProps(props);
+
+            if (propertyName == "buttons" || propertyName == "value"
+                || propertyName == "showText" || propertyName == "dockHoverScaleEnabled"
+                || propertyName == "dockIconSize" || propertyName == "dockIconScale"
+                || propertyName == "dockIconSpacing" || propertyName == "dockJumpIntervalMs"
+                || propertyName == "dockJumpCount" || propertyName == "dockMargins"
+                || propertyName == "textStyle" || propertyName == "currentRightLevel"
+                || propertyName == "runtimeRightLevel" || propertyName == "userRightLevel")
+            {
+                reload();
+            }
+            else if (propertyName == "currentIndex")
+            {
+                applyCurrentItem(property(propertyName.constData()).toInt(), false);
+            }
+        }
+        return QWidget::event(event);
+    }
+
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        QFont tipFont = font();
+        tipFont.setPixelSize(13);
+
+        for (int index = 0; index < m_items.size(); ++index)
+        {
+            const Item& item = m_items.at(index);
+            QRect iconRect = item.rect;
+            const int scaledJump = item.jumpHeight;
+            iconRect.moveBottom(m_iconBaseBottom - scaledJump);
+
+            if (!item.icon.isNull())
+            {
+                painter.drawPixmap(iconRect, item.icon);
+                const int reflectionHeight = qMax(1, qRound(iconRect.height() * 0.25));
+                QRect mirrorRect(iconRect.left(),
+                                 iconRect.bottom() + 1 + 2 * scaledJump,
+                                 iconRect.width(), reflectionHeight);
+                painter.drawPixmap(mirrorRect, item.mirror);
+            }
+
+            if (m_showText && item.current)
+            {
+                const QFontMetrics metrics(tipFont);
+                const QSize textSize = metrics.boundingRect(item.text).size() + QSize(10, 6);
+                QRect textRect(QPoint(), textSize);
+                textRect.moveLeft(item.rect.left() + (item.rect.width() - textSize.width()) / 2);
+                textRect.moveBottom(iconRect.top() - 8);
+                painter.setPen(QColor(0, 0, 0, 160));
+                painter.setBrush(QColor(0, 0, 0, 160));
+                painter.drawRoundedRect(textRect, 5, 5);
+                painter.setFont(tipFont);
+                painter.setPen(Qt::white);
+                painter.drawText(textRect, Qt::AlignCenter, item.text);
+            }
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (event == NULL || !m_dynamic) return;
+        const QPoint point = event->position().toPoint();
+        if (point.y() >= height() - m_dockBottom - qRound(m_iconScale * m_iconSize))
+            touchItems(point);
+        else
+            restoreItems();
+
+        for (int index = 0; index < m_items.size(); ++index)
+            m_items[index].current = m_items.at(index).rect.contains(point);
+        if (!m_jumpTimer->isActive()) update();
+    }
+
+    void leaveEvent(QEvent*) override
+    {
+        restoreItems();
+        update();
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event == NULL || event->button() != Qt::LeftButton) return;
+        const QPoint point = event->position().toPoint();
+        for (int index = 0; index < m_items.size(); ++index)
+        {
+            Item& item = m_items[index];
+            if (!item.rect.contains(point)) continue;
+            applyCurrentItem(index, true);
+            if (!item.jumping && m_jumpCount > 0)
+            {
+                item.jumpHeight = 0;
+                item.jumpTicks = 0;
+                item.jumpCycles = 0;
+                item.jumping = true;
+                m_jumpTimer->start();
+            }
+            RuntimeActionDispatcher dispatcher;
+            dispatcher.dispatch(m_widget, QStringLiteral("click"), this);
+            break;
+        }
+    }
+
+private:
+    struct Item
+    {
+        QVariantMap entry;
+        QString text;
+        QPixmap icon;
+        QPixmap mirror;
+        QRect rect;
+        int jumpHeight = 0;
+        int jumpTicks = 0;
+        int jumpCycles = 0;
+        bool current = false;
+        bool jumping = false;
+    };
+
+    void reload()
+    {
+        m_reloading = true;
+        m_items.clear();
+
+        const QVariant iconSize = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockIconSize"));
+        m_iconSize = qBound(1, iconSize.isValid() ? iconSize.toInt() : 50, 512);
+        const QVariant iconScale = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockIconScale"));
+        m_iconScale = qMax<qreal>(1.0, iconScale.isValid() ? iconScale.toDouble() : 1.65);
+        const QVariant iconSpacing = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockIconSpacing"));
+        m_iconSpacing = qMax(0, iconSpacing.isValid() ? iconSpacing.toInt() : 5);
+        const QVariant dynamic = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockHoverScaleEnabled"));
+        m_dynamic = !dynamic.isValid() || dynamic.toBool();
+        const QVariant showText = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("showText"));
+        m_showText = !showText.isValid() || showText.toBool();
+        const QVariant jumpInterval = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockJumpIntervalMs"));
+        m_jumpInterval = qMax(1, jumpInterval.isValid() ? jumpInterval.toInt() : 15);
+        const QVariant jumpCount = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockJumpCount"));
+        m_jumpCount = qMax(0, jumpCount.isValid() ? jumpCount.toInt() : 1);
+        m_jumpTimer->setInterval(m_jumpInterval);
+
+        const QVariantMap margins = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("dockMargins")).toMap();
+        m_dockLeft = qMax(0, margins.value(QStringLiteral("left"), 50).toInt());
+        m_dockTop = qMax(0, margins.value(QStringLiteral("top"), 150).toInt());
+        m_dockRight = qMax(0, margins.value(QStringLiteral("right"), 50).toInt());
+        m_dockBottom = qMax(0, margins.value(QStringLiteral("bottom"), 20).toInt());
+        m_iconBaseBottom = qMin(height() - m_dockBottom, m_dockTop + m_iconSize);
+        if (m_iconBaseBottom <= 0) m_iconBaseBottom = m_dockTop + m_iconSize;
+        m_affectDistance = 2 * (m_iconSize + m_iconSpacing);
+
+        const QVariantList buttons = control_runtime_utils::listFromVariant(
+            control_runtime_utils::runtimeProperty(this, m_widget, QStringLiteral("buttons")));
+        for (const QVariant& value : buttons)
+        {
+            const QVariantMap entry = value.toMap();
+            if (entry.isEmpty() || control_runtime_utils::entryId(entry) == QStringLiteral("|")
+                || !control_runtime_utils::hasRightAccess(this, entry.value(QStringLiteral("rightLevel"))))
+                continue;
+            Item item;
+            item.entry = entry;
+            item.text = control_runtime_utils::entryText(entry);
+            const QIcon source = control_runtime_utils::entryIcon(entry, this, m_iconSize);
+            item.icon = source.pixmap(QSize(m_iconSize, m_iconSize));
+            item.mirror = makeMirror(item.icon);
+            item.rect = QRect(0, 0, m_iconSize, m_iconSize);
+            m_items.push_back(item);
+        }
+
+        // CTNDock::Resize() sized the legacy control from its item count and
+        // margins.  Preserve that contract so the maximum icon scale and the
+        // hover label have the original top reserve instead of being clipped
+        // by the geometry stored by the short-lived replacement control.
+        setFixedSize(sizeHint());
+        m_iconBaseBottom = m_dockTop + m_iconSize;
+        restoreItems();
+        int selected = control_runtime_utils::runtimeProperty(
+            this, m_widget, QStringLiteral("currentIndex")).toInt();
+        const QString currentId = property("currentButtonId").toString();
+        if (!currentId.isEmpty())
+        {
+            for (int index = 0; index < m_items.size(); ++index)
+                if (control_runtime_utils::entryId(m_items.at(index).entry) == currentId)
+                    selected = index;
+        }
+        applyCurrentItem(m_items.isEmpty() ? -1 : qBound(0, selected, m_items.size() - 1), false);
+        m_reloading = false;
+        updateGeometry();
+        update();
+    }
+
+    void restoreItems()
+    {
+        int left = m_dockLeft;
+        for (int index = 0; index < m_items.size(); ++index)
+        {
+            Item& item = m_items[index];
+            item.current = false;
+            item.rect.setSize(QSize(m_iconSize, m_iconSize));
+            item.rect.moveLeft(left);
+            item.rect.moveBottom(m_iconBaseBottom);
+            left += m_iconSize + m_iconSpacing;
+        }
+    }
+
+    void rearrangeItems()
+    {
+        if (m_items.isEmpty()) return;
+        int left = m_items.constFirst().rect.left();
+        for (int index = 0; index < m_items.size(); ++index)
+        {
+            m_items[index].rect.moveLeft(left);
+            left += m_items.at(index).rect.width() + m_iconSpacing;
+        }
+    }
+
+    void touchItems(const QPoint& point)
+    {
+        if (m_items.isEmpty()) return;
+        int expandedLength = 0;
+        for (int index = 0; index < m_items.size(); ++index)
+        {
+            const int center = m_dockLeft + m_iconSize / 2
+                + index * (m_iconSize + m_iconSpacing);
+            const int distance = qAbs(point.x() - center);
+            int side = m_iconSize;
+            if (distance <= m_affectDistance)
+            {
+                const qreal influence = 1.0
+                    - distance / qreal(qMax(1, m_affectDistance));
+                side = qRound(m_iconSize
+                    * (1.0 + (m_iconScale - 1.0) * influence * influence));
+            }
+            m_items[index].rect.setSize(QSize(side, side));
+            m_items[index].rect.moveBottom(m_iconBaseBottom);
+            expandedLength += side;
+        }
+        expandedLength += qMax(0, m_items.size() - 1) * m_iconSpacing;
+        const int fixedLength = m_items.size() * m_iconSize
+            + qMax(0, m_items.size() - 1) * m_iconSpacing;
+        m_items[0].rect.moveLeft((fixedLength - expandedLength) / 2 + m_dockLeft);
+        rearrangeItems();
+    }
+
+    void onJumpStep()
+    {
+        int jumpingItems = 0;
+        for (int index = 0; index < m_items.size(); ++index)
+        {
+            Item& item = m_items[index];
+            if (!item.jumping) continue;
+            ++jumpingItems;
+            if (item.jumpTicks == 60)
+            {
+                item.jumpTicks = 0;
+                ++item.jumpCycles;
+                if (item.jumpCycles == m_jumpCount)
+                {
+                    item.jumpCycles = 0;
+                    item.jumpHeight = 0;
+                    item.jumping = false;
+                }
+            }
+            ++item.jumpTicks;
+            const int division = item.jumpTicks / 30;
+            const int tick = division % 2 == 0
+                ? item.jumpTicks - division * 30
+                : 30 - (item.jumpTicks - division * 30);
+            const qreal offset = 0.5 * 9.8 * (30 * 30 - (30 - tick) * (30 - tick));
+            item.jumpHeight = qRound(offset / 220.0);
+        }
+        update();
+        if (jumpingItems == 0) m_jumpTimer->stop();
+    }
+
+    void applyCurrentItem(int index, bool updateSelection)
+    {
+        QVariantMap entry;
+        if (index >= 0 && index < m_items.size()) entry = m_items.at(index).entry;
+        if (!updateSelection && index < 0) index = -1;
+
+        QVariantMap props = m_widget.props();
+        props.insert(QStringLiteral("currentIndex"), index);
+        props.insert(QStringLiteral("selectedIndex"), index);
+        props.insert(QStringLiteral("currentText"), control_runtime_utils::entryText(entry));
+        props.insert(QStringLiteral("currentButtonId"), control_runtime_utils::entryId(entry));
+        props.insert(QStringLiteral("currentEntry"), entry);
+        m_widget.setProps(props);
+
+        m_reloading = true;
+        setObjectPropertyIfChanged(this, "currentIndex", index);
+        setObjectPropertyIfChanged(this, "selectedIndex", index);
+        setObjectPropertyIfChanged(this, "currentText", control_runtime_utils::entryText(entry));
+        setObjectPropertyIfChanged(this, "currentButtonId", control_runtime_utils::entryId(entry));
+        setObjectPropertyIfChanged(this, "currentEntry", entry);
+        m_reloading = false;
+    }
+
+    CRuntimeWidget m_widget;
+    QVector<Item> m_items;
+    QTimer* m_jumpTimer;
+    int m_iconSize = 50;
+    int m_iconSpacing = 5;
+    int m_jumpInterval = 15;
+    int m_jumpCount = 1;
+    int m_dockLeft = 50;
+    int m_dockTop = 150;
+    int m_dockRight = 50;
+    int m_dockBottom = 20;
+    int m_iconBaseBottom = 200;
+    int m_affectDistance = 110;
+    qreal m_iconScale = 1.65;
+    bool m_dynamic = true;
+    bool m_showText = true;
+    bool m_reloading = false;
+};
+
+} // namespace
+
+QWidget* createDockControl(const CRuntimeWidget& widget, QWidget* parent)
+{
+    CLegacyDockWidget* dock = new CLegacyDockWidget(widget, parent);
+    applyCommonState(widget, dock);
+    return dock;
+}

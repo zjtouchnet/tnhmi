@@ -1,0 +1,741 @@
+#include "runtime/runtime_action_dispatcher.h"
+
+#include "common/TranslationManager.h"
+#include "document/runtime_page.h"
+#include "document/runtime_widget.h"
+#include "runtime/runtime_action_executor.h"
+#include "runtime/runtime_operation_record_store.h"
+#include "runtime/runtime_info_box.h"
+#include "runtime/runtime_lua_util.h"
+#include "runtime/runtime_page_host.h"
+#include "widget_factory/controls/control_runtime_utils.h"
+#include "widget_factory/controls/edit_control_runtime_utils.h"
+
+#include <QComboBox>
+#include <QStringList>
+#include <QEventLoop>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QSet>
+#include <QStandardItemModel>
+#include <QTimer>
+#include <QVariantList>
+#include <QWidget>
+
+#include <functional>
+
+namespace
+{
+
+QString normalizedActionWidgetType(const CRuntimeWidget& sourceWidget)
+{
+    const QString type = QString::fromStdString(sourceWidget.widgetType()).trimmed().toLower();
+    if (type == QStringLiteral("radio-button"))
+    {
+        return QStringLiteral("radiobutton");
+    }
+    if (type == QStringLiteral("combo-box") || type == QStringLiteral("combox"))
+    {
+        return QStringLiteral("combobox");
+    }
+    if (type == QStringLiteral("list-box"))
+    {
+        return QStringLiteral("listbox");
+    }
+    return type;
+}
+
+QStringList compatibleTriggers(const QString& widgetType, const QString& trigger)
+{
+    QStringList triggers;
+    const QString normalizedTrigger = trigger.trimmed().toLower();
+    if (normalizedTrigger.isEmpty())
+    {
+        return triggers;
+    }
+
+    triggers.push_back(normalizedTrigger);
+
+    if (normalizedTrigger == QStringLiteral("valuechanged"))
+    {
+        if (widgetType == QStringLiteral("combobox")
+            || widgetType == QStringLiteral("listbox")
+            || widgetType == QStringLiteral("date"))
+        {
+            triggers.push_back(QStringLiteral("selectionchanged"));
+        }
+        else if (widgetType == QStringLiteral("grid"))
+        {
+            triggers.push_back(QStringLiteral("rowselectionchanged"));
+        }
+        else if (widgetType == QStringLiteral("checkbox")
+            || widgetType == QStringLiteral("radiobutton"))
+        {
+            triggers.push_back(QStringLiteral("click"));
+        }
+    }
+    else if (normalizedTrigger == QStringLiteral("selectionchanged"))
+    {
+        if (widgetType == QStringLiteral("combobox")
+            || widgetType == QStringLiteral("listbox")
+            || widgetType == QStringLiteral("date"))
+        {
+            triggers.push_back(QStringLiteral("valuechanged"));
+        }
+    }
+    else if (normalizedTrigger == QStringLiteral("rowselectionchanged"))
+    {
+        if (widgetType == QStringLiteral("grid"))
+        {
+            triggers.push_back(QStringLiteral("valuechanged"));
+        }
+    }
+    else if (normalizedTrigger == QStringLiteral("click"))
+    {
+        if (widgetType == QStringLiteral("checkbox")
+            || widgetType == QStringLiteral("radiobutton"))
+        {
+            triggers.push_back(QStringLiteral("valuechanged"));
+        }
+    }
+
+    triggers.removeDuplicates();
+    return triggers;
+}
+
+bool isDefaultCloseWidgetId(const QString& widgetId)
+{
+    const QString normalized = widgetId.trimmed();
+    return normalized.compare(QStringLiteral("id_close"), Qt::CaseInsensitive) == 0
+        || normalized.compare(QStringLiteral("id_tb_close"), Qt::CaseInsensitive) == 0;
+}
+
+QString runtimeEditText(QWidget* control)
+{
+    if (QLineEdit* edit = qobject_cast<QLineEdit*>(control))
+        return edit->text();
+    if (QPlainTextEdit* edit = qobject_cast<QPlainTextEdit*>(control))
+        return edit->toPlainText();
+    return control != NULL
+        ? control->property("text").toString() : QString();
+}
+
+bool comboSelectionIsEmpty(QComboBox* comboBox)
+{
+    if (comboBox == NULL) return true;
+    if (!comboBox->property("multiSelect").toBool())
+    {
+        if (comboBox->currentIndex() < 0) return true;
+        const QVariant value = comboBox->currentData(Qt::UserRole);
+        return (value.isValid() ? value.toString() : comboBox->currentText()).isEmpty();
+    }
+
+    QStandardItemModel* model = qobject_cast<QStandardItemModel*>(comboBox->model());
+    if (model == NULL) return true;
+    for (int row = 0; row < model->rowCount(); ++row)
+    {
+        QStandardItem* item = model->item(row);
+        if (item != NULL
+            && item->checkState() == Qt::Checked
+            && !item->data(Qt::UserRole).toString().isEmpty())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool listBoxSelectionIsEmpty(QListWidget* listBox)
+{
+    if (listBox == NULL) return true;
+    const QList<QListWidgetItem*> items = listBox->selectedItems();
+    for (QListWidgetItem* item : items)
+    {
+        if (item != NULL && !item->data(Qt::UserRole).toString().isEmpty())
+            return false;
+    }
+    return true;
+}
+
+struct RuntimeInputValidationResult
+{
+    bool valid = true;
+    QString message;
+    QPointer<QWidget> firstInvalidControl;
+};
+
+RuntimeInputValidationResult validatePageInputControls(CRuntimePageHost* pageHost)
+{
+    RuntimeInputValidationResult result;
+    if (pageHost == NULL || pageHost->page() == NULL) return result;
+
+    QStringList errors;
+    const std::vector<CRuntimeWidget> widgets = pageHost->page()->widgets();
+    for (const CRuntimeWidget& widget : widgets)
+    {
+        const QString type = normalizedActionWidgetType(widget);
+        QWidget* control = pageHost->getWidget(widget.widgetId());
+        if (control == NULL) continue;
+
+        QString error;
+        if (type == QStringLiteral("edit") || type == QStringLiteral("mult_edit"))
+        {
+            if (!validateEditInputValue(widget.props(), runtimeEditText(control), &error))
+            {
+                result.valid = false;
+            }
+        }
+        else if (widget.prop(QStringLiteral("requiredNonEmpty")).toBool()
+                 && type == QStringLiteral("combobox")
+                 && comboSelectionIsEmpty(qobject_cast<QComboBox*>(control)))
+        {
+            result.valid = false;
+            error = trs("A value must be selected.");
+        }
+        else if (widget.prop(QStringLiteral("requiredNonEmpty")).toBool()
+                 && type == QStringLiteral("listbox")
+                 && listBoxSelectionIsEmpty(qobject_cast<QListWidget*>(control)))
+        {
+            result.valid = false;
+            error = trs("A value must be selected.");
+        }
+
+        if (!result.valid)
+        {
+            if (result.firstInvalidControl.isNull())
+                result.firstInvalidControl = control;
+            const QString widgetId = QString::fromStdString(widget.widgetId()).trimmed();
+            QString name = QString::fromStdString(widget.displayName()).trimmed();
+            if (name.isEmpty()) name = widgetId;
+            const QString identity = !widgetId.isEmpty() && widgetId != name
+                ? QStringLiteral("%1 [%2]").arg(name, widgetId)
+                : name;
+            errors.push_back(identity.isEmpty()
+                ? error : QStringLiteral("%1: %2").arg(identity, error));
+            result.valid = true;
+        }
+    }
+    result.valid = errors.isEmpty();
+    result.message = errors.join(QLatin1Char('\n'));
+    return result;
+}
+
+bool validateInputBeforeEvent(const CRuntimeWidget& sourceWidget,
+                              CRuntimePageHost* pageHost,
+                              RuntimeActionDispatchResult* dispatchResult)
+{
+    if (!sourceWidget.prop(QStringLiteral("validateInputBeforeEvent")).toBool())
+        return true;
+
+    const RuntimeInputValidationResult validation = validatePageInputControls(pageHost);
+    if (validation.valid) return true;
+
+    if (!validation.firstInvalidControl.isNull())
+        validation.firstInvalidControl->setFocus(Qt::OtherFocusReason);
+    CUILuaUtil ui;
+    ui.setPageHost(pageHost);
+    ui.tip(trs("Input Validation").toUtf8().toStdString(),
+           validation.message.toUtf8().toStdString(),
+           8000,
+           true);
+    if (dispatchResult != NULL)
+    {
+        dispatchResult->handled = true;
+        dispatchResult->success = false;
+        dispatchResult->message = QStringLiteral("input_validation_failed");
+    }
+    return false;
+}
+
+QString failureMessageForAction(
+    const QVariantMap& action,
+    const ActionExecutionResult& result)
+{
+    const QString failMessage = action.value(QStringLiteral("failMessage")).toString().trimmed();
+    if (!failMessage.isEmpty())
+    {
+        return failMessage;
+    }
+    const QString actionType = action.value(QStringLiteral("type"),
+        action.value(QStringLiteral("actionType"))).toString();
+    if (actionType == QStringLiteral("function.call"))
+        return trs("Action failed");
+    return runtimeActionFailureText(result.message);
+}
+
+bool isSilentLoginAction(const QVariantMap& action)
+{
+    const QString actionType = action.value(QStringLiteral("type"),
+        action.value(QStringLiteral("actionType"))).toString();
+    if (actionType == QStringLiteral("session.login.silent"))
+        return true;
+    if (actionType != QStringLiteral("system.action"))
+        return false;
+
+    QVariantMap parameters = action.value(QStringLiteral("parameters")).toMap();
+    if (parameters.isEmpty())
+        parameters = action.value(QStringLiteral("params")).toMap();
+    return parameters.value(QStringLiteral("config")).toMap()
+               .value(QStringLiteral("actionId")).toString()
+        == QStringLiteral("action.session.login_silent");
+}
+
+bool isUserAccessRejection(const QString& message)
+{
+    const QString text = message.trimmed().toLower();
+    return text == QStringLiteral("user_not_logged_in")
+        || text == QStringLiteral("change_password_login_required")
+        || text == QStringLiteral("administrator_right_required")
+        || text == QStringLiteral("user_manage_admin_required")
+        || text.contains(QStringLiteral("please log in before"));
+}
+
+bool isPrintAction(const QVariantMap& action)
+{
+    QVariantMap parameters = action.value(QStringLiteral("parameters")).toMap();
+    if (parameters.isEmpty())
+        parameters = action.value(QStringLiteral("params")).toMap();
+    return parameters.value(QStringLiteral("commandId")).toString()
+        .startsWith(QStringLiteral("system.print"));
+}
+
+QString printFailureMessage(const QString& rawMessage)
+{
+    QString detail = rawMessage.trimmed();
+    const QStringList wrappers = {
+        QStringLiteral("print_failed:"),
+        QStringLiteral("print_profile_failed:"),
+        QStringLiteral("label_profile_failed:"),
+        QStringLiteral("label_print_failed:")
+    };
+    for (const QString& wrapper : wrappers) {
+        if (detail.startsWith(wrapper)) {
+            detail = detail.mid(wrapper.size()).trimmed();
+            break;
+        }
+    }
+
+    if (detail == QStringLiteral("project_not_loaded"))
+        detail = trs("The runtime project is not loaded.");
+    else if (detail == QStringLiteral("print_target_not_found"))
+        detail = trs("The page or window to print was not found.");
+    else if (detail == QStringLiteral("print_template_missing"))
+        detail = trs("No label print template is configured.");
+    else if (detail.startsWith(QStringLiteral("print_template_load_failed:")))
+        detail = trs("The label print template could not be loaded: %1")
+                     .arg(detail.mid(QStringLiteral("print_template_load_failed:").size()));
+    else if (detail.startsWith(QStringLiteral("print_template_build_failed:")))
+        detail = trs("The label print template could not be rendered: %1")
+                     .arg(detail.mid(QStringLiteral("print_template_build_failed:").size()));
+    else if (detail == QStringLiteral("the local page printer is not enabled"))
+        detail = trs("The page printer is not enabled. Configure it in Print Settings first.");
+    else if (detail == QStringLiteral("page printer queue is not configured"))
+        detail = trs("No page printer is selected. Select one in Print Settings first.");
+    else if (detail == QStringLiteral("no default page printer is installed"))
+        detail = trs("No default page printer is installed.");
+    else if (detail.startsWith(QStringLiteral("configured page printer is not installed:")))
+        detail = trs("The configured page printer is not installed or unavailable: %1")
+                     .arg(detail.section(QLatin1Char(':'), 1).trimmed());
+    else if (detail.startsWith(QStringLiteral("page printer is in an error state:")))
+        detail = trs("The page printer is reporting an error: %1")
+                     .arg(detail.section(QLatin1Char(':'), 1).trimmed());
+    else if (detail.startsWith(QStringLiteral("page printer is in an aborted state:")))
+        detail = trs("The page printer has aborted the job: %1")
+                     .arg(detail.section(QLatin1Char(':'), 1).trimmed());
+    else if (detail == QStringLiteral("the active local label printer is not enabled"))
+        detail = trs("The active label printer is not enabled.");
+    else if (detail == QStringLiteral("the active local label printer endpoint is empty"))
+        detail = trs("The active label printer address or device is empty.");
+    else if (detail.startsWith(QStringLiteral("unsupported label command language:")))
+        detail = trs("The label printer command language is unsupported: %1")
+                     .arg(detail.section(QLatin1Char(':'), 1).trimmed());
+    else if (detail.startsWith(QStringLiteral("unsupported label printer transport:")))
+        detail = trs("The label printer connection type is unsupported: %1")
+                     .arg(detail.section(QLatin1Char(':'), 1).trimmed());
+    else if (detail == QStringLiteral("label printer size or resolution is invalid"))
+        detail = trs("The label printer size or resolution is invalid.");
+    else if (detail == QStringLiteral("label printer TCP port is invalid"))
+        detail = trs("The label printer TCP port is invalid.");
+
+    return trs("Printing failed: %1").arg(detail.isEmpty()
+        ? trs("Unknown printing error.") : detail);
+}
+
+void handleActionFailureUi(
+    const QVariantMap& action,
+    const ActionExecutionResult& result,
+    QWidget* sourceControl)
+{
+    if (isUserAccessRejection(result.message))
+        return;
+    const QString actionType = action.value(QStringLiteral("type"),
+        action.value(QStringLiteral("actionType"))).toString();
+    if (actionType == QStringLiteral("remote.database.query")
+        || actionType == QStringLiteral("remote.database.visual_query")
+        || actionType == QStringLiteral("remote.database.visual_insert")
+        || actionType == QStringLiteral("remote.database.visual_update")
+        || actionType == QStringLiteral("remote.database.visual_delete")
+        || actionType == QStringLiteral("remote.database.update")
+        || actionType == QStringLiteral("remote.database.delete"))
+    {
+        // The executor already emits the non-blocking ui:tip with the
+        // database error.  Do not show a second generic dialog.
+        return;
+    }
+    const bool printAction = isPrintAction(action);
+    const bool commonFunctionAction = actionType == QStringLiteral("function.call");
+    const bool silentLoginAction = isSilentLoginAction(action);
+    const bool failTip = commonFunctionAction || silentLoginAction
+        || action.value(QStringLiteral("failTip")).toBool();
+    if (!failTip && !printAction)
+    {
+        return;
+    }
+
+    const QString message = printAction
+        ? printFailureMessage(result.message)
+        : failureMessageForAction(action, result);
+    if (message.isEmpty())
+    {
+        return;
+    }
+
+    const QString title = printAction ? trs("Print Failed")
+        : silentLoginAction ? trs("User Login")
+        : commonFunctionAction ? trs("Common Function") : trs("Runtime Action");
+    CRuntimeInfoBox::showTip(
+        sourceControl != NULL ? sourceControl->window() : NULL,
+        title.toStdString(),
+        message.toStdString(),
+        8000,
+        true);
+}
+
+} // namespace
+
+QString runtimeActionFailureText(const QString& message)
+{
+    const QString detail = message.trimmed();
+    if (detail.startsWith(QStringLiteral("system_dialog_cancelled:"), Qt::CaseInsensitive))
+        return trs("Operation cancelled");
+    if (detail == QStringLiteral("user_not_found")
+        || detail == QStringLiteral("user_deleted")
+        || detail == QStringLiteral("password_missing")
+        || detail == QStringLiteral("password_invalid"))
+    {
+        return trs("User name or password is invalid.");
+    }
+    return detail.isEmpty() ? QStringLiteral("runtime_action_failed") : detail;
+}
+
+RuntimeActionDispatchResult RuntimeActionDispatcher::executeInteractionSteps(
+    const CRuntimeWidget& sourceWidget,
+    const QVariantList& steps,
+    QWidget* sourceControl)
+{
+    RuntimeActionDispatchResult dispatchResult;
+    dispatchResult.handled = !steps.isEmpty();
+    RuntimeActionExecutor executor;
+    bool stopCurrentEvent = false;
+    const QPointer<QWidget> guardedSource(sourceControl);
+    const auto sourceIsAlive = [&guardedSource, sourceControl]() {
+        return sourceControl == NULL || !guardedSource.isNull();
+    };
+
+    std::function<bool(const QVariantList&, bool)> executeSteps;
+    executeSteps = [&](const QVariantList& sequence, bool inErrorBranch) {
+        for (const QVariant& stepValue : sequence) {
+            if (stopCurrentEvent) return true;
+            if (!sourceIsAlive()) {
+                dispatchResult.success = false;
+                dispatchResult.message = QStringLiteral("source_control_destroyed");
+                return false;
+            }
+            const QVariantMap step = stepValue.toMap();
+            const QVariantMap execution = step.value(QStringLiteral("execution")).toMap();
+            const int retryCount = qBound(
+                0, execution.value(QStringLiteral("retryCount")).toInt(), 10);
+            ActionExecutionResult actionResult;
+            for (int attempt = 0; attempt <= retryCount; ++attempt) {
+                actionResult = executor.execute(sourceWidget, step, sourceControl);
+                if (!sourceIsAlive()) {
+                    dispatchResult.success = false;
+                    dispatchResult.message = QStringLiteral("source_control_destroyed");
+                    return false;
+                }
+                if (actionResult.success || attempt == retryCount) break;
+                const int retryDelayMs = qBound(
+                    0, execution.value(QStringLiteral("retryDelayMs")).toInt(), 5000);
+                if (retryDelayMs > 0) {
+                    QEventLoop loop;
+                    QTimer::singleShot(retryDelayMs, &loop, &QEventLoop::quit);
+                    loop.exec(QEventLoop::AllEvents);
+                    if (!sourceIsAlive()) {
+                        dispatchResult.success = false;
+                        dispatchResult.message = QStringLiteral("source_control_destroyed");
+                        return false;
+                    }
+                }
+            }
+            const QString actionType = step.value(QStringLiteral("type"), step.value(QStringLiteral("actionType"))).toString();
+            if (actionResult.success
+                && actionResult.message == QStringLiteral("page_navigation_queued")) {
+                stopCurrentEvent = true;
+                return true;
+            }
+            if (actionType == QStringLiteral("flow.condition")) {
+                QVariantMap conditionParams = step.value(QStringLiteral("params")).toMap();
+                if (conditionParams.isEmpty()) conditionParams = step.value(QStringLiteral("parameters")).toMap();
+                const QVariantList branch = actionResult.success
+                    ? conditionParams.value(QStringLiteral("thenSteps")).toList()
+                    : conditionParams.value(QStringLiteral("elseSteps")).toList();
+                if (!branch.isEmpty()) {
+                    if (!executeSteps(branch, inErrorBranch)) return false;
+                    continue;
+                }
+            }
+            if (actionResult.success) continue;
+            if (actionResult.message == QStringLiteral("flow_stop_event")) { stopCurrentEvent = true; return true; }
+            if (actionResult.message == QStringLiteral("flow_stop")
+                || actionResult.message == QStringLiteral("flow_condition_false")) return true;
+            const bool printActionFailure = isPrintAction(step);
+            if (printActionFailure)
+                handleActionFailureUi(step, actionResult, sourceControl);
+            const QString onError = execution.value(QStringLiteral("onError"), QStringLiteral("stopEvent")).toString();
+            if (!inErrorBranch && onError == QStringLiteral("errorBranch")) {
+                const QVariantMap branch = step.value(QStringLiteral("branches")).toMap().value(QStringLiteral("error")).toMap();
+                if (!branch.isEmpty()) {
+                    const bool branchCompleted = executeSteps(branch.value(QStringLiteral("steps")).toList(), true);
+                    if (branchCompleted && branch.value(QStringLiteral("afterHandling")).toString() == QStringLiteral("continue")) continue;
+                }
+            }
+            if (onError == QStringLiteral("continue")) continue;
+            dispatchResult.success = false;
+            dispatchResult.message = failureMessageForAction(step, actionResult);
+            if (!inErrorBranch && !printActionFailure)
+                handleActionFailureUi(step, actionResult, sourceControl);
+            return false;
+        }
+        return true;
+    };
+    executeSteps(steps, false);
+    return dispatchResult;
+}
+
+RuntimeActionDispatchResult RuntimeActionDispatcher::dispatch(
+    const CRuntimeWidget& sourceWidget,
+    const QString& trigger,
+    QWidget* sourceControl)
+{
+    RuntimeActionDispatchResult dispatchResult;
+    static const char kDispatchRunningProperty[] = "tn_runtime_action_dispatch_running";
+    if (sourceControl != NULL && sourceControl->property(kDispatchRunningProperty).toBool())
+    {
+        dispatchResult.handled = true;
+        dispatchResult.success = false;
+        dispatchResult.message = QStringLiteral("action_dispatch_already_running");
+        return dispatchResult;
+    }
+    if (sourceControl != NULL)
+        sourceControl->setProperty(kDispatchRunningProperty, true);
+    const QString normalizedTrigger = trigger.trimmed().toLower();
+    const QString widgetType = normalizedActionWidgetType(sourceWidget);
+    const QStringList triggerCandidates = compatibleTriggers(widgetType, normalizedTrigger);
+    const QPointer<QWidget> guardedSource(sourceControl);
+    CRuntimePageHost* pageHost = control_runtime_utils::runtimePageHostFromObject(sourceControl);
+    bool shouldRecordOperatorInteraction = false;
+    const auto finishDispatch = [&]() {
+        if (!guardedSource.isNull())
+            guardedSource->setProperty(kDispatchRunningProperty, false);
+        static const QSet<QString> operatorTriggers{
+            QStringLiteral("click"), QStringLiteral("doubleclick"),
+            QStringLiteral("pressed"), QStringLiteral("released"),
+            QStringLiteral("valuechanged"), QStringLiteral("selectionchanged"),
+            QStringLiteral("rowselectionchanged"), QStringLiteral("editingfinished"),
+            QStringLiteral("confirmed"), QStringLiteral("submitted"),
+            QStringLiteral("toggled"), QStringLiteral("returnpressed"),
+            QStringLiteral("itemactivated"), QStringLiteral("currentindexchanged")
+        };
+        if (shouldRecordOperatorInteraction
+            && operatorTriggers.contains(normalizedTrigger))
+        {
+            const CRuntimePage* page = pageHost != NULL ? pageHost->page() : NULL;
+            RuntimeOperationRecordStore::appendAction(
+                page != NULL ? QString::fromStdString(page->uiCode()) : QString(),
+                page != NULL ? QString::fromStdString(page->pageName()) : QString(),
+                QString::fromStdString(sourceWidget.widgetId()),
+                QString::fromStdString(sourceWidget.displayName()),
+                normalizedTrigger,
+                QStringLiteral("control.interaction"),
+                QStringLiteral("%1.%2").arg(widgetType, normalizedTrigger),
+                dispatchResult.success,
+                dispatchResult.success ? QString() : dispatchResult.message,
+                widgetType,
+                QString::fromStdString(sourceWidget.widgetId()),
+                dispatchResult.handled
+                    ? QStringLiteral("Operator interaction handled")
+                    : QStringLiteral("Operator interaction received"),
+                QStringLiteral("RuntimeActionDispatcher"));
+        }
+        return dispatchResult;
+    };
+    const auto hasLuaCallbacks = [&]() {
+        if (pageHost == NULL)
+        {
+            return false;
+        }
+        for (const QString& candidate : triggerCandidates)
+        {
+            if (pageHost->hasLuaEventCallback(sourceWidget.widgetId(),
+                                              candidate.toStdString()))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto hasLegacyDefinition = [&]() {
+        if (!sourceWidget.prop(QStringLiteral("target.ref")).toString().trimmed().isEmpty())
+        {
+            return true;
+        }
+        if (sourceWidget.prop(QStringLiteral("writeDevice")).toMap()
+                .value(QStringLiteral("enabled")).toBool())
+        {
+            return true;
+        }
+        return !sourceWidget.prop(QStringLiteral("write.algorithm")).toMap().isEmpty();
+    };
+    const auto invokeLuaCallbacks = [&]() {
+        if (sourceControl == NULL || guardedSource.isNull())
+        {
+            return;
+        }
+        if (pageHost == NULL)
+        {
+            return;
+        }
+        for (const QString& candidate : triggerCandidates)
+        {
+            if (!pageHost->invokeLuaEventCallback(
+                    sourceWidget.widgetId(),
+                    candidate.toStdString()))
+            {
+                dispatchResult.success = false;
+                if (dispatchResult.message.isEmpty())
+                {
+                    dispatchResult.message =
+                        QString::fromStdString(pageHost->lastError());
+                }
+            }
+        }
+    };
+    if (normalizedTrigger.isEmpty())
+    {
+        return finishDispatch();
+    }
+
+    const QVariantMap interactions = sourceWidget.prop(QStringLiteral("interactions")).toMap();
+    const bool usesV2Interactions = interactions.value(QStringLiteral("schemaVersion")).toInt() == 2;
+    const QVariantList interactionEvents = usesV2Interactions
+        ? interactions.value(QStringLiteral("events")).toList() : QVariantList();
+    bool hasInteractionDefinition = false;
+    for (const QVariant& eventValue : interactionEvents)
+    {
+        const QVariantMap eventItem = eventValue.toMap();
+        const QString eventTrigger = eventItem.value(QStringLiteral("trigger")).toMap()
+            .value(QStringLiteral("type")).toString().trimmed().toLower();
+        if (triggerCandidates.contains(eventTrigger)
+            && eventItem.value(QStringLiteral("enabled"), true).toBool())
+        {
+            hasInteractionDefinition = true;
+            break;
+        }
+    }
+    const bool hasCallbackBeforeDispatch = hasLuaCallbacks();
+    const bool hasLegacyActionForTrigger = !usesV2Interactions
+        && normalizedTrigger == QStringLiteral("click")
+        && hasLegacyDefinition();
+    shouldRecordOperatorInteraction = hasInteractionDefinition
+        || hasCallbackBeforeDispatch
+        || hasLegacyActionForTrigger;
+
+    bool inputValidationCompleted = false;
+    if (sourceWidget.prop(QStringLiteral("validateInputBeforeEvent")).toBool()
+        && normalizedTrigger == QStringLiteral("click"))
+    {
+        inputValidationCompleted = true;
+        if (!validateInputBeforeEvent(sourceWidget, pageHost, &dispatchResult))
+            return finishDispatch();
+    }
+
+    if (!usesV2Interactions)
+    {
+        const bool hasCallback = hasCallbackBeforeDispatch;
+        if (!inputValidationCompleted
+            && hasCallback
+            && !validateInputBeforeEvent(sourceWidget, pageHost, &dispatchResult))
+        {
+            return finishDispatch();
+        }
+        invokeLuaCallbacks();
+        if (!hasCallback
+            && !hasLegacyDefinition()
+            && normalizedTrigger == QStringLiteral("click")
+            && isDefaultCloseWidgetId(QString::fromStdString(sourceWidget.widgetId()))
+            && pageHost != NULL
+            && pageHost->isCloseable())
+        {
+            pageHost->closeDialogFromScript();
+            dispatchResult.handled = true;
+        }
+        return finishDispatch();
+    }
+
+    if (!inputValidationCompleted
+        && (hasInteractionDefinition || hasCallbackBeforeDispatch)
+        && !validateInputBeforeEvent(sourceWidget, pageHost, &dispatchResult))
+    {
+        return finishDispatch();
+    }
+    for (int eventIndex = 0; eventIndex < interactionEvents.size(); ++eventIndex)
+    {
+        const QVariantMap eventItem = interactionEvents.at(eventIndex).toMap();
+        const QVariantMap triggerDefinition = eventItem.value(QStringLiteral("trigger")).toMap();
+        const QString eventTrigger = triggerDefinition.value(QStringLiteral("type"))
+            .toString().trimmed().toLower();
+        if (!triggerCandidates.contains(eventTrigger)
+            || !eventItem.value(QStringLiteral("enabled"), true).toBool())
+        {
+            continue;
+        }
+        RuntimeActionDispatchResult sequenceResult = executeInteractionSteps(
+            sourceWidget,
+            eventItem.value(QStringLiteral("steps")).toList(),
+            sourceControl);
+        dispatchResult.handled = dispatchResult.handled || sequenceResult.handled;
+        if (!sequenceResult.success) {
+            dispatchResult.success = false;
+            dispatchResult.message = sequenceResult.message;
+            invokeLuaCallbacks();
+            return finishDispatch();
+        }
+    }
+
+    const bool hasCallback = hasLuaCallbacks();
+    invokeLuaCallbacks();
+    if (!hasInteractionDefinition
+        && !hasCallback
+        && !hasLegacyDefinition()
+        && normalizedTrigger == QStringLiteral("click")
+        && isDefaultCloseWidgetId(QString::fromStdString(sourceWidget.widgetId()))
+        && pageHost != NULL
+        && pageHost->isCloseable())
+    {
+        pageHost->closeDialogFromScript();
+        dispatchResult.handled = true;
+    }
+    return finishDispatch();
+}

@@ -1,0 +1,725 @@
+#include "document/SourceProjectValidator.h"
+
+#include "document/SourceProjectManifest.h"
+#include "document/SourceProjectDataDocument.h"
+#include "document/LuaTextEncoding.h"
+#include "interaction/InteractionRegistry.h"
+
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QRegularExpression>
+#include <QSet>
+#include <QVector>
+
+extern "C" {
+#include "lua.h"
+#include "lauxlib.h"
+}
+
+namespace
+{
+QJsonObject readJsonObject(const QString &filePath, QStringList *errors)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        errors->append(QStringLiteral("%1: %2").arg(filePath, file.errorString()));
+        return {};
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        errors->append(QStringLiteral("%1: invalid JSON at %2: %3")
+                           .arg(filePath)
+                           .arg(parseError.offset)
+                           .arg(parseError.errorString()));
+        return {};
+    }
+    return document.object();
+}
+
+QString requiredString(const QJsonObject &object,
+                       const QString &key,
+                       const QString &filePath,
+                       QStringList *errors)
+{
+    const QString value = object.value(key).toString().trimmed();
+    if (value.isEmpty()) {
+        errors->append(QStringLiteral("%1: %2 is required").arg(filePath, key));
+    }
+    return value;
+}
+
+bool isSafePageId(const QString &pageId)
+{
+    const QString normalized = pageId.trimmed();
+    return !normalized.isEmpty()
+        && normalized != QStringLiteral(".")
+        && normalized != QStringLiteral("..")
+        && normalized == QFileInfo(normalized).fileName()
+        && !normalized.endsWith(QLatin1Char('.'))
+        && !normalized.endsWith(QLatin1Char(' '));
+}
+
+void validatePointReferences(const QJsonValue &value,
+                             const QString &sourcePath,
+                             const QHash<QString, QSet<QString>> &devicePoints,
+                             QStringList *errors)
+{
+    if (value.isArray()) {
+        for (const QJsonValue &item : value.toArray()) {
+            validatePointReferences(item, sourcePath, devicePoints, errors);
+        }
+        return;
+    }
+    if (!value.isObject()) {
+        return;
+    }
+    const QJsonObject object = value.toObject();
+    const QString deviceId = object.value(QStringLiteral("deviceId")).toString().trimmed();
+    const QString pointId = object.value(QStringLiteral("pointId")).toString().trimmed();
+    if (!deviceId.isEmpty() && !pointId.isEmpty()) {
+        const QString deviceKey = deviceId.toCaseFolded();
+        if (!devicePoints.contains(deviceKey)
+            || !devicePoints.value(deviceKey).contains(pointId.toCaseFolded())) {
+            errors->append(QStringLiteral("%1: missing point reference %2/%3")
+                               .arg(sourcePath, deviceId, pointId));
+        }
+    }
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        validatePointReferences(it.value(), sourcePath, devicePoints, errors);
+    }
+}
+
+void validateInteractionV2(const QJsonObject &page,
+                           const QString &filePath,
+                           bool strictInteractionActions,
+                           QStringList *errors)
+{
+    InteractionRegistry interactionRegistry;
+    const bool interactionRegistryLoaded =
+        !strictInteractionActions || interactionRegistry.load();
+    for (const QJsonValue &widgetValue :
+         page.value(QStringLiteral("widgets")).toArray()) {
+        const QJsonObject widget = widgetValue.toObject();
+        const QString widgetId =
+            widget.value(QStringLiteral("widgetId")).toString().trimmed();
+        const QJsonObject props =
+            widget.value(QStringLiteral("props")).toObject();
+        if (props.contains(QStringLiteral("events"))) {
+            errors->append(QStringLiteral(
+                "%1: widget %2 uses obsolete props.events; use Interaction V2 props.interactions")
+                .arg(filePath, widgetId));
+        }
+        if (!props.contains(QStringLiteral("interactions"))) {
+            continue;
+        }
+        const QJsonObject interactions =
+            props.value(QStringLiteral("interactions")).toObject();
+        if (interactions.value(QStringLiteral("schemaVersion")).toInt() != 2
+            || !interactions.value(QStringLiteral("events")).isArray()) {
+            errors->append(QStringLiteral(
+                "%1: widget %2 has an invalid Interaction V2 root")
+                .arg(filePath, widgetId));
+            continue;
+        }
+        QSet<QString> eventIds;
+        QSet<QString> stepIds;
+        for (const QJsonValue &eventValue :
+             interactions.value(QStringLiteral("events")).toArray()) {
+            const QJsonObject event = eventValue.toObject();
+            const QString eventId =
+                event.value(QStringLiteral("id")).toString().trimmed();
+            const QJsonObject trigger =
+                event.value(QStringLiteral("trigger")).toObject();
+            if (eventId.isEmpty()
+                || eventIds.contains(eventId)
+                || trigger.value(QStringLiteral("type")).toString().trimmed().isEmpty()
+                || !trigger.value(QStringLiteral("parameters")).isObject()
+                || !event.value(QStringLiteral("enabled")).isBool()
+                || !event.value(QStringLiteral("steps")).isArray()) {
+                errors->append(QStringLiteral(
+                    "%1: widget %2 has an invalid or duplicate Interaction V2 event")
+                    .arg(filePath, widgetId));
+                continue;
+            }
+            eventIds.insert(eventId);
+            for (const QJsonValue &stepValue :
+                 event.value(QStringLiteral("steps")).toArray()) {
+                const QJsonObject step = stepValue.toObject();
+                const QString stepId =
+                    step.value(QStringLiteral("id")).toString().trimmed();
+                const QString actionType =
+                    step.value(QStringLiteral("actionType"))
+                        .toString().trimmed();
+                const QJsonObject parameters =
+                    step.value(QStringLiteral("parameters")).toObject();
+                const QJsonObject execution =
+                    step.value(QStringLiteral("execution")).toObject();
+                if (stepId.isEmpty()
+                    || stepIds.contains(stepId)
+                    || actionType.isEmpty()
+                    || !step.value(QStringLiteral("parameters")).isObject()
+                    || !step.value(QStringLiteral("execution")).isObject()
+                    || !QStringList{QStringLiteral("stopEvent"),
+                                    QStringLiteral("errorBranch"),
+                                    QStringLiteral("continue")}
+                            .contains(execution.value(
+                                QStringLiteral("onError")).toString())
+                    || execution.value(QStringLiteral("retryCount")).toInt(-1) < 0
+                    || execution.value(QStringLiteral("retryDelayMs")).toInt(-1) < 0) {
+                    errors->append(QStringLiteral(
+                        "%1: widget %2 event %3 has an invalid or duplicate Interaction V2 step")
+                        .arg(filePath, widgetId, eventId));
+                } else if (strictInteractionActions
+                           && !interactionRegistryLoaded) {
+                    errors->append(QStringLiteral(
+                        "%1: Interaction V2 action registry could not be loaded")
+                        .arg(filePath));
+                } else if (strictInteractionActions) {
+                    const InteractionActionDefinition *action =
+                               interactionRegistry.action(actionType);
+                    if (action == nullptr) {
+                        errors->append(QStringLiteral(
+                            "%1: widget %2 event %3 uses unknown action %4")
+                            .arg(filePath, widgetId, eventId, actionType));
+                        stepIds.insert(stepId);
+                        continue;
+                    }
+                    QStringList missingParameters;
+                    const QVariantMap parameterValues =
+                        parameters.toVariantMap();
+                    for (const InteractionParameterDefinition &parameter :
+                         action->parameters) {
+                        if (!parameter.required
+                            || !interactionParameterIsVisible(
+                                parameter, parameterValues)) {
+                            continue;
+                        }
+                        if (!parameterValues.contains(parameter.key)
+                            || !interactionParameterValueIsPresent(
+                                parameter,
+                                parameterValues.value(parameter.key))) {
+                            missingParameters.push_back(parameter.key);
+                        }
+                    }
+                    if (!missingParameters.isEmpty()) {
+                        errors->append(QStringLiteral(
+                            "%1: widget %2 event %3 action %4 is missing required parameter(s): %5")
+                            .arg(filePath, widgetId, eventId, actionType,
+                                 missingParameters.join(QStringLiteral(", "))));
+                    }
+                }
+                stepIds.insert(stepId);
+            }
+        }
+    }
+}
+
+void validateLuaSyntax(const QString &filePath, QStringList *errors)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        errors->append(QStringLiteral("%1: %2").arg(filePath, file.errorString()));
+        return;
+    }
+    const SourceProjectDiagnostic diagnostic =
+        SourceProjectValidator::validateLuaSource(
+            filePath, LuaTextEncoding::decode(file.readAll()).toUtf8());
+    if (!diagnostic.code.isEmpty()) {
+        errors->append(QStringLiteral("%1:%2: %3")
+                           .arg(diagnostic.filePath)
+                           .arg(diagnostic.line)
+                           .arg(diagnostic.message));
+    }
+}
+
+QVector<SourceProjectDiagnostic> structuredDiagnostics(
+    const QStringList &errors)
+{
+    QVector<SourceProjectDiagnostic> result;
+    const QRegularExpression luaLinePattern(
+        QStringLiteral(R"((.*\.lua):(?:\d*:)?(\d+):\s*(.*)$)"));
+    for (const QString &error : errors) {
+        SourceProjectDiagnostic diagnostic;
+        diagnostic.severity = QStringLiteral("error");
+        diagnostic.code = error.contains(QStringLiteral("Lua"), Qt::CaseInsensitive)
+                || error.contains(QStringLiteral(".lua:"), Qt::CaseInsensitive)
+            ? QStringLiteral("lua_syntax_error")
+            : error.contains(QStringLiteral("Interaction V2"))
+                || error.contains(QStringLiteral("props.events"))
+            ? QStringLiteral("interaction_contract_invalid")
+            : error.contains(QStringLiteral("missing point reference"),
+                             Qt::CaseInsensitive)
+            ? QStringLiteral("binding_target_missing")
+            : QStringLiteral("source_validation_error");
+        diagnostic.message = error;
+        const QRegularExpressionMatch match = luaLinePattern.match(error);
+        if (match.hasMatch()) {
+            diagnostic.filePath = match.captured(1);
+            diagnostic.line = match.captured(2).toInt();
+            diagnostic.message = match.captured(3);
+        } else {
+            const int separator = error.indexOf(QStringLiteral(": "));
+            if (separator > 1) {
+                diagnostic.filePath = error.left(separator);
+                diagnostic.message = error.mid(separator + 2);
+            }
+        }
+        result.push_back(diagnostic);
+    }
+    return result;
+}
+}
+
+QStringList SourceProjectValidationResult::projectOpenBlockingErrors() const
+{
+    QStringList result;
+    for (int index = 0; index < errors.size(); ++index) {
+        const bool recoverableLuaSyntaxError = index < diagnostics.size()
+            && diagnostics.at(index).code == QStringLiteral("lua_syntax_error")
+            && diagnostics.at(index).line > 0;
+        if (!recoverableLuaSyntaxError) result.append(errors.at(index));
+    }
+    return result;
+}
+
+QStringList SourceProjectValidationResult::projectOpenWarnings() const
+{
+    QStringList result;
+    for (int index = 0; index < errors.size() && index < diagnostics.size(); ++index) {
+        if (diagnostics.at(index).code == QStringLiteral("lua_syntax_error")
+            && diagnostics.at(index).line > 0) {
+            result.append(errors.at(index));
+        }
+    }
+    return result;
+}
+
+SourceProjectDiagnostic SourceProjectValidator::validateLuaSource(
+    const QString &sourceName,
+    const QByteArray &source)
+{
+    SourceProjectDiagnostic diagnostic;
+    if (source.isEmpty()) {
+        return diagnostic;
+    }
+    diagnostic.severity = QStringLiteral("error");
+    diagnostic.code = QStringLiteral("lua_syntax_error");
+    diagnostic.filePath = sourceName;
+    lua_State *state = luaL_newstate();
+    if (state == nullptr) {
+        diagnostic.message = QStringLiteral("Unable to create Lua parser.");
+        return diagnostic;
+    }
+    const QByteArray chunkName = QByteArray("@")
+        + QFile::encodeName(sourceName);
+    if (luaL_loadbuffer(state, source.constData(),
+                        static_cast<size_t>(source.size()),
+                        chunkName.constData()) == 0) {
+        lua_close(state);
+        return {};
+    }
+    const char *rawMessage = lua_tostring(state, -1);
+    diagnostic.message = QString::fromUtf8(
+        rawMessage != nullptr ? rawMessage : "Lua syntax error");
+    lua_close(state);
+    const QRegularExpression linePattern(
+        QStringLiteral(R"((?:^|:)(\d+):\s*(.*)$)"));
+    const QRegularExpressionMatch match =
+        linePattern.match(diagnostic.message);
+    if (match.hasMatch()) {
+        diagnostic.line = match.captured(1).toInt();
+        diagnostic.message = match.captured(2);
+    }
+    return diagnostic;
+}
+
+SourceProjectValidationResult SourceProjectValidator::validate(
+    const QString &manifestFilePath,
+    bool strictInteractionActions)
+{
+    SourceProjectValidationResult result;
+    SourceProjectManifest manifest;
+    QString manifestError;
+    if (!SourceProjectManifest::load(manifestFilePath, &manifest, &manifestError)) {
+        result.errors.append(manifestError);
+        return result;
+    }
+
+    const QString pagesDirectory = manifest.resolvePath(manifestFilePath, manifest.paths.pages);
+    QVector<QPair<QString, QJsonObject>> pageSources;
+    const QDir pagesDir(pagesDirectory);
+    if (!pagesDir.exists()) {
+        result.errors.append(QStringLiteral("Pages directory does not exist: %1").arg(pagesDirectory));
+    } else {
+        QFileInfoList tuiFiles;
+        QDirIterator pageIterator(
+            pagesDirectory,
+            {QStringLiteral("*.tui")},
+            QDir::Files,
+            QDirIterator::Subdirectories);
+        while (pageIterator.hasNext()) {
+            tuiFiles.push_back(QFileInfo(pageIterator.next()));
+        }
+        QSet<QString> pageIds;
+        for (const QFileInfo &tuiFile : tuiFiles) {
+            const QJsonObject page = readJsonObject(tuiFile.absoluteFilePath(), &result.errors);
+            if (page.isEmpty()) {
+                continue;
+            }
+            pageSources.push_back({tuiFile.absoluteFilePath(), page});
+            const QString pageId = tuiFile.completeBaseName();
+            if (!isSafePageId(pageId)) {
+                result.errors.append(QStringLiteral("%1: file name is not a valid page id")
+                                         .arg(tuiFile.absoluteFilePath()));
+            }
+            const QString uniquePageId = pageId.toCaseFolded();
+            if (!pageId.isEmpty() && pageIds.contains(uniquePageId)) {
+                result.errors.append(QStringLiteral("Duplicate page id: %1").arg(pageId));
+            }
+            pageIds.insert(uniquePageId);
+            validateInteractionV2(page, tuiFile.absoluteFilePath(),
+                                  strictInteractionActions,
+                                  &result.errors);
+            ++result.pageCount;
+        }
+        QDirIterator luaIterator(
+            pagesDirectory,
+            {QStringLiteral("*.lua")},
+            QDir::Files,
+            QDirIterator::Subdirectories);
+        while (luaIterator.hasNext()) {
+            validateLuaSyntax(luaIterator.next(), &result.errors);
+        }
+        if (!pageIds.contains(manifest.homePageId.toCaseFolded())) {
+            result.errors.append(QStringLiteral("homePageId does not reference a page: %1")
+                                     .arg(manifest.homePageId));
+        }
+    }
+
+    QHash<QString, QSet<QString>> devicePoints;
+    const QString devicesDirectory = manifest.resolvePath(manifestFilePath, manifest.paths.devices);
+    const QDir devicesDir(devicesDirectory);
+    if (!devicesDir.exists()) {
+        result.errors.append(QStringLiteral("Device directory does not exist: %1").arg(devicesDirectory));
+    } else {
+        const QFileInfoList deviceFiles =
+            devicesDir.entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        for (const QFileInfo &deviceFile : deviceFiles) {
+            const QJsonObject device =
+                readJsonObject(deviceFile.absoluteFilePath(), &result.errors);
+            if (device.isEmpty()) {
+                continue;
+            }
+            if (device.value(QStringLiteral("schemaVersion")).toInt() != 1) {
+                result.errors.append(QStringLiteral("%1: unsupported schemaVersion")
+                                         .arg(deviceFile.absoluteFilePath()));
+            }
+            const QString deviceId =
+                requiredString(device, QStringLiteral("deviceId"), deviceFile.absoluteFilePath(), &result.errors);
+            if (!isSafePageId(deviceId)) {
+                result.errors.append(QStringLiteral("%1: deviceId is not a valid file name")
+                                         .arg(deviceFile.absoluteFilePath()));
+            }
+            const bool isLocalHmiFile =
+                deviceFile.completeBaseName().compare(QStringLiteral("local_hmi"),
+                                                      Qt::CaseInsensitive) == 0;
+            // Local HMI is a built-in device whose stable ID is always 0.  The
+            // old source format used "local_hmi" in this file; accept that
+            // legacy spelling so existing projects remain openable, while all
+            // newly serialized source uses 0.
+            const bool validLocalHmiId =
+                isLocalHmiFile
+                && (deviceId == QStringLiteral("0")
+                    || deviceId.compare(QStringLiteral("local_hmi"),
+                                        Qt::CaseInsensitive) == 0);
+            if (isLocalHmiFile) {
+                if (!validLocalHmiId) {
+                    result.errors.append(QStringLiteral("%1: Local HMI deviceId must be 0")
+                                             .arg(deviceFile.absoluteFilePath()));
+                }
+            } else if (!deviceId.isEmpty()
+                       && deviceId.compare(deviceFile.completeBaseName(),
+                                           Qt::CaseInsensitive) != 0) {
+                result.errors.append(QStringLiteral("%1: deviceId must match the JSON file name")
+                                         .arg(deviceFile.absoluteFilePath()));
+            }
+            const QString deviceKey = deviceId.toCaseFolded();
+            if (devicePoints.contains(deviceKey)) {
+                result.errors.append(QStringLiteral("Duplicate device id: %1").arg(deviceId));
+                continue;
+            }
+
+            QSet<QString> pointIds;
+            const QJsonArray points = device.value(QStringLiteral("points")).toArray();
+            for (const QJsonValue &pointValue : points) {
+                if (!pointValue.isObject()) {
+                    result.errors.append(QStringLiteral("%1: point entry must be an object")
+                                             .arg(deviceFile.absoluteFilePath()));
+                    continue;
+                }
+                const QString pointId = requiredString(
+                    pointValue.toObject(),
+                    QStringLiteral("pointId"),
+                    deviceFile.absoluteFilePath(),
+                    &result.errors);
+                const QString pointKey = pointId.toCaseFolded();
+                if (pointIds.contains(pointKey)) {
+                    result.errors.append(QStringLiteral("%1: duplicate pointId %2")
+                                             .arg(deviceFile.absoluteFilePath(), pointId));
+                }
+                pointIds.insert(pointKey);
+                const QJsonObject point = pointValue.toObject();
+                requiredString(point, QStringLiteral("segment"),
+                               deviceFile.absoluteFilePath(), &result.errors);
+                requiredString(point, QStringLiteral("address"),
+                               deviceFile.absoluteFilePath(), &result.errors);
+                requiredString(point, QStringLiteral("dataType"),
+                               deviceFile.absoluteFilePath(), &result.errors);
+                if (point.value(QStringLiteral("length")).toInt() < 1) {
+                    result.errors.append(QStringLiteral("%1: point %2 length must be positive")
+                                             .arg(deviceFile.absoluteFilePath(), pointId));
+                }
+                ++result.pointCount;
+            }
+            const QJsonArray members = device.value(QStringLiteral("members")).toArray();
+            for (const QJsonValue &memberValue : members) {
+                const QString memberPointId =
+                    memberValue.toObject().value(QStringLiteral("pointId")).toString().trimmed();
+                if (!memberPointId.isEmpty()
+                    && !pointIds.contains(memberPointId.toCaseFolded())) {
+                    result.errors.append(
+                        QStringLiteral("%1: member references missing point %2")
+                            .arg(deviceFile.absoluteFilePath(), memberPointId));
+                }
+            }
+            devicePoints.insert(deviceKey, pointIds);
+            ++result.deviceCount;
+        }
+    }
+
+    for (const auto &pageSource : pageSources) {
+        validatePointReferences(pageSource.second,
+                                pageSource.first,
+                                devicePoints,
+                                &result.errors);
+    }
+
+    const QString projectDataPath = manifestFilePath;
+    const QJsonObject projectDataRoot =
+        readJsonObject(projectDataPath, &result.errors);
+    SourceProjectDataDocument projectDataDocument;
+    QString projectDataError;
+    if (!projectDataDocument.load(projectDataPath, &projectDataError)) {
+        result.errors.append(
+            QStringLiteral("%1: %2").arg(projectDataPath, projectDataError));
+    }
+    for (const auto &value : projectDataDocument.data().commonFunctions) {
+        const auto module = value.toObject();
+        const auto diagnostic = validateLuaSource(
+            QStringLiteral("common/") + module.value(QStringLiteral("moduleCode")).toString(),
+            module.value(QStringLiteral("luaSource")).toString().toUtf8());
+        if (!diagnostic.message.isEmpty()) { result.errors.append(diagnostic.message); result.diagnostics.append(diagnostic); }
+    }
+    if (!projectDataRoot.isEmpty()
+        && (projectDataRoot.value(QStringLiteral("schemaVersion")).toInt() != 1
+            || !projectDataRoot.value(QStringLiteral("settings")).isObject()
+            || !projectDataRoot.value(QStringLiteral("history")).isObject()
+            || !projectDataRoot.value(QStringLiteral("events")).isObject()
+            || !projectDataRoot.value(QStringLiteral("recipes")).isArray())) {
+        result.errors.append(
+            QStringLiteral("%1: unsupported project data document")
+                .arg(projectDataPath));
+    }
+    const QString eventsPath = projectDataPath + QStringLiteral("#events");
+    const QString historyPath = projectDataPath + QStringLiteral("#history");
+    const QJsonArray historyGroups =
+        projectDataRoot.value(QStringLiteral("history"))
+            .toObject()
+            .value(QStringLiteral("groups"))
+            .toArray();
+    for (const QJsonValue &groupValue : historyGroups) {
+        const QJsonObject group = groupValue.toObject();
+        const QString groupId =
+            group.value(QStringLiteral("groupId")).toString().trimmed();
+        for (const QJsonValue &pointValue :
+             group.value(QStringLiteral("points")).toArray()) {
+            const QJsonObject point = pointValue.toObject();
+            const QString deviceId =
+                point.value(QStringLiteral("deviceId")).toString().trimmed();
+            const QString pointId =
+                point.value(QStringLiteral("pointId")).toString().trimmed();
+            if (!devicePoints.contains(deviceId.toCaseFolded())
+                || !devicePoints.value(deviceId.toCaseFolded())
+                        .contains(pointId.toCaseFolded())) {
+                result.errors.append(
+                    QStringLiteral("%1: history task %2 references missing point %3/%4")
+                        .arg(historyPath, groupId, deviceId, pointId));
+            }
+        }
+        ++result.historyTaskCount;
+    }
+    const QJsonObject eventRoot =
+        projectDataRoot.value(QStringLiteral("events")).toObject();
+    if (!eventRoot.isEmpty()) {
+        if (eventRoot.value(QStringLiteral("schemaVersion")).toInt() != 1) {
+            result.errors.append(QStringLiteral("%1: unsupported schemaVersion").arg(eventsPath));
+        }
+        QSet<QString> eventIds;
+        const QJsonArray events = eventRoot.value(QStringLiteral("events")).toArray();
+        for (const QJsonValue &eventValue : events) {
+            if (!eventValue.isObject()) {
+                result.errors.append(QStringLiteral("%1: event entry must be an object").arg(eventsPath));
+                continue;
+            }
+            const QJsonObject event = eventValue.toObject();
+            const QString eventId =
+                requiredString(event, QStringLiteral("eventId"), eventsPath, &result.errors);
+            if (eventIds.contains(eventId)) {
+                result.errors.append(QStringLiteral("%1: duplicate eventId %2").arg(eventsPath, eventId));
+            }
+            eventIds.insert(eventId);
+
+            const QJsonObject source = event.value(QStringLiteral("source")).toObject();
+            if (source.value(QStringLiteral("sourceKind")).toString() == QStringLiteral("point")) {
+                const QString deviceId =
+                    requiredString(source, QStringLiteral("deviceId"), eventsPath, &result.errors);
+                const QString pointId =
+                    requiredString(source, QStringLiteral("pointId"), eventsPath, &result.errors);
+                if (!devicePoints.contains(deviceId.toCaseFolded())
+                    || !devicePoints.value(deviceId.toCaseFolded())
+                            .contains(pointId.toCaseFolded())) {
+                    result.errors.append(QStringLiteral("%1: event %2 references missing point %3/%4")
+                                             .arg(eventsPath, eventId, deviceId, pointId));
+                }
+            }
+            ++result.eventCount;
+        }
+    }
+
+    const QString recipesPath = projectDataPath + QStringLiteral("#recipes");
+    const QJsonObject recipeRoot = projectDataRoot;
+    if (!recipeRoot.isEmpty()) {
+        if (recipeRoot.value(QStringLiteral("schemaVersion")).toInt() != 1
+            || !recipeRoot.value(QStringLiteral("recipes")).isArray()) {
+            result.errors.append(
+                QStringLiteral("%1: unsupported recipe source document").arg(recipesPath));
+        }
+        QSet<QString> recipeIds;
+        const QJsonArray recipes = recipeRoot.value(QStringLiteral("recipes")).toArray();
+        for (const QJsonValue &recipeValue : recipes) {
+            if (!recipeValue.isObject()) {
+                result.errors.append(
+                    QStringLiteral("%1: recipe entry must be an object").arg(recipesPath));
+                continue;
+            }
+            const QJsonObject recipe = recipeValue.toObject();
+            const QString recipeId =
+                requiredString(recipe, QStringLiteral("recipeId"), recipesPath, &result.errors);
+            const QString recipeKey = recipeId.toCaseFolded();
+            if (!recipeId.isEmpty() && recipeIds.contains(recipeKey)) {
+                result.errors.append(
+                    QStringLiteral("%1: duplicate recipeId %2").arg(recipesPath, recipeId));
+            }
+            recipeIds.insert(recipeKey);
+
+            QSet<QString> fieldNames;
+            for (const QJsonValue &parameterValue :
+                 recipe.value(QStringLiteral("parameters")).toArray()) {
+                const QJsonObject parameter = parameterValue.toObject();
+                const QString fieldName = requiredString(
+                    parameter, QStringLiteral("fieldName"), recipesPath, &result.errors);
+                requiredString(
+                    parameter, QStringLiteral("dataType"), recipesPath, &result.errors);
+                if (parameter.value(QStringLiteral("dataLength")).toInt(1) < 1) {
+                    result.errors.append(
+                        QStringLiteral("%1: recipe %2 field %3 length must be positive")
+                            .arg(recipesPath, recipeId, fieldName));
+                }
+                if (fieldNames.contains(fieldName.toCaseFolded())) {
+                    result.errors.append(
+                        QStringLiteral("%1: recipe %2 has duplicate field %3")
+                            .arg(recipesPath, recipeId, fieldName));
+                }
+                fieldNames.insert(fieldName.toCaseFolded());
+            }
+
+            QSet<QString> recordNames;
+            bool selectedSeen = false;
+            for (const QJsonValue &recordValue :
+                 recipe.value(QStringLiteral("records")).toArray()) {
+                const QJsonObject record = recordValue.toObject();
+                const QString recordName = requiredString(
+                    record, QStringLiteral("recordName"), recipesPath, &result.errors);
+                if (!record.value(QStringLiteral("values")).isObject()) {
+                    result.errors.append(
+                        QStringLiteral("%1: recipe %2 record %3 values must be an object")
+                            .arg(recipesPath, recipeId, recordName));
+                }
+                if (recordNames.contains(recordName.toCaseFolded())) {
+                    result.errors.append(
+                        QStringLiteral("%1: recipe %2 has duplicate record %3")
+                            .arg(recipesPath, recipeId, recordName));
+                }
+                recordNames.insert(recordName.toCaseFolded());
+                if (record.value(QStringLiteral("selected")).toBool()) {
+                    if (selectedSeen) {
+                        result.errors.append(
+                            QStringLiteral("%1: recipe %2 has multiple selected records")
+                                .arg(recipesPath, recipeId));
+                    }
+                    selectedSeen = true;
+                }
+            }
+
+            QSet<QString> targetDevices;
+            for (const QJsonValue &targetValue :
+                 recipe.value(QStringLiteral("plcTargets")).toArray()) {
+                const QJsonObject target = targetValue.toObject();
+                const QString deviceId = requiredString(
+                    target, QStringLiteral("deviceId"), recipesPath, &result.errors);
+                const QString deviceKey = deviceId.toCaseFolded();
+                if (!deviceId.isEmpty() && !devicePoints.contains(deviceKey)) {
+                    result.errors.append(
+                        QStringLiteral("%1: recipe %2 references missing device %3")
+                            .arg(recipesPath, recipeId, deviceId));
+                }
+                if (targetDevices.contains(deviceKey)) {
+                    result.errors.append(
+                        QStringLiteral("%1: recipe %2 has duplicate PLC target %3")
+                            .arg(recipesPath, recipeId, deviceId));
+                }
+                targetDevices.insert(deviceKey);
+                QSet<QString> mappedFields;
+                for (const QJsonValue &mappingValue :
+                     target.value(QStringLiteral("mappings")).toArray()) {
+                    const QJsonObject mapping = mappingValue.toObject();
+                    const QString fieldName = requiredString(
+                        mapping, QStringLiteral("fieldName"), recipesPath, &result.errors);
+                    if (!fieldNames.contains(fieldName.toCaseFolded())) {
+                        result.errors.append(
+                            QStringLiteral("%1: recipe %2 maps unknown field %3")
+                                .arg(recipesPath, recipeId, fieldName));
+                    }
+                    if (mappedFields.contains(fieldName.toCaseFolded())) {
+                        result.errors.append(
+                            QStringLiteral("%1: recipe %2 target %3 maps field %4 twice")
+                                .arg(recipesPath, recipeId, deviceId, fieldName));
+                    }
+                    mappedFields.insert(fieldName.toCaseFolded());
+                }
+            }
+            ++result.recipeCount;
+        }
+    }
+
+    result.diagnostics = structuredDiagnostics(result.errors);
+    return result;
+}

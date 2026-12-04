@@ -1,0 +1,1360 @@
+#include "workspace/DataBindingPropertyPage.h"
+#include "workspace/ControlDcBitFieldAddress.h"
+
+#include "common/TranslationManager.h"
+#include "document/SourceProjectValidator.h"
+#include "editor/SciScriptEditor.h"
+#include "workspace/SystemVariableBindingUtils.h"
+#include <QEvent>
+#include <QCheckBox>
+#include <QColor>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+namespace {
+
+QString fallbackTypeForFormat(const QString &formatType)
+{
+    if (formatType == QStringLiteral("float")) {
+        return QStringLiteral("REAL32");
+    }
+    if (formatType == QStringLiteral("hex")
+        || formatType == QStringLiteral("oct")
+        || formatType == QStringLiteral("bin")) {
+        return QStringLiteral("UINT32");
+    }
+    // A display format does not determine the acquisition type. Let the
+    // address selector choose the segment's default when metadata is absent.
+    return QString();
+}
+
+bool isFloatType(const QString &typeName)
+{
+    return typeName == QStringLiteral("REAL32")
+        || typeName == QStringLiteral("REAL64");
+}
+
+bool isStringType(const QString &typeName)
+{
+    return typeName == QStringLiteral("String");
+}
+
+bool isBitType(const QString &typeName)
+{
+    return typeName == QStringLiteral("BOOL");
+}
+
+bool isRawType(const QString &typeName)
+{
+    return typeName == QStringLiteral("Raw");
+}
+
+bool isRecipeSegmentName(const QString &segmentName)
+{
+    return segmentName.trimmed().compare(QStringLiteral("RECIPE"), Qt::CaseInsensitive) == 0;
+}
+
+bool isRecipeAddressText(const QString &addressText)
+{
+    return addressText.trimmed().startsWith(QStringLiteral("RECIPE."), Qt::CaseInsensitive);
+}
+
+bool isIntegerLikeType(const QString &typeName)
+{
+    return !isFloatType(typeName)
+        && !isStringType(typeName)
+        && !isBitType(typeName)
+        && !isRawType(typeName)
+        && !typeName.isEmpty();
+}
+
+bool isCommentOnlyLuaLine(const QString &trimmedLine)
+{
+    return trimmedLine.startsWith(QStringLiteral("--"));
+}
+
+bool validateLuaLikeExpression(const QString &sourceText, QString *errorMessage)
+{
+    QString normalized = sourceText;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    const QByteArray wrappedSource =
+        (QStringLiteral("return function(value)\n")
+         + normalized
+         + QStringLiteral("\nend\n")).toUtf8();
+    const SourceProjectDiagnostic diagnostic =
+        SourceProjectValidator::validateLuaSource(
+            QStringLiteral("binding-expression.lua"), wrappedSource);
+    if (diagnostic.message.isEmpty()) {
+        return true;
+    }
+
+    if (errorMessage != nullptr) {
+        const int expressionLine = qMax(1, diagnostic.line - 1);
+        *errorMessage = diagnostic.line > 0
+            ? trs("Line %1: %2").arg(expressionLine).arg(diagnostic.message)
+            : diagnostic.message;
+    }
+    return false;
+}
+
+bool hasLuaReturnStatement(const QString &sourceText)
+{
+    const QStringList lines = sourceText.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QStringLiteral("--"))) {
+            continue;
+        }
+        if (trimmed.contains(QRegularExpression(QStringLiteral("\\breturn\\b")))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QToolButton *createColorButton(QWidget *parent)
+{
+    auto *button = new QToolButton(parent);
+    button->setText(trs("Color"));
+    button->setFixedWidth(72);
+    return button;
+}
+
+QWidget *createRowSpacer(QWidget *parent)
+{
+    auto *spacer = new QWidget(parent);
+    spacer->setFixedWidth(1);
+    return spacer;
+}
+
+void setFormFieldRowVisible(QFormLayout *formLayout, QWidget *field, bool visible)
+{
+    if (field == nullptr) {
+        return;
+    }
+    field->setVisible(visible);
+    if (formLayout == nullptr) {
+        return;
+    }
+    if (QWidget *label = formLayout->labelForField(field)) {
+        label->setVisible(visible);
+    }
+}
+
+} // namespace
+
+DataBindingPropertyPage::DataBindingPropertyPage(QWidget *parent)
+    : DataBindingPropertyPage(nullptr, parent)
+{
+}
+
+DataBindingPropertyPage::DataBindingPropertyPage(ProjectDocument *projectDocument, QWidget *parent)
+    : QWidget(parent)
+    , m_projectDocument(projectDocument)
+{
+    buildUi();
+    updateDisplayFormatOptions();
+    updateUiVisibility();
+}
+
+void DataBindingPropertyPage::buildUi()
+{
+    auto *rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(8, 8, 8, 8);
+    rootLayout->setSpacing(8);
+
+    if (m_projectDocument != nullptr) {
+        m_addressSelector = new ControlDcValueSelectWidget(m_projectDocument, {}, this);
+        m_addressSelector->setCompactMode(true);
+        m_addressSelector->setAccessMode(ControlDcValueSelectWidget::AccessMode::Read);
+        rootLayout->addWidget(m_addressSelector);
+        connect(m_addressSelector, &ControlDcValueSelectWidget::selectionChanged, this,
+                [this](const ControlDcValueSelection &) {
+                    updateDisplayFormatOptions();
+                    updateUiVisibility();
+                });
+    }
+
+    auto *sourceGroup = new QGroupBox(trs("Data Source"), this);
+    sourceGroup->setVisible(m_addressSelector == nullptr);
+    auto *sourceForm = new QFormLayout(sourceGroup);
+    sourceForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    const int sourceRowSpacing = 6;
+    const int sourceFieldWidth = 110 + 120 + 84 + 120 + 64 + sourceRowSpacing * 4;
+
+    m_deviceCombo = new QComboBox(sourceGroup);
+    m_deviceCombo->setFixedWidth(sourceFieldWidth);
+    auto *deviceRow = new QWidget(sourceGroup);
+    auto *deviceLayout = new QHBoxLayout(deviceRow);
+    deviceLayout->setContentsMargins(0, 0, 0, 0);
+    deviceLayout->setSpacing(4);
+    deviceLayout->addWidget(m_deviceCombo);
+    m_tagLibraryButton = new QPushButton(deviceRow);
+    m_tagLibraryButton->setIcon(QIcon(QStringLiteral(":/app/icons/button/btn_search.svg")));
+    m_tagLibraryButton->setToolTip(trs("Address Tag Library"));
+    m_tagLibraryButton->setAccessibleName(trs("Address Tag Library"));
+    m_tagLibraryButton->setFixedSize(24, 24);
+    deviceLayout->addWidget(m_tagLibraryButton);
+    deviceLayout->addStretch(1);
+    sourceForm->addRow(trs("Device"), deviceRow);
+
+    auto *addressRow = new QWidget(sourceGroup);
+    m_sourceAddressRow = addressRow;
+    auto *addressLayout = new QHBoxLayout(addressRow);
+    addressLayout->setContentsMargins(0, 0, 0, 0);
+    addressLayout->setSpacing(6);
+
+    m_segmentStack = new QStackedWidget(addressRow);
+    m_segmentCombo = new QComboBox(m_segmentStack);
+    m_segmentEdit = new QLineEdit(m_segmentStack);
+    m_segmentEdit->setPlaceholderText(trs("Group Name"));
+    m_segmentStack->addWidget(m_segmentCombo);
+    m_segmentStack->addWidget(m_segmentEdit);
+    m_segmentStack->setCurrentWidget(m_segmentCombo);
+    m_segmentStack->setFixedWidth(110);
+
+    m_addressEdit = new QLineEdit(addressRow);
+    m_addressEdit->setMinimumWidth(220);
+    m_addressEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_addressEdit->installEventFilter(this);
+    m_addressBrowseButton = new QPushButton(trs("Select..."), addressRow);
+    m_addressBrowseButton->setFixedWidth(84);
+    m_addressBrowseButton->setVisible(false);
+    m_typeCombo = new QComboBox(addressRow);
+    m_typeCombo->setFixedWidth(120);
+    m_lengthSpin = new QSpinBox(addressRow);
+    m_lengthSpin->setMinimum(1);
+    m_lengthSpin->setMaximum(999999);
+    m_lengthSpin->setValue(1);
+    m_lengthSpin->setFixedWidth(64);
+
+    addressLayout->addWidget(m_segmentStack);
+    addressLayout->addWidget(m_addressEdit);
+    addressLayout->addWidget(m_addressBrowseButton);
+    addressLayout->addWidget(m_typeCombo);
+    addressLayout->addWidget(m_lengthSpin);
+    addressLayout->addStretch(1);
+    sourceForm->addRow(trs("Address"), addressRow);
+    rootLayout->addWidget(sourceGroup);
+
+    auto *expressionGroup = new QGroupBox(trs("Data Expression"), this);
+    m_expressionGroup = expressionGroup;
+    auto *expressionLayout = new QVBoxLayout(expressionGroup);
+    expressionLayout->setContentsMargins(8, 8, 8, 8);
+    expressionLayout->setSpacing(6);
+
+    auto *expressionTop = new QWidget(expressionGroup);
+    auto *expressionTopLayout = new QHBoxLayout(expressionTop);
+    expressionTopLayout->setContentsMargins(0, 0, 0, 0);
+    expressionTopLayout->setSpacing(6);
+
+    m_expressionEnabledCheck = new QCheckBox(trs("Enable"), expressionTop);
+    m_exprRawButton = new QPushButton(trs("Value"), expressionTop);
+    m_exprScaleButton = new QPushButton(trs("Scale"), expressionTop);
+    m_exprStateButton = new QPushButton(trs("Condition Value"), expressionTop);
+    m_exprSegmentButton = new QPushButton(trs("Check Syntax"), expressionTop);
+
+    expressionTopLayout->addWidget(m_expressionEnabledCheck);
+    expressionTopLayout->addWidget(m_exprRawButton);
+    expressionTopLayout->addWidget(m_exprScaleButton);
+    expressionTopLayout->addWidget(m_exprStateButton);
+    expressionTopLayout->addWidget(m_exprSegmentButton);
+    expressionTopLayout->addStretch(1);
+    expressionLayout->addWidget(expressionTop);
+
+    m_expressionEdit = new SciScriptEditor(expressionGroup);
+    m_expressionEdit->setDisplayMode(SciScriptEditor::DisplayMode::CompactExpression);
+    m_expressionEdit->setFixedHeight(58);
+    expressionLayout->addWidget(m_expressionEdit);
+    rootLayout->addWidget(expressionGroup);
+
+    auto *displayGroup = new QGroupBox(trs("Display Mode"), this);
+    m_displayGroup = displayGroup;
+    m_displayForm = new QFormLayout(displayGroup);
+    m_displayForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+    m_formatCombo = new QComboBox(displayGroup);
+    m_formatCombo->setObjectName(QStringLiteral("bindingDisplayFormatCombo"));
+    m_displayForm->addRow(trs("Format"), m_formatCombo);
+
+    m_precisionRow = new QWidget(displayGroup);
+    auto *precisionLayout = new QHBoxLayout(m_precisionRow);
+    precisionLayout->setContentsMargins(0, 0, 0, 0);
+    precisionLayout->setSpacing(6);
+    m_precisionCombo = new QComboBox(m_precisionRow);
+    for (int i = 0; i <= 6; ++i) {
+        m_precisionCombo->addItem(QString::number(i), i);
+    }
+    precisionLayout->addWidget(m_precisionCombo);
+    precisionLayout->addStretch(1);
+    m_displayForm->addRow(trs("Decimals"), m_precisionRow);
+
+    m_patternRow = new QWidget(displayGroup);
+    auto *patternLayout = new QHBoxLayout(m_patternRow);
+    patternLayout->setContentsMargins(0, 0, 0, 0);
+    patternLayout->setSpacing(6);
+    m_patternEdit = new QLineEdit(m_patternRow);
+    m_patternEdit->setText(QStringLiteral("%value"));
+    patternLayout->addWidget(m_patternEdit);
+    m_displayForm->addRow(trs("Format String"), m_patternRow);
+
+    m_mappingRow = new QWidget(displayGroup);
+    auto *mappingLayout = new QGridLayout(m_mappingRow);
+    mappingLayout->setContentsMargins(0, 0, 0, 0);
+    mappingLayout->setHorizontalSpacing(6);
+    mappingLayout->setVerticalSpacing(4);
+    mappingLayout->addWidget(new QLabel(trs("Raw Value"), m_mappingRow), 0, 0);
+    mappingLayout->addWidget(new QLabel(trs("Mapped Text"), m_mappingRow), 1, 0);
+    for (int index = 0; index < 3; ++index) {
+        m_mapValueEdits[index] = new QLineEdit(m_mappingRow);
+        m_mapTextEdits[index] = new QLineEdit(m_mappingRow);
+        mappingLayout->addWidget(m_mapValueEdits[index], 0, index + 1);
+        mappingLayout->addWidget(m_mapTextEdits[index], 1, index + 1);
+    }
+    m_displayForm->addRow(trs("Value Map"), m_mappingRow);
+
+    m_basePrefixRow = new QWidget(displayGroup);
+    auto *basePrefixLayout = new QHBoxLayout(m_basePrefixRow);
+    basePrefixLayout->setContentsMargins(0, 0, 0, 0);
+    basePrefixLayout->setSpacing(6);
+    m_showBasePrefixCheck = new QCheckBox(trs("Show Base Prefix"), m_basePrefixRow);
+    basePrefixLayout->addWidget(m_showBasePrefixCheck);
+    basePrefixLayout->addStretch(1);
+    m_displayForm->addRow(createRowSpacer(displayGroup), m_basePrefixRow);
+    rootLayout->addWidget(displayGroup);
+
+    auto *colorGroup = new QGroupBox(trs("Color Display"), this);
+    m_colorGroup = colorGroup;
+    auto *colorLayout = new QVBoxLayout(colorGroup);
+    colorLayout->setContentsMargins(8, 8, 8, 8);
+    colorLayout->setSpacing(6);
+
+    m_colorEnabledCheck = new QCheckBox(trs("Enable"), colorGroup);
+    colorLayout->addWidget(m_colorEnabledCheck);
+
+    m_boolColorRow = new QWidget(colorGroup);
+    m_boolColorRow->setObjectName(QStringLiteral("bindingBoolColorRow"));
+    auto *boolColorLayout = new QGridLayout(m_boolColorRow);
+    boolColorLayout->setContentsMargins(0, 0, 0, 0);
+    for (int index = 0; index < 2; ++index) {
+        boolColorLayout->addWidget(new QLabel(QString::number(index), m_boolColorRow), index, 0);
+        m_boolColorButtons[index] = createColorButton(m_boolColorRow);
+        setColorButtonValue(m_boolColorButtons[index], index == 0 ? QStringLiteral("#94A3B8")
+                                                                : QStringLiteral("#22C55E"));
+        boolColorLayout->addWidget(m_boolColorButtons[index], index, 1);
+        connect(m_boolColorButtons[index], &QToolButton::clicked, this,
+                [this, index]() { chooseColor(m_boolColorButtons[index]); });
+    }
+    colorLayout->addWidget(m_boolColorRow);
+
+    m_stringColorRow = new QWidget(colorGroup);
+    auto *stringColorLayout = new QGridLayout(m_stringColorRow);
+    stringColorLayout->setContentsMargins(0, 0, 0, 0);
+    stringColorLayout->setHorizontalSpacing(6);
+    stringColorLayout->setVerticalSpacing(4);
+    stringColorLayout->addWidget(new QLabel(trs("Value"), m_stringColorRow), 0, 0);
+    stringColorLayout->addWidget(new QLabel(trs("Color"), m_stringColorRow), 1, 0);
+    for (int index = 0; index < 2; ++index) {
+        m_stringColorValueEdits[index] = new QLineEdit(m_stringColorRow);
+        m_stringColorButtons[index] = createColorButton(m_stringColorRow);
+        stringColorLayout->addWidget(m_stringColorValueEdits[index], 0, index + 1);
+        stringColorLayout->addWidget(m_stringColorButtons[index], 1, index + 1);
+    }
+    colorLayout->addWidget(m_stringColorRow);
+
+    m_numericColorRow = new QWidget(colorGroup);
+    m_numericColorRow->setObjectName(QStringLiteral("bindingNumericColorRow"));
+    auto *numericColorLayout = new QGridLayout(m_numericColorRow);
+    numericColorLayout->setContentsMargins(0, 0, 0, 0);
+    numericColorLayout->setHorizontalSpacing(6);
+    numericColorLayout->setVerticalSpacing(4);
+    numericColorLayout->addWidget(new QLabel(trs("Minimum") + QStringLiteral(" (>=)"), m_numericColorRow), 0, 1);
+    numericColorLayout->addWidget(new QLabel(trs("Maximum") + QStringLiteral(" (<)"), m_numericColorRow), 0, 2);
+    numericColorLayout->addWidget(new QLabel(trs("Color"), m_numericColorRow), 0, 3);
+    for (int index = 0; index < 3; ++index) {
+        numericColorLayout->addWidget(
+            new QLabel(trs("Range %1").arg(index + 1), m_numericColorRow), index + 1, 0);
+        m_numericColorMinEdits[index] = new QLineEdit(m_numericColorRow);
+        m_numericColorMaxEdits[index] = new QLineEdit(m_numericColorRow);
+        m_numericColorButtons[index] = createColorButton(m_numericColorRow);
+        m_numericColorMinEdits[index]->setPlaceholderText(trs("No lower limit"));
+        m_numericColorMaxEdits[index]->setPlaceholderText(trs("No upper limit"));
+        numericColorLayout->addWidget(m_numericColorMinEdits[index], index + 1, 1);
+        numericColorLayout->addWidget(m_numericColorMaxEdits[index], index + 1, 2);
+        numericColorLayout->addWidget(m_numericColorButtons[index], index + 1, 3);
+    }
+    colorLayout->addWidget(m_numericColorRow);
+    rootLayout->addWidget(colorGroup);
+    rootLayout->addStretch(1);
+
+    connect(m_deviceCombo, &QComboBox::currentTextChanged, this, [this]() {
+        emit deviceChanged(currentDeviceId());
+    });
+    connect(m_segmentCombo, &QComboBox::currentTextChanged, this, [this]() {
+        rebuildTypeOptions();
+        emit segmentChanged(currentSegment());
+    });
+    connect(m_segmentEdit, &QLineEdit::textChanged, this, [this](const QString &) {
+        rebuildTypeOptions();
+        emit segmentChanged(currentSegment());
+    });
+    connect(m_addressBrowseButton, &QPushButton::clicked, this, [this]() {
+        emit browseRequested();
+    });
+    connect(m_tagLibraryButton, &QPushButton::clicked, this, [this]() {
+        emit tagLibraryRequested();
+    });
+    connect(m_typeCombo, &QComboBox::currentTextChanged, this, [this]() {
+        updateBitFieldState();
+        updateDisplayFormatOptions();
+        updateUiVisibility();
+    });
+    connect(m_addressEdit, &QLineEdit::textChanged, this, [this]() {
+        updateBitFieldState();
+    });
+    connect(m_expressionEnabledCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_expressionEdit->setEnabled(checked);
+    });
+    connect(m_exprRawButton, &QPushButton::clicked, this, [this]() {
+        m_expressionEdit->setPlainText(QStringLiteral("return value;"));
+    });
+    connect(m_exprScaleButton, &QPushButton::clicked, this, [this]() {
+        m_expressionEdit->setPlainText(QStringLiteral("return value / 10;"));
+    });
+    connect(m_exprStateButton, &QPushButton::clicked, this, [this]() {
+        m_expressionEdit->setPlainText(QStringLiteral("if value == 1 then\n    return \"running\"\nend\nreturn \"stop\""));
+    });
+    connect(m_exprSegmentButton, &QPushButton::clicked, this, [this]() {
+        QString errorMessage;
+        if (validateLuaLikeExpression(m_expressionEdit != nullptr ? m_expressionEdit->toPlainText() : QString(),
+                                      &errorMessage)) {
+            QMessageBox::information(this,
+                                     trs("Check Syntax"),
+                                     trs("Syntax Correct"));
+        } else {
+            QMessageBox::warning(this,
+                                 trs("Check Syntax"),
+                                 errorMessage);
+        }
+    });
+    connect(m_formatCombo, &QComboBox::currentTextChanged, this, [this]() {
+        updateUiVisibility();
+    });
+    connect(m_stringColorButtons[0], &QToolButton::clicked, this, [this]() { chooseColor(m_stringColorButtons[0]); });
+    connect(m_stringColorButtons[1], &QToolButton::clicked, this, [this]() { chooseColor(m_stringColorButtons[1]); });
+    for (int index = 0; index < 3; ++index) {
+        connect(m_numericColorButtons[index], &QToolButton::clicked, this,
+                [this, index]() { chooseColor(m_numericColorButtons[index]); });
+    }
+
+    m_expressionEnabledCheck->setChecked(false);
+    m_expressionEdit->setEnabled(false);
+    setColorButtonValue(m_stringColorButtons[0], QStringLiteral("#94A3B8"));
+    setColorButtonValue(m_stringColorButtons[1], QStringLiteral("#22C55E"));
+    setColorButtonValue(m_numericColorButtons[0], QStringLiteral("#EF4444"));
+    setColorButtonValue(m_numericColorButtons[1], QStringLiteral("#F59E0B"));
+    setColorButtonValue(m_numericColorButtons[2], QStringLiteral("#22C55E"));
+}
+
+void DataBindingPropertyPage::setDeviceOptions(const QVector<ComboOption> &options)
+{
+    m_deviceOptions = options;
+    const QString preferred = m_hasPendingState
+        ? m_pendingState.value(QStringLiteral("readDevice")).toMap().value(QStringLiteral("deviceId")).toString().trimmed()
+        : currentDeviceId();
+    const QSignalBlocker blocker(m_deviceCombo);
+    m_deviceCombo->clear();
+    for (const ComboOption &option : options) {
+        m_deviceCombo->addItem(option.text, option.value);
+        const int index = m_deviceCombo->count() - 1;
+        if (!option.toolTip.isEmpty()) {
+            m_deviceCombo->setItemData(index, option.toolTip, Qt::ToolTipRole);
+        }
+    }
+    int selectedIndex = m_deviceCombo->findData(preferred);
+    if (selectedIndex < 0 && m_deviceCombo->count() > 0) {
+        selectedIndex = 0;
+    }
+    m_deviceCombo->setCurrentIndex(selectedIndex);
+}
+
+void DataBindingPropertyPage::setSegmentOptions(const QVector<SegmentOption> &options, bool editableSegment)
+{
+    m_segmentOptions = options;
+    m_segmentEditable = editableSegment;
+    const QString preferred = m_hasPendingState
+        ? m_pendingState.value(QStringLiteral("readDevice")).toMap().value(QStringLiteral("segment")).toString().trimmed()
+        : currentSegment();
+
+    m_segmentStack->setCurrentWidget(editableSegment ? static_cast<QWidget *>(m_segmentEdit)
+                                                     : static_cast<QWidget *>(m_segmentCombo));
+    if (editableSegment) {
+        m_segmentEdit->setPlaceholderText(trs("Group Name"));
+        m_addressEdit->setPlaceholderText(trs("Variable Name"));
+        const QSignalBlocker blocker(m_segmentEdit);
+        m_segmentEdit->setText(preferred.isEmpty() && !options.isEmpty() ? options.first().value : preferred);
+    } else {
+        m_addressEdit->setPlaceholderText(QString());
+        const QSignalBlocker blocker(m_segmentCombo);
+        m_segmentCombo->clear();
+        for (const SegmentOption &option : options) {
+            m_segmentCombo->addItem(option.text, option.value);
+            const int index = m_segmentCombo->count() - 1;
+            if (!option.toolTip.isEmpty()) {
+                m_segmentCombo->setItemData(index, option.toolTip, Qt::ToolTipRole);
+            }
+        }
+        int selectedIndex = m_segmentCombo->findData(preferred);
+        if (selectedIndex < 0 && m_segmentCombo->count() > 0) {
+            selectedIndex = 0;
+        }
+        m_segmentCombo->setCurrentIndex(selectedIndex);
+    }
+    rebuildTypeOptions();
+    applyPendingState();
+}
+
+void DataBindingPropertyPage::setBindingState(const QVariantMap &bindingState)
+{
+    m_pendingState = bindingState;
+    m_hasPendingState = true;
+    applyPendingState();
+}
+
+QVariantMap DataBindingPropertyPage::bindingState() const
+{
+    QVariantMap binding;
+    QVariantMap readDevice;
+    const QString deviceId = currentDeviceId();
+    const QString segment = currentSegment();
+    QString address = currentAddress();
+    const QString type = currentType();
+    int bitStart = -1;
+    int bitLength = currentLength();
+    QString baseAddress;
+    if (currentBitField(&baseAddress, &bitStart, &bitLength)) {
+        address = baseAddress;
+    }
+
+    readDevice.insert(QStringLiteral("enabled"),
+                      !deviceId.isEmpty() && !segment.isEmpty() && !address.isEmpty());
+    if (!deviceId.isEmpty()) {
+        readDevice.insert(QStringLiteral("deviceId"), deviceId);
+    }
+    if (!segment.isEmpty()) {
+        readDevice.insert(QStringLiteral("segment"), segment);
+    }
+    if (!address.isEmpty()) {
+        readDevice.insert(QStringLiteral("address"), address);
+    }
+    if (!type.isEmpty()) {
+        readDevice.insert(QStringLiteral("type"), type);
+    }
+    readDevice.insert(QStringLiteral("bitStart"), bitStart);
+    binding.insert(QStringLiteral("readDevice"), readDevice);
+
+    QVariantMap source;
+    source.insert(QStringLiteral("type"), currentType());
+    const bool selectorSegment = isRecipeSegmentName(segment)
+        || isSystemVariableSegmentName(segment);
+    const int sourceLength = bitStart >= 0
+        ? bitLength
+        : (selectorSegment
+               ? 1
+               : currentLength());
+    readDevice.insert(QStringLiteral("length"), qMax(1, sourceLength));
+    binding.insert(QStringLiteral("readDevice"), readDevice);
+    source.insert(QStringLiteral("length"), sourceLength);
+    source.insert(QStringLiteral("bitStart"), bitStart);
+    source.insert(QStringLiteral("editableSegment"), usesEditableSegment());
+    binding.insert(QStringLiteral("source"), source);
+
+    binding.insert(QStringLiteral("expressionEnabled"), m_expressionEnabledCheck->isChecked());
+    binding.insert(QStringLiteral("readExpression"), m_expressionEdit->toPlainText().trimmed());
+
+    QVariantMap formatConfig;
+    const QString formatType = m_formatCombo->currentData().toString().trimmed();
+    if (!formatType.isEmpty()) {
+        formatConfig.insert(QStringLiteral("type"), formatType);
+    }
+    if (isFloatType(currentType())) {
+        formatConfig.insert(QStringLiteral("precision"), m_precisionCombo->currentData().toInt());
+    }
+    if (formatType == QStringLiteral("pattern")) {
+        formatConfig.insert(QStringLiteral("pattern"), m_patternEdit->text().trimmed());
+    }
+    if (formatType == QStringLiteral("mapping")) {
+        QVariantList items;
+        for (int index = 0; index < 3; ++index) {
+            const QString valueText = m_mapValueEdits[index]->text().trimmed();
+            const QString mappedText = m_mapTextEdits[index]->text().trimmed();
+            if (valueText.isEmpty() && mappedText.isEmpty()) {
+                continue;
+            }
+            items.push_back(QVariantMap{
+                {QStringLiteral("value"), valueText},
+                {QStringLiteral("text"), mappedText}
+            });
+        }
+        if (!items.isEmpty()) {
+            formatConfig.insert(QStringLiteral("items"), items);
+        }
+    }
+    formatConfig.insert(QStringLiteral("showBasePrefix"), m_showBasePrefixCheck->isChecked());
+    formatConfig.insert(QStringLiteral("colorEnabled"), m_colorEnabledCheck->isChecked());
+
+    QVariantList numericColorRanges;
+    if (isBitType(currentType())) {
+        for (int index = 0; index < 2; ++index) {
+            numericColorRanges.push_back(QVariantMap{
+                {QStringLiteral("minimum"), QString::number(index)},
+                {QStringLiteral("maximum"), QString::number(index + 1)},
+                {QStringLiteral("minimumInclusive"), true},
+                {QStringLiteral("maximumInclusive"), false},
+                {QStringLiteral("color"), colorButtonValue(m_boolColorButtons[index])}
+            });
+        }
+    }
+    for (int index = 0; !isBitType(currentType()) && !isStringType(currentType()) && index < 3; ++index) {
+        const QString minimum = m_numericColorMinEdits[index]->text().trimmed();
+        const QString maximum = m_numericColorMaxEdits[index]->text().trimmed();
+        if (minimum.isEmpty() && maximum.isEmpty()) {
+            continue;
+        }
+        numericColorRanges.push_back(QVariantMap{
+            {QStringLiteral("minimum"), minimum},
+            {QStringLiteral("maximum"), maximum},
+            {QStringLiteral("minimumInclusive"), true},
+            {QStringLiteral("maximumInclusive"), false},
+            {QStringLiteral("color"), colorButtonValue(m_numericColorButtons[index])}
+        });
+    }
+    if (!numericColorRanges.isEmpty()) {
+        formatConfig.insert(QStringLiteral("numericColorRanges"), numericColorRanges);
+    }
+
+    QVariantList stringColorRules;
+    for (int index = 0; isStringType(currentType()) && index < 2; ++index) {
+        const QString valueText = m_stringColorValueEdits[index]->text().trimmed();
+        const QString colorText = colorButtonValue(m_stringColorButtons[index]);
+        if (valueText.isEmpty() || colorText.isEmpty()) {
+            continue;
+        }
+        stringColorRules.push_back(QVariantMap{
+            {QStringLiteral("value"), valueText},
+            {QStringLiteral("color"), colorText}
+        });
+    }
+    if (!stringColorRules.isEmpty()) {
+        formatConfig.insert(QStringLiteral("stringColorRules"), stringColorRules);
+    }
+
+    binding.insert(QStringLiteral("formatConfig"), formatConfig);
+    return binding;
+}
+
+bool DataBindingPropertyPage::validateBindingState(QString *errorMessage) const
+{
+    if (m_addressSelector != nullptr) {
+        const ControlDcValueSelection value = m_addressSelector->selection();
+        if (!value.deviceId.isEmpty() && !m_addressSelector->hasValidAddress()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Invalid device address.");
+            }
+            return false;
+        }
+    }
+    const SegmentOption *segmentOption = currentSegmentOption();
+    if (m_addressSelector == nullptr && segmentOption != nullptr
+        && !segmentOption->addressRange.trimmed().isEmpty()
+        && segmentOption->bitWord.trimmed().compare(
+               QStringLiteral("BIT"), Qt::CaseInsensitive) != 0
+        && ControlDcBitFieldAddress::integerTypeBits(currentType()) > 0
+        && currentAddress().contains(QLatin1Char('.'))
+        && !currentBitField()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Invalid bit field address or bit range exceeds the selected integer type.");
+        }
+        return false;
+    }
+    if (m_colorEnabledCheck != nullptr && m_colorEnabledCheck->isChecked()
+        && m_numericColorRow != nullptr && m_numericColorRow->isVisible()) {
+        for (int index = 0; index < 3; ++index) {
+            const QString minimumText = m_numericColorMinEdits[index]->text().trimmed();
+            const QString maximumText = m_numericColorMaxEdits[index]->text().trimmed();
+            bool minimumOk = true;
+            bool maximumOk = true;
+            const double minimum = minimumText.isEmpty() ? 0.0 : minimumText.toDouble(&minimumOk);
+            const double maximum = maximumText.isEmpty() ? 0.0 : maximumText.toDouble(&maximumOk);
+            if (!minimumOk || !maximumOk) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = trs("Color range %1 must contain valid numbers.").arg(index + 1);
+                }
+                return false;
+            }
+            if (!minimumText.isEmpty() && !maximumText.isEmpty() && minimum >= maximum) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = trs("Color range %1 minimum cannot exceed its maximum.").arg(index + 1)
+                        + QStringLiteral(" (") + trs("Minimum") + QStringLiteral(" < ")
+                        + trs("Maximum") + QStringLiteral(")");
+                }
+                return false;
+            }
+        }
+    }
+    if (m_expressionEnabledCheck == nullptr
+        || m_expressionEdit == nullptr
+        || !m_expressionEnabledCheck->isChecked()) {
+        return true;
+    }
+
+    const QString expression = m_expressionEdit->toPlainText().trimmed();
+    if (!validateLuaLikeExpression(expression, errorMessage)) {
+        return false;
+    }
+    if (!hasLuaReturnStatement(expression)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("The expression must return a value, for example: return value;");
+        }
+        return false;
+    }
+    return true;
+}
+
+QString DataBindingPropertyPage::currentDeviceId() const
+{
+    if (m_addressSelector != nullptr) return m_addressSelector->selection().deviceId;
+    return m_deviceCombo->currentData().toString().trimmed();
+}
+
+void DataBindingPropertyPage::setCurrentDeviceId(const QString &deviceId)
+{
+    if (m_addressSelector != nullptr) {
+        ControlDcValueSelection value = m_addressSelector->selection();
+        value.deviceId = deviceId.trimmed();
+        m_addressSelector->setSelection(value);
+        return;
+    }
+    if (m_deviceCombo == nullptr) return;
+    const int index = m_deviceCombo->findData(deviceId.trimmed());
+    if (index >= 0) m_deviceCombo->setCurrentIndex(index);
+}
+
+QString DataBindingPropertyPage::currentSegment() const
+{
+    if (m_addressSelector != nullptr) return m_addressSelector->selection().segment;
+    if (usesEditableSegment()) {
+        return m_segmentEdit->text().trimmed();
+    }
+    return m_segmentCombo->currentData().toString().trimmed();
+}
+
+QString DataBindingPropertyPage::currentAddress() const
+{
+    if (m_addressSelector != nullptr) return m_addressSelector->selection().address;
+    const QString defaultAddress = currentSegmentOption() != nullptr
+        ? currentSegmentOption()->defaultAddress : QString();
+    return normalizedBindingAddressWithDefault(m_addressEdit->text(), defaultAddress);
+}
+
+QString DataBindingPropertyPage::currentType() const
+{
+    if (m_addressSelector != nullptr) return m_addressSelector->selection().dataType;
+    return m_typeCombo->currentData().toString().trimmed();
+}
+
+int DataBindingPropertyPage::currentLength() const
+{
+    if (m_addressSelector != nullptr) return qMax(1, m_addressSelector->selection().length);
+    return m_lengthSpin != nullptr ? m_lengthSpin->value() : 1;
+}
+
+ControlDcValueSelection DataBindingPropertyPage::currentDcValueSelection() const
+{
+    if (m_addressSelector != nullptr) return m_addressSelector->selection();
+    ControlDcValueSelection selection;
+    selection.deviceId = currentDeviceId();
+    selection.segment = currentSegment();
+    selection.address = currentAddress();
+    selection.dataType = currentType();
+    selection.length = currentLength();
+    QString baseAddress;
+    int bitLength = selection.length;
+    if (currentBitField(&baseAddress, &selection.bitStart, &bitLength)) {
+        selection.address = baseAddress;
+        selection.length = bitLength;
+    }
+    return selection;
+}
+
+void DataBindingPropertyPage::setCurrentSegment(const QString &segment)
+{
+    if (m_addressSelector != nullptr) {
+        ControlDcValueSelection value = m_addressSelector->selection();
+        value.segment = segment.trimmed();
+        m_addressSelector->setSelection(value);
+        return;
+    }
+    if (usesEditableSegment()) {
+        m_segmentEdit->setText(segment);
+        return;
+    }
+    const int index = m_segmentCombo->findData(segment);
+    if (index >= 0) {
+        m_segmentCombo->setCurrentIndex(index);
+    }
+}
+
+void DataBindingPropertyPage::setCurrentAddress(const QString &address)
+{
+    if (m_addressSelector != nullptr) {
+        ControlDcValueSelection value = m_addressSelector->selection();
+        value.address = address.trimmed();
+        value.bitStart = -1;
+        m_addressSelector->setSelection(value);
+        return;
+    }
+    const QString defaultAddress = currentSegmentOption() != nullptr
+        ? currentSegmentOption()->defaultAddress : QString();
+    m_addressEdit->setText(normalizedBindingAddressWithDefault(address, defaultAddress));
+}
+
+void DataBindingPropertyPage::setCurrentType(const QString &typeName)
+{
+    if (m_addressSelector != nullptr) {
+        ControlDcValueSelection value = m_addressSelector->selection();
+        value.dataType = typeName.trimmed();
+        m_addressSelector->setSelection(value);
+        return;
+    }
+    const int index = m_typeCombo->findData(typeName.trimmed());
+    if (index >= 0) {
+        m_typeCombo->setCurrentIndex(index);
+    }
+}
+
+void DataBindingPropertyPage::setCurrentLength(int length)
+{
+    if (m_addressSelector != nullptr) {
+        ControlDcValueSelection value = m_addressSelector->selection();
+        value.length = qMax(1, length);
+        m_addressSelector->setSelection(value);
+        return;
+    }
+    if (m_lengthSpin != nullptr) {
+        const bool selectorSegment = isRecipeSegmentActive()
+            || isSystemVariableSegmentName(currentSegment());
+        m_lengthSpin->setValue(selectorSegment ? 1 : qMax(1, length));
+    }
+}
+
+void DataBindingPropertyPage::setCurrentDcValueSelection(
+    const ControlDcValueSelection &selection)
+{
+    if (m_addressSelector != nullptr) {
+        m_addressSelector->setSelection(selection);
+        return;
+    }
+    setCurrentDeviceId(selection.deviceId);
+    setCurrentSegment(selection.segment);
+    setCurrentType(selection.dataType);
+    setCurrentLength(selection.length);
+    QString displayAddress = selection.address;
+    if (!displayAddress.isEmpty() && selection.bitStart >= 0) {
+        displayAddress += QStringLiteral(".%1").arg(selection.bitStart);
+        if (selection.length > 1) {
+            displayAddress += QStringLiteral("-%1")
+                .arg(selection.bitStart + selection.length - 1);
+        }
+    }
+    setCurrentAddress(displayAddress);
+}
+
+bool DataBindingPropertyPage::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_addressEdit
+        && makeBindingAddressUiState(currentSegment(), currentAddress(), QString()).readOnly
+        && event != nullptr
+        && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick)) {
+        emit browseRequested();
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void DataBindingPropertyPage::rebuildTypeOptions()
+{
+    QStringList types;
+    if (const SegmentOption *option = currentSegmentOption()) {
+        types = option->types;
+        const BindingAddressUiState addressState = makeBindingAddressUiState(
+            currentSegment(),
+            m_addressEdit != nullptr ? m_addressEdit->text() : QString(),
+            usesEditableSegment() ? trs("Variable Name") : QString());
+        if (m_addressEdit != nullptr && addressState.clearedAddressText != m_addressEdit->text()) {
+            m_addressEdit->setText(addressState.clearedAddressText);
+        } else if (m_addressEdit != nullptr
+                   && !addressState.readOnly
+                   && m_addressEdit->text().trimmed().isEmpty()
+                   && !option->defaultAddress.isEmpty()) {
+            m_addressEdit->setText(option->defaultAddress);
+        }
+    }
+    if (types.isEmpty()) {
+        const QString fallbackType = m_hasPendingState
+            ? m_pendingState.value(QStringLiteral("source")).toMap().value(QStringLiteral("type")).toString().trimmed()
+            : QString();
+        if (!fallbackType.isEmpty()) {
+            types << fallbackType;
+        }
+    }
+    const QString preferred = m_hasPendingState
+        ? m_pendingState.value(QStringLiteral("source")).toMap().value(QStringLiteral("type")).toString().trimmed()
+        : currentType();
+    const QSignalBlocker blocker(m_typeCombo);
+    m_typeCombo->clear();
+    for (const QString &typeName : types) {
+        m_typeCombo->addItem(typeName, typeName);
+    }
+    const bool allowEmptyTypeSelection = isRecipeSegmentActive() && preferred.isEmpty();
+    int selectedIndex = m_typeCombo->findData(preferred);
+    if (!allowEmptyTypeSelection && selectedIndex < 0 && m_typeCombo->count() > 0) {
+        selectedIndex = 0;
+    }
+    m_typeCombo->setCurrentIndex(selectedIndex);
+    updateDisplayFormatOptions();
+    updateUiVisibility();
+}
+
+void DataBindingPropertyPage::updateDisplayFormatOptions()
+{
+    const QString typeName = currentType();
+    const QString previous = m_formatCombo->currentData().toString().trimmed();
+    const QSignalBlocker blocker(m_formatCombo);
+    m_formatCombo->clear();
+    m_formatCombo->addItem(trs("Raw Value"), QStringLiteral("raw"));
+    if (isFloatType(typeName)) {
+        m_formatCombo->addItem(trs("Float"), QStringLiteral("float"));
+    }
+    if (isIntegerLikeType(typeName)) {
+        m_formatCombo->addItem(QStringLiteral("16 ") + trs("Base"), QStringLiteral("hex"));
+        m_formatCombo->addItem(QStringLiteral("8 ") + trs("Base"), QStringLiteral("oct"));
+        m_formatCombo->addItem(QStringLiteral("2 ") + trs("Base"), QStringLiteral("bin"));
+    }
+    m_formatCombo->addItem(trs("Value Mapping"), QStringLiteral("mapping"));
+    m_formatCombo->addItem(trs("Format String"), QStringLiteral("pattern"));
+    int selectedIndex = m_formatCombo->findData(previous);
+    if (selectedIndex < 0 && m_hasPendingState) {
+        selectedIndex = m_formatCombo->findData(
+            m_pendingState.value(QStringLiteral("formatConfig")).toMap().value(QStringLiteral("type")).toString().trimmed());
+    }
+    if (selectedIndex < 0) {
+        selectedIndex = 0;
+    }
+    m_formatCombo->setCurrentIndex(selectedIndex);
+}
+
+void DataBindingPropertyPage::updateUiVisibility()
+{
+    const bool hasBinding = usesEditableSegment()
+        ? !currentDeviceId().isEmpty()
+        : !currentSegment().isEmpty();
+    if (m_sourceAddressRow != nullptr) {
+        m_sourceAddressRow->setVisible(hasBinding);
+        if (QWidget *parentWidget = m_sourceAddressRow->parentWidget()) {
+            if (QFormLayout *formLayout = qobject_cast<QFormLayout *>(parentWidget->layout())) {
+                if (QWidget *label = formLayout->labelForField(m_sourceAddressRow)) {
+                    label->setVisible(hasBinding);
+                }
+            }
+        }
+    }
+    if (m_expressionGroup != nullptr) {
+        m_expressionGroup->setVisible(
+            m_expressionSectionVisible && !m_sourceOnlyVisible && hasBinding);
+    }
+    if (m_displayGroup != nullptr) {
+        m_displayGroup->setVisible(
+            m_displaySectionVisible && !m_sourceOnlyVisible && hasBinding);
+    }
+    if (m_colorGroup != nullptr) {
+        m_colorGroup->setVisible(!m_sourceOnlyVisible && hasBinding && m_colorRuleVisible);
+    }
+    const BindingAddressUiState addressState = makeBindingAddressUiState(
+        currentSegment(),
+        currentAddress(),
+        usesEditableSegment() ? trs("Variable Name") : QString());
+    if (m_addressEdit != nullptr) {
+        if (addressState.clearedAddressText != m_addressEdit->text()) {
+            m_addressEdit->setText(addressState.clearedAddressText);
+        }
+        m_addressEdit->setReadOnly(addressState.readOnly);
+        m_addressEdit->setPlaceholderText(trs(addressState.placeholderText));
+        m_addressEdit->setClearButtonEnabled(!addressState.readOnly);
+    }
+    if (m_addressBrowseButton != nullptr) {
+        m_addressBrowseButton->setVisible(false);
+        m_addressBrowseButton->setEnabled(addressState.buttonEnabled);
+    }
+    if (m_typeCombo != nullptr) {
+        m_typeCombo->setEnabled(!addressState.readOnly);
+    }
+    if (m_lengthSpin != nullptr) {
+        int bitStart = -1;
+        int bitLength = 1;
+        const bool bitField = currentBitField(nullptr, &bitStart, &bitLength)
+            && bitStart >= 0;
+        const int limit = bitField
+            ? ControlDcBitFieldAddress::integerTypeBits(currentType())
+            : currentTransferLimit();
+        m_lengthSpin->setMaximum(limit > 0 ? limit : 999999);
+        if (bitField) m_lengthSpin->setValue(bitLength);
+        else if (limit > 0 && m_lengthSpin->value() > limit) m_lengthSpin->setValue(limit);
+        if (addressState.readOnly) {
+            const QSignalBlocker blocker(m_lengthSpin);
+            m_lengthSpin->setValue(1);
+        }
+        m_lengthSpin->setVisible(!addressState.readOnly);
+        m_lengthSpin->setEnabled(!addressState.readOnly && !bitField);
+    }
+    if (!hasBinding) {
+        return;
+    }
+
+    const QString typeName = currentType();
+    const QString formatType = m_formatCombo->currentData().toString().trimmed();
+    setFormFieldRowVisible(m_displayForm, m_precisionRow, isFloatType(typeName));
+    setFormFieldRowVisible(m_displayForm, m_patternRow, formatType == QStringLiteral("pattern"));
+    setFormFieldRowVisible(m_displayForm, m_mappingRow, formatType == QStringLiteral("mapping"));
+    setFormFieldRowVisible(m_displayForm,
+                           m_basePrefixRow,
+                           formatType == QStringLiteral("hex")
+                               || formatType == QStringLiteral("oct")
+                               || formatType == QStringLiteral("bin"));
+    if (m_colorGroup != nullptr) {
+        m_colorGroup->setVisible(!m_sourceOnlyVisible && m_colorRuleVisible && !isRawType(typeName));
+    }
+    if (m_stringColorRow != nullptr) {
+        m_stringColorRow->setVisible(m_colorRuleVisible && isStringType(typeName));
+    }
+    if (m_boolColorRow != nullptr) {
+        m_boolColorRow->setVisible(m_colorRuleVisible && isBitType(typeName));
+    }
+    if (m_numericColorRow != nullptr) {
+        m_numericColorRow->setVisible(m_colorRuleVisible && !isRawType(typeName)
+                                     && !isStringType(typeName) && !isBitType(typeName));
+    }
+}
+
+void DataBindingPropertyPage::setColorRuleVisible(bool visible)
+{
+    if (m_colorRuleVisible == visible) {
+        return;
+    }
+    m_colorRuleVisible = visible;
+    updateUiVisibility();
+}
+
+void DataBindingPropertyPage::setExpressionSectionVisible(bool visible)
+{
+    if (m_expressionSectionVisible == visible) {
+        return;
+    }
+    m_expressionSectionVisible = visible;
+    updateUiVisibility();
+}
+
+void DataBindingPropertyPage::setDisplaySectionVisible(bool visible)
+{
+    if (m_displaySectionVisible == visible) {
+        return;
+    }
+    m_displaySectionVisible = visible;
+    updateUiVisibility();
+}
+
+void DataBindingPropertyPage::setSourceOnlyVisible(bool visible)
+{
+    m_sourceOnlyVisible = visible;
+    updateUiVisibility();
+}
+
+void DataBindingPropertyPage::applyPendingState()
+{
+    if (!m_hasPendingState) {
+        return;
+    }
+
+    const QVariantMap readDevice = m_pendingState.value(QStringLiteral("readDevice")).toMap();
+    const QVariantMap source = m_pendingState.value(QStringLiteral("source")).toMap();
+    const QVariantMap formatConfig = m_pendingState.value(QStringLiteral("formatConfig")).toMap();
+
+    ControlDcValueSelection pendingSelection;
+    pendingSelection.deviceId = readDevice.value(QStringLiteral("deviceId")).toString().trimmed();
+    pendingSelection.segment = readDevice.value(QStringLiteral("segment")).toString().trimmed();
+    pendingSelection.address = readDevice.value(QStringLiteral("address")).toString().trimmed();
+    pendingSelection.dataType = readDevice.value(
+        QStringLiteral("type"),
+        source.value(QStringLiteral("type"),
+                     fallbackTypeForFormat(
+                         formatConfig.value(QStringLiteral("type")).toString().trimmed())))
+                                    .toString().trimmed();
+    pendingSelection.length = qMax(
+        1, readDevice.value(QStringLiteral("length"),
+                            source.value(QStringLiteral("length"), 1)).toInt());
+    pendingSelection.bitStart = readDevice.value(
+        QStringLiteral("bitStart"), source.value(QStringLiteral("bitStart"), -1)).toInt();
+    setCurrentDcValueSelection(pendingSelection);
+
+    m_expressionEnabledCheck->setChecked(m_pendingState.value(QStringLiteral("expressionEnabled")).toBool());
+    m_expressionEdit->setPlainText(m_pendingState.value(QStringLiteral("readExpression")).toString().trimmed());
+    m_expressionEdit->setEnabled(m_expressionEnabledCheck->isChecked());
+
+    const QString formatType = formatConfig.value(QStringLiteral("type")).toString().trimmed();
+    if (!formatType.isEmpty()) {
+        const int formatIndex = m_formatCombo->findData(formatType);
+        if (formatIndex >= 0) {
+            const QSignalBlocker blocker(m_formatCombo);
+            m_formatCombo->setCurrentIndex(formatIndex);
+        }
+    }
+    const int precision = formatConfig.value(QStringLiteral("precision"), 2).toInt();
+    const int precisionIndex = m_precisionCombo->findData(precision);
+    if (precisionIndex >= 0) {
+        m_precisionCombo->setCurrentIndex(precisionIndex);
+    }
+    m_patternEdit->setText(formatConfig.value(QStringLiteral("pattern"), QStringLiteral("%value")).toString());
+    m_showBasePrefixCheck->setChecked(formatConfig.value(QStringLiteral("showBasePrefix")).toBool());
+
+    for (int index = 0; index < 3; ++index) {
+        m_mapValueEdits[index]->clear();
+        m_mapTextEdits[index]->clear();
+    }
+    const QVariantList items = formatConfig.value(QStringLiteral("items")).toList();
+    for (int index = 0; index < items.size() && index < 3; ++index) {
+        const QVariantMap item = items.at(index).toMap();
+        m_mapValueEdits[index]->setText(item.value(QStringLiteral("value")).toString());
+        m_mapTextEdits[index]->setText(item.value(QStringLiteral("text")).toString());
+    }
+
+    m_colorEnabledCheck->setChecked(formatConfig.value(QStringLiteral("colorEnabled"), false).toBool());
+    for (int index = 0; index < 3; ++index) {
+        m_numericColorMinEdits[index]->clear();
+        m_numericColorMaxEdits[index]->clear();
+        m_numericColorMinInclusive[index] = true;
+        m_numericColorMaxInclusive[index] = false;
+        setColorButtonValue(m_numericColorButtons[index],
+                            index == 0 ? QStringLiteral("#EF4444")
+                                       : (index == 1 ? QStringLiteral("#F59E0B")
+                                                     : QStringLiteral("#22C55E")));
+    }
+    QVariantList numericColorRanges =
+        formatConfig.value(QStringLiteral("numericColorRanges")).toList();
+    if (numericColorRanges.isEmpty()) {
+        const QVariantMap colorRules = formatConfig.value(QStringLiteral("colorRules")).toMap();
+        const QVariantMap geRule = colorRules.value(QStringLiteral("ge")).toMap();
+        const QVariantMap ltRule = colorRules.value(QStringLiteral("lt")).toMap();
+        if (!geRule.isEmpty()) {
+            numericColorRanges.push_back(QVariantMap{
+                {QStringLiteral("minimum"), geRule.value(QStringLiteral("value"))},
+                {QStringLiteral("minimumInclusive"), true},
+                {QStringLiteral("color"), geRule.value(QStringLiteral("color"))}
+            });
+        }
+        if (!ltRule.isEmpty()) {
+            numericColorRanges.push_back(QVariantMap{
+                {QStringLiteral("maximum"), ltRule.value(QStringLiteral("value"))},
+                {QStringLiteral("maximumInclusive"), false},
+                {QStringLiteral("color"), ltRule.value(QStringLiteral("color"))}
+            });
+        }
+    }
+    for (int index = 0; index < numericColorRanges.size() && index < 3; ++index) {
+        const QVariantMap rule = numericColorRanges.at(index).toMap();
+        m_numericColorMinEdits[index]->setText(rule.value(QStringLiteral("minimum")).toString());
+        m_numericColorMaxEdits[index]->setText(rule.value(QStringLiteral("maximum")).toString());
+        m_numericColorMinInclusive[index] =
+            rule.value(QStringLiteral("minimumInclusive"), true).toBool();
+        m_numericColorMaxInclusive[index] =
+            rule.value(QStringLiteral("maximumInclusive"), true).toBool();
+        setColorButtonValue(m_numericColorButtons[index], rule.value(QStringLiteral("color")).toString());
+    }
+
+    // Resolve legacy numeric rules at each BOOL state, then save as fixed 0/1 colors.
+    for (int state = 0; state < 2; ++state) {
+        QString color = state == 0 ? QStringLiteral("#94A3B8") : QStringLiteral("#22C55E");
+        for (const QVariant &rangeValue : numericColorRanges) {
+            const QVariantMap rule = rangeValue.toMap();
+            const QString minimum = rule.value(QStringLiteral("minimum")).toString().trimmed();
+            const QString maximum = rule.value(QStringLiteral("maximum")).toString().trimmed();
+            bool minimumOk = true, maximumOk = true;
+            const double lower = minimum.isEmpty() ? 0 : minimum.toDouble(&minimumOk);
+            const double upper = maximum.isEmpty() ? 0 : maximum.toDouble(&maximumOk);
+            if (!minimumOk || !maximumOk || (minimum.isEmpty() && maximum.isEmpty())) continue;
+            const bool above = minimum.isEmpty() || (rule.value(QStringLiteral("minimumInclusive"), true).toBool()
+                ? state >= lower : state > lower);
+            const bool below = maximum.isEmpty() || (rule.value(QStringLiteral("maximumInclusive"), true).toBool()
+                ? state <= upper : state < upper);
+            const QString candidate = rule.value(QStringLiteral("color")).toString();
+            if (above && below && QColor(candidate).isValid()) { color = candidate; break; }
+        }
+        setColorButtonValue(m_boolColorButtons[state], color);
+    }
+
+    const QVariantList stringColorRules = formatConfig.value(QStringLiteral("stringColorRules")).toList();
+    for (int index = 0; index < 2; ++index) {
+        m_stringColorValueEdits[index]->clear();
+        setColorButtonValue(m_stringColorButtons[index], index == 0 ? QStringLiteral("#94A3B8")
+                                                                    : QStringLiteral("#22C55E"));
+    }
+    for (int index = 0; index < stringColorRules.size() && index < 2; ++index) {
+        const QVariantMap item = stringColorRules.at(index).toMap();
+        m_stringColorValueEdits[index]->setText(item.value(QStringLiteral("value")).toString());
+        setColorButtonValue(m_stringColorButtons[index], item.value(QStringLiteral("color")).toString());
+    }
+
+    updateDisplayFormatOptions();
+    updateUiVisibility();
+    m_hasPendingState = false;
+    m_pendingState.clear();
+}
+
+void DataBindingPropertyPage::chooseColor(QToolButton *button)
+{
+    if (button == nullptr) {
+        return;
+    }
+    const QColor initial(colorButtonValue(button));
+    const QColor color = QColorDialog::getColor(initial.isValid() ? initial : QColor(Qt::white),
+                                                this,
+                                                trs("Select Color"),
+                                                QColorDialog::ShowAlphaChannel);
+    if (color.isValid()) {
+        setColorButtonValue(button, color.alpha() == 0 ? QStringLiteral("transparent")
+                                                       : color.name(QColor::HexRgb));
+    }
+}
+
+void DataBindingPropertyPage::setColorButtonValue(QToolButton *button, const QString &colorText)
+{
+    if (button == nullptr) {
+        return;
+    }
+    const QString normalized = colorText.trimmed();
+    button->setProperty("selectedColor", normalized);
+    button->setToolTip(normalized.isEmpty() ? trs("Select Color")
+                                            : (normalized == QStringLiteral("transparent") ? trs("Transparent")
+                                                                                           : normalized));
+    if (normalized.isEmpty()) {
+        button->setText(QString());
+        button->setStyleSheet(QString());
+        return;
+    }
+    if (normalized == QStringLiteral("transparent")) {
+        button->setText(QStringLiteral("T"));
+        button->setStyleSheet(QStringLiteral(
+            "QToolButton { background: #F3F4F6; border: 1px solid #94A3B8; color: #DC2626; font-weight: 600; }"));
+        return;
+    }
+    button->setText(QString());
+    button->setStyleSheet(QStringLiteral("QToolButton { background: %1; border: 1px solid #94A3B8; }").arg(normalized));
+}
+
+QString DataBindingPropertyPage::colorButtonValue(const QToolButton *button) const
+{
+    return button == nullptr ? QString() : button->property("selectedColor").toString().trimmed();
+}
+
+bool DataBindingPropertyPage::usesEditableSegment() const
+{
+    return m_segmentEditable;
+}
+
+bool DataBindingPropertyPage::isRecipeSegmentActive() const
+{
+    return isRecipeSegmentName(currentSegment());
+}
+
+int DataBindingPropertyPage::currentTransferLimit() const
+{
+    const QString deviceId = currentDeviceId();
+    for (const ComboOption &option : m_deviceOptions) {
+        if (option.value == deviceId) return qMax(0, option.maxReadBytes);
+    }
+    return 0;
+}
+
+bool DataBindingPropertyPage::currentBitField(
+    QString *baseAddress, int *bitStart, int *bitLength) const
+{
+    if (m_addressSelector != nullptr) {
+        const ControlDcValueSelection value = m_addressSelector->selection();
+        if (value.bitStart < 0) return false;
+        if (baseAddress != nullptr) *baseAddress = value.address;
+        if (bitStart != nullptr) *bitStart = value.bitStart;
+        if (bitLength != nullptr) *bitLength = value.length;
+        return true;
+    }
+    const SegmentOption *option = currentSegmentOption();
+    if (usesEditableSegment() || option == nullptr
+        || option->addressRange.trimmed().isEmpty()
+        || option->bitWord.trimmed().compare(
+               QStringLiteral("BIT"), Qt::CaseInsensitive) == 0) {
+        return false;
+    }
+    return ControlDcBitFieldAddress::parse(
+        currentAddress(),
+        ControlDcBitFieldAddress::integerTypeBits(currentType()),
+        baseAddress, bitStart, bitLength);
+}
+
+void DataBindingPropertyPage::updateBitFieldState()
+{
+    if (m_lengthSpin == nullptr) return;
+    int bitStart = -1;
+    int bitLength = 1;
+    const bool bitField = currentBitField(nullptr, &bitStart, &bitLength)
+        && bitStart >= 0;
+    if (bitField) {
+        const QSignalBlocker blocker(m_lengthSpin);
+        m_lengthSpin->setMaximum(
+            qMax(bitLength, ControlDcBitFieldAddress::integerTypeBits(currentType())));
+        m_lengthSpin->setValue(bitLength);
+    } else {
+        const int limit = currentTransferLimit();
+        m_lengthSpin->setMaximum(limit > 0 ? limit : 999999);
+    }
+    m_lengthSpin->setEnabled(!bitField);
+}
+
+const DataBindingPropertyPage::SegmentOption *DataBindingPropertyPage::currentSegmentOption() const
+{
+    if (m_segmentOptions.isEmpty()) {
+        return nullptr;
+    }
+    if (usesEditableSegment()) {
+        return &m_segmentOptions.first();
+    }
+    const QString segmentValue = m_segmentCombo->currentData().toString().trimmed();
+    for (const SegmentOption &option : m_segmentOptions) {
+        if (option.value == segmentValue) {
+            return &option;
+        }
+    }
+    return &m_segmentOptions.first();
+}

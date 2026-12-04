@@ -1,0 +1,1575 @@
+#include "editor/SciScriptEditor.h"
+
+#include "common/TranslationManager.h"
+#include "editor/SciLexerFactory.h"
+#include "editor/lua/LuaEditorApis.h"
+
+#include <Qsci/qscilexer.h>
+#include <Qsci/qscilexerlua.h>
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QClipboard>
+#include <QColor>
+#include <QContextMenuEvent>
+#include <QEvent>
+#include <QFrame>
+#include <QFont>
+#include <QGroupBox>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
+#include <QResizeEvent>
+#include <QShortcut>
+#include <QSlider>
+#include <QStyle>
+#include <QTabWidget>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+
+namespace {
+
+QFont buildFont(const QString &family, qreal pointSize, bool bold = false, bool italic = false)
+{
+    QFont font(family);
+    font.setStyleHint(QFont::Monospace);
+    font.setHintingPreference(QFont::PreferFullHinting);
+    font.setStyleStrategy(static_cast<QFont::StyleStrategy>(QFont::PreferAntialias | QFont::PreferQuality));
+    font.setPointSizeF(pointSize);
+    font.setBold(bold);
+    font.setItalic(italic);
+    return font;
+}
+
+QString decodeExtendedSearchText(const QString &text)
+{
+    QString result;
+    result.reserve(text.size());
+    for (int i = 0; i < text.size(); ++i) {
+        if (text.at(i) != QLatin1Char('\\') || i + 1 >= text.size()) {
+            result.append(text.at(i));
+            continue;
+        }
+        const QChar escaped = text.at(++i);
+        if (escaped == QLatin1Char('n')) result.append(QLatin1Char('\n'));
+        else if (escaped == QLatin1Char('r')) result.append(QLatin1Char('\r'));
+        else if (escaped == QLatin1Char('t')) result.append(QLatin1Char('\t'));
+        else if (escaped == QLatin1Char('0')) result.append(QChar(0));
+        else if (escaped == QLatin1Char('\\')) result.append(QLatin1Char('\\'));
+        else if (escaped == QLatin1Char('x') && i + 2 < text.size()) {
+            bool ok = false;
+            const ushort value = text.mid(i + 1, 2).toUShort(&ok, 16);
+            if (ok) {
+                result.append(QChar(value));
+                i += 2;
+            } else {
+                result.append(QStringLiteral("\\x"));
+            }
+        } else {
+            result.append(QLatin1Char('\\'));
+            result.append(escaped);
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+SciScriptEditor::SciScriptEditor(QWidget *parent)
+    : QsciScintilla(parent)
+{
+    configureEditor();
+    setLanguage(QStringLiteral("lua"));
+
+    connect(this, &QsciScintilla::linesChanged, this, &SciScriptEditor::updateLineNumberMargin);
+    connect(this, &QsciScintillaBase::SCN_ZOOM, this, &SciScriptEditor::updateLineNumberMargin);
+    connect(this, &QsciScintilla::selectionChanged, this, [this]() {
+        if (m_updatingFindHighlights || m_findIndicator < 0) {
+            return;
+        }
+        m_findMatchActive = false;
+        clearFindHighlights();
+    });
+    connect(this, &QsciScintilla::marginClicked, this,
+            [this](int margin, int line, Qt::KeyboardModifiers) {
+        if (margin == 2) {
+            foldLine(line);
+        }
+    });
+
+    applyDisplayMode();
+    updateLineNumberMargin();
+
+    auto addShortcut = [this](const QKeySequence &sequence, auto callback) {
+        auto *shortcut = new QShortcut(sequence, this);
+        shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(shortcut, &QShortcut::activated, this, callback);
+    };
+    addShortcut(QKeySequence::Find, [this]() { showFindReplaceBar(false); });
+    addShortcut(QKeySequence::Replace, [this]() { showFindReplaceBar(true); });
+    addShortcut(QKeySequence::FindNext, [this]() { findText(true); });
+    addShortcut(QKeySequence::FindPrevious, [this]() { findText(false); });
+    addShortcut(QKeySequence(Qt::CTRL | Qt::Key_F2), [this]() { toggleBookmark(); });
+    addShortcut(QKeySequence(Qt::Key_F2), [this]() { jumpToBookmark(true); });
+    addShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F2), [this]() { jumpToBookmark(false); });
+    addShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F2), [this]() { clearBookmarks(); });
+    addShortcut(QKeySequence(Qt::ALT | Qt::Key_0), [this]() { toggleAllOutlining(); });
+    addShortcut(QKeySequence(Qt::CTRL | Qt::Key_G), [this]() {
+        bool accepted = false;
+        const int line = QInputDialog::getInt(this, trs("Go To Line"), trs("Line Number"),
+                                              currentLine(), 1, qMax(1, lines()), 1, &accepted);
+        if (accepted) goToLine(line);
+    });
+}
+
+void SciScriptEditor::goToLine(int lineNumber)
+{
+    const int targetLine = qMax(0, qMin(lineNumber - 1, qMax(0, lines() - 1)));
+    setCursorPosition(targetLine, 0);
+    ensureLineVisible(targetLine);
+    setFocus();
+}
+
+int SciScriptEditor::currentLine() const
+{
+    int line = 0;
+    int index = 0;
+    getCursorPosition(&line, &index);
+    return line + 1;
+}
+
+void SciScriptEditor::toggleBookmark()
+{
+    if (m_bookmarkMarker < 0 || m_displayMode != DisplayMode::FullScript) return;
+    int line = 0;
+    int index = 0;
+    getCursorPosition(&line, &index);
+    const unsigned mask = 1u << m_bookmarkMarker;
+    if ((markersAtLine(line) & mask) != 0) markerDelete(line, m_bookmarkMarker);
+    else markerAdd(line, m_bookmarkMarker);
+}
+
+void SciScriptEditor::jumpToBookmark(bool forward)
+{
+    if (m_bookmarkMarker < 0 || lines() <= 0 || m_displayMode != DisplayMode::FullScript) return;
+    int line = 0;
+    int index = 0;
+    getCursorPosition(&line, &index);
+    const unsigned mask = 1u << m_bookmarkMarker;
+    int target = forward ? markerFindNext(line + 1, mask)
+                         : markerFindPrevious(line - 1, mask);
+    if (target < 0) target = forward ? markerFindNext(0, mask)
+                                     : markerFindPrevious(lines() - 1, mask);
+    if (target >= 0) {
+        setCursorPosition(target, 0);
+        ensureLineVisible(target);
+    }
+}
+
+void SciScriptEditor::clearBookmarks()
+{
+    if (m_bookmarkMarker >= 0) markerDeleteAll(m_bookmarkMarker);
+}
+
+void SciScriptEditor::toggleAllOutlining()
+{
+    if (m_displayMode == DisplayMode::FullScript) foldAll(true);
+}
+
+void SciScriptEditor::updateAllOutlining()
+{
+    if (m_displayMode == DisplayMode::FullScript) recolor();
+}
+
+void SciScriptEditor::commentSelection()
+{
+    int lineFrom = -1;
+    int indexFrom = -1;
+    int lineTo = -1;
+    int indexTo = -1;
+    getSelection(&lineFrom, &indexFrom, &lineTo, &indexTo);
+
+    if (lineFrom < 0 || lineTo < 0) {
+        lineFrom = currentLine() - 1;
+        lineTo = lineFrom;
+    } else if (indexTo == 0 && lineTo > lineFrom) {
+        --lineTo;
+    }
+
+    beginUndoAction();
+    for (int line = lineFrom; line <= lineTo; ++line) {
+        insertAt(QStringLiteral("-- "), line, 0);
+    }
+    endUndoAction();
+}
+
+void SciScriptEditor::uncommentSelection()
+{
+    int lineFrom = -1;
+    int indexFrom = -1;
+    int lineTo = -1;
+    int indexTo = -1;
+    getSelection(&lineFrom, &indexFrom, &lineTo, &indexTo);
+
+    if (lineFrom < 0 || lineTo < 0) {
+        lineFrom = currentLine() - 1;
+        lineTo = lineFrom;
+    } else if (indexTo == 0 && lineTo > lineFrom) {
+        --lineTo;
+    }
+
+    beginUndoAction();
+    for (int line = lineFrom; line <= lineTo; ++line) {
+        const QString lineText = text(line);
+        int commentStart = 0;
+        while (commentStart < lineText.size()
+               && (lineText.at(commentStart) == QLatin1Char(' ')
+                   || lineText.at(commentStart) == QLatin1Char('\t'))) {
+            ++commentStart;
+        }
+
+        if (!lineText.mid(commentStart).startsWith(QStringLiteral("--"))) {
+            continue;
+        }
+
+        int removeLength = 2;
+        if (lineText.mid(commentStart).startsWith(QStringLiteral("-- "))) {
+            removeLength = 3;
+        }
+
+        setSelection(line, commentStart, line, commentStart + removeLength);
+        replaceSelectedText(QString());
+    }
+    endUndoAction();
+}
+
+void SciScriptEditor::refreshLineNumberMargin()
+{
+    updateLineNumberMargin();
+}
+
+void SciScriptEditor::setPlainText(const QString &text)
+{
+    setText(text);
+}
+
+QString SciScriptEditor::toPlainText() const
+{
+    return text();
+}
+
+void SciScriptEditor::setDisplayMode(DisplayMode mode)
+{
+    if (m_displayMode == mode) {
+        return;
+    }
+
+    m_displayMode = mode;
+    applyDisplayMode();
+    applyConfiguredOptions();
+    updateLineNumberMargin();
+    viewport()->update();
+}
+
+SciScriptEditor::DisplayMode SciScriptEditor::displayMode() const
+{
+    return m_displayMode;
+}
+
+void SciScriptEditor::setPlaceholderText(const QString &text)
+{
+    if (m_placeholderText == text) return;
+    m_placeholderText = text;
+    viewport()->update();
+}
+
+QString SciScriptEditor::placeholderText() const
+{
+    return m_placeholderText;
+}
+
+void SciScriptEditor::setLanguage(const QString &language)
+{
+    const QString normalized = SciLexerFactory::normalizeLanguage(language);
+    if (m_language == normalized && (normalized == QStringLiteral("text") || m_languageLexer != nullptr)) {
+        return;
+    }
+
+    QsciLexer *oldLexer = m_languageLexer;
+    setLexer(nullptr);
+    m_languageLexer = nullptr;
+    m_luaLexer = nullptr;
+    m_luaApis = nullptr;
+    if (oldLexer != nullptr) delete oldLexer;
+
+    m_language = normalized;
+    m_languageLexer = SciLexerFactory::createLexer(normalized, this);
+    m_luaLexer = qobject_cast<QsciLexerLua *>(m_languageLexer);
+    if (m_luaLexer != nullptr) configureLuaLexer();
+    setLexer(m_languageLexer);
+    applyEditorFonts();
+
+    if (m_luaLexer != nullptr) {
+        setAutoCompletionSource(QsciScintilla::AcsAll);
+        setAutoCompletionCaseSensitivity(false);
+        setCallTipsStyle(QsciScintilla::CallTipsNoContext);
+        setCallTipsVisible(8);
+    } else {
+        setAutoCompletionSource(QsciScintilla::AcsDocument);
+        setCallTipsVisible(0);
+    }
+    applyConfiguredOptions();
+}
+
+QString SciScriptEditor::language() const
+{
+    return m_language;
+}
+
+void SciScriptEditor::setLuaCompletionContext(const QStringList &controlIds,
+                                              const QStringList &eventHandlers)
+{
+    m_luaControlIds = controlIds;
+    m_luaEventHandlers = eventHandlers;
+    if (m_luaApis != nullptr)
+        m_luaApis->setPageCompletions(m_luaControlIds, m_luaEventHandlers);
+}
+
+void SciScriptEditor::setEditorOptions(const QVariantMap &options)
+{
+    m_editorOptions = options;
+    applyConfiguredOptions();
+}
+
+void SciScriptEditor::setSyntaxPresentation(const QColor &textColor,
+                                            const QColor &paperColor,
+                                            const QVariantList &syntaxStyles)
+{
+    m_syntaxTextColor = textColor.isValid() ? textColor : QColor(QStringLiteral("#000000"));
+    m_syntaxPaperColor = paperColor.isValid() ? paperColor : QColor(QStringLiteral("#FFFFFF"));
+    m_syntaxStyles = syntaxStyles;
+    const bool dark = m_syntaxPaperColor.lightness() < 128;
+    setColor(m_syntaxTextColor);
+    setPaper(m_syntaxPaperColor);
+    setMarginsBackgroundColor(dark ? QColor(QStringLiteral("#252526"))
+                                   : QColor(QStringLiteral("#E4E4E4")));
+    setMarginsForegroundColor(dark ? QColor(QStringLiteral("#858585"))
+                                   : QColor(QStringLiteral("#808080")));
+    const QColor foldMarginColor = dark ? QColor(QStringLiteral("#252526"))
+                                        : QColor(QStringLiteral("#F3F3F3"));
+    setFoldMarginColors(foldMarginColor, foldMarginColor);
+    setCaretLineBackgroundColor(dark ? QColor(QStringLiteral("#2A2D2E"))
+                                     : QColor(QStringLiteral("#E8E8FF")));
+    setCaretForegroundColor(dark ? QColor(QStringLiteral("#FFFFFF"))
+                                 : QColor(QStringLiteral("#8000FF")));
+    setSelectionBackgroundColor(QColor(QStringLiteral("#C0C0C0")));
+    m_selectionForegroundColor = m_syntaxTextColor;
+    setSelectionForegroundColor(m_selectionForegroundColor);
+    setIndentationGuidesForegroundColor(dark ? QColor(QStringLiteral("#404040"))
+                                             : QColor(QStringLiteral("#C0C0C0")));
+    setIndentationGuidesBackgroundColor(m_syntaxPaperColor);
+    setMatchedBraceForegroundColor(dark ? QColor(QStringLiteral("#FFD700"))
+                                        : QColor(QStringLiteral("#FF0000")));
+    setMatchedBraceBackgroundColor(m_syntaxPaperColor);
+    setUnmatchedBraceForegroundColor(dark ? QColor(QStringLiteral("#F44747"))
+                                          : QColor(QStringLiteral("#800000")));
+    setUnmatchedBraceBackgroundColor(m_syntaxPaperColor);
+    applyEditorFonts();
+    viewport()->update();
+}
+
+void SciScriptEditor::showFindReplaceBar(bool showReplace)
+{
+    const QString currentLanguage = TranslationManager::instance().currentLanguage();
+    if (m_findReplaceBar != nullptr && m_findBarLanguage != currentLanguage) {
+        clearFindHighlights();
+        delete m_findReplaceBar;
+        m_findReplaceBar = nullptr;
+        m_findTitleBar = nullptr;
+        m_findTabs = nullptr;
+        m_findHistoryCombo = nullptr;
+        m_replaceFindCombo = nullptr;
+        m_replaceHistoryCombo = nullptr;
+        m_findEdit = nullptr;
+        m_replaceFindEdit = nullptr;
+        m_replaceEdit = nullptr;
+        m_caseSensitiveCheck = nullptr;
+        m_wholeWordCheck = nullptr;
+        m_wrapAroundCheck = nullptr;
+        m_dotMatchesNewlineCheck = nullptr;
+        m_normalModeRadio = nullptr;
+        m_extendedModeRadio = nullptr;
+        m_regexModeRadio = nullptr;
+        m_directionUpRadio = nullptr;
+        m_directionDownRadio = nullptr;
+        m_transparencyCheck = nullptr;
+        m_transparencyFocusRadio = nullptr;
+        m_transparencyAlwaysRadio = nullptr;
+        m_transparencySlider = nullptr;
+        m_findStatusLabel = nullptr;
+        m_findIndicator = -1;
+        m_findLineIndicator = -1;
+        m_findDragging = false;
+        m_updatingFindHighlights = false;
+    }
+    buildFindReplaceBar();
+    if (m_findReplaceBar == nullptr || m_findEdit == nullptr) {
+        return;
+    }
+
+    if (hasSelectedText()) {
+        const QString selection = selectedText();
+        if (!selection.contains(QLatin1Char('\n')) && !selection.contains(QLatin1Char('\r'))) {
+            m_findEdit->setText(selection);
+        }
+    }
+
+    if (m_findTabs != nullptr) {
+        m_findTabs->setCurrentIndex(showReplace ? 1 : 0);
+    }
+    m_findMatchActive = false;
+    clearFindHighlights();
+    setFindStatus(QString());
+    m_findReplaceBar->adjustSize();
+    repositionFindReplaceBar();
+    m_findReplaceBar->show();
+    m_findReplaceBar->raise();
+    QLineEdit *focusEdit = showReplace && m_replaceFindEdit != nullptr
+        ? m_replaceFindEdit
+        : m_findEdit;
+    focusEdit->setFocus();
+    focusEdit->selectAll();
+}
+
+void SciScriptEditor::setPreferredEolMode(const QString &mode)
+{
+    const QString normalized = mode.trimmed().toLower();
+    if (normalized == QStringLiteral("crlf")) setEolMode(QsciScintilla::EolWindows);
+    else if (normalized == QStringLiteral("cr")) setEolMode(QsciScintilla::EolMac);
+    else setEolMode(QsciScintilla::EolUnix);
+}
+
+QString SciScriptEditor::preferredEolMode() const
+{
+    if (eolMode() == QsciScintilla::EolWindows) return QStringLiteral("CRLF");
+    if (eolMode() == QsciScintilla::EolMac) return QStringLiteral("CR");
+    return QStringLiteral("LF");
+}
+
+bool SciScriptEditor::overwriteModeEnabled() const
+{
+    return SendScintilla(QsciScintillaBase::SCI_GETOVERTYPE) != 0;
+}
+
+void SciScriptEditor::buildFindReplaceBar()
+{
+    if (m_findReplaceBar != nullptr) {
+        return;
+    }
+
+    m_findReplaceBar = new QFrame(this);
+    m_findBarLanguage = TranslationManager::instance().currentLanguage();
+    m_findReplaceBar->setObjectName(QStringLiteral("scriptFindReplaceBar"));
+    m_findReplaceBar->setFrameShape(QFrame::StyledPanel);
+    m_findReplaceBar->setAutoFillBackground(true);
+    // Scintilla draws under-text indicators in ascending indicator-number
+    // order.  Define the whole-line background first, then the green match
+    // indicator so a match on the current line remains visible on top.
+    m_findLineIndicator = indicatorDefine(QsciScintilla::FullBoxIndicator);
+    if (m_findLineIndicator >= 0) {
+        setIndicatorForegroundColor(QColor(QStringLiteral("#E8E8FF")), m_findLineIndicator);
+        setIndicatorOutlineColor(QColor(QStringLiteral("#E8E8FF")), m_findLineIndicator);
+        setIndicatorDrawUnder(true, m_findLineIndicator);
+    }
+    m_findIndicator = indicatorDefine(QsciScintilla::FullBoxIndicator);
+    if (m_findIndicator >= 0) {
+        setIndicatorForegroundColor(QColor(QStringLiteral("#00FF00")), m_findIndicator);
+        setIndicatorOutlineColor(QColor(QStringLiteral("#00FF00")), m_findIndicator);
+        setIndicatorDrawUnder(true, m_findIndicator);
+        SendScintilla(QsciScintillaBase::SCI_INDICSETALPHA,
+                      static_cast<unsigned long>(m_findIndicator), 80);
+        SendScintilla(QsciScintillaBase::SCI_INDICSETOUTLINEALPHA,
+                      static_cast<unsigned long>(m_findIndicator), 80);
+    }
+
+    auto *rootLayout = new QVBoxLayout(m_findReplaceBar);
+    rootLayout->setContentsMargins(8, 6, 8, 8);
+    rootLayout->setSpacing(6);
+
+    m_findTitleBar = new QWidget(m_findReplaceBar);
+    m_findTitleBar->setCursor(Qt::SizeAllCursor);
+    m_findTitleBar->setAutoFillBackground(true);
+    QPalette titlePalette = m_findTitleBar->palette();
+    titlePalette.setColor(QPalette::Window, QColor(QStringLiteral("#D0D0D0")));
+    titlePalette.setColor(QPalette::WindowText, QColor(QStringLiteral("#202020")));
+    m_findTitleBar->setPalette(titlePalette);
+    auto *titleRow = new QHBoxLayout(m_findTitleBar);
+    titleRow->setContentsMargins(0, 0, 0, 0);
+    auto *titleLabel = new QLabel(trs("Find"), m_findTitleBar);
+    titleLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
+    titleRow->addWidget(titleLabel);
+    titleRow->addStretch(1);
+    auto *closeButton = new QToolButton(m_findReplaceBar);
+    closeButton->setCursor(Qt::ArrowCursor);
+    closeButton->setIcon(style()->standardIcon(QStyle::SP_TitleBarCloseButton));
+    closeButton->setIconSize(QSize(14, 14));
+    closeButton->setFixedWidth(28);
+    closeButton->setToolTip(trs("Close"));
+    titleRow->addWidget(closeButton);
+    rootLayout->addWidget(m_findTitleBar);
+
+    auto createHistoryCombo = [this](QComboBox *&combo, QLineEdit *&edit) {
+        combo = new QComboBox(m_findReplaceBar);
+        combo->setEditable(true);
+        combo->setInsertPolicy(QComboBox::NoInsert);
+        combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        edit = combo->lineEdit();
+    };
+
+    auto addHistoryValue = [](QComboBox *combo, QLineEdit *edit) {
+        if (combo == nullptr || edit == nullptr) {
+            return;
+        }
+        const QString value = edit->text();
+        if (value.isEmpty()) {
+            return;
+        }
+        const int oldIndex = combo->findText(value);
+        if (oldIndex >= 0) {
+            combo->removeItem(oldIndex);
+        }
+        combo->insertItem(0, value);
+        combo->setCurrentIndex(0);
+    };
+
+    createHistoryCombo(m_findHistoryCombo, m_findEdit);
+    createHistoryCombo(m_replaceHistoryCombo, m_replaceEdit);
+
+    m_findTabs = new QTabWidget(m_findReplaceBar);
+    m_findTabs->setDocumentMode(true);
+
+    auto *findPage = new QWidget(m_findTabs);
+    auto *findPageLayout = new QGridLayout(findPage);
+    findPageLayout->setContentsMargins(8, 8, 8, 8);
+    findPageLayout->setHorizontalSpacing(8);
+    findPageLayout->setVerticalSpacing(6);
+    findPageLayout->addWidget(new QLabel(trs("Find what"), findPage), 0, 0);
+    findPageLayout->addWidget(m_findHistoryCombo, 0, 1);
+    auto *findNextButton = new QPushButton(trs("Find Next"), findPage);
+    findNextButton->setDefault(true);
+    findPageLayout->addWidget(findNextButton, 0, 2);
+    auto *countButton = new QPushButton(trs("Count"), findPage);
+    findPageLayout->addWidget(countButton, 1, 2);
+    auto *findCurrentButton = new QPushButton(trs("Find All in Current File"), findPage);
+    findPageLayout->addWidget(findCurrentButton, 2, 2);
+    auto *findCancelButton = new QPushButton(trs("Cancel"), findPage);
+    findPageLayout->addWidget(findCancelButton, 3, 2);
+    findPageLayout->setColumnStretch(1, 1);
+
+    auto *replacePage = new QWidget(m_findTabs);
+    auto *replacePageLayout = new QGridLayout(replacePage);
+    replacePageLayout->setContentsMargins(8, 8, 8, 8);
+    replacePageLayout->setHorizontalSpacing(8);
+    replacePageLayout->setVerticalSpacing(6);
+    replacePageLayout->addWidget(new QLabel(trs("Find what"), replacePage), 0, 0);
+    m_replaceFindCombo = new QComboBox(replacePage);
+    m_replaceFindCombo->setEditable(true);
+    m_replaceFindCombo->setInsertPolicy(QComboBox::NoInsert);
+    m_replaceFindCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_replaceFindEdit = m_replaceFindCombo->lineEdit();
+    replacePageLayout->addWidget(m_replaceFindCombo, 0, 1);
+    auto *replaceFindNextButton = new QPushButton(trs("Find Next"), replacePage);
+    replaceFindNextButton->setDefault(true);
+    replacePageLayout->addWidget(replaceFindNextButton, 0, 2);
+    replacePageLayout->addWidget(new QLabel(trs("Replace with"), replacePage), 1, 0);
+    replacePageLayout->addWidget(m_replaceHistoryCombo, 1, 1);
+    auto *replaceButton = new QPushButton(trs("Replace"), replacePage);
+    replaceButton->setAutoDefault(false);
+    replacePageLayout->addWidget(replaceButton, 1, 2);
+    auto *replaceAllButton = new QPushButton(trs("Replace All"), replacePage);
+    replaceAllButton->setAutoDefault(false);
+    replacePageLayout->addWidget(replaceAllButton, 2, 2);
+    auto *replaceCountButton = new QPushButton(trs("Count"), replacePage);
+    replacePageLayout->addWidget(replaceCountButton, 3, 2);
+    auto *replaceCancelButton = new QPushButton(trs("Cancel"), replacePage);
+    replacePageLayout->addWidget(replaceCancelButton, 4, 2);
+    replacePageLayout->setColumnStretch(1, 1);
+
+    auto *filesPage = new QWidget(m_findTabs);
+    auto *filesPageLayout = new QGridLayout(filesPage);
+    filesPageLayout->setContentsMargins(8, 8, 8, 8);
+    filesPageLayout->setHorizontalSpacing(8);
+    filesPageLayout->setVerticalSpacing(6);
+    filesPageLayout->addWidget(new QLabel(trs("Find what"), filesPage), 0, 0);
+    auto *filesFindCombo = new QComboBox(filesPage);
+    filesFindCombo->setEditable(true);
+    filesFindCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    filesPageLayout->addWidget(filesFindCombo, 0, 1);
+    auto *filesFindButton = new QPushButton(trs("Find All"), filesPage);
+    filesPageLayout->addWidget(filesFindButton, 0, 2);
+    filesPageLayout->addWidget(new QLabel(trs("Scope"), filesPage), 1, 0);
+    auto *directoryEdit = new QLineEdit(filesPage);
+    directoryEdit->setText(trs("Current HMI project (open Lua scripts)"));
+    directoryEdit->setReadOnly(true);
+    filesPageLayout->addWidget(directoryEdit, 1, 1);
+    auto *filesCancelButton = new QPushButton(trs("Cancel"), filesPage);
+    filesPageLayout->addWidget(filesCancelButton, 2, 2);
+    filesPageLayout->setColumnStretch(1, 1);
+
+    auto *markPage = new QWidget(m_findTabs);
+    auto *markPageLayout = new QGridLayout(markPage);
+    markPageLayout->setContentsMargins(8, 8, 8, 8);
+    markPageLayout->setHorizontalSpacing(8);
+    markPageLayout->setVerticalSpacing(6);
+    markPageLayout->addWidget(new QLabel(trs("Find what"), markPage), 0, 0);
+    auto *markFindCombo = new QComboBox(markPage);
+    markFindCombo->setEditable(true);
+    markFindCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    markPageLayout->addWidget(markFindCombo, 0, 1);
+    auto *markFindButton = new QPushButton(trs("Find Next"), markPage);
+    markPageLayout->addWidget(markFindButton, 0, 2);
+    auto *markAllButton = new QPushButton(trs("Mark All"), markPage);
+    markPageLayout->addWidget(markAllButton, 1, 2);
+    auto *clearMarksButton = new QPushButton(trs("Clear Marks"), markPage);
+    markPageLayout->addWidget(clearMarksButton, 2, 2);
+    auto *markCancelButton = new QPushButton(trs("Cancel"), markPage);
+    markPageLayout->addWidget(markCancelButton, 3, 2);
+    markPageLayout->setColumnStretch(1, 1);
+
+    m_findTabs->addTab(findPage, trs("Find"));
+    m_findTabs->addTab(replacePage, trs("Replace"));
+    m_findTabs->addTab(filesPage, trs("Find in Files"));
+    m_findTabs->addTab(markPage, trs("Mark"));
+    rootLayout->addWidget(m_findTabs);
+
+    auto *checksGroup = new QGroupBox(trs("Search Options"), m_findReplaceBar);
+    auto *checksLayout = new QHBoxLayout(checksGroup);
+    checksLayout->setContentsMargins(8, 6, 8, 6);
+    m_wholeWordCheck = new QCheckBox(trs("Whole Word"), checksGroup);
+    m_caseSensitiveCheck = new QCheckBox(trs("Match Case"), checksGroup);
+    m_wrapAroundCheck = new QCheckBox(trs("Wrap Around"), checksGroup);
+    m_wrapAroundCheck->setChecked(true);
+    checksLayout->addWidget(m_wholeWordCheck);
+    checksLayout->addWidget(m_caseSensitiveCheck);
+    checksLayout->addWidget(m_wrapAroundCheck);
+    checksLayout->addStretch(1);
+    rootLayout->addWidget(checksGroup);
+
+    auto *modeGroup = new QGroupBox(trs("Search Mode"), m_findReplaceBar);
+    auto *modeLayout = new QHBoxLayout(modeGroup);
+    modeLayout->setContentsMargins(8, 6, 8, 6);
+    m_normalModeRadio = new QRadioButton(trs("Normal"), modeGroup);
+    m_extendedModeRadio = new QRadioButton(trs("Extended (\\n, \\r, \\t, \\0, \\x...)"), modeGroup);
+    m_regexModeRadio = new QRadioButton(trs("Regular Expression"), modeGroup);
+    m_normalModeRadio->setChecked(true);
+    m_dotMatchesNewlineCheck = new QCheckBox(trs(". matches newline"), modeGroup);
+    modeLayout->addWidget(m_normalModeRadio);
+    modeLayout->addWidget(m_extendedModeRadio);
+    modeLayout->addWidget(m_regexModeRadio);
+    modeLayout->addWidget(m_dotMatchesNewlineCheck);
+    modeLayout->addStretch(1);
+    rootLayout->addWidget(modeGroup);
+
+    auto *bottomOptions = new QHBoxLayout;
+    bottomOptions->setContentsMargins(0, 0, 0, 0);
+    auto *directionGroup = new QGroupBox(trs("Direction"), m_findReplaceBar);
+    auto *directionLayout = new QHBoxLayout(directionGroup);
+    directionLayout->setContentsMargins(8, 6, 8, 6);
+    m_directionUpRadio = new QRadioButton(trs("Up"), directionGroup);
+    m_directionDownRadio = new QRadioButton(trs("Down"), directionGroup);
+    m_directionDownRadio->setChecked(true);
+    directionLayout->addWidget(m_directionUpRadio);
+    directionLayout->addWidget(m_directionDownRadio);
+    bottomOptions->addWidget(directionGroup);
+
+    auto *transparencyGroup = new QGroupBox(trs("Transparency"), m_findReplaceBar);
+    auto *transparencyLayout = new QHBoxLayout(transparencyGroup);
+    transparencyLayout->setContentsMargins(8, 6, 8, 6);
+    m_transparencyCheck = new QCheckBox(trs("Enable"), transparencyGroup);
+    m_transparencyFocusRadio = new QRadioButton(trs("On losing focus"), transparencyGroup);
+    m_transparencyAlwaysRadio = new QRadioButton(trs("Always"), transparencyGroup);
+    m_transparencySlider = new QSlider(Qt::Horizontal, transparencyGroup);
+    m_transparencySlider->setRange(20, 100);
+    m_transparencySlider->setValue(70);
+    m_transparencyFocusRadio->setChecked(true);
+    m_transparencyFocusRadio->setEnabled(false);
+    m_transparencyAlwaysRadio->setEnabled(false);
+    m_transparencySlider->setEnabled(false);
+    transparencyLayout->addWidget(m_transparencyCheck);
+    transparencyLayout->addWidget(m_transparencyFocusRadio);
+    transparencyLayout->addWidget(m_transparencyAlwaysRadio);
+    transparencyLayout->addWidget(m_transparencySlider, 1);
+    bottomOptions->addWidget(transparencyGroup, 1);
+    rootLayout->addLayout(bottomOptions);
+
+    auto *statusRow = new QHBoxLayout;
+    statusRow->setContentsMargins(0, 0, 0, 0);
+    m_findStatusLabel = new QLabel(m_findReplaceBar);
+    statusRow->addWidget(m_findStatusLabel);
+    statusRow->addStretch(1);
+    rootLayout->addLayout(statusRow);
+
+    auto closeBar = [this]() {
+        m_findMatchActive = false;
+        clearFindHighlights();
+        if (m_findReplaceBar != nullptr) {
+            m_findReplaceBar->hide();
+        }
+        setFocus();
+    };
+
+    auto countMatches = [this](bool publishResults) {
+        if (m_findEdit == nullptr || m_findEdit->text().isEmpty()) {
+            setFindStatus(trs("Enter search text"), true);
+            return;
+        }
+        QString errorMessage;
+        const QVariantList results = collectFindResults(&errorMessage);
+        if (!errorMessage.isEmpty()) {
+            setFindStatus(errorMessage, true);
+            return;
+        }
+        updateFindHighlights();
+        const QString summary = trs("Count: %1").arg(results.size());
+        setFindStatus(summary, results.isEmpty());
+        if (publishResults) emit findAllResultsReady(results, summary);
+    };
+
+    auto useFindText = [this, addHistoryValue](bool forward) {
+        if (m_findTabs != nullptr && m_findTabs->currentIndex() == 1
+            && m_replaceFindEdit != nullptr) {
+            m_findEdit->setText(m_replaceFindEdit->text());
+        }
+        addHistoryValue(m_findHistoryCombo, m_findEdit);
+        addHistoryValue(m_replaceFindCombo, m_replaceFindEdit);
+        findText(forward);
+    };
+
+    connect(m_findEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+        if (m_replaceFindEdit != nullptr && m_replaceFindEdit->text() != text) {
+            m_replaceFindEdit->setText(text);
+        }
+    });
+    connect(m_replaceFindEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+        if (m_findEdit != nullptr && m_findEdit->text() != text) {
+            m_findEdit->setText(text);
+        }
+    });
+
+    connect(closeButton, &QToolButton::clicked, this, closeBar);
+    connect(findNextButton, &QPushButton::clicked, this, [useFindText]() { useFindText(true); });
+    connect(m_findEdit, &QLineEdit::returnPressed, findNextButton, &QPushButton::click);
+    connect(countButton, &QPushButton::clicked, this, [countMatches]() { countMatches(false); });
+    connect(findCurrentButton, &QPushButton::clicked, this, [countMatches]() { countMatches(true); });
+    connect(findCancelButton, &QPushButton::clicked, this, closeBar);
+    connect(replaceFindNextButton, &QPushButton::clicked, this, [useFindText]() { useFindText(true); });
+    connect(m_replaceFindEdit, &QLineEdit::returnPressed,
+            replaceFindNextButton, &QPushButton::click);
+    connect(replaceButton, &QPushButton::clicked, this, [this, addHistoryValue]() {
+        if (m_replaceFindEdit != nullptr) {
+            m_findEdit->setText(m_replaceFindEdit->text());
+        }
+        addHistoryValue(m_findHistoryCombo, m_findEdit);
+        addHistoryValue(m_replaceFindCombo, m_replaceFindEdit);
+        addHistoryValue(m_replaceHistoryCombo, m_replaceEdit);
+        replaceCurrentMatch();
+    });
+    connect(replaceAllButton, &QPushButton::clicked, this, [this, addHistoryValue]() {
+        if (m_replaceFindEdit != nullptr) {
+            m_findEdit->setText(m_replaceFindEdit->text());
+        }
+        addHistoryValue(m_findHistoryCombo, m_findEdit);
+        addHistoryValue(m_replaceFindCombo, m_replaceFindEdit);
+        addHistoryValue(m_replaceHistoryCombo, m_replaceEdit);
+        replaceAllMatches();
+    });
+    connect(replaceCountButton, &QPushButton::clicked, this, [countMatches]() { countMatches(false); });
+    connect(replaceCancelButton, &QPushButton::clicked, this, closeBar);
+    connect(filesFindButton, &QPushButton::clicked, this, [this, filesFindCombo, addHistoryValue]() {
+        if (filesFindCombo->lineEdit() != nullptr) {
+            addHistoryValue(m_findHistoryCombo, filesFindCombo->lineEdit());
+            m_findEdit->setText(filesFindCombo->lineEdit()->text());
+        }
+        QVariantMap options;
+        options.insert(QStringLiteral("regex"), m_regexModeRadio != nullptr && m_regexModeRadio->isChecked());
+        options.insert(QStringLiteral("extended"), m_extendedModeRadio != nullptr && m_extendedModeRadio->isChecked());
+        options.insert(QStringLiteral("matchCase"), m_caseSensitiveCheck != nullptr && m_caseSensitiveCheck->isChecked());
+        options.insert(QStringLiteral("wholeWord"), m_wholeWordCheck != nullptr && m_wholeWordCheck->isChecked());
+        options.insert(QStringLiteral("dotMatchesNewline"), m_dotMatchesNewlineCheck != nullptr && m_dotMatchesNewlineCheck->isChecked());
+        emit projectFindAllRequested(m_findEdit->text(), options);
+        setFindStatus(trs("Searching current HMI project..."));
+    });
+    connect(filesCancelButton, &QPushButton::clicked, this, closeBar);
+    connect(markFindButton, &QPushButton::clicked, this, [this, markFindCombo, addHistoryValue]() {
+        if (markFindCombo->lineEdit() != nullptr) {
+            addHistoryValue(m_findHistoryCombo, markFindCombo->lineEdit());
+            m_findEdit->setText(markFindCombo->lineEdit()->text());
+        }
+        findText(true);
+    });
+    connect(markAllButton, &QPushButton::clicked, this, [countMatches]() { countMatches(false); });
+    connect(clearMarksButton, &QPushButton::clicked, this, [this]() {
+        clearFindHighlights();
+        setFindStatus(trs("Marks cleared"));
+    });
+    connect(markCancelButton, &QPushButton::clicked, this, closeBar);
+    connect(m_findTabs, &QTabWidget::currentChanged, this, [this](int index) {
+        if (index == 1 && m_replaceFindEdit != nullptr) {
+            m_replaceFindEdit->setFocus();
+            m_replaceFindEdit->selectAll();
+        } else if (m_findEdit != nullptr) {
+            m_findEdit->setFocus();
+            m_findEdit->selectAll();
+        }
+    });
+    connect(m_transparencyCheck, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (m_transparencyFocusRadio != nullptr) m_transparencyFocusRadio->setEnabled(enabled);
+        if (m_transparencyAlwaysRadio != nullptr) m_transparencyAlwaysRadio->setEnabled(enabled);
+        if (m_transparencySlider != nullptr) m_transparencySlider->setEnabled(enabled);
+    });
+
+    if (m_findTitleBar != nullptr) {
+        m_findTitleBar->installEventFilter(this);
+    }
+    m_findReplaceBar->installEventFilter(this);
+    const auto findBarWidgets = m_findReplaceBar->findChildren<QWidget *>();
+    for (QWidget *widget : findBarWidgets) {
+        if (widget != nullptr) {
+            widget->installEventFilter(this);
+        }
+    }
+}
+
+void SciScriptEditor::repositionFindReplaceBar()
+{
+    if (m_findReplaceBar == nullptr) {
+        return;
+    }
+    m_findReplaceBar->adjustSize();
+    const QSize barSize = m_findReplaceBar->sizeHint();
+    const int minimumWidth = 680;
+    const int barWidth = qMin(qMax(barSize.width(), minimumWidth),
+                              qMax(minimumWidth, this->width() - 12));
+    m_findReplaceBar->resize(barWidth, barSize.height());
+    m_findReplaceBar->move(qMax(6, (this->width() - barWidth) / 2),
+                           qMax(6, (height() - m_findReplaceBar->height()) / 2));
+}
+
+void SciScriptEditor::clearFindHighlights()
+{
+    const int documentLength = qMax(0, static_cast<int>(
+        SendScintilla(QsciScintillaBase::SCI_GETTEXTLENGTH)));
+    if (documentLength > 0 && m_findIndicator >= 0) {
+        SendScintilla(QsciScintillaBase::SCI_SETINDICATORCURRENT, m_findIndicator);
+        SendScintilla(QsciScintillaBase::SCI_INDICATORCLEARRANGE, 0, documentLength);
+    }
+    if (documentLength > 0 && m_findLineIndicator >= 0) {
+        SendScintilla(QsciScintillaBase::SCI_SETINDICATORCURRENT, m_findLineIndicator);
+        SendScintilla(QsciScintillaBase::SCI_INDICATORCLEARRANGE, 0, documentLength);
+    }
+    setSelectionForegroundColor(m_selectionForegroundColor);
+}
+
+void SciScriptEditor::updateFindHighlights()
+{
+    m_updatingFindHighlights = true;
+    clearFindHighlights();
+    if (m_findIndicator < 0 || m_findEdit == nullptr || m_findEdit->text().isEmpty()) {
+        m_updatingFindHighlights = false;
+        return;
+    }
+
+    int selectionFromLine = -1;
+    int selectionFromIndex = -1;
+    int selectionToLine = -1;
+    int selectionToIndex = -1;
+    getSelection(&selectionFromLine, &selectionFromIndex, &selectionToLine, &selectionToIndex);
+    Q_UNUSED(selectionFromIndex)
+    Q_UNUSED(selectionToIndex)
+
+    int searchFlags = 0;
+    if (m_caseSensitiveCheck != nullptr && m_caseSensitiveCheck->isChecked())
+        searchFlags |= QsciScintillaBase::SCFIND_MATCHCASE;
+    if (m_wholeWordCheck != nullptr && m_wholeWordCheck->isChecked())
+        searchFlags |= QsciScintillaBase::SCFIND_WHOLEWORD;
+    if (m_regexModeRadio != nullptr && m_regexModeRadio->isChecked())
+        searchFlags |= QsciScintillaBase::SCFIND_REGEXP | QsciScintillaBase::SCFIND_CXX11REGEX;
+
+    const QByteArray pattern = effectiveFindText().toUtf8();
+    const int documentLength = qMax(0, static_cast<int>(
+        SendScintilla(QsciScintillaBase::SCI_GETTEXTLENGTH)));
+    SendScintilla(QsciScintillaBase::SCI_SETSEARCHFLAGS, searchFlags);
+    int highlighted = 0;
+    int searchStart = 0;
+    while (searchStart <= documentLength && highlighted < 100000) {
+        SendScintilla(QsciScintillaBase::SCI_SETTARGETSTART, searchStart);
+        SendScintilla(QsciScintillaBase::SCI_SETTARGETEND, documentLength);
+        const long foundPosition = SendScintilla(QsciScintillaBase::SCI_SEARCHINTARGET,
+                                                 static_cast<uintptr_t>(pattern.size()),
+                                                 pattern.constData());
+        if (foundPosition < 0) {
+            break;
+        }
+        const int start = static_cast<int>(SendScintilla(QsciScintillaBase::SCI_GETTARGETSTART));
+        const int end = static_cast<int>(SendScintilla(QsciScintillaBase::SCI_GETTARGETEND));
+        if (end > start) {
+            const int matchFromLine = static_cast<int>(
+                SendScintilla(QsciScintillaBase::SCI_LINEFROMPOSITION, start));
+            const int matchToLine = static_cast<int>(
+                SendScintilla(QsciScintillaBase::SCI_LINEFROMPOSITION, end - 1));
+            if (m_findLineIndicator >= 0
+                && selectionFromLine >= 0 && selectionToLine >= 0
+                && matchFromLine <= selectionToLine && matchToLine >= selectionFromLine) {
+                SendScintilla(QsciScintillaBase::SCI_SETINDICATORCURRENT,
+                              m_findLineIndicator);
+                const int lineFrom = qMax(matchFromLine, selectionFromLine);
+                const int lineTo = qMin(matchToLine, selectionToLine);
+                for (int line = lineFrom; line <= lineTo; ++line) {
+                    const int lineStart = positionFromLineIndex(line, 0);
+                    const int lineEnd = lineStart + lineLength(line);
+                    if (lineEnd > lineStart) {
+                        SendScintilla(QsciScintillaBase::SCI_INDICATORFILLRANGE,
+                                      lineStart, lineEnd - lineStart);
+                    }
+                }
+            }
+            SendScintilla(QsciScintillaBase::SCI_SETINDICATORCURRENT, m_findIndicator);
+            SendScintilla(QsciScintillaBase::SCI_INDICATORFILLRANGE,
+                          start, end - start);
+            ++highlighted;
+        }
+        if (end > searchStart) {
+            searchStart = end;
+        } else if (searchStart < documentLength) {
+            searchStart = static_cast<int>(SendScintilla(
+                QsciScintillaBase::SCI_POSITIONAFTER, searchStart));
+        } else {
+            break;
+        }
+    }
+    setSelectionForegroundColor(m_selectionForegroundColor);
+    m_updatingFindHighlights = false;
+}
+
+QString SciScriptEditor::effectiveFindText() const
+{
+    if (m_findEdit == nullptr) return QString();
+    return m_extendedModeRadio != nullptr && m_extendedModeRadio->isChecked()
+        ? decodeExtendedSearchText(m_findEdit->text())
+        : m_findEdit->text();
+}
+
+QVariantList SciScriptEditor::collectFindResults(QString *errorMessage) const
+{
+    QVariantList results;
+    const QString searchText = effectiveFindText();
+    if (searchText.isEmpty()) return results;
+
+    QString pattern = m_regexModeRadio != nullptr && m_regexModeRadio->isChecked()
+        ? searchText
+        : QRegularExpression::escape(searchText);
+    if (m_wholeWordCheck != nullptr && m_wholeWordCheck->isChecked()) {
+        pattern = QStringLiteral("(?<![\\p{L}\\p{N}_])(?:%1)(?![\\p{L}\\p{N}_])").arg(pattern);
+    }
+    QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+    if (m_caseSensitiveCheck == nullptr || !m_caseSensitiveCheck->isChecked())
+        options |= QRegularExpression::CaseInsensitiveOption;
+    if (m_dotMatchesNewlineCheck != nullptr && m_dotMatchesNewlineCheck->isChecked())
+        options |= QRegularExpression::DotMatchesEverythingOption;
+    const QRegularExpression expression(pattern, options);
+    if (!expression.isValid()) {
+        if (errorMessage != nullptr) *errorMessage = expression.errorString();
+        return results;
+    }
+
+    const QString source = text();
+    auto iterator = expression.globalMatch(source);
+    while (iterator.hasNext() && results.size() < 100000) {
+        const QRegularExpressionMatch match = iterator.next();
+        const int offset = match.capturedStart();
+        const int previousBreak = source.lastIndexOf(QLatin1Char('\n'), offset - 1);
+        const int lineNumber = source.left(offset).count(QLatin1Char('\n')) + 1;
+        const int lineEnd = source.indexOf(QLatin1Char('\n'), offset);
+        QVariantMap result;
+        result.insert(QStringLiteral("line"), lineNumber);
+        result.insert(QStringLiteral("column"), offset - previousBreak - 1);
+        result.insert(QStringLiteral("length"), match.capturedLength());
+        result.insert(QStringLiteral("text"),
+                      source.mid(previousBreak + 1,
+                                 (lineEnd < 0 ? source.size() : lineEnd) - previousBreak - 1).trimmed());
+        results.push_back(result);
+    }
+    return results;
+}
+
+bool SciScriptEditor::findText(bool forward)
+{
+    buildFindReplaceBar();
+    if (m_findEdit == nullptr || m_findEdit->text().isEmpty()) {
+        showFindReplaceBar(false);
+        setFindStatus(trs("Enter search text"), true);
+        return false;
+    }
+
+    int line = -1;
+    int index = -1;
+    int lineFrom = -1;
+    int indexFrom = -1;
+    int lineTo = -1;
+    int indexTo = -1;
+    getSelection(&lineFrom, &indexFrom, &lineTo, &indexTo);
+    if (lineFrom >= 0 && lineTo >= 0) {
+        line = forward ? lineTo : lineFrom;
+        index = forward ? indexTo : indexFrom;
+    }
+
+    const bool effectiveForward = m_directionUpRadio != nullptr && m_directionUpRadio->isChecked()
+        ? false : forward;
+    const bool found = findFirst(effectiveFindText(),
+                                 m_regexModeRadio != nullptr && m_regexModeRadio->isChecked(),
+                                 m_caseSensitiveCheck != nullptr && m_caseSensitiveCheck->isChecked(),
+                                 m_wholeWordCheck != nullptr && m_wholeWordCheck->isChecked(),
+                                 m_wrapAroundCheck == nullptr || m_wrapAroundCheck->isChecked(),
+                                 effectiveForward,
+                                 line,
+                                 index,
+                                 true,
+                                 false,
+                                 true);
+    m_findMatchActive = found;
+    updateFindHighlights();
+    setFindStatus(found ? trs("Found") : trs("Not Found"), !found);
+    return found;
+}
+
+void SciScriptEditor::replaceCurrentMatch()
+{
+    if (isReadOnly()) {
+        return;
+    }
+    if (!m_findMatchActive && !findText(true)) {
+        return;
+    }
+    const QString replacement = m_replaceEdit != nullptr ? m_replaceEdit->text() : QString();
+    replace(m_extendedModeRadio != nullptr && m_extendedModeRadio->isChecked()
+                ? decodeExtendedSearchText(replacement) : replacement);
+    m_findMatchActive = false;
+    findText(true);
+}
+
+void SciScriptEditor::replaceAllMatches()
+{
+    if (isReadOnly() || m_findEdit == nullptr || m_findEdit->text().isEmpty()) {
+        return;
+    }
+    const QString rawReplacement = m_replaceEdit != nullptr ? m_replaceEdit->text() : QString();
+    const QString replacement = m_extendedModeRadio != nullptr && m_extendedModeRadio->isChecked()
+        ? decodeExtendedSearchText(rawReplacement) : rawReplacement;
+    const bool re = m_regexModeRadio != nullptr && m_regexModeRadio->isChecked();
+    const bool cs = m_caseSensitiveCheck != nullptr && m_caseSensitiveCheck->isChecked();
+    const bool wo = m_wholeWordCheck != nullptr && m_wholeWordCheck->isChecked();
+    int replaced = 0;
+    beginUndoAction();
+    bool found = findFirst(effectiveFindText(), re, cs, wo,
+                           m_wrapAroundCheck == nullptr || m_wrapAroundCheck->isChecked(),
+                           true, 0, 0, true, false, true);
+    while (found && replaced < 100000) {
+        replace(replacement);
+        ++replaced;
+        found = findNext();
+    }
+    endUndoAction();
+    m_findMatchActive = false;
+    updateFindHighlights();
+    setFindStatus(replaced > 0 ? trs("Replaced %1 item(s)").arg(replaced) : trs("Not Found"), replaced == 0);
+}
+
+void SciScriptEditor::setFindStatus(const QString &text, bool error)
+{
+    if (m_findStatusLabel == nullptr) {
+        return;
+    }
+    m_findStatusLabel->setText(text);
+    m_findStatusLabel->setStyleSheet(error ? QStringLiteral("color: #c62828;") : QStringLiteral("color: #2e7d32;"));
+}
+
+void SciScriptEditor::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    QsciScintilla::mouseDoubleClickEvent(event);
+    if (event == nullptr || event->button() != Qt::LeftButton || !hasSelectedText()) {
+        return;
+    }
+
+    const QString word = selectedText();
+    if (word.isEmpty() || word.contains(QLatin1Char('\n')) || word.contains(QLatin1Char('\r'))) {
+        return;
+    }
+
+    buildFindReplaceBar();
+    if (m_findEdit == nullptr) {
+        return;
+    }
+    m_findEdit->setText(word);
+    if (m_normalModeRadio != nullptr) {
+        m_normalModeRadio->setChecked(true);
+    }
+    if (m_wholeWordCheck != nullptr) {
+        m_wholeWordCheck->setChecked(true);
+    }
+    m_findMatchActive = true;
+    updateFindHighlights();
+}
+
+void SciScriptEditor::keyPressEvent(QKeyEvent *event)
+{
+    if (event != nullptr && event->key() == Qt::Key_Space
+        && event->modifiers() == Qt::ControlModifier
+        && m_luaApis != nullptr
+        && m_editorOptions.value(QStringLiteral("autoCompletion"), true).toBool()) {
+        m_luaApis->showManualCompletion();
+        event->accept();
+        return;
+    }
+    if (event != nullptr && event->key() == Qt::Key_F1
+        && event->modifiers() == Qt::NoModifier) {
+        int line = 0;
+        int column = 0;
+        getCursorPosition(&line, &column);
+        emit helpRequested(text(), line, column,
+                           hasSelectedText() ? selectedText() : QString());
+        event->accept();
+        return;
+    }
+    if (event != nullptr
+        && (event->modifiers() & Qt::ControlModifier) != 0
+        && event->key() == Qt::Key_0) {
+        zoomTo(1);
+        event->accept();
+        return;
+    }
+
+    QsciScintilla::keyPressEvent(event);
+    if (event != nullptr && m_luaApis != nullptr
+        && m_editorOptions.value(QStringLiteral("autoCompletion"), true).toBool()) {
+        const QString inserted = event->text();
+        if (inserted.size() == 1
+            && (inserted.at(0).isLetterOrNumber() || inserted.at(0) == QLatin1Char('_'))) {
+            m_luaApis->handleSpecialCompletion(autoCompletionThreshold());
+        }
+    }
+}
+
+void SciScriptEditor::contextMenuEvent(QContextMenuEvent *event)
+{
+    if (event == nullptr) {
+        return;
+    }
+
+    QMenu menu(this);
+    QAction *undoAction = menu.addAction(trs("Undo"), this, &SciScriptEditor::undo);
+    undoAction->setEnabled(isUndoAvailable());
+    QAction *redoAction = menu.addAction(trs("Redo"), this, &SciScriptEditor::redo);
+    redoAction->setEnabled(isRedoAvailable());
+    menu.addSeparator();
+
+    QAction *cutAction = menu.addAction(trs("Cut"), this, &SciScriptEditor::cut);
+    cutAction->setEnabled(!isReadOnly() && hasSelectedText());
+    QAction *copyAction = menu.addAction(trs("Copy"), this, &SciScriptEditor::copy);
+    copyAction->setEnabled(hasSelectedText());
+    QAction *pasteAction = menu.addAction(trs("Paste"), this, &SciScriptEditor::paste);
+    pasteAction->setEnabled(!isReadOnly() && QApplication::clipboard()->mimeData()->hasText());
+    QAction *deleteAction = menu.addAction(trs("Delete"), this, [this]() {
+        if (!isReadOnly() && hasSelectedText()) replaceSelectedText(QString());
+    });
+    deleteAction->setEnabled(!isReadOnly() && hasSelectedText());
+    menu.addAction(trs("Select All"), this, [this]() { selectAll(true); });
+    menu.addSeparator();
+
+    menu.addAction(trs("Find") + QStringLiteral("\tCtrl+F"), this, [this]() { showFindReplaceBar(false); });
+    menu.addAction(trs("Replace") + QStringLiteral("\tCtrl+H"), this, [this]() { showFindReplaceBar(true); });
+    menu.addAction(trs("Find Next") + QStringLiteral("\tF3"), this, [this]() { findText(true); });
+    menu.addAction(trs("Find Previous") + QStringLiteral("\tShift+F3"), this, [this]() { findText(false); });
+    menu.addAction(trs("Go To Line") + QStringLiteral("\tCtrl+G"), this, [this]() {
+        bool accepted = false;
+        const int line = QInputDialog::getInt(this,
+                                              trs("Go To Line"),
+                                              trs("Line Number"),
+                                              currentLine(),
+                                              1,
+                                              qMax(1, lines()),
+                                              1,
+                                              &accepted);
+        if (accepted) goToLine(line);
+    });
+    menu.addSeparator();
+
+    menu.addAction(trs("Toggle Bookmark") + QStringLiteral("\tCtrl+F2"),
+                   this, &SciScriptEditor::toggleBookmark);
+    menu.addAction(trs("Next Bookmark") + QStringLiteral("\tF2"),
+                   this, [this]() { jumpToBookmark(true); });
+    menu.addAction(trs("Previous Bookmark") + QStringLiteral("\tShift+F2"),
+                   this, [this]() { jumpToBookmark(false); });
+    menu.addAction(trs("Clear All Bookmarks") + QStringLiteral("\tCtrl+Shift+F2"),
+                   this, &SciScriptEditor::clearBookmarks);
+    menu.addAction(trs("Toggle All Outlining") + QStringLiteral("\tAlt+0"),
+                   this, &SciScriptEditor::toggleAllOutlining);
+    menu.addAction(trs("Update All Outlining"), this, &SciScriptEditor::updateAllOutlining);
+    menu.addSeparator();
+
+    menu.addAction(trs("Comment Selection"), this, &SciScriptEditor::commentSelection);
+    menu.addAction(trs("Uncomment Selection"), this, &SciScriptEditor::uncommentSelection);
+    menu.addAction(trs("Copy Current Line"), this, [this]() {
+        QApplication::clipboard()->setText(text(qMax(0, currentLine() - 1)));
+    });
+    QAction *deleteLineAction = menu.addAction(trs("Delete Current Line"), this, [this]() {
+        if (!isReadOnly()) SendScintilla(QsciScintillaBase::SCI_LINEDELETE);
+    });
+    deleteLineAction->setEnabled(!isReadOnly());
+
+    menu.exec(event->globalPos());
+    event->accept();
+}
+
+void SciScriptEditor::resizeEvent(QResizeEvent *event)
+{
+    QsciScintilla::resizeEvent(event);
+    repositionFindReplaceBar();
+}
+
+void SciScriptEditor::paintEvent(QPaintEvent *event)
+{
+    QsciScintilla::paintEvent(event);
+
+    if (m_placeholderText.trimmed().isEmpty() || !text().isEmpty()) {
+        return;
+    }
+
+    QPainter painter(viewport());
+    painter.setPen(QColor(QStringLiteral("#808080")));
+    const int leftMargin = m_displayMode == DisplayMode::FullScript ? marginWidth(0) + marginWidth(2) + 8 : 8;
+    const QRect textRect = viewport()->rect().adjusted(leftMargin, 8, -8, -8);
+    painter.drawText(textRect,
+                     Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                     m_placeholderText);
+}
+
+void SciScriptEditor::wheelEvent(QWheelEvent *event)
+{
+    if (event != nullptr && (event->modifiers() & Qt::ControlModifier) != 0) {
+        if (event->angleDelta().y() > 0) {
+            zoomIn();
+        } else if (event->angleDelta().y() < 0) {
+            zoomOut();
+        }
+        event->accept();
+        return;
+    }
+
+    QsciScintilla::wheelEvent(event);
+}
+
+bool SciScriptEditor::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_findTitleBar && event != nullptr) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton && m_findReplaceBar != nullptr) {
+                m_findDragging = true;
+                m_findDragOffset = mouseEvent->globalPosition().toPoint()
+                    - m_findReplaceBar->mapToGlobal(QPoint(0, 0));
+                mouseEvent->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseMove && m_findDragging
+                   && m_findReplaceBar != nullptr) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if ((mouseEvent->buttons() & Qt::LeftButton) != 0) {
+                const QPoint topLeft = mouseEvent->globalPosition().toPoint() - m_findDragOffset;
+                if (QWidget *parentWidget = m_findReplaceBar->parentWidget()) {
+                    m_findReplaceBar->move(parentWidget->mapFromGlobal(topLeft));
+                } else {
+                    m_findReplaceBar->move(topLeft);
+                }
+                mouseEvent->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton) {
+                m_findDragging = false;
+                mouseEvent->accept();
+                return true;
+            }
+        }
+    }
+
+    QWidget *watchedWidget = qobject_cast<QWidget *>(watched);
+    const bool isFindBarWidget = m_findReplaceBar != nullptr
+        && (watched == m_findReplaceBar
+            || (watchedWidget != nullptr && m_findReplaceBar->isAncestorOf(watchedWidget)));
+    if (isFindBarWidget && event != nullptr
+        && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
+        auto *keyEvent = static_cast<QKeyEvent *>(event);
+        const bool isEnter = keyEvent->key() == Qt::Key_Return
+            || keyEvent->key() == Qt::Key_Enter;
+        const bool isFindInput = watched == m_findEdit || watched == m_findHistoryCombo
+            || watched == m_replaceFindEdit || watched == m_replaceFindCombo;
+        if (event->type() == QEvent::ShortcutOverride && isFindInput && isEnter) {
+            keyEvent->accept();
+            return true;
+        }
+
+        if (event->type() == QEvent::KeyPress && keyEvent->key() == Qt::Key_Escape) {
+            m_findMatchActive = false;
+            clearFindHighlights();
+            m_findReplaceBar->hide();
+            setFocus();
+            keyEvent->accept();
+            return true;
+        }
+
+        const bool hasCommandModifier =
+            (keyEvent->modifiers() & (Qt::ControlModifier | Qt::AltModifier
+                                      | Qt::MetaModifier)) != 0;
+        if (isFindInput && isEnter && !hasCommandModifier) {
+            if ((watched == m_replaceFindEdit || watched == m_replaceFindCombo)
+                && m_findEdit != nullptr && m_replaceFindEdit != nullptr) {
+                m_findEdit->setText(m_replaceFindEdit->text());
+            }
+            findText(true);
+            keyEvent->accept();
+            return true;
+        }
+    }
+    return QsciScintilla::eventFilter(watched, event);
+}
+
+void SciScriptEditor::configureEditor()
+{
+    setUtf8(true);
+    SendScintilla(QsciScintillaBase::SCI_SETFONTQUALITY,
+                  QsciScintillaBase::SC_EFF_QUALITY_LCD_OPTIMIZED);
+    applyEditorFonts();
+    zoomTo(1);
+    setWrapMode(QsciScintilla::WrapNone);
+    setBraceMatching(QsciScintilla::SloppyBraceMatch);
+    setAutoIndent(true);
+    setTabWidth(4);
+    setIndentationWidth(4);
+    setTabIndents(true);
+    setBackspaceUnindents(true);
+    setIndentationsUseTabs(false);
+    setIndentationGuides(false);
+    setIndentationGuidesForegroundColor(QColor(QStringLiteral("#C0C0C0")));
+    setIndentationGuidesBackgroundColor(QColor(QStringLiteral("#FFFFFF")));
+    setCaretLineVisible(true);
+    setCaretLineBackgroundColor(QColor(QStringLiteral("#E8E8FF")));
+    setCaretForegroundColor(QColor(QStringLiteral("#8000FF")));
+    setColor(QColor(QStringLiteral("#000000")));
+    setPaper(QColor(QStringLiteral("#FFFFFF")));
+    setMarginsBackgroundColor(QColor(QStringLiteral("#E4E4E4")));
+    setMarginsForegroundColor(QColor(QStringLiteral("#808080")));
+    setSelectionBackgroundColor(QColor(QStringLiteral("#C0C0C0")));
+    m_selectionForegroundColor = QColor(QStringLiteral("#000000"));
+    setSelectionForegroundColor(m_selectionForegroundColor);
+    setFoldMarginColors(QColor(QStringLiteral("#E9E9E9")), QColor(QStringLiteral("#E9E9E9")));
+    setFolding(QsciScintilla::BoxedTreeFoldStyle, 2);
+    setMarginType(0, QsciScintilla::NumberMargin);
+    setMarginLineNumbers(0, true);
+    setMarginWidth(1, 0);
+    setMarginType(2, QsciScintilla::SymbolMargin);
+    setMarginWidth(2, 14);
+    setMarginSensitivity(2, true);
+    setAutoCompletionSource(QsciScintilla::AcsDocument);
+    setAutoCompletionThreshold(2);
+    setAutoCompletionUseSingle(QsciScintilla::AcusNever);
+    setMatchedBraceForegroundColor(QColor(QStringLiteral("#FF0000")));
+    setMatchedBraceBackgroundColor(QColor(QStringLiteral("#FFFFFF")));
+    setUnmatchedBraceForegroundColor(QColor(QStringLiteral("#800000")));
+    setUnmatchedBraceBackgroundColor(QColor(QStringLiteral("#FFFFFF")));
+    SendScintilla(QsciScintillaBase::SCI_STYLESETBOLD,
+                  static_cast<unsigned long>(QsciScintillaBase::STYLE_BRACELIGHT),
+                  static_cast<long>(1));
+    SendScintilla(QsciScintillaBase::SCI_STYLESETSIZE,
+                  static_cast<unsigned long>(QsciScintillaBase::STYLE_BRACELIGHT),
+                  static_cast<long>(12));
+    SendScintilla(QsciScintillaBase::SCI_STYLESETBOLD,
+                  static_cast<unsigned long>(QsciScintillaBase::STYLE_BRACEBAD),
+                  static_cast<long>(0));
+    SendScintilla(QsciScintillaBase::SCI_SETCARETWIDTH, 1);
+    setScrollWidthTracking(true);
+    setScrollWidth(1);
+    setEolMode(QsciScintilla::EolUnix);
+    setMargins(3);
+    setFrameShape(QFrame::StyledPanel);
+    setFrameShadow(QFrame::Sunken);
+    setLineWidth(2);
+    setMarginType(1, QsciScintilla::SymbolMargin);
+    m_bookmarkMarker = markerDefine(QsciScintilla::Circle, 1);
+    if (m_bookmarkMarker >= 0) {
+        setMarginMarkerMask(1, 1 << m_bookmarkMarker);
+        setMarkerBackgroundColor(QColor(QStringLiteral("#2D78D4")), m_bookmarkMarker);
+        setMarkerForegroundColor(QColor(QStringLiteral("#FFFFFF")), m_bookmarkMarker);
+        setMarginWidth(1, 14);
+    }
+}
+
+void SciScriptEditor::configureLuaLexer()
+{
+    if (m_luaLexer == nullptr) return;
+
+    m_luaLexer->setColor(QColor(QStringLiteral("#000000")), QsciLexerLua::Default);
+    m_luaLexer->setColor(QColor(QStringLiteral("#008000")), QsciLexerLua::Comment);
+    m_luaLexer->setColor(QColor(QStringLiteral("#008000")), QsciLexerLua::LineComment);
+    m_luaLexer->setColor(QColor(QStringLiteral("#FF8000")), QsciLexerLua::Number);
+    m_luaLexer->setColor(QColor(QStringLiteral("#0000FF")), QsciLexerLua::Keyword);
+    m_luaLexer->setColor(QColor(QStringLiteral("#808080")), QsciLexerLua::String);
+    m_luaLexer->setColor(QColor(QStringLiteral("#808080")), QsciLexerLua::Character);
+    m_luaLexer->setColor(QColor(QStringLiteral("#95004A")), QsciLexerLua::LiteralString);
+    m_luaLexer->setColor(QColor(QStringLiteral("#804000")), QsciLexerLua::Preprocessor);
+    m_luaLexer->setColor(QColor(QStringLiteral("#000080")), QsciLexerLua::Operator);
+    m_luaLexer->setColor(QColor(QStringLiteral("#000000")), QsciLexerLua::Identifier);
+    m_luaLexer->setColor(QColor(QStringLiteral("#808080")), QsciLexerLua::UnclosedString);
+    m_luaLexer->setColor(QColor(QStringLiteral("#0080C0")), QsciLexerLua::BasicFunctions);
+    m_luaLexer->setColor(QColor(QStringLiteral("#8000FF")), QsciLexerLua::StringTableMathsFunctions);
+    m_luaLexer->setColor(QColor(QStringLiteral("#0000A0")), QsciLexerLua::CoroutinesIOSystemFacilities);
+    // Notepad++'s Lua theme has no separate colour for our published API
+    // keyword set, so exported names keep the default identifier colour.
+    m_luaLexer->setColor(QColor(QStringLiteral("#000000")), QsciLexerLua::KeywordSet5);
+    m_luaLexer->setColor(QColor(QStringLiteral("#000000")), QsciLexerLua::Label);
+    m_luaLexer->setFoldCompact(true);
+
+    m_luaApis = new LuaEditorApis(m_luaLexer);
+    m_luaApis->setPageCompletions(m_luaControlIds, m_luaEventHandlers);
+}
+
+void SciScriptEditor::applyEditorFonts()
+{
+    constexpr qreal pointSize = 10.0;
+    const QFont luaDefaultFont = buildFont(QStringLiteral("Courier New"), pointSize);
+    const QFont luaKeywordFont = buildFont(QStringLiteral("Courier New"), pointSize, true);
+    const QFont luaLiteralFont = buildFont(QStringLiteral("Courier New"), pointSize);
+    const QFont luaOperatorFont = buildFont(QStringLiteral("Courier New"), pointSize, true);
+    const QFont luaFunc1Font = buildFont(QStringLiteral("Courier New"), pointSize, true);
+    const QFont luaFunc2Font = buildFont(QStringLiteral("Courier New"), pointSize, true);
+    const QFont luaFunc3Font = buildFont(QStringLiteral("Courier New"), pointSize, true, true);
+
+    setFont(luaDefaultFont);
+    setMarginsFont(luaDefaultFont);
+    SciLexerFactory::applyEditorStyle(m_languageLexer,
+                                      luaDefaultFont,
+                                      m_syntaxTextColor,
+                                      m_syntaxPaperColor,
+                                      m_syntaxStyles);
+    if (m_luaLexer == nullptr || !m_syntaxStyles.isEmpty()) {
+        return;
+    }
+    for (int style = QsciLexerLua::Default; style <= QsciLexerLua::Label; ++style) {
+        m_luaLexer->setFont(luaDefaultFont, style);
+        m_luaLexer->setPaper(m_syntaxPaperColor, style);
+    }
+
+    m_luaLexer->setFont(luaKeywordFont, QsciLexerLua::Keyword);
+    m_luaLexer->setFont(luaLiteralFont, QsciLexerLua::LiteralString);
+    m_luaLexer->setFont(luaOperatorFont, QsciLexerLua::Operator);
+    m_luaLexer->setFont(luaFunc1Font, QsciLexerLua::BasicFunctions);
+    m_luaLexer->setFont(luaFunc2Font, QsciLexerLua::StringTableMathsFunctions);
+    m_luaLexer->setFont(luaFunc3Font, QsciLexerLua::CoroutinesIOSystemFacilities);
+}
+
+void SciScriptEditor::applyConfiguredOptions()
+{
+    if (m_editorOptions.isEmpty() || m_displayMode != DisplayMode::FullScript) return;
+    const bool showLineNumbers = m_editorOptions.value(QStringLiteral("showLineNumbers"), true).toBool();
+    const bool foldingEnabled = m_editorOptions.value(QStringLiteral("foldingEnabled"), true).toBool();
+    setWrapMode(m_editorOptions.value(QStringLiteral("wordWrap"), false).toBool()
+                    ? QsciScintilla::WrapWord : QsciScintilla::WrapNone);
+    setFolding(foldingEnabled ? QsciScintilla::BoxedTreeFoldStyle
+                              : QsciScintilla::NoFoldStyle, 2);
+    setMarginLineNumbers(0, showLineNumbers);
+    setMarginWidth(2, foldingEnabled ? 14 : 0);
+    setMarginSensitivity(2, foldingEnabled);
+    setCaretLineVisible(m_editorOptions.value(QStringLiteral("highlightCurrentLine"), true).toBool());
+    setBraceMatching(m_editorOptions.value(QStringLiteral("braceMatching"), true).toBool()
+                         ? QsciScintilla::SloppyBraceMatch : QsciScintilla::NoBraceMatch);
+    setAutoIndent(m_editorOptions.value(QStringLiteral("autoIndent"), true).toBool());
+    const int indentWidth = qBound(1,
+        m_editorOptions.value(QStringLiteral("indentWidth"), 4).toInt(), 16);
+    setTabWidth(indentWidth);
+    setIndentationWidth(indentWidth);
+    setIndentationsUseTabs(m_editorOptions.value(QStringLiteral("useTabs"), false).toBool());
+    setIndentationGuides(m_editorOptions.value(QStringLiteral("indentationGuides"), false).toBool());
+    const bool completionEnabled = m_editorOptions.value(
+        QStringLiteral("autoCompletion"), true).toBool();
+    setAutoCompletionSource(completionEnabled
+        ? (m_luaLexer != nullptr ? QsciScintilla::AcsAll : QsciScintilla::AcsDocument)
+        : QsciScintilla::AcsNone);
+    setAutoCompletionThreshold(qBound(1,
+        m_editorOptions.value(QStringLiteral("autoCompletionThreshold"), 2).toInt(), 16));
+    if (!completionEnabled) setCallTipsStyle(QsciScintilla::CallTipsNone);
+    else if (m_luaLexer != nullptr) setCallTipsStyle(QsciScintilla::CallTipsNoContext);
+    updateLineNumberMargin();
+}
+
+void SciScriptEditor::applyDisplayMode()
+{
+    switch (m_displayMode) {
+    case DisplayMode::FullScript:
+        setWrapMode(QsciScintilla::WrapNone);
+        setFolding(QsciScintilla::BoxedTreeFoldStyle, 2);
+        setMarginLineNumbers(0, true);
+        setMarginWidth(1, m_bookmarkMarker >= 0 ? 14 : 0);
+        setMarginWidth(2, 14);
+        setMarginSensitivity(2, true);
+        break;
+    case DisplayMode::CompactScript:
+        setWrapMode(QsciScintilla::WrapNone);
+        setFolding(QsciScintilla::NoFoldStyle, 2);
+        setMarginLineNumbers(0, false);
+        setMarginWidth(0, 0);
+        setMarginWidth(1, 0);
+        setMarginWidth(2, 0);
+        setMarginSensitivity(2, false);
+        break;
+    case DisplayMode::CompactExpression:
+        setWrapMode(QsciScintilla::WrapWord);
+        setFolding(QsciScintilla::NoFoldStyle, 2);
+        setMarginLineNumbers(0, false);
+        setMarginWidth(0, 0);
+        setMarginWidth(1, 0);
+        setMarginWidth(2, 0);
+        setMarginSensitivity(2, false);
+        break;
+    }
+}
+
+void SciScriptEditor::updateLineNumberMargin()
+{
+    if (m_displayMode != DisplayMode::FullScript
+        || (!m_editorOptions.isEmpty()
+            && !m_editorOptions.value(QStringLiteral("showLineNumbers"), true).toBool())) {
+        setMarginWidth(0, 0);
+        return;
+    }
+
+    const int lineCount = qMax(1, lines());
+    const int digits = QString::number(lineCount).length();
+    const QByteArray sample(digits, '9');
+    // Measure the actual line-number style at the current Scintilla zoom.
+    // A small fixed gap is enough; do not reserve extra digit columns.
+    const int width = static_cast<int>(SendScintilla(SCI_TEXTWIDTH, STYLE_LINENUMBER, sample.constData()));
+    setMarginWidth(0, width + 6);
+}

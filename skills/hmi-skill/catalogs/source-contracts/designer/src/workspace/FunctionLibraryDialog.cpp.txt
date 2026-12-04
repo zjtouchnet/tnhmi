@@ -1,0 +1,291 @@
+#include "workspace/FunctionLibraryDialog.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/CommonFunctionModels.h"
+#include "document/LuaSubDocument.h"
+#include "document/PageLuaScriptService.h"
+#include "document/ProjectDocument.h"
+#include "document/SourceProjectValidator.h"
+#include "editor/LuaEditorWidget.h"
+#include "resource/HmiPictureRepository.h"
+
+#include <QComboBox>
+#include <QDateTime>
+#include <QDialogButtonBox>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHash>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QStyle>
+#include <QTreeWidget>
+#include <QUuid>
+#include <QVBoxLayout>
+
+FunctionLibraryDialog::FunctionLibraryDialog(ProjectDocument *project, QWidget *parent, const QString &databasePath)
+    : QDialog(parent), m_project(project), m_repository(databasePath)
+{
+    setWindowTitle(trs("Function Library"));
+    setObjectName(QStringLiteral("FunctionLibraryDialog"));
+    resize(UiScale::dialogSize(1020, 690, this));
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(UiScale::px(10,this),UiScale::px(10,this),UiScale::px(10,this),UiScale::px(10,this));
+    auto *content = new QHBoxLayout;
+    auto *navigation = new QGroupBox(trs("Scripts"), this);
+    navigation->setFixedWidth(UiScale::px(240, this));
+    auto *nav = new QVBoxLayout(navigation);
+    m_tree = new QTreeWidget(navigation);
+    m_tree->setObjectName(QStringLiteral("scriptTree"));
+    m_tree->setHeaderHidden(true);
+    m_tree->setIconSize(UiScale::size(16, 16, m_tree));
+    nav->addWidget(m_tree, 1);
+    auto *newRow = new QHBoxLayout;
+    m_newType = new QPushButton(trs("New Type"), navigation);
+    m_newScript = new QPushButton(trs("New Script"), navigation);
+    for (auto *button : {m_newType,m_newScript}) { button->setAutoDefault(false); newRow->addWidget(button); }
+    nav->addLayout(newRow);
+    auto *deleteButton = new QPushButton(trs("Delete"), navigation);
+    deleteButton->setAutoDefault(false);
+    nav->addWidget(deleteButton, 0, Qt::AlignLeft);
+    content->addWidget(navigation);
+    auto *right = new QVBoxLayout;
+    auto *properties = new QGroupBox(trs("Script Properties"), this);
+    auto *grid = new QGridLayout(properties);
+    m_code = new QLineEdit(properties); m_code->setObjectName(QStringLiteral("scriptCode"));
+    m_name = new QLineEdit(properties); m_name->setObjectName(QStringLiteral("scriptName"));
+    m_type = new QComboBox(properties); m_type->setObjectName(QStringLiteral("scriptType"));
+    m_type->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_type->setMinimumContentsLength(8);
+    m_type->setFixedWidth(UiScale::px(130,this));
+    m_description = new QLineEdit(properties);
+    const auto addLabel = [grid,properties](const char *key, int row, int column) {
+        auto *label = new QLabel(trs(key),properties);
+        label->setAlignment(Qt::AlignRight | Qt::AlignVCenter); grid->addWidget(label,row,column);
+    };
+    addLabel("Code",0,0); grid->addWidget(m_code,0,1);
+    addLabel("Name",0,2); grid->addWidget(m_name,0,3);
+    addLabel("Type",1,0); grid->addWidget(m_type,1,1,Qt::AlignLeft);
+    addLabel("Description",1,2); grid->addWidget(m_description,1,3);
+    grid->setColumnStretch(1,1); grid->setColumnStretch(3,1);
+    right->addWidget(properties);
+    auto *scriptGroup = new QGroupBox(trs("Lua Script"), this);
+    auto *scriptLayout = new QVBoxLayout(scriptGroup);
+    m_document = new LuaSubDocument(QStringLiteral("user-script-editor"), trs("Lua Script"), this);
+    m_editor = new LuaEditorWidget(m_document, scriptGroup);
+    m_editor->setFunctionListVisible(false);
+    m_editor->setObjectName(QStringLiteral("libraryLuaEditor"));
+    scriptLayout->addWidget(m_editor,1);
+    right->addWidget(scriptGroup,1);
+    content->addLayout(right,1);
+    root->addLayout(content,1);
+    auto *commands = new QHBoxLayout;
+    m_reference = new QPushButton(trs("Reference to Project"),this);
+    m_reference->setAutoDefault(false); commands->addWidget(m_reference);
+    commands->addStretch();
+    auto *save = new QPushButton(trs("Save"),this); save->setAutoDefault(false); commands->addWidget(save);
+    auto *close = new QPushButton(trs("Close"),this); close->setAutoDefault(false); commands->addWidget(close);
+    root->addLayout(commands);
+    connect(save,&QPushButton::clicked,this,[this]{ saveScript(); });
+    connect(close,&QPushButton::clicked,this,&FunctionLibraryDialog::reject);
+    connect(m_newType,&QPushButton::clicked,this,&FunctionLibraryDialog::newType);
+    connect(m_newScript,&QPushButton::clicked,this,&FunctionLibraryDialog::newScript);
+    connect(deleteButton,&QPushButton::clicked,this,&FunctionLibraryDialog::deleteItem);
+    connect(m_reference,&QPushButton::clicked,this,&FunctionLibraryDialog::referenceScript);
+    connect(m_editor,&LuaEditorWidget::saveRequested,this,[this]{ saveScript(); });
+    for (auto *edit : {m_code,m_name,m_description}) connect(edit,&QLineEdit::textEdited,this,[this]{ if (!m_loading) m_dirty=true; });
+    connect(m_type,qOverload<int>(&QComboBox::currentIndexChanged),this,[this]{ if (!m_loading) m_dirty=true; });
+    connect(m_document,&LuaSubDocument::scriptTextChanged,this,[this]{ if (!m_loading) m_dirty=true; });
+    connect(m_tree,&QTreeWidget::currentItemChanged,this,[this](QTreeWidgetItem *item){ selectItem(item); });
+    QString error;
+    if (!m_repository.load(&m_types,&m_scripts,&error)) {
+        warning(error); m_newType->setEnabled(false); m_newScript->setEnabled(false);
+        save->setEnabled(false); deleteButton->setEnabled(false);
+    }
+    rebuildTree();
+    setTabOrder(m_tree,m_code); setTabOrder(m_code,m_name);
+    setTabOrder(m_name,m_type); setTabOrder(m_type,m_description); setTabOrder(m_description,m_editor);
+}
+
+QJsonArray FunctionLibraryDialog::scripts() const { return m_scripts; }
+void FunctionLibraryDialog::warning(const QString &message) { QMessageBox::warning(this,trs("Function Library"),message); }
+
+void FunctionLibraryDialog::rebuildTree(const QString &code)
+{
+    const QSignalBlocker blocker(m_tree);
+    m_tree->clear();
+    const QIcon folderIcon = m_tree->style()->standardIcon(QStyle::SP_DirIcon);
+    // Rasterize the existing code-page asset through the picture repository;
+    // do not require an optional SVG icon-engine plugin for tree items.
+    QIcon scriptIcon(HmiPictureRepository::loadPixmapByFileName(
+        QStringLiteral(":/app/icons/ribbon/ctx_old_script.svg"), m_tree->iconSize(), nullptr,
+        m_tree->devicePixelRatioF()));
+    if (scriptIcon.isNull()) scriptIcon = m_tree->style()->standardIcon(QStyle::SP_FileIcon);
+    QHash<QString,QTreeWidgetItem*> categories;
+    for (const auto &value : m_types) {
+        const auto type=value.toObject();
+        auto *item=new QTreeWidgetItem(m_tree,QStringList{type.value(QStringLiteral("name")).toString()});
+        item->setIcon(0,folderIcon);
+        item->setData(0,Qt::UserRole,-1); item->setData(0,Qt::UserRole+1,type.value(QStringLiteral("id")).toString());
+        categories.insert(type.value(QStringLiteral("name")).toString(),item);
+    }
+    QTreeWidgetItem *selected=nullptr;
+    const auto records=scripts();
+    for (int i=0;i<records.size();++i) {
+        const auto record=records.at(i).toObject();
+        const auto type=record.value(QStringLiteral("typeName")).toString();
+        auto *category=categories.value(type,nullptr);
+        if (!category) { category=new QTreeWidgetItem(m_tree,QStringList{type.isEmpty()?trs("General"):type}); category->setIcon(0,folderIcon); category->setData(0,Qt::UserRole,-1); categories.insert(type,category); }
+        const auto scriptCode=record.value(QStringLiteral("moduleCode")).toString();
+        auto *item=new QTreeWidgetItem(category,QStringList{record.value(QStringLiteral("name")).toString(scriptCode)});
+        item->setIcon(0,scriptIcon);
+        item->setData(0,Qt::UserRole,i); item->setToolTip(0,scriptCode);
+        if (scriptCode==code || (!selected && code.isEmpty())) selected=item;
+    }
+    m_tree->expandAll(); m_tree->setCurrentItem(selected);
+    m_index=selected?selected->data(0,Qt::UserRole).toInt():-1;
+    loadSelection();
+}
+
+void FunctionLibraryDialog::selectItem(QTreeWidgetItem *item)
+{
+    if (m_loading) return;
+    const int index=item?item->data(0,Qt::UserRole).toInt():-1;
+    if (index==m_index) return;
+    if (!resolveChanges()) {
+        const QSignalBlocker blocker(m_tree);
+        for (int i=0;i<m_tree->topLevelItemCount();++i) {
+            auto *category=m_tree->topLevelItem(i);
+            for (int j=0;j<category->childCount();++j)
+                if (category->child(j)->data(0,Qt::UserRole).toInt()==m_index)
+                    m_tree->setCurrentItem(category->child(j));
+        }
+        return;
+    }
+    m_index=index; loadSelection();
+}
+
+void FunctionLibraryDialog::loadSelection()
+{
+    m_loading=true;
+    const auto record=m_index>=0?scripts().at(m_index).toObject():QJsonObject();
+    m_type->clear();
+    for (const auto &value:m_types) { const auto type=value.toObject(); m_type->addItem(type.value(QStringLiteral("name")).toString(),type.value(QStringLiteral("id")).toString()); }
+    m_type->setCurrentIndex(qMax(0,m_type->findData(record.value(QStringLiteral("typeId")).toString())));
+    m_code->setText(record.value(QStringLiteral("moduleCode")).toString());
+    m_name->setText(record.value(QStringLiteral("name")).toString());
+    m_description->setText(record.value(QStringLiteral("description")).toString());
+    m_document->setScriptText(record.value(QStringLiteral("luaSource")).toString());
+    m_document->setDirty(false);
+    for (auto *edit:{m_code,m_name,m_description}) edit->setEnabled(m_index>=0);
+    m_type->setEnabled(m_index>=0); m_editor->setEnabled(m_index>=0);
+    m_reference->setEnabled(m_project && m_index>=0);
+    m_dirty=false; m_loading=false;
+}
+
+bool FunctionLibraryDialog::saveScript()
+{
+    if (m_index<0) return true;
+    auto records=scripts();
+    auto record=records.at(m_index).toObject();
+    const auto source=m_document->scriptText();
+    QString error;
+    const auto diagnostic=SourceProjectValidator::validateLuaSource(m_code->text().trimmed(),source.toUtf8());
+    if (!diagnostic.message.isEmpty()) { warning(diagnostic.message); return false; }
+    const auto functions=PageLuaScriptService::callableGlobalFunctionNames(source,&error);
+    if (!error.isEmpty()) { warning(error); return false; }
+    QJsonArray names; for (const auto &function:functions) names.append(function);
+    record.insert(QStringLiteral("moduleCode"),m_code->text().trimmed());
+    record.insert(QStringLiteral("name"),m_name->text().trimmed());
+    record.insert(QStringLiteral("description"),m_description->text());
+    record.insert(QStringLiteral("luaSource"),source); record.insert(QStringLiteral("functions"),names);
+    record.insert(QStringLiteral("checksum"),CommonFunctionModels::checksum(source));
+    record.insert(QStringLiteral("updatedAt"),QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+    record.insert(QStringLiteral("typeId"),m_type->currentData().toString()); record.insert(QStringLiteral("typeName"),m_type->currentText());
+    records.replace(m_index,record);
+    if (!CommonFunctionModels::validate(records,&error)) { warning(error); return false; }
+    if (!m_repository.save(m_types,records,&error)) { warning(error); return false; } m_scripts=records;
+    m_dirty=false; m_document->setDirty(false);
+    rebuildTree(record.value(QStringLiteral("moduleCode")).toString());
+    return true;
+}
+
+bool FunctionLibraryDialog::resolveChanges()
+{
+    if (!m_dirty) return true;
+    const auto answer=QMessageBox::question(this,trs("Function Library"),trs("Save script changes?"),QMessageBox::Save|QMessageBox::Discard|QMessageBox::Cancel,QMessageBox::Save);
+    if (answer==QMessageBox::Cancel) return false;
+    if (answer==QMessageBox::Save) return saveScript();
+    m_dirty=false; return true;
+}
+void FunctionLibraryDialog::reject() { if (resolveChanges()) QDialog::reject(); }
+
+void FunctionLibraryDialog::newType()
+{
+    if (!resolveChanges()) return;
+    bool accepted=false;
+    const auto name=QInputDialog::getText(this,trs("New Type"),trs("Name"),QLineEdit::Normal,QString(),&accepted).trimmed();
+    if (!accepted || name.isEmpty()) return;
+    auto types=m_types;
+    types.append(QJsonObject{{QStringLiteral("id"),QUuid::createUuid().toString(QUuid::WithoutBraces)},{QStringLiteral("name"),name}});
+    QString error;
+    if (!m_repository.save(types,m_scripts,&error)) { warning(error); return; }
+    m_types=types; rebuildTree();
+}
+void FunctionLibraryDialog::newScript()
+{
+    if (!resolveChanges()) return;
+    if (m_types.isEmpty()) { newType(); if (m_types.isEmpty()) return; }
+    QString typeId;
+    auto *item=m_tree->currentItem();
+    if (item) { if (item->parent()) item=item->parent(); typeId=item->data(0,Qt::UserRole+1).toString(); }
+    QJsonObject type=m_types.first().toObject();
+    for (const auto &value:m_types) if (value.toObject().value(QStringLiteral("id")).toString()==typeId) type=value.toObject();
+    int sequence=1; QString code;
+    do { code=QStringLiteral("user_function_%1").arg(sequence++); } while ([this,&code]{ for (const auto &value:m_scripts) if(value.toObject().value(QStringLiteral("moduleCode")).toString()==code) return true; return false; }());
+    auto records=m_scripts;
+    records.append(QJsonObject{{QStringLiteral("moduleCode"),code},{QStringLiteral("name"),code},
+        {QStringLiteral("sourceId"),QUuid::createUuid().toString(QUuid::WithoutBraces)},
+        {QStringLiteral("typeId"),type.value(QStringLiteral("id"))},{QStringLiteral("typeName"),type.value(QStringLiteral("name"))},
+        {QStringLiteral("luaSource"),QStringLiteral("function %1()\n    -- TODO\nend\n").arg(code)},
+        {QStringLiteral("functions"),QJsonArray{code}}});
+    QString error;
+    if (!m_repository.save(m_types,records,&error)) { warning(error); return; }
+    m_scripts=records; rebuildTree(code);
+}
+void FunctionLibraryDialog::deleteItem()
+{
+    if (!resolveChanges()) return;
+    auto *item=m_tree->currentItem(); if (!item) return;
+    if (QMessageBox::question(this,trs("Function Library"),trs("Delete selected script or type?"))!=QMessageBox::Yes) return;
+    auto records=scripts(); auto types=m_types;
+    if (m_index>=0) records.removeAt(m_index);
+    else {
+        const auto id=item->data(0,Qt::UserRole+1).toString();
+        for (int i=records.size()-1;i>=0;--i) if(records.at(i).toObject().value(QStringLiteral("typeId")).toString()==id) records.removeAt(i);
+        for (int i=types.size()-1;i>=0;--i) if(types.at(i).toObject().value(QStringLiteral("id")).toString()==id) types.removeAt(i);
+    }
+    QString error;
+    if(!m_repository.save(types,records,&error)) { warning(error); return; } m_scripts=records; m_types=types;
+    m_index=-1; rebuildTree();
+}
+void FunctionLibraryDialog::referenceScript()
+{
+    if (!m_project || m_index<0 || !saveScript()) return;
+    const auto record=m_scripts.at(m_index).toObject();
+    auto records=m_project->commonFunctions(); int existing=-1;
+    for (int i=0;i<records.size();++i) {
+        const auto other=records.at(i).toObject();
+        if(other.value(QStringLiteral("sourceId"))==record.value(QStringLiteral("sourceId"))
+           || other.value(QStringLiteral("moduleCode")).toString().compare(record.value(QStringLiteral("moduleCode")).toString(),Qt::CaseInsensitive)==0) { existing=i; break; }
+    }
+    if(existing>=0) {
+        if (QMessageBox::question(this,trs("Function Library"),trs("Replace the current project reference?"))!=QMessageBox::Yes) return;
+        records.replace(existing,record);
+    } else records.append(record);
+    QString error; if(!CommonFunctionModels::validate(records,&error)) { warning(error); return; }
+    m_project->setCommonFunctions(records);
+}

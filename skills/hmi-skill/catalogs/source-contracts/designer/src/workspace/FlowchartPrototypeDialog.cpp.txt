@@ -1,0 +1,1723 @@
+#include "workspace/FlowchartPrototypeDialog.h"
+
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "editor/WidgetRenderState.h"
+#include "interaction/InteractionRegistry.h"
+#include "workspace/CommonFunctionCatalog.h"
+#include "workspace/InteractionEventPropertyPage.h"
+#include "workspace/SystemVariableCatalog.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QAction>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGraphicsObject>
+#include <QGraphicsEllipseItem>
+#include <QGraphicsPathItem>
+#include <QGraphicsScene>
+#include <QGraphicsSceneHoverEvent>
+#include <QGraphicsSceneMouseEvent>
+#include <QGraphicsSimpleTextItem>
+#include <QGraphicsView>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineF>
+#include <QLineEdit>
+#include <QKeySequence>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPainterPathStroker>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QJsonDocument>
+#include <QSettings>
+#include <QSet>
+#include <QSplitter>
+#include <QTextEdit>
+#include <QTreeWidget>
+#include <QUuid>
+#include <QVariantMap>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+#include <QtAlgorithms>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <memory>
+
+namespace {
+
+enum class NodeKind
+{
+    Start,
+    Action,
+    Decision,
+    Merge,
+    Fork,
+    Join,
+    End
+};
+
+struct FlowNodeClipboard
+{
+    bool valid = false;
+    NodeKind kind = NodeKind::Action;
+    QString title;
+    QString detail;
+    QStringList branches;
+    QVariantMap actionStep;
+};
+
+QString kindText(NodeKind kind)
+{
+    switch (kind) {
+    case NodeKind::Start: return QStringLiteral("开始");
+    case NodeKind::Action: return QStringLiteral("动作");
+    case NodeKind::Decision: return QStringLiteral("判断");
+    case NodeKind::Merge: return QStringLiteral("合并");
+    case NodeKind::Fork: return QStringLiteral("并行分支");
+    case NodeKind::Join: return QStringLiteral("并行汇合");
+    case NodeKind::End: return QStringLiteral("结束");
+    }
+    return {};
+}
+
+QStringList defaultBranches(NodeKind kind)
+{
+    switch (kind) {
+    case NodeKind::Start:
+    case NodeKind::Action:
+    case NodeKind::Merge:
+    case NodeKind::Join:
+        return {QStringLiteral("下一步")};
+    case NodeKind::Decision:
+        return {QStringLiteral("是"), QStringLiteral("否")};
+    case NodeKind::Fork:
+        return {QStringLiteral("分支 1"), QStringLiteral("分支 2")};
+    case NodeKind::End:
+        return {};
+    }
+    return {};
+}
+
+bool acceptsInput(NodeKind kind)
+{
+    return kind != NodeKind::Start;
+}
+
+class FlowNodeItem;
+class FlowEdgeItem;
+
+class FlowPortItem final : public QGraphicsEllipseItem
+{
+public:
+    FlowPortItem(FlowNodeItem *node, bool output, const QString &branch);
+
+    FlowNodeItem *node() const { return m_node; }
+    bool isOutput() const { return m_output; }
+    QString branch() const { return m_branch; }
+
+private:
+    FlowNodeItem *m_node = nullptr;
+    bool m_output = false;
+    QString m_branch;
+};
+
+class FlowNodeItem final : public QGraphicsObject
+{
+public:
+    FlowNodeItem(NodeKind kind, const QString &title, const QPointF &position)
+        : m_kind(kind), m_title(title), m_branches(defaultBranches(kind))
+    {
+        setFlags(ItemIsMovable | ItemIsSelectable | ItemSendsGeometryChanges);
+        setPos(position);
+        rebuildPorts();
+    }
+
+    QRectF boundingRect() const override { return QRectF(0, 0, 190, 92); }
+
+    void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
+    {
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        QPen pen(isSelected() ? QColor(35, 105, 220) : QColor(85, 105, 125),
+                 isSelected() ? 2.2 : 1.2);
+        painter->setPen(pen);
+        painter->setBrush(nodeColor());
+        const QRectF body = boundingRect().adjusted(8, 5, -8, -5);
+        if (m_kind == NodeKind::Start || m_kind == NodeKind::End) {
+            painter->drawEllipse(body.adjusted(18, 8, -18, -8));
+        } else if (m_kind == NodeKind::Decision) {
+            QPolygonF diamond;
+            diamond << QPointF(body.center().x(), body.top())
+                    << QPointF(body.right(), body.center().y())
+                    << QPointF(body.center().x(), body.bottom())
+                    << QPointF(body.left(), body.center().y());
+            painter->drawPolygon(diamond);
+        } else if (m_kind == NodeKind::Fork || m_kind == NodeKind::Join) {
+            painter->setBrush(QColor(55, 65, 75));
+            painter->drawRoundedRect(body.adjusted(10, 30, -10, -30), 4, 4);
+        } else {
+            painter->drawRoundedRect(body, 8, 8);
+        }
+
+        painter->setPen(QColor(25, 35, 45));
+        QFont titleFont = painter->font();
+        titleFont.setBold(true);
+        painter->setFont(titleFont);
+        painter->drawText(QRectF(28, 16, 134, 24), Qt::AlignCenter, m_title);
+        painter->setFont(QFont());
+        painter->setPen(QColor(80, 90, 100));
+        painter->drawText(QRectF(24, 44, 142, 32), Qt::AlignCenter | Qt::TextWordWrap,
+                          m_detail.isEmpty() ? kindText(m_kind) : m_detail);
+    }
+
+    NodeKind kind() const { return m_kind; }
+    QString title() const { return m_title; }
+    QString detail() const { return m_detail; }
+    QStringList branches() const { return m_branches; }
+    FlowPortItem *inputPort() const { return m_inputPort; }
+    QList<FlowPortItem *> outputPorts() const { return m_outputPorts; }
+    QList<FlowEdgeItem *> edges() const { return m_edges; }
+    QVariantMap actionStep() const { return m_actionStep; }
+
+    void setContent(const QString &title, const QString &detail, const QStringList &branches)
+    {
+        m_title = title.trimmed().isEmpty() ? kindText(m_kind) : title.trimmed();
+        m_detail = detail.trimmed();
+        if (m_kind != NodeKind::End) {
+            m_branches = branches;
+            m_branches.removeAll(QString());
+            if (m_branches.isEmpty()) m_branches = defaultBranches(m_kind);
+        }
+        rebuildPorts();
+        update();
+    }
+
+    FlowPortItem *outputPort(const QString &branch) const
+    {
+        for (FlowPortItem *port : m_outputPorts) {
+            if (port->branch() == branch) return port;
+        }
+        return m_outputPorts.isEmpty() ? nullptr : m_outputPorts.front();
+    }
+
+    void addEdge(FlowEdgeItem *edge)
+    {
+        if (!m_edges.contains(edge)) m_edges.push_back(edge);
+    }
+
+    void removeEdge(FlowEdgeItem *edge) { m_edges.removeAll(edge); }
+
+    void setActionStep(const QVariantMap &step) { m_actionStep = step; }
+
+    std::function<void(FlowNodeItem *)> editRequested;
+
+protected:
+    QVariant itemChange(GraphicsItemChange change, const QVariant &value) override;
+
+    void mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (editRequested) editRequested(this);
+        event->accept();
+    }
+
+private:
+    QColor nodeColor() const
+    {
+        switch (m_kind) {
+        case NodeKind::Start: return QColor(220, 244, 226);
+        case NodeKind::End: return QColor(248, 224, 224);
+        case NodeKind::Decision: return QColor(255, 243, 205);
+        case NodeKind::Fork:
+        case NodeKind::Join: return QColor(225, 230, 235);
+        default: return QColor(225, 239, 251);
+        }
+    }
+
+    void rebuildPorts()
+    {
+        delete m_inputPort;
+        m_inputPort = nullptr;
+        qDeleteAll(m_outputPorts);
+        m_outputPorts.clear();
+        if (acceptsInput(m_kind)) {
+            m_inputPort = new FlowPortItem(this, false, QString());
+            m_inputPort->setPos(-1, 40);
+        }
+        const int count = m_branches.size();
+        for (int index = 0; index < count; ++index) {
+            auto *port = new FlowPortItem(this, true, m_branches.at(index));
+            const qreal y = (index + 1) * boundingRect().height() / (count + 1) - 6;
+            port->setPos(boundingRect().right() - 11, y);
+            port->setToolTip(m_branches.at(index));
+            m_outputPorts.push_back(port);
+        }
+    }
+
+    NodeKind m_kind;
+    QString m_title;
+    QString m_detail;
+    QStringList m_branches;
+    FlowPortItem *m_inputPort = nullptr;
+    QList<FlowPortItem *> m_outputPorts;
+    QList<FlowEdgeItem *> m_edges;
+    QVariantMap m_actionStep;
+};
+
+FlowPortItem::FlowPortItem(FlowNodeItem *node, bool output, const QString &branch)
+    : QGraphicsEllipseItem(-6, -6, 12, 12, node), m_node(node), m_output(output), m_branch(branch)
+{
+    setBrush(output ? QColor(46, 126, 210) : QColor(80, 175, 105));
+    setPen(QPen(Qt::white, 1.2));
+    setZValue(3);
+    setToolTip(output ? branch : QStringLiteral("输入"));
+}
+
+class FlowEdgeItem final : public QGraphicsPathItem
+{
+public:
+    FlowEdgeItem(FlowNodeItem *source, FlowNodeItem *target, const QString &branch)
+        : m_source(source), m_target(target), m_branch(branch)
+    {
+        setFlags(ItemIsSelectable);
+        setAcceptHoverEvents(true);
+        setZValue(-5);
+        setPen(QPen(QColor(55, 110, 175), 2));
+        m_label = new QGraphicsSimpleTextItem(branch, this);
+        m_label->setBrush(QColor(60, 70, 80));
+        source->addEdge(this);
+        target->addEdge(this);
+        updatePath();
+    }
+
+    ~FlowEdgeItem() override
+    {
+        if (m_source) m_source->removeEdge(this);
+        if (m_target) m_target->removeEdge(this);
+    }
+
+    FlowNodeItem *source() const { return m_source; }
+    FlowNodeItem *target() const { return m_target; }
+    QString branch() const { return m_branch; }
+    QPointF startPoint() const { return path().isEmpty() ? QPointF() : path().pointAtPercent(0.0); }
+    QPointF endPoint() const { return path().isEmpty() ? QPointF() : path().pointAtPercent(1.0); }
+
+    QRectF boundingRect() const override
+    {
+        return QGraphicsPathItem::boundingRect().adjusted(-14, -14, 14, 14);
+    }
+
+    QPainterPath shape() const override
+    {
+        QPainterPathStroker stroker;
+        stroker.setWidth(14);
+        QPainterPath result = stroker.createStroke(path());
+        if (!path().isEmpty()) {
+            result.addEllipse(path().pointAtPercent(0.5), 12, 12);
+        }
+        return result;
+    }
+
+    void reconnect(FlowNodeItem *source, FlowNodeItem *target, const QString &branch)
+    {
+        if (m_source != source) {
+            if (m_source) m_source->removeEdge(this);
+            m_source = source;
+            if (m_source) m_source->addEdge(this);
+        }
+        if (m_target != target) {
+            if (m_target) m_target->removeEdge(this);
+            m_target = target;
+            if (m_target) m_target->addEdge(this);
+        }
+        m_branch = branch;
+        m_label->setText(branch);
+        updatePath();
+        update();
+    }
+
+    void updatePath()
+    {
+        if (!m_source || !m_target) return;
+        FlowPortItem *sourcePort = m_source->outputPort(m_branch);
+        FlowPortItem *targetPort = m_target->inputPort();
+        if (!sourcePort || !targetPort) return;
+        const QPointF start = sourcePort->scenePos();
+        const QPointF end = targetPort->scenePos();
+        const qreal dx = qMax<qreal>(55, qAbs(end.x() - start.x()) * 0.45);
+        QPainterPath path(start);
+        path.cubicTo(start + QPointF(dx, 0), end - QPointF(dx, 0), end);
+        setPath(path);
+        const QPointF labelPoint = path.pointAtPercent(0.5);
+        m_label->setPos(labelPoint + QPointF(4, -18));
+    }
+
+    std::function<void(FlowEdgeItem *)> quickAddRequested;
+
+protected:
+    void paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *widget) override
+    {
+        QGraphicsPathItem::paint(painter, option, widget);
+        if (path().isEmpty()) return;
+        const QPointF end = path().pointAtPercent(1.0);
+        const QPointF before = path().pointAtPercent(0.97);
+        const qreal angle = std::atan2(end.y() - before.y(), end.x() - before.x());
+        QPolygonF arrow;
+        arrow << end
+              << end - QPointF(std::cos(angle - 0.45) * 11, std::sin(angle - 0.45) * 11)
+              << end - QPointF(std::cos(angle + 0.45) * 11, std::sin(angle + 0.45) * 11);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(isSelected() ? QColor(225, 90, 45) : QColor(55, 110, 175));
+        painter->drawPolygon(arrow);
+        if (m_hovered || isSelected()) {
+            const QPointF center = path().pointAtPercent(0.5);
+            painter->setPen(QPen(QColor(35, 105, 220), 1.4));
+            painter->setBrush(Qt::white);
+            painter->drawEllipse(center, 10, 10);
+            painter->drawLine(center + QPointF(-4, 0), center + QPointF(4, 0));
+            painter->drawLine(center + QPointF(0, -4), center + QPointF(0, 4));
+        }
+        if (isSelected()) {
+            painter->setPen(QPen(Qt::white, 1.2));
+            painter->setBrush(QColor(225, 90, 45));
+            painter->drawEllipse(startPoint(), 7, 7);
+            painter->drawEllipse(endPoint(), 7, 7);
+        }
+    }
+
+    void hoverEnterEvent(QGraphicsSceneHoverEvent *event) override
+    {
+        m_hovered = true;
+        update();
+        QGraphicsPathItem::hoverEnterEvent(event);
+    }
+
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override
+    {
+        m_hovered = false;
+        update();
+        QGraphicsPathItem::hoverLeaveEvent(event);
+    }
+
+    void mousePressEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton && !path().isEmpty()
+            && QLineF(event->pos(), path().pointAtPercent(0.5)).length() <= 12.0
+            && quickAddRequested) {
+            event->accept();
+            quickAddRequested(this);
+            return;
+        }
+        QGraphicsPathItem::mousePressEvent(event);
+    }
+
+private:
+    FlowNodeItem *m_source = nullptr;
+    FlowNodeItem *m_target = nullptr;
+    QString m_branch;
+    QGraphicsSimpleTextItem *m_label = nullptr;
+    bool m_hovered = false;
+};
+
+QVariant FlowNodeItem::itemChange(GraphicsItemChange change, const QVariant &value)
+{
+    const QVariant result = QGraphicsObject::itemChange(change, value);
+    if (change == ItemPositionHasChanged) {
+        for (FlowEdgeItem *edge : std::as_const(m_edges)) edge->updatePath();
+    }
+    return result;
+}
+
+class FlowScene final : public QGraphicsScene
+{
+public:
+    explicit FlowScene(QObject *parent = nullptr) : QGraphicsScene(parent) {}
+    ~FlowScene() override { reset(); }
+
+    FlowNodeItem *addFlowNode(NodeKind kind, const QPointF &position)
+    {
+        auto *node = new FlowNodeItem(kind, kindText(kind), position);
+        addItem(node);
+        m_nodes.push_back(node);
+        node->editRequested = [this](FlowNodeItem *item) {
+            if (editRequested) editRequested(item);
+        };
+        return node;
+    }
+
+    QList<FlowNodeItem *> nodes() const { return m_nodes; }
+    QList<FlowEdgeItem *> edges() const { return m_edges; }
+
+    bool connectNodes(FlowNodeItem *source, FlowNodeItem *target, const QString &branch)
+    {
+        if (!source || !target || source == target || source->kind() == NodeKind::End
+            || target->kind() == NodeKind::Start) {
+            if (statusMessage) statusMessage(QStringLiteral("该连接方向无效。"), true);
+            return false;
+        }
+        for (FlowEdgeItem *edge : std::as_const(m_edges)) {
+            if (edge->source() != source || edge->branch() != branch) continue;
+            if (edge->target() == target) {
+                if (statusMessage) statusMessage(QStringLiteral("该连接已经存在。"), true);
+                return false;
+            }
+            edge->reconnect(source, target, branch);
+            clearSelection();
+            edge->setSelected(true);
+            if (statusMessage) statusMessage(QStringLiteral("原连接已重新接到新目标。"), false);
+            return true;
+        }
+        auto *edge = new FlowEdgeItem(source, target, branch);
+        edge->quickAddRequested = [this](FlowEdgeItem *item) {
+            if (quickAddRequested) quickAddRequested(item);
+        };
+        addItem(edge);
+        m_edges.push_back(edge);
+        if (statusMessage) statusMessage(QStringLiteral("连接已建立。"), false);
+        return true;
+    }
+
+    bool reconnectEdge(FlowEdgeItem *edge, FlowNodeItem *source,
+                       FlowNodeItem *target, const QString &branch)
+    {
+        if (!edge || !source || !target || source == target
+            || source->kind() == NodeKind::End || target->kind() == NodeKind::Start) {
+            if (statusMessage) statusMessage(QStringLiteral("该连接方向无效，原连接保持不变。"), true);
+            return false;
+        }
+        for (FlowEdgeItem *other : std::as_const(m_edges)) {
+            if (other != edge && other->source() == source && other->branch() == branch) {
+                if (statusMessage) statusMessage(QStringLiteral("该出口已有连接，原连接保持不变。"), true);
+                return false;
+            }
+        }
+        edge->reconnect(source, target, branch);
+        clearSelection();
+        edge->setSelected(true);
+        if (statusMessage) statusMessage(QStringLiteral("连接端点已重新连接。"), false);
+        return true;
+    }
+
+    FlowNodeItem *insertNodeOnEdge(NodeKind kind, FlowEdgeItem *edge)
+    {
+        if (!edge || kind == NodeKind::Start || kind == NodeKind::End) {
+            if (statusMessage) {
+                statusMessage(QStringLiteral("开始或结束节点不能插入到现有连接中。"), true);
+            }
+            return nullptr;
+        }
+        FlowNodeItem *source = edge->source();
+        FlowNodeItem *target = edge->target();
+        const QString sourceBranch = edge->branch();
+        const QPointF position = edge->path().pointAtPercent(0.5) - QPointF(95, 46);
+        removeEdge(edge);
+        FlowNodeItem *node = addFlowNode(kind, position);
+        if (!connectNodes(source, node, sourceBranch)
+            || !connectNodes(node, target, node->branches().value(0))) {
+            removeNode(node);
+            connectNodes(source, target, sourceBranch);
+            return nullptr;
+        }
+        clearSelection();
+        node->setSelected(true);
+        if (statusMessage) statusMessage(QStringLiteral("节点已插入连接，原流程保持连通。"), false);
+        return node;
+    }
+
+    FlowNodeItem *pasteNode(const FlowNodeClipboard &clipboard,
+                            FlowNodeItem *anchor, bool after)
+    {
+        if (!clipboard.valid || !anchor) {
+            if (statusMessage) statusMessage(QStringLiteral("请先复制一个节点并选中粘贴位置。"), true);
+            return nullptr;
+        }
+        if (clipboard.kind == NodeKind::Start || clipboard.kind == NodeKind::End) {
+            if (statusMessage) statusMessage(QStringLiteral("开始和结束节点不能复制粘贴。"), true);
+            return nullptr;
+        }
+
+        QList<FlowEdgeItem *> candidates;
+        for (FlowEdgeItem *edge : std::as_const(m_edges)) {
+            if ((after && edge->source() == anchor) || (!after && edge->target() == anchor)) {
+                candidates.push_back(edge);
+            }
+        }
+        if (candidates.size() > 1) {
+            if (statusMessage) {
+                statusMessage(after
+                        ? QStringLiteral("当前节点有多条输出连接，无法确定粘贴位置。请先选中具体连接线。")
+                        : QStringLiteral("当前节点有多条输入连接，无法确定粘贴位置。请先选中具体连接线。"),
+                    true);
+            }
+            return nullptr;
+        }
+
+        FlowNodeItem *node = nullptr;
+        if (candidates.size() == 1) {
+            node = insertNodeOnEdge(clipboard.kind, candidates.front());
+        } else if (after) {
+            if (anchor->kind() == NodeKind::End || anchor->branches().size() != 1) {
+                if (statusMessage) statusMessage(QStringLiteral("该节点后面不能直接粘贴。"), true);
+                return nullptr;
+            }
+            node = addFlowNode(clipboard.kind, anchor->pos() + QPointF(250, 0));
+            node->setContent(clipboard.title, clipboard.detail, clipboard.branches);
+            node->setActionStep(clipboard.actionStep);
+            if (!connectNodes(anchor, node, anchor->branches().front())) {
+                removeNode(node);
+                return nullptr;
+            }
+        } else {
+            if (anchor->kind() == NodeKind::Start) {
+                if (statusMessage) statusMessage(QStringLiteral("开始节点前面不能粘贴。"), true);
+                return nullptr;
+            }
+            node = addFlowNode(clipboard.kind, anchor->pos() - QPointF(250, 0));
+            node->setContent(clipboard.title, clipboard.detail, clipboard.branches);
+            node->setActionStep(clipboard.actionStep);
+            if (!connectNodes(node, anchor, node->branches().value(0))) {
+                removeNode(node);
+                return nullptr;
+            }
+        }
+
+        if (!node) return nullptr;
+        node->setContent(clipboard.title, clipboard.detail, clipboard.branches);
+        node->setActionStep(clipboard.actionStep);
+        for (FlowEdgeItem *edge : node->edges()) {
+            if (edge->source() != node) continue;
+            const QString branch = node->branches().contains(edge->branch())
+                ? edge->branch() : node->branches().value(0);
+            edge->reconnect(node, edge->target(), branch);
+        }
+        clearSelection();
+        node->setSelected(true);
+        if (statusMessage) {
+            statusMessage(after ? QStringLiteral("节点已粘贴到当前节点后面。")
+                                : QStringLiteral("节点已粘贴到当前节点前面。"), false);
+        }
+        return node;
+    }
+
+    void removeEdge(FlowEdgeItem *edge)
+    {
+        if (!edge) return;
+        m_edges.removeAll(edge);
+        removeItem(edge);
+        delete edge;
+    }
+
+    void removeNode(FlowNodeItem *node)
+    {
+        if (!node) return;
+        const QList<FlowEdgeItem *> attached = node->edges();
+        for (FlowEdgeItem *edge : attached) removeEdge(edge);
+        m_nodes.removeAll(node);
+        removeItem(node);
+        delete node;
+    }
+
+    bool removeNodeAndReconnect(FlowNodeItem *node)
+    {
+        if (!node) return false;
+        if (node->kind() == NodeKind::Start || node->kind() == NodeKind::End) {
+            if (statusMessage) statusMessage(QStringLiteral("开始和结束节点不能删除。"), true);
+            return false;
+        }
+        QList<FlowEdgeItem *> incoming;
+        QList<FlowEdgeItem *> outgoing;
+        for (FlowEdgeItem *edge : node->edges()) {
+            if (edge->target() == node) incoming.push_back(edge);
+            if (edge->source() == node) outgoing.push_back(edge);
+        }
+        FlowNodeItem *source = nullptr;
+        FlowNodeItem *target = nullptr;
+        QString branch;
+        if (incoming.size() == 1 && outgoing.size() == 1) {
+            source = incoming.front()->source();
+            target = outgoing.front()->target();
+            branch = incoming.front()->branch();
+        }
+        removeNode(node);
+        if (source && target && source != target) {
+            connectNodes(source, target, branch);
+            if (statusMessage) statusMessage(QStringLiteral("节点已删除，前后流程已自动续接。"), false);
+        } else if (statusMessage) {
+            statusMessage(QStringLiteral("节点已删除；因存在多路连接，未自动续接。"), false);
+        }
+        return true;
+    }
+
+    void removeSelection()
+    {
+        const QList<QGraphicsItem *> selected = selectedItems();
+        if (selected.size() == 1) {
+            if (auto *node = dynamic_cast<FlowNodeItem *>(selected.front())) {
+                removeNodeAndReconnect(node);
+                return;
+            }
+        }
+        QList<FlowEdgeItem *> selectedEdges;
+        QList<FlowNodeItem *> selectedNodes;
+        for (QGraphicsItem *item : selected) {
+            if (auto *edge = dynamic_cast<FlowEdgeItem *>(item)) selectedEdges.push_back(edge);
+            if (auto *node = dynamic_cast<FlowNodeItem *>(item)) selectedNodes.push_back(node);
+        }
+        for (FlowEdgeItem *edge : selectedEdges) removeEdge(edge);
+        for (FlowNodeItem *node : selectedNodes) {
+            if (node->kind() != NodeKind::Start && node->kind() != NodeKind::End) removeNode(node);
+        }
+    }
+
+    void createDefaultFlow()
+    {
+        reset();
+        FlowNodeItem *start = addFlowNode(NodeKind::Start, QPointF(100, 150));
+        FlowNodeItem *end = addFlowNode(NodeKind::End, QPointF(620, 150));
+        connectNodes(start, end, QStringLiteral("下一步"));
+        clearSelection();
+    }
+
+    void reset()
+    {
+        if (m_preview != nullptr) {
+            removeItem(m_preview);
+            delete m_preview;
+            m_preview = nullptr;
+        }
+        const QList<FlowEdgeItem *> edges = m_edges;
+        for (FlowEdgeItem *edge : edges) removeEdge(edge);
+        const QList<FlowNodeItem *> nodes = m_nodes;
+        for (FlowNodeItem *node : nodes) removeNode(node);
+        m_dragSource = nullptr;
+        m_reconnectEdge = nullptr;
+        m_reconnectSource = false;
+    }
+
+    std::function<void(FlowNodeItem *)> editRequested;
+    std::function<void(FlowEdgeItem *)> quickAddRequested;
+    std::function<void(const QString &, bool)> statusMessage;
+
+protected:
+    void mousePressEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            for (QGraphicsItem *item : selectedItems()) {
+                auto *edge = dynamic_cast<FlowEdgeItem *>(item);
+                if (!edge) continue;
+                const qreal startDistance = QLineF(event->scenePos(), edge->startPoint()).length();
+                const qreal endDistance = QLineF(event->scenePos(), edge->endPoint()).length();
+                if (qMin(startDistance, endDistance) <= 12.0) {
+                    m_reconnectEdge = edge;
+                    m_reconnectSource = startDistance <= endDistance;
+                    m_preview = addPath(QPainterPath(), QPen(QColor(225, 90, 45), 2, Qt::DashLine));
+                    m_preview->setZValue(-4);
+                    event->accept();
+                    return;
+                }
+            }
+            if (auto *port = portAt(event->scenePos());
+                port && port->isOutput()) {
+                m_dragSource = port;
+                m_preview = addPath(QPainterPath(), QPen(QColor(46, 126, 210), 2, Qt::DashLine));
+                m_preview->setZValue(-4);
+                event->accept();
+                return;
+            }
+        }
+        QGraphicsScene::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (m_reconnectEdge && m_preview) {
+            const QPointF start = m_reconnectSource ? event->scenePos() : m_reconnectEdge->startPoint();
+            const QPointF end = m_reconnectSource ? m_reconnectEdge->endPoint() : event->scenePos();
+            setPreviewPath(start, end);
+            event->accept();
+            return;
+        }
+        if (m_dragSource && m_preview) {
+            setPreviewPath(m_dragSource->scenePos(), event->scenePos());
+            event->accept();
+            return;
+        }
+        QGraphicsScene::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (m_reconnectEdge) {
+            FlowPortItem *port = portAt(event->scenePos());
+            if (m_reconnectSource && port && port->isOutput()) {
+                reconnectEdge(m_reconnectEdge, port->node(), m_reconnectEdge->target(), port->branch());
+            } else if (!m_reconnectSource && port && !port->isOutput()) {
+                reconnectEdge(m_reconnectEdge, m_reconnectEdge->source(), port->node(),
+                              m_reconnectEdge->branch());
+            } else if (statusMessage) {
+                statusMessage(QStringLiteral("端点未落在匹配端口上，原连接保持不变。"), true);
+            }
+            finishPreview();
+            m_reconnectEdge = nullptr;
+            event->accept();
+            return;
+        }
+        if (m_dragSource) {
+            FlowPortItem *targetPort = portAt(event->scenePos());
+            if (targetPort && !targetPort->isOutput()) {
+                connectNodes(m_dragSource->node(), targetPort->node(), m_dragSource->branch());
+            } else if (statusMessage) {
+                statusMessage(QStringLiteral("请把连线拖到目标节点左侧的绿色输入端口。"), true);
+            }
+            finishPreview();
+            m_dragSource = nullptr;
+            event->accept();
+            return;
+        }
+        QGraphicsScene::mouseReleaseEvent(event);
+    }
+
+private:
+    FlowPortItem *portAt(const QPointF &position) const
+    {
+        const QRectF hitRect(position - QPointF(9, 9), QSizeF(18, 18));
+        const QList<QGraphicsItem *> hits = items(hitRect, Qt::IntersectsItemShape,
+                                                  Qt::DescendingOrder);
+        for (QGraphicsItem *item : hits) {
+            if (auto *port = dynamic_cast<FlowPortItem *>(item)) return port;
+        }
+        return nullptr;
+    }
+
+    void setPreviewPath(const QPointF &start, const QPointF &end)
+    {
+        if (!m_preview) return;
+        QPainterPath path(start);
+        const qreal dx = qMax<qreal>(55, qAbs(end.x() - start.x()) * 0.45);
+        path.cubicTo(start + QPointF(dx, 0), end - QPointF(dx, 0), end);
+        m_preview->setPath(path);
+    }
+
+    void finishPreview()
+    {
+        if (!m_preview) return;
+        removeItem(m_preview);
+        delete m_preview;
+        m_preview = nullptr;
+    }
+
+    QList<FlowNodeItem *> m_nodes;
+    QList<FlowEdgeItem *> m_edges;
+    FlowPortItem *m_dragSource = nullptr;
+    FlowEdgeItem *m_reconnectEdge = nullptr;
+    bool m_reconnectSource = false;
+    QGraphicsPathItem *m_preview = nullptr;
+};
+
+QString compactValueText(const QVariant &value)
+{
+    if (!value.isValid() || value.isNull()) return {};
+    QString text;
+    if (value.typeId() == QMetaType::QVariantList) {
+        text = QStringLiteral("%1 项").arg(value.toList().size());
+    } else if (value.typeId() == QMetaType::QVariantMap) {
+        text = QStringLiteral("已配置");
+    } else {
+        text = value.toString().trimmed();
+    }
+    if (text.size() > 24) text = text.left(21) + QStringLiteral("...");
+    return text;
+}
+
+QString actionSummary(const InteractionActionDefinition *definition, const QVariantMap &step)
+{
+    if (!definition) return step.value(QStringLiteral("actionType")).toString();
+    const QVariantMap parameters = step.value(QStringLiteral("parameters")).toMap();
+    QStringList parts;
+    for (const InteractionParameterDefinition &parameter : definition->parameters) {
+        if (parameter.advanced || !interactionParameterIsVisible(parameter, parameters)) continue;
+        const QVariant value = parameters.value(parameter.key);
+        if (!interactionParameterValueIsPresent(parameter, value)) continue;
+        const QString text = compactValueText(value);
+        if (!text.isEmpty()) parts.push_back(QStringLiteral("%1: %2").arg(trs(parameter.label), text));
+        if (parts.size() == 2) break;
+    }
+    return parts.isEmpty() ? trs(definition->description) : parts.join(QStringLiteral("；"));
+}
+
+void applyActionStep(FlowScene *scene, FlowNodeItem *node, const QVariantMap &step)
+{
+    if (!scene || !node) return;
+    node->setActionStep(step);
+    const QString actionType = step.value(QStringLiteral("actionType")).toString();
+    InteractionRegistry registry;
+    registry.load();
+    const InteractionActionDefinition *definition = registry.action(actionType);
+    QStringList branches{QStringLiteral("下一步")};
+    if (actionType == QStringLiteral("flow.condition")) {
+        branches = {QStringLiteral("是"), QStringLiteral("否")};
+    } else if (definition) {
+        for (const QString &branch : definition->outcomeBranches) {
+            const QString display = branch == QStringLiteral("error") ? QStringLiteral("失败") : branch;
+            if (!branches.contains(display)) branches.push_back(display);
+        }
+    }
+    const QSet<QString> validBranches(branches.begin(), branches.end());
+    for (FlowEdgeItem *edge : node->edges()) {
+        if (edge->source() == node && !validBranches.contains(edge->branch())) scene->removeEdge(edge);
+    }
+    node->setContent(definition ? trs(definition->name) : actionType,
+                     actionSummary(definition, step), branches);
+}
+
+class FlowchartActionDialog final : public QDialog
+{
+public:
+    FlowchartActionDialog(ProjectDocument *projectDocument,
+                          PageWidgetItem *contextItem,
+                          const QVariantMap &currentStep,
+                          QWidget *parent)
+        : QDialog(parent)
+        , m_projectDocument(projectDocument)
+        , m_contextItem(contextItem)
+    {
+        setWindowTitle(QStringLiteral("选择并配置 Action"));
+        setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+        resize(UiScale::dialogSize(1120, 680, this));
+        m_registry.load();
+
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                                 UiScale::px(8, this), UiScale::px(8, this));
+        root->setSpacing(UiScale::px(6, this));
+
+        auto *splitter = new QSplitter(Qt::Horizontal, this);
+        splitter->setChildrenCollapsible(false);
+        auto *catalogHost = new QWidget(splitter);
+        auto *catalogLayout = new QVBoxLayout(catalogHost);
+        catalogLayout->setContentsMargins(0, 0, 0, 0);
+        catalogLayout->setSpacing(UiScale::px(5, this));
+        auto *catalogLabel = new QLabel(QStringLiteral("动作类型"), catalogHost);
+        QFont catalogFont = catalogLabel->font();
+        catalogFont.setBold(true);
+        catalogLabel->setFont(catalogFont);
+        catalogLayout->addWidget(catalogLabel);
+        m_searchEdit = new QLineEdit(catalogHost);
+        m_searchEdit->setPlaceholderText(QStringLiteral("搜索动作名称或说明"));
+        catalogLayout->addWidget(m_searchEdit);
+        m_actionTree = new QTreeWidget(catalogHost);
+        m_actionTree->setHeaderHidden(true);
+        m_actionTree->setAlternatingRowColors(false);
+        m_actionTree->setRootIsDecorated(true);
+        m_actionTree->setUniformRowHeights(true);
+        m_actionTree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        catalogLayout->addWidget(m_actionTree, 1);
+
+        m_editor = new InteractionEventPropertyPage(
+            projectDocument, contextItem, QStringList{QStringLiteral("prototype")}, splitter);
+        m_editor->setTriggerSelectionEnabled(false);
+        m_editor->setPrototypeSingleActionMode(true);
+        splitter->addWidget(catalogHost);
+        splitter->addWidget(m_editor);
+        catalogHost->setMinimumWidth(UiScale::px(260, this));
+        catalogHost->setMaximumWidth(UiScale::px(360, this));
+        splitter->setStretchFactor(0, 0);
+        splitter->setStretchFactor(1, 1);
+        splitter->setSizes({UiScale::px(300, this), UiScale::px(800, this)});
+        root->addWidget(splitter, 1);
+
+        auto *buttons = new QDialogButtonBox(
+            QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        root->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, this, [this]() { acceptAction(); });
+        connect(m_searchEdit, &QLineEdit::textChanged, this,
+                [this](const QString &text) { filterTree(text); });
+        connect(m_actionTree, &QTreeWidget::currentItemChanged, this,
+                [this](QTreeWidgetItem *current, QTreeWidgetItem *) {
+            if (!m_switching && isActionItem(current)) loadStep(defaultStepForItem(current));
+        });
+
+        populateTree();
+        selectInitialAction(currentStep);
+        m_searchEdit->setFocus();
+    }
+
+    QVariantMap actionStep() const { return m_resultStep; }
+
+private:
+    enum ItemRole
+    {
+        ActionTypeRole = Qt::UserRole,
+        ParameterOverridesRole,
+        SearchTextRole,
+        StableKeyRole
+    };
+
+    static bool isActionItem(QTreeWidgetItem *item)
+    {
+        return item != nullptr && !item->data(0, ActionTypeRole).toString().isEmpty();
+    }
+
+    QTreeWidgetItem *addRoot(const QString &title)
+    {
+        auto *item = new QTreeWidgetItem(m_actionTree, QStringList{title});
+        QFont font = item->font(0);
+        font.setBold(true);
+        item->setFont(0, font);
+        return item;
+    }
+
+    QTreeWidgetItem *addLeaf(QTreeWidgetItem *parent,
+                             const QString &title,
+                             const QString &description,
+                             const QString &actionType,
+                             const QVariantMap &overrides = {})
+    {
+        auto *item = new QTreeWidgetItem(parent, QStringList{title});
+        item->setToolTip(0, description);
+        item->setData(0, ActionTypeRole, actionType);
+        item->setData(0, ParameterOverridesRole, overrides);
+        item->setData(0, SearchTextRole,
+                      QStringLiteral("%1 %2 %3").arg(title, description, actionType).toLower());
+        QVariantMap identity{{QStringLiteral("actionType"), actionType},
+                             {QStringLiteral("overrides"), overrides}};
+        item->setData(0, StableKeyRole,
+                      QString::fromUtf8(QJsonDocument::fromVariant(identity).toJson(QJsonDocument::Compact)));
+        return item;
+    }
+
+    void populateTree()
+    {
+        m_actionTree->clear();
+
+        SystemVariableCatalog systemCatalog;
+        if (systemCatalog.loadFromJsonFile(QStringLiteral(":/app/catalog/system_register_catalog.json"))) {
+            QTreeWidgetItem *systemRoot = addRoot(trs("System Operations"));
+            for (const SystemVariableGroup &group : systemCatalog.groups()) {
+                QTreeWidgetItem *groupItem = nullptr;
+                for (const SystemVariableEntry &entry : systemCatalog.entriesForGroup(group.key)) {
+                    if (entry.kind != QStringLiteral("action")) continue;
+                    if (groupItem == nullptr) {
+                        groupItem = new QTreeWidgetItem(systemRoot, QStringList{group.displayName});
+                    }
+                    const QVariantMap invocation =
+                        InteractionEventPropertyPage::catalogActionInvocation(entry);
+                    addLeaf(groupItem, entry.displayName, entry.sysVarInfo,
+                            invocation.value(QStringLiteral("actionType")).toString(),
+                            invocation.value(QStringLiteral("parameters")).toMap());
+                }
+            }
+            if (systemRoot->childCount() == 0) delete systemRoot;
+        }
+
+        CommonFunctionCatalog functionCatalog;
+        if (functionCatalog.loadFromJsonFile(QStringLiteral(":/app/catalog/common_functions.json"))) {
+            QTreeWidgetItem *functionRoot = addRoot(trs("Common Functions"));
+            for (const CommonFunctionGroup &group : functionCatalog.groups()) {
+                QTreeWidgetItem *groupItem = nullptr;
+                for (const CommonFunctionDefinition &definition : functionCatalog.functions()) {
+                    if (definition.groupKey != group.key) continue;
+                    if (groupItem == nullptr) {
+                        groupItem = new QTreeWidgetItem(functionRoot, QStringList{group.displayName});
+                    }
+                    addLeaf(groupItem, definition.displayName, definition.description,
+                            QStringLiteral("function.call"),
+                            {{QStringLiteral("functionId"), definition.functionId}});
+                }
+            }
+            if (functionRoot->childCount() == 0) delete functionRoot;
+        }
+
+        const QList<QPair<QString, QString>> gridOperations = {
+            {QStringLiteral("Set Grid Data"), QStringLiteral("setData")},
+            {QStringLiteral("Clear Grid"), QStringLiteral("clear")},
+            {QStringLiteral("Update Row"), QStringLiteral("updateRow")},
+            {QStringLiteral("Delete Row"), QStringLiteral("deleteRow")},
+            {QStringLiteral("Select Row"), QStringLiteral("selectRow")},
+            {QStringLiteral("Set Cell Value"), QStringLiteral("setCell")},
+            {QStringLiteral("Set Row Style"), QStringLiteral("setRowStyle")},
+            {QStringLiteral("Scroll to Row"), QStringLiteral("scrollToRow")}
+        };
+        const QList<QPair<QString, QString>> treeOperations = {
+            {QStringLiteral("Set Tree Data"), QStringLiteral("updateNode")},
+            {QStringLiteral("Clear Tree"), QStringLiteral("clear")},
+            {QStringLiteral("Add Node"), QStringLiteral("addNode")},
+            {QStringLiteral("Delete Node"), QStringLiteral("deleteNode")},
+            {QStringLiteral("Select Node"), QStringLiteral("selectNode")},
+            {QStringLiteral("Expand Node"), QStringLiteral("expandNode")},
+            {QStringLiteral("Collapse Node"), QStringLiteral("collapseNode")},
+            {QStringLiteral("Expand All"), QStringLiteral("expandAll")},
+            {QStringLiteral("Collapse All"), QStringLiteral("collapseAll")},
+            {QStringLiteral("Scroll to Node"), QStringLiteral("scrollToNode")}
+        };
+        QMap<QString, QTreeWidgetItem *> categories;
+        for (const InteractionActionDefinition &action : m_registry.actions()) {
+            if (action.id == QStringLiteral("flow.stop")
+                || action.id == QStringLiteral("flow.condition")
+                || action.id == QStringLiteral("system.action")
+                || action.id == QStringLiteral("function.call")) {
+                continue;
+            }
+            const QString category = trs(action.category);
+            QTreeWidgetItem *categoryItem = categories.value(category, nullptr);
+            if (categoryItem == nullptr) {
+                categoryItem = addRoot(category);
+                categories.insert(category, categoryItem);
+            }
+            if (action.id == QStringLiteral("grid.operate")) {
+                for (const auto &operation : gridOperations) {
+                    addLeaf(categoryItem, trs(operation.first), trs(action.description), action.id,
+                            {{QStringLiteral("operation"), operation.second}});
+                }
+            } else if (action.id == QStringLiteral("tree.operate")) {
+                for (const auto &operation : treeOperations) {
+                    addLeaf(categoryItem, trs(operation.first), trs(action.description), action.id,
+                            {{QStringLiteral("operation"), operation.second}});
+                }
+            } else {
+                addLeaf(categoryItem, trs(action.name), trs(action.description), action.id);
+            }
+        }
+        const QStringList recentKeys = QSettings().value(
+            QStringLiteral("flowchartPrototype/recentActions")).toStringList();
+        if (!recentKeys.isEmpty()) {
+            const QList<QTreeWidgetItem *> existing = actionItems();
+            auto *recentRoot = addRoot(QStringLiteral("最近使用"));
+            for (const QString &key : recentKeys) {
+                auto match = std::find_if(existing.cbegin(), existing.cend(), [&key](QTreeWidgetItem *item) {
+                    return item->data(0, StableKeyRole).toString() == key;
+                });
+                if (match == existing.cend()) continue;
+                addLeaf(recentRoot, (*match)->text(0), (*match)->toolTip(0),
+                        (*match)->data(0, ActionTypeRole).toString(),
+                        (*match)->data(0, ParameterOverridesRole).toMap());
+            }
+            if (recentRoot->childCount() == 0) {
+                delete recentRoot;
+            } else {
+                const int index = m_actionTree->indexOfTopLevelItem(recentRoot);
+                m_actionTree->takeTopLevelItem(index);
+                m_actionTree->insertTopLevelItem(0, recentRoot);
+                recentRoot->setExpanded(true);
+            }
+        }
+    }
+
+    QVariantMap defaultStepForItem(QTreeWidgetItem *item) const
+    {
+        if (!isActionItem(item)) return {};
+        const QString actionType = item->data(0, ActionTypeRole).toString();
+        QVariantMap parameters;
+        if (const InteractionActionDefinition *definition = m_registry.action(actionType)) {
+            for (const InteractionParameterDefinition &parameter : definition->parameters) {
+                if (parameter.defaultValue.isValid()) {
+                    parameters.insert(parameter.key, parameter.defaultValue);
+                }
+            }
+        }
+        const QVariantMap overrides = item->data(0, ParameterOverridesRole).toMap();
+        for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
+            parameters.insert(it.key(), it.value());
+        }
+        return QVariantMap{
+            {QStringLiteral("id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
+            {QStringLiteral("actionType"), actionType},
+            {QStringLiteral("parameters"), parameters},
+            {QStringLiteral("execution"), QVariantMap{
+                {QStringLiteral("onError"), QStringLiteral("stopEvent")},
+                {QStringLiteral("retryCount"), 0},
+                {QStringLiteral("retryDelayMs"), 0}}}
+        };
+    }
+
+    WidgetRenderState stateForStep(const QVariantMap &step) const
+    {
+        WidgetRenderState state;
+        state.widgetId = QStringLiteral("flowchart.prototype");
+        QVariantList steps;
+        if (!step.isEmpty()) steps.push_back(step);
+        state.props.insert(QStringLiteral("interactions"), QVariantMap{
+            {QStringLiteral("schemaVersion"), 2},
+            {QStringLiteral("events"), QVariantList{QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("event.flowchart.prototype")},
+                {QStringLiteral("trigger"), QVariantMap{
+                    {QStringLiteral("type"), QStringLiteral("prototype")},
+                    {QStringLiteral("parameters"), QVariantMap{}}}},
+                {QStringLiteral("enabled"), true},
+                {QStringLiteral("steps"), steps}}}}
+        });
+        return state;
+    }
+
+    void loadStep(const QVariantMap &step)
+    {
+        m_editorState = stateForStep(step);
+        m_editor->loadFromState(m_editorState, QStringLiteral("prototype"));
+    }
+
+    QList<QTreeWidgetItem *> actionItems() const
+    {
+        QList<QTreeWidgetItem *> result;
+        std::function<void(QTreeWidgetItem *)> collect = [&](QTreeWidgetItem *item) {
+            if (isActionItem(item)) result.push_back(item);
+            for (int index = 0; index < item->childCount(); ++index) collect(item->child(index));
+        };
+        for (int index = 0; index < m_actionTree->topLevelItemCount(); ++index) {
+            collect(m_actionTree->topLevelItem(index));
+        }
+        return result;
+    }
+
+    void selectInitialAction(const QVariantMap &currentStep)
+    {
+        const QList<QTreeWidgetItem *> items = actionItems();
+        if (items.isEmpty()) {
+            loadStep({});
+            return;
+        }
+        QTreeWidgetItem *selected = nullptr;
+        int selectedScore = -1;
+        const QString currentType = currentStep.value(QStringLiteral("actionType")).toString();
+        const QVariantMap currentParameters = currentStep.value(QStringLiteral("parameters")).toMap();
+        if (!currentType.isEmpty()) {
+            for (QTreeWidgetItem *item : items) {
+                if (item->data(0, ActionTypeRole).toString() != currentType) continue;
+                const QVariantMap overrides = item->data(0, ParameterOverridesRole).toMap();
+                bool matches = true;
+                for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
+                    if (currentParameters.value(it.key()) != it.value()) {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches && overrides.size() > selectedScore) {
+                    selected = item;
+                    selectedScore = overrides.size();
+                }
+            }
+        }
+        if (selected == nullptr) selected = items.front();
+        m_switching = true;
+        m_actionTree->setCurrentItem(selected);
+        for (QTreeWidgetItem *parent = selected->parent(); parent; parent = parent->parent()) {
+            parent->setExpanded(true);
+        }
+        m_actionTree->scrollToItem(selected);
+        m_switching = false;
+        loadStep(!currentStep.isEmpty() && selectedScore >= 0
+                     ? currentStep : defaultStepForItem(selected));
+    }
+
+    bool filterItem(QTreeWidgetItem *item, const QString &needle)
+    {
+        bool childVisible = false;
+        for (int index = 0; index < item->childCount(); ++index) {
+            childVisible = filterItem(item->child(index), needle) || childVisible;
+        }
+        const bool selfVisible = needle.isEmpty()
+            || item->text(0).contains(needle, Qt::CaseInsensitive)
+            || item->data(0, SearchTextRole).toString().contains(needle);
+        const bool visible = selfVisible || childVisible;
+        item->setHidden(!visible);
+        return visible;
+    }
+
+    void filterTree(const QString &text)
+    {
+        const QString needle = text.trimmed().toLower();
+        for (int index = 0; index < m_actionTree->topLevelItemCount(); ++index) {
+            filterItem(m_actionTree->topLevelItem(index), needle);
+        }
+        if (!needle.isEmpty()) {
+            m_actionTree->expandAll();
+        } else {
+            m_actionTree->collapseAll();
+            if (m_actionTree->topLevelItemCount() > 0
+                && m_actionTree->topLevelItem(0)->text(0) == QStringLiteral("最近使用")) {
+                m_actionTree->topLevelItem(0)->setExpanded(true);
+            }
+        }
+    }
+
+    void acceptAction()
+    {
+        QString error;
+        if (!m_editor->validateForSave(&error)) {
+            QMessageBox::warning(this, QStringLiteral("Action 配置"), error);
+            return;
+        }
+        if (!m_editor->saveToState(m_editorState)) return;
+        const QVariantList events = m_editorState.props.value(QStringLiteral("interactions")).toMap()
+            .value(QStringLiteral("events")).toList();
+        const QVariantList steps = events.isEmpty() ? QVariantList{}
+            : events.front().toMap().value(QStringLiteral("steps")).toList();
+        if (steps.size() != 1) {
+            QMessageBox::warning(this, QStringLiteral("Action 配置"),
+                                 QStringLiteral("请选择并配置一个 Action。"));
+            return;
+        }
+        m_resultStep = steps.front().toMap();
+        if (QTreeWidgetItem *item = m_actionTree->currentItem(); isActionItem(item)) {
+            const QString key = item->data(0, StableKeyRole).toString();
+            QStringList recent = QSettings().value(
+                QStringLiteral("flowchartPrototype/recentActions")).toStringList();
+            recent.removeAll(key);
+            recent.prepend(key);
+            while (recent.size() > 8) recent.removeLast();
+            QSettings().setValue(QStringLiteral("flowchartPrototype/recentActions"), recent);
+        }
+        accept();
+    }
+
+    ProjectDocument *m_projectDocument = nullptr;
+    PageWidgetItem *m_contextItem = nullptr;
+    InteractionRegistry m_registry;
+    QLineEdit *m_searchEdit = nullptr;
+    QTreeWidget *m_actionTree = nullptr;
+    InteractionEventPropertyPage *m_editor = nullptr;
+    WidgetRenderState m_editorState;
+    QVariantMap m_resultStep;
+    bool m_switching = false;
+};
+
+class FlowchartPrototypeView final : public QGraphicsView
+{
+public:
+    explicit FlowchartPrototypeView(QGraphicsScene *scene, QWidget *parent = nullptr)
+        : QGraphicsView(scene, parent)
+    {
+        setRenderHint(QPainter::Antialiasing, true);
+        setDragMode(QGraphicsView::RubberBandDrag);
+        setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+        setBackgroundBrush(QColor(247, 249, 251));
+    }
+
+protected:
+    void wheelEvent(QWheelEvent *event) override
+    {
+        if (event->modifiers().testFlag(Qt::ControlModifier)) {
+            const qreal factor = event->angleDelta().y() > 0 ? 1.12 : 1.0 / 1.12;
+            scale(factor, factor);
+            event->accept();
+            return;
+        }
+        QGraphicsView::wheelEvent(event);
+    }
+};
+
+QString nodeLabel(FlowNodeItem *node)
+{
+    return node ? QStringLiteral("%1（%2）").arg(node->title(), kindText(node->kind())) : QString();
+}
+
+} // namespace
+
+FlowchartPrototypeDialog::FlowchartPrototypeDialog(ProjectDocument *projectDocument,
+                                                   PageWidgetItem *contextItem,
+                                                   QWidget *parent)
+    : QDialog(parent)
+{
+    setWindowTitle(QStringLiteral("流程图设计（试验）"));
+    setAttribute(Qt::WA_DeleteOnClose);
+    setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+    resize(UiScale::dialogSize(1280, 780, this));
+
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                             UiScale::px(8, this), UiScale::px(8, this));
+    root->setSpacing(UiScale::px(6, this));
+
+    auto *notice = new QLabel(
+        QStringLiteral("试验模式：仅用于验证流程图配置方式；关闭后全部丢弃，不写入当前页面、事件或工程文件。"), this);
+    notice->setStyleSheet(QStringLiteral("QLabel { color:#8a4b08; background:#fff3d8; border:1px solid #e2bd78; padding:5px; }"));
+    root->addWidget(notice);
+
+    auto *toolbar = new QHBoxLayout;
+    auto *kindBox = new QComboBox(this);
+    const QList<NodeKind> kinds = {NodeKind::Start, NodeKind::Action, NodeKind::Decision,
+        NodeKind::Merge, NodeKind::Fork, NodeKind::Join, NodeKind::End};
+    for (NodeKind kind : kinds) kindBox->addItem(kindText(kind), static_cast<int>(kind));
+    auto *placementBox = new QComboBox(this);
+    placementBox->addItem(QStringLiteral("选中项之后"), true);
+    placementBox->addItem(QStringLiteral("选中项之前"), false);
+    auto *addButton = new QPushButton(QStringLiteral("插入节点"), this);
+    auto *deleteButton = new QPushButton(QStringLiteral("删除所选"), this);
+    auto *sampleButton = new QPushButton(QStringLiteral("载入示例"), this);
+    auto *clearButton = new QPushButton(QStringLiteral("清空"), this);
+    auto *validateButton = new QPushButton(QStringLiteral("检查流程"), this);
+    toolbar->addWidget(new QLabel(QStringLiteral("节点类型"), this));
+    toolbar->addWidget(kindBox);
+    toolbar->addWidget(placementBox);
+    toolbar->addWidget(addButton);
+    toolbar->addWidget(deleteButton);
+    toolbar->addSpacing(UiScale::px(12, this));
+    toolbar->addWidget(sampleButton);
+    toolbar->addWidget(clearButton);
+    toolbar->addStretch(1);
+    toolbar->addWidget(validateButton);
+    root->addLayout(toolbar);
+
+    auto *scene = new FlowScene(this);
+    scene->setSceneRect(0, 0, 1800, 1000);
+    auto *view = new FlowchartPrototypeView(scene, this);
+    root->addWidget(view, 1);
+
+    auto *status = new QLabel(
+        QStringLiteral("Ctrl+C 复制节点，Ctrl+V 粘贴到当前节点后面；右键可选择粘贴到前面或后面。"), this);
+    status->setMinimumHeight(UiScale::px(26, this));
+    root->addWidget(status);
+
+    auto showStatus = [status](const QString &text, bool error) {
+        status->setText(text);
+        status->setStyleSheet(error ? QStringLiteral("QLabel { color:#b3261e; }") : QString());
+    };
+    scene->statusMessage = showStatus;
+
+    auto editNode = [this, scene, projectDocument, contextItem](FlowNodeItem *node) -> bool {
+        if (!node) return false;
+        if (node->kind() == NodeKind::Action) {
+            FlowchartActionDialog actionDialog(
+                projectDocument, contextItem, node->actionStep(), this);
+            if (actionDialog.exec() != QDialog::Accepted) return false;
+            applyActionStep(scene, node, actionDialog.actionStep());
+            return true;
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("编辑节点 - %1").arg(kindText(node->kind())));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *form = new QFormLayout;
+        auto *title = new QLineEdit(node->title(), &dialog);
+        auto *detail = new QPlainTextEdit(node->detail(), &dialog);
+        detail->setMaximumHeight(UiScale::px(90, &dialog));
+        auto *branches = new QLineEdit(node->branches().join(QStringLiteral(" | ")), &dialog);
+        form->addRow(QStringLiteral("名称"), title);
+        form->addRow(node->kind() == NodeKind::Decision ? QStringLiteral("条件") : QStringLiteral("说明/动作"), detail);
+        if (node->kind() != NodeKind::End) {
+            form->addRow(QStringLiteral("出口（用 | 分隔）"), branches);
+        }
+        layout->addLayout(form);
+        auto *hint = new QLabel(QStringLiteral("出口名称未改变的连接会保留；仅移除已不存在出口对应的连接。"), &dialog);
+        hint->setWordWrap(true);
+        hint->setStyleSheet(QStringLiteral("QLabel { color:#666; }"));
+        layout->addWidget(hint);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return false;
+        QStringList newBranches;
+        for (const QString &part : branches->text().split(QLatin1Char('|'))) {
+            const QString value = part.trimmed();
+            if (!value.isEmpty() && !newBranches.contains(value)) newBranches.push_back(value);
+        }
+        const bool branchesChanged = newBranches != node->branches() && node->kind() != NodeKind::End;
+        if (branchesChanged) {
+            const QSet<QString> validBranches(newBranches.begin(), newBranches.end());
+            const QList<FlowEdgeItem *> outgoing = node->edges();
+            for (FlowEdgeItem *edge : outgoing) {
+                if (edge->source() == node && !validBranches.contains(edge->branch())) {
+                    scene->removeEdge(edge);
+                }
+            }
+        }
+        node->setContent(title->text(), detail->toPlainText(), newBranches);
+        return true;
+    };
+    scene->editRequested = [editNode](FlowNodeItem *node) { editNode(node); };
+    scene->quickAddRequested = [scene, editNode](FlowEdgeItem *edge) {
+        FlowNodeItem *node = scene->insertNodeOnEdge(NodeKind::Action, edge);
+        if (!node) return;
+        node->setContent(QStringLiteral("未配置 Action"),
+                         QStringLiteral("双击选择现有 Action"),
+                         {QStringLiteral("下一步")});
+        if (!editNode(node)) scene->removeNodeAndReconnect(node);
+    };
+
+    auto clipboard = std::make_shared<FlowNodeClipboard>();
+    auto selectedNode = [scene]() -> FlowNodeItem * {
+        const QList<QGraphicsItem *> selected = scene->selectedItems();
+        if (selected.size() != 1) return nullptr;
+        return dynamic_cast<FlowNodeItem *>(selected.front());
+    };
+    auto copyNode = [clipboard, selectedNode, showStatus]() -> bool {
+        FlowNodeItem *node = selectedNode();
+        if (!node) {
+            showStatus(QStringLiteral("请先选中一个要复制的节点。"), true);
+            return false;
+        }
+        if (node->kind() == NodeKind::Start || node->kind() == NodeKind::End) {
+            showStatus(QStringLiteral("开始和结束节点不能复制。"), true);
+            return false;
+        }
+        clipboard->valid = true;
+        clipboard->kind = node->kind();
+        clipboard->title = node->title();
+        clipboard->detail = node->detail();
+        clipboard->branches = node->branches();
+        clipboard->actionStep = node->actionStep();
+        showStatus(QStringLiteral("节点已复制，可粘贴到当前节点前面或后面。"), false);
+        return true;
+    };
+    auto pasteNode = [clipboard, selectedNode, scene](bool after) {
+        scene->pasteNode(*clipboard, selectedNode(), after);
+    };
+
+    auto *copyAction = new QAction(QStringLiteral("复制节点"), view);
+    copyAction->setShortcut(QKeySequence::Copy);
+    copyAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(copyAction, &QAction::triggered, this, [copyNode]() { copyNode(); });
+    view->addAction(copyAction);
+
+    auto *pasteAfterAction = new QAction(QStringLiteral("粘贴到后面"), view);
+    pasteAfterAction->setShortcut(QKeySequence::Paste);
+    pasteAfterAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(pasteAfterAction, &QAction::triggered, this, [pasteNode]() { pasteNode(true); });
+    view->addAction(pasteAfterAction);
+
+    auto *pasteBeforeAction = new QAction(QStringLiteral("粘贴到前面"), view);
+    connect(pasteBeforeAction, &QAction::triggered, this, [pasteNode]() { pasteNode(false); });
+
+    auto *editAction = new QAction(QStringLiteral("编辑节点"), view);
+    editAction->setShortcut(QKeySequence(Qt::Key_F2));
+    editAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(editAction, &QAction::triggered, this, [selectedNode, editNode]() {
+        if (FlowNodeItem *node = selectedNode()) editNode(node);
+    });
+    view->addAction(editAction);
+    auto *enterEditAction = new QAction(view);
+    enterEditAction->setShortcut(QKeySequence(Qt::Key_Return));
+    enterEditAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(enterEditAction, &QAction::triggered, this, [selectedNode, editNode]() {
+        if (FlowNodeItem *node = selectedNode()) editNode(node);
+    });
+    view->addAction(enterEditAction);
+
+    auto *deleteAction = new QAction(QStringLiteral("删除节点或连接"), view);
+    deleteAction->setShortcut(QKeySequence::Delete);
+    deleteAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(deleteAction, &QAction::triggered, this, [scene]() { scene->removeSelection(); });
+    view->addAction(deleteAction);
+
+    auto *duplicateAction = new QAction(QStringLiteral("复制到当前节点后面"), view);
+    duplicateAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+D")));
+    duplicateAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(duplicateAction, &QAction::triggered, this, [copyNode, pasteNode]() {
+        if (copyNode()) pasteNode(true);
+    });
+    view->addAction(duplicateAction);
+
+    view->viewport()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(view->viewport(), &QWidget::customContextMenuRequested, this,
+            [scene, view, clipboard, copyAction, editAction, deleteAction,
+             duplicateAction, pasteBeforeAction, pasteAfterAction](const QPoint &pos) {
+        QGraphicsItem *clicked = scene->itemAt(view->mapToScene(pos), view->transform());
+        while (clicked && !dynamic_cast<FlowNodeItem *>(clicked)
+               && !dynamic_cast<FlowEdgeItem *>(clicked)) {
+            clicked = clicked->parentItem();
+        }
+        if (clicked) {
+            scene->clearSelection();
+            clicked->setSelected(true);
+        }
+        auto *node = clicked ? dynamic_cast<FlowNodeItem *>(clicked) : nullptr;
+        const bool ordinaryNode = node && node->kind() != NodeKind::Start
+            && node->kind() != NodeKind::End;
+        copyAction->setEnabled(ordinaryNode);
+        pasteBeforeAction->setEnabled(clipboard->valid && node);
+        pasteAfterAction->setEnabled(clipboard->valid && node);
+        QMenu menu(view);
+        menu.addAction(editAction);
+        menu.addAction(copyAction);
+        menu.addAction(duplicateAction);
+        menu.addSeparator();
+        menu.addAction(pasteBeforeAction);
+        menu.addAction(pasteAfterAction);
+        menu.addSeparator();
+        menu.addAction(deleteAction);
+        menu.exec(view->viewport()->mapToGlobal(pos));
+        copyAction->setEnabled(true);
+        pasteBeforeAction->setEnabled(true);
+        pasteAfterAction->setEnabled(true);
+    });
+
+    connect(addButton, &QPushButton::clicked, this,
+            [scene, kindBox, placementBox, view, editNode, showStatus]() {
+        const NodeKind kind = static_cast<NodeKind>(kindBox->currentData().toInt());
+        FlowNodeItem *selectedNode = nullptr;
+        FlowEdgeItem *selectedEdge = nullptr;
+        int selectedCount = 0;
+        for (QGraphicsItem *item : scene->selectedItems()) {
+            if (auto *node = dynamic_cast<FlowNodeItem *>(item)) {
+                selectedNode = node;
+                ++selectedCount;
+            } else if (auto *edge = dynamic_cast<FlowEdgeItem *>(item)) {
+                selectedEdge = edge;
+                ++selectedCount;
+            }
+        }
+
+        FlowNodeItem *node = nullptr;
+        if (scene->nodes().isEmpty()) {
+            const QPointF center = view->mapToScene(view->viewport()->rect().center());
+            node = scene->addFlowNode(kind, center - QPointF(95, 46));
+        } else if (selectedCount != 1) {
+            showStatus(QStringLiteral("请先选中一个节点或一条连接线，再插入节点。"), true);
+            return;
+        } else if (selectedEdge) {
+            node = scene->insertNodeOnEdge(kind, selectedEdge);
+        } else if (selectedNode) {
+            const bool insertAfter = placementBox->currentData().toBool();
+            QList<FlowEdgeItem *> candidates;
+            for (FlowEdgeItem *edge : scene->edges()) {
+                if ((insertAfter && edge->source() == selectedNode)
+                    || (!insertAfter && edge->target() == selectedNode)) {
+                    candidates.push_back(edge);
+                }
+            }
+            if (candidates.size() == 1) {
+                node = scene->insertNodeOnEdge(kind, candidates.front());
+            } else if (candidates.size() > 1) {
+                showStatus(QStringLiteral("该方向有多条连接，请选中要插入的连接线。"), true);
+                return;
+            } else if (insertAfter) {
+                if (selectedNode->kind() == NodeKind::End || kind == NodeKind::Start) {
+                    showStatus(QStringLiteral("不能在结束节点之后插入，且开始节点不能作为后继节点。"), true);
+                    return;
+                }
+                if (selectedNode->branches().size() != 1) {
+                    showStatus(QStringLiteral("当前节点有多个出口，请先连接目标或选中具体连接线。"), true);
+                    return;
+                }
+                node = scene->addFlowNode(kind, selectedNode->pos() + QPointF(250, 0));
+                if (!scene->connectNodes(selectedNode, node, selectedNode->branches().front())) {
+                    scene->removeNode(node);
+                    return;
+                }
+            } else {
+                if (selectedNode->kind() == NodeKind::Start || kind == NodeKind::End) {
+                    showStatus(QStringLiteral("不能在开始节点之前插入，且结束节点不能作为前置节点。"), true);
+                    return;
+                }
+                node = scene->addFlowNode(kind, selectedNode->pos() - QPointF(250, 0));
+                if (!scene->connectNodes(node, selectedNode, node->branches().value(0))) {
+                    scene->removeNode(node);
+                    return;
+                }
+            }
+        }
+        if (!node) return;
+        if (kind == NodeKind::Action) {
+            node->setContent(QStringLiteral("未配置 Action"),
+                             QStringLiteral("双击选择现有 Action"),
+                             {QStringLiteral("下一步")});
+        }
+        scene->clearSelection();
+        node->setSelected(true);
+        if (kind == NodeKind::Action && !editNode(node)) scene->removeNodeAndReconnect(node);
+    });
+    connect(deleteButton, &QPushButton::clicked, this, [scene]() { scene->removeSelection(); });
+    connect(clearButton, &QPushButton::clicked, this, [this, scene, view]() {
+        if (QMessageBox::question(this, QStringLiteral("清空流程"),
+                QStringLiteral("确定清空当前试验流程吗？")) == QMessageBox::Yes) {
+            scene->createDefaultFlow();
+            view->fitInView(scene->itemsBoundingRect().adjusted(-80, -80, 80, 80),
+                            Qt::KeepAspectRatio);
+        }
+    });
+    connect(sampleButton, &QPushButton::clicked, this, [scene, view]() {
+        scene->reset();
+        FlowNodeItem *start = scene->addFlowNode(NodeKind::Start, QPointF(70, 120));
+        FlowNodeItem *prepare = scene->addFlowNode(NodeKind::Action, QPointF(330, 120));
+        prepare->setContent(QStringLiteral("准备设备"), QStringLiteral("双击选择现有 Action"),
+                            {QStringLiteral("下一步")});
+        FlowNodeItem *decision = scene->addFlowNode(NodeKind::Decision, QPointF(590, 120));
+        decision->setContent(QStringLiteral("条件成立？"), QStringLiteral("读取条件并判断"),
+                             {QStringLiteral("是"), QStringLiteral("否")});
+        FlowNodeItem *work = scene->addFlowNode(NodeKind::Action, QPointF(850, 50));
+        work->setContent(QStringLiteral("执行作业"), QStringLiteral("双击选择现有 Action"),
+                         {QStringLiteral("下一步")});
+        FlowNodeItem *retry = scene->addFlowNode(NodeKind::Action, QPointF(850, 210));
+        retry->setContent(QStringLiteral("未满足时处理"), QStringLiteral("双击选择现有 Action"),
+                          {QStringLiteral("下一步")});
+        FlowNodeItem *merge = scene->addFlowNode(NodeKind::Merge, QPointF(1110, 120));
+        FlowNodeItem *end = scene->addFlowNode(NodeKind::End, QPointF(1370, 120));
+        scene->connectNodes(start, prepare, QStringLiteral("下一步"));
+        scene->connectNodes(prepare, decision, QStringLiteral("下一步"));
+        scene->connectNodes(decision, work, QStringLiteral("是"));
+        scene->connectNodes(decision, retry, QStringLiteral("否"));
+        scene->connectNodes(work, merge, QStringLiteral("下一步"));
+        scene->connectNodes(retry, merge, QStringLiteral("下一步"));
+        scene->connectNodes(merge, end, QStringLiteral("下一步"));
+        view->fitInView(scene->itemsBoundingRect().adjusted(-40, -40, 40, 40), Qt::KeepAspectRatio);
+    });
+
+    connect(validateButton, &QPushButton::clicked, this, [this, scene, showStatus]() {
+        const QList<FlowNodeItem *> nodes = scene->nodes();
+        const QList<FlowEdgeItem *> edges = scene->edges();
+        QStringList errors;
+        QList<FlowNodeItem *> starts;
+        QList<FlowNodeItem *> ends;
+        for (FlowNodeItem *node : nodes) {
+            if (node->kind() == NodeKind::Start) starts.push_back(node);
+            if (node->kind() == NodeKind::End) ends.push_back(node);
+            if (node->kind() == NodeKind::Action && node->actionStep().isEmpty())
+                errors.push_back(QStringLiteral("%1 尚未配置现有 Action").arg(nodeLabel(node)));
+            int incoming = 0;
+            QSet<QString> usedBranches;
+            for (FlowEdgeItem *edge : edges) {
+                if (edge->target() == node) ++incoming;
+                if (edge->source() == node) usedBranches.insert(edge->branch());
+            }
+            if (node->kind() != NodeKind::Start && incoming == 0)
+                errors.push_back(QStringLiteral("%1 没有输入连接").arg(nodeLabel(node)));
+            for (const QString &branch : node->branches()) {
+                if (!usedBranches.contains(branch))
+                    errors.push_back(QStringLiteral("%1 的出口“%2”未连接").arg(nodeLabel(node), branch));
+            }
+            if (node->kind() == NodeKind::Decision && node->branches().size() < 2)
+                errors.push_back(QStringLiteral("%1 至少需要两个判断出口").arg(nodeLabel(node)));
+        }
+        if (starts.size() != 1) errors.prepend(QStringLiteral("流程必须且只能有一个开始节点"));
+        if (ends.isEmpty()) errors.prepend(QStringLiteral("流程至少需要一个结束节点"));
+
+        if (errors.isEmpty() && !starts.isEmpty()) {
+            QSet<FlowNodeItem *> reachable;
+            QList<FlowNodeItem *> pending{starts.front()};
+            while (!pending.isEmpty()) {
+                FlowNodeItem *current = pending.takeFirst();
+                if (reachable.contains(current)) continue;
+                reachable.insert(current);
+                for (FlowEdgeItem *edge : edges) {
+                    if (edge->source() == current && !reachable.contains(edge->target()))
+                        pending.push_back(edge->target());
+                }
+            }
+            for (FlowNodeItem *node : nodes) {
+                if (!reachable.contains(node)) errors.push_back(QStringLiteral("%1 从开始节点不可到达").arg(nodeLabel(node)));
+            }
+        }
+
+        if (errors.isEmpty()) {
+            showStatus(QStringLiteral("流程检查通过：%1 个节点，%2 条连接。此结果仍未写入工程。")
+                           .arg(nodes.size()).arg(edges.size()), false);
+            QMessageBox::information(this, QStringLiteral("流程检查"), QStringLiteral("流程结构检查通过。"));
+        } else {
+            showStatus(QStringLiteral("流程检查发现 %1 个问题。").arg(errors.size()), true);
+            QMessageBox::warning(this, QStringLiteral("流程检查"), errors.join(QLatin1Char('\n')));
+        }
+    });
+
+    auto *closeButtons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    root->addWidget(closeButtons);
+    connect(closeButtons, &QDialogButtonBox::rejected, this, &QDialog::close);
+
+    scene->createDefaultFlow();
+    view->fitInView(scene->itemsBoundingRect().adjusted(-80, -80, 80, 80),
+                    Qt::KeepAspectRatio);
+}

@@ -1,0 +1,295 @@
+#include "workspace/ControlSearchEngine.h"
+
+#include <QMetaType>
+#include <QVariantList>
+#include <QVariantMap>
+
+namespace {
+
+constexpr auto kWidgetTypePath = "$widgetType";
+constexpr auto kWidgetIdPath = "$widgetId";
+constexpr auto kDisplayNamePath = "$displayName";
+
+bool containsText(const QString &value,
+                  const QString &text,
+                  Qt::CaseSensitivity caseSensitivity)
+{
+    return !text.isEmpty() && value.contains(text, caseSensitivity);
+}
+
+bool isLabelKey(const QString &key)
+{
+    const QString normalized = key.trimmed().toLower();
+    return normalized == QStringLiteral("text")
+        || normalized == QStringLiteral("label")
+        || normalized == QStringLiteral("title")
+        || normalized == QStringLiteral("caption")
+        || normalized == QStringLiteral("displaytext")
+        || normalized == QStringLiteral("placeholdertext")
+        || normalized == QStringLiteral("headertext");
+}
+
+bool isValueKey(const QString &key)
+{
+    const QString normalized = key.trimmed().toLower();
+    static const QStringList exactKeys = {
+        QStringLiteral("value"), QStringLiteral("address"),
+        QStringLiteral("segment"), QStringLiteral("deviceid"),
+        QStringLiteral("station"), QStringLiteral("datatype"),
+        QStringLiteral("length"), QStringLiteral("min"),
+        QStringLiteral("max"), QStringLiteral("minimum"),
+        QStringLiteral("maximum"), QStringLiteral("expression"),
+        QStringLiteral("formula"), QStringLiteral("index")
+    };
+    return exactKeys.contains(normalized)
+        || normalized.endsWith(QStringLiteral("value"))
+        || normalized.endsWith(QStringLiteral("address"));
+}
+
+QString pathText(const QList<ControlSearchPathStep> &path)
+{
+    QString result = QStringLiteral("props");
+    for (const ControlSearchPathStep &step : path) {
+        if (step.isListIndex()) {
+            result += QStringLiteral("[%1]").arg(step.listIndex);
+        } else {
+            result += QLatin1Char('.') + step.key;
+        }
+    }
+    return result;
+}
+
+void appendHit(QList<ControlSearchHit> *hits,
+               const ControlSearchPage &page,
+               const WidgetRenderState &state,
+               const QString &fieldPath,
+               const QString &value,
+               const QList<ControlSearchPathStep> &path)
+{
+    ControlSearchHit hit;
+    hit.pageCode = page.uiCode;
+    hit.pageName = page.displayName;
+    hit.widgetId = state.widgetId;
+    hit.widgetType = state.widgetType;
+    hit.fieldPath = fieldPath;
+    hit.value = value;
+    hit.path = path;
+    hits->push_back(hit);
+}
+
+void findPropertyMatches(const QVariant &value,
+                         const QString &leafKey,
+                         QList<ControlSearchPathStep> *path,
+                         const ControlSearchPage &page,
+                         const WidgetRenderState &state,
+                         ControlSearchField field,
+                         const QString &text,
+                         Qt::CaseSensitivity caseSensitivity,
+                         QList<ControlSearchHit> *hits)
+{
+    const int typeId = value.userType();
+    if (typeId == QMetaType::QVariantMap) {
+        const QVariantMap map = value.toMap();
+        for (auto it = map.cbegin(); it != map.cend(); ++it) {
+            path->push_back({it.key(), -1});
+            findPropertyMatches(it.value(), it.key(), path, page, state, field,
+                                text, caseSensitivity, hits);
+            path->removeLast();
+        }
+        return;
+    }
+    if (typeId == QMetaType::QVariantList) {
+        const QVariantList list = value.toList();
+        for (int index = 0; index < list.size(); ++index) {
+            path->push_back({QString(), index});
+            findPropertyMatches(list.at(index), leafKey, path, page, state, field,
+                                text, caseSensitivity, hits);
+            path->removeLast();
+        }
+        return;
+    }
+    if (!value.isValid() || value.isNull()) {
+        return;
+    }
+
+    const bool eligible = field == ControlSearchField::Label
+        ? isLabelKey(leafKey)
+        : isValueKey(leafKey);
+    const QString scalarText = value.toString();
+    if (eligible && containsText(scalarText, text, caseSensitivity)) {
+        appendHit(hits, page, state, pathText(*path), scalarText, *path);
+    }
+}
+
+bool replaceScalar(QVariant *value,
+                   const QString &findText,
+                   const QString &replacement,
+                   Qt::CaseSensitivity caseSensitivity)
+{
+    if (value == nullptr || !value->isValid() || value->isNull()) {
+        return false;
+    }
+    if (value->userType() == QMetaType::QString) {
+        QString text = value->toString();
+        if (!text.contains(findText, caseSensitivity)) {
+            return false;
+        }
+        text.replace(findText, replacement, caseSensitivity);
+        *value = text;
+        return true;
+    }
+    if (value->toString().compare(findText, caseSensitivity) != 0) {
+        return false;
+    }
+    if (value->userType() == QMetaType::Bool) {
+        const QString normalized = replacement.trimmed().toLower();
+        if (normalized == QStringLiteral("true") || normalized == QStringLiteral("1")) {
+            *value = true;
+            return true;
+        }
+        if (normalized == QStringLiteral("false") || normalized == QStringLiteral("0")) {
+            *value = false;
+            return true;
+        }
+        return false;
+    }
+
+    QVariant converted = replacement;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (!converted.convert(value->metaType())) {
+#else
+    if (!converted.convert(value->userType())) {
+#endif
+        return false;
+    }
+    *value = converted;
+    return true;
+}
+
+bool replaceAtPath(QVariant *value,
+                   const QList<ControlSearchPathStep> &path,
+                   int depth,
+                   const QString &findText,
+                   const QString &replacement,
+                   Qt::CaseSensitivity caseSensitivity)
+{
+    if (value == nullptr) {
+        return false;
+    }
+    if (depth >= path.size()) {
+        return replaceScalar(value, findText, replacement, caseSensitivity);
+    }
+
+    const ControlSearchPathStep &step = path.at(depth);
+    if (step.isListIndex()) {
+        if (value->userType() != QMetaType::QVariantList) {
+            return false;
+        }
+        QVariantList list = value->toList();
+        if (step.listIndex < 0 || step.listIndex >= list.size()) {
+            return false;
+        }
+        QVariant child = list.at(step.listIndex);
+        if (!replaceAtPath(&child, path, depth + 1, findText, replacement,
+                           caseSensitivity)) {
+            return false;
+        }
+        list[step.listIndex] = child;
+        *value = list;
+        return true;
+    }
+
+    if (value->userType() != QMetaType::QVariantMap) {
+        return false;
+    }
+    QVariantMap map = value->toMap();
+    if (!map.contains(step.key)) {
+        return false;
+    }
+    QVariant child = map.value(step.key);
+    if (!replaceAtPath(&child, path, depth + 1, findText, replacement,
+                       caseSensitivity)) {
+        return false;
+    }
+    map.insert(step.key, child);
+    *value = map;
+    return true;
+}
+
+} // namespace
+
+QList<ControlSearchHit> findControlMatches(const QList<ControlSearchPage> &pages,
+                                           ControlSearchField field,
+                                           const QString &text,
+                                           Qt::CaseSensitivity caseSensitivity,
+                                           const QString &widgetTypeFilter)
+{
+    QList<ControlSearchHit> hits;
+    if (text.isEmpty()) {
+        return hits;
+    }
+    for (const ControlSearchPage &page : pages) {
+        for (const PageWidgetRecord &record : page.records) {
+            const WidgetRenderState &state = record.state;
+            if (!widgetTypeFilter.isEmpty()
+                && state.widgetType.compare(widgetTypeFilter, Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            if (field == ControlSearchField::Id || field == ControlSearchField::Type) {
+                const bool searchId = field == ControlSearchField::Id;
+                const QString value = searchId ? state.widgetId : state.widgetType;
+                const auto path = searchId ? kWidgetIdPath : kWidgetTypePath;
+                if (containsText(value, text, caseSensitivity)) {
+                    appendHit(&hits, page, state, QString::fromLatin1(path), value,
+                              {{QString::fromLatin1(path), -1}});
+                }
+                continue;
+            }
+            if (field == ControlSearchField::Label
+                && containsText(state.displayName, text, caseSensitivity)) {
+                appendHit(&hits, page, state, QString::fromLatin1(kDisplayNamePath),
+                          state.displayName,
+                          {{QString::fromLatin1(kDisplayNamePath), -1}});
+            }
+            QList<ControlSearchPathStep> path;
+            findPropertyMatches(state.props, QString(), &path, page, state, field,
+                                text, caseSensitivity, &hits);
+        }
+    }
+    return hits;
+}
+
+bool replaceControlSearchHit(QVector<PageWidgetRecord> *records,
+                             const ControlSearchHit &hit,
+                             const QString &findText,
+                             const QString &replacement,
+                             Qt::CaseSensitivity caseSensitivity)
+{
+    if (records == nullptr || hit.path.isEmpty()
+        || hit.path.first().key == QString::fromLatin1(kWidgetIdPath)
+        || hit.path.first().key == QString::fromLatin1(kWidgetTypePath)) {
+        return false;
+    }
+    for (PageWidgetRecord &record : *records) {
+        if (record.state.widgetId != hit.widgetId) {
+            continue;
+        }
+        if (hit.path.first().key == QString::fromLatin1(kDisplayNamePath)) {
+            QVariant displayName = record.state.displayName;
+            if (!replaceScalar(&displayName, findText, replacement, caseSensitivity)) {
+                return false;
+            }
+            record.state.displayName = displayName.toString();
+            return true;
+        }
+        QVariant props = record.state.props;
+        if (!replaceAtPath(&props, hit.path, 0, findText, replacement,
+                           caseSensitivity)) {
+            return false;
+        }
+        record.state.props = props.toMap();
+        normalizeWidgetRuntimeState(record.state);
+        return true;
+    }
+    return false;
+}

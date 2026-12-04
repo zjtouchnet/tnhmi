@@ -1,0 +1,908 @@
+#include "database/DesignerSQLiteDatabase.h"
+#include "workspace/SiteSettingsRepository.h"
+#include "workspace/SiteSettingsTypes.h"
+#include "common/ProjectPassword.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QTemporaryDir>
+#include <QTextCodec>
+#include <QStringList>
+#include <QVariant>
+
+#include <iostream>
+
+namespace {
+
+bool expectTrue(bool condition, const char *message)
+{
+    if (condition) {
+        return true;
+    }
+    std::cerr << message << "\n";
+    return false;
+}
+
+bool expectEqual(const QString &actual, const QString &expected, const char *label)
+{
+    if (actual == expected) {
+        return true;
+    }
+    std::cerr << label << " failed: expected [" << expected.toStdString()
+              << "] got [" << actual.toStdString() << "]\n";
+    return false;
+}
+
+QString utf8Text(const char *bytes)
+{
+    return QString::fromUtf8(bytes);
+}
+
+QByteArray gbkBytes(const QString &text)
+{
+    QTextCodec *codec = QTextCodec::codecForName("GBK");
+    return codec == nullptr ? text.toLocal8Bit() : codec->fromUnicode(text);
+}
+
+QString hexText(const QByteArray &bytes)
+{
+    return QString::fromLatin1(bytes.toHex().toUpper());
+}
+
+bool prepareDatabase(const QString &databasePath, QString *errorMessage)
+{
+    if (!openDesignerSQLiteDatabase(databasePath, false, errorMessage)) return false;
+    DesignerSqlQuery query;
+    const bool success = query.exec(QStringLiteral(
+                "CREATE TABLE site_sys_setting_l ("
+                "set_id INTEGER PRIMARY KEY, "
+                "site_id TEXT, "
+                "set_name TEXT, "
+                "set_value TEXT, "
+                "default_value TEXT, "
+                "description TEXT, "
+                "group_id INTEGER, "
+                "is_local INTEGER, "
+                "group_name TEXT)"));
+    if (!success && errorMessage != nullptr) *errorMessage = query.lastError().text();
+    closeDesignerSQLiteDatabase();
+    return success;
+}
+
+bool querySettingField(const QString &databasePath,
+                       const QString &setName,
+                       const QString &fieldName,
+                       QString *value,
+                       QString *errorMessage)
+{
+    if (!openDesignerSQLiteDatabase(databasePath, true, errorMessage)) return false;
+        DesignerSqlQuery query;
+        query.prepare(QStringLiteral("SELECT %1 FROM site_sys_setting_l WHERE set_name = ? ORDER BY rowid DESC LIMIT 1")
+                          .arg(fieldName));
+        query.bindValue(0, setName);
+        if (!query.exec()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = query.lastError().text();
+            }
+            closeDesignerSQLiteDatabase();
+            return false;
+        }
+        if (!query.next()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("query returned no rows");
+            }
+            closeDesignerSQLiteDatabase();
+            return false;
+        }
+        if (value != nullptr) {
+            *value = QString::fromUtf8(query.value(0).toByteArray());
+        }
+    closeDesignerSQLiteDatabase();
+    return true;
+}
+
+int querySettingCount(const QString &databasePath, QString *errorMessage)
+{
+    if (!openDesignerSQLiteDatabase(databasePath, true, errorMessage)) return -1;
+        DesignerSqlQuery query;
+        if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM site_sys_setting_l"))) {
+            if (errorMessage != nullptr) {
+                *errorMessage = query.lastError().text();
+            }
+            closeDesignerSQLiteDatabase();
+            return -1;
+        }
+        if (!query.next()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("count query returned no rows");
+            }
+            closeDesignerSQLiteDatabase();
+            return -1;
+        }
+        const int count = query.value(0).toInt();
+    closeDesignerSQLiteDatabase();
+    return count;
+}
+
+bool updateSettingValueAsTextBytes(const QString &databasePath,
+                                   const QString &setName,
+                                   const QByteArray &bytes,
+                                   QString *errorMessage)
+{
+    if (!openDesignerSQLiteDatabase(databasePath, false, errorMessage)) return false;
+        DesignerSqlQuery query;
+        const QString sql = QStringLiteral("UPDATE site_sys_setting_l SET set_value = CAST(X'%1' AS TEXT) WHERE set_name = ?")
+                                .arg(hexText(bytes));
+        query.prepare(sql);
+        query.bindValue(0, setName);
+        if (!query.exec()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = query.lastError().text();
+            }
+            closeDesignerSQLiteDatabase();
+            return false;
+        }
+    closeDesignerSQLiteDatabase();
+    return true;
+}
+
+bool verifySourceProjectStorage(const QString &directoryPath)
+{
+    const QString sourceProjectPath =
+        QDir(directoryPath).filePath(QStringLiteral("site-settings.tnp"));
+    const QJsonObject eventMarker{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("customEventTypes"), QJsonArray{}},
+        {QStringLiteral("customSubEventTypes"), QJsonArray{}},
+        {QStringLiteral("events"),
+         QJsonArray{QJsonObject{{QStringLiteral("eventId"),
+                                QStringLiteral("preserved-event")}}}},
+        {QStringLiteral("settings"),
+         QJsonObject{{QStringLiteral("history"), QJsonObject{}},
+                     {QStringLiteral("presentation"), QJsonObject{}}}},
+    };
+    const QJsonArray recipeMarker{
+        QJsonObject{{QStringLiteral("recipeId"),
+                     QStringLiteral("preserved-recipe")}}};
+    const QJsonObject historyMarker{
+        {QStringLiteral("groups"),
+         QJsonArray{QJsonObject{{QStringLiteral("groupId"),
+                                QStringLiteral("preserved-history")}}}},
+    };
+    const QJsonObject initialRoot{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("settings"),
+         QJsonObject{{QStringLiteral("customSetting"),
+                      QStringLiteral("preserved-setting")}}},
+        {QStringLiteral("history"), historyMarker},
+        {QStringLiteral("events"), eventMarker},
+        {QStringLiteral("recipes"), recipeMarker},
+    };
+    QFile file(sourceProjectPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+        || file.write(QJsonDocument(initialRoot).toJson(QJsonDocument::Indented))
+               < 0) {
+        std::cerr << "failed to create project.tnp fixture\n";
+        return false;
+    }
+    file.close();
+
+    SiteSettingsRepository repository(sourceProjectPath);
+    SiteSettingsValueMap settings;
+    QString errorMessage;
+    bool ok = expectTrue(repository.load(&settings, &errorMessage),
+                         errorMessage.toStdString().c_str());
+    ok &= expectEqual(settings.value(QStringLiteral("sys_name")),
+                      QString(),
+                      "project.tnp default sys_name");
+    settings.insert(QStringLiteral("sys_name"),
+                    QStringLiteral("Unified Source Project"));
+
+    ModbusServerMapping mapping;
+    mapping.mappingId = 7;
+    mapping.enabled = true;
+    mapping.modbusArea = QStringLiteral("4x");
+    mapping.modbusStart = 42;
+    mapping.targetDeviceId = QStringLiteral("modbus_tcp_001");
+    mapping.targetSegment = QStringLiteral("4x");
+    mapping.targetAddress = QStringLiteral("10");
+    mapping.size = 4;
+    const QJsonArray globalTimers{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("timer-source-1")},
+                    {QStringLiteral("name"), QStringLiteral("Source Timer")},
+                    {QStringLiteral("enabled"), true},
+                    {QStringLiteral("timer"),
+                     QJsonObject{{QStringLiteral("scope"), QStringLiteral("global")},
+                                 {QStringLiteral("mode"), QStringLiteral("onDelay")}}}}
+    };
+    ok &= expectTrue(repository.save(
+                         settings, ModbusServerMappingList{mapping}, globalTimers,
+                         &errorMessage),
+                     errorMessage.toStdString().c_str());
+
+    QFile savedFile(sourceProjectPath);
+    if (!expectTrue(savedFile.open(QIODevice::ReadOnly),
+                    "saved project.tnp should be readable")) {
+        return false;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument savedDocument =
+        QJsonDocument::fromJson(savedFile.readAll(), &parseError);
+    savedFile.close();
+    ok &= expectTrue(parseError.error == QJsonParseError::NoError
+                         && savedDocument.isObject(),
+                     "saved project.tnp should be valid JSON");
+    const QJsonObject savedRoot = savedDocument.object();
+    ok &= expectTrue(savedRoot.value(QStringLiteral("events")).toObject()
+                             == eventMarker,
+                     "site settings save must preserve events");
+    ok &= expectTrue(savedRoot.value(QStringLiteral("history")).toObject()
+                             == historyMarker,
+                     "site settings save must preserve history");
+    ok &= expectTrue(savedRoot.value(QStringLiteral("recipes")).toArray()
+                             == recipeMarker,
+                     "site settings save must preserve recipes");
+    const QJsonObject savedSettings =
+        savedRoot.value(QStringLiteral("settings")).toObject();
+    ok &= expectEqual(savedSettings.value(QStringLiteral("customSetting"))
+                          .toString(),
+                      QStringLiteral("preserved-setting"),
+                      "unrelated project setting");
+    ok &= expectEqual(savedSettings.value(QStringLiteral("site"))
+                          .toObject()
+                          .value(QStringLiteral("sys_name"))
+                          .toString(),
+                      QStringLiteral("Unified Source Project"),
+                      "project.tnp site sys_name");
+    ok &= expectEqual(
+        QString::number(savedSettings
+                            .value(QStringLiteral("modbusServerMappings"))
+                            .toArray()
+                            .at(0)
+                            .toObject()
+                            .value(QStringLiteral("modbusStart"))
+                            .toInt()),
+        QStringLiteral("42"),
+        "project.tnp Modbus start");
+    ok &= expectTrue(savedSettings.value(QStringLiteral("globalTimers")).toArray()
+                             == globalTimers,
+                     "project.tnp global timers should be stored in project settings");
+
+    SiteSettingsValueMap reloadedSettings;
+    ModbusServerMappingList reloadedMappings;
+    QJsonArray reloadedTimers;
+    bool globalTimerSettingPresent = false;
+    ok &= expectTrue(repository.load(&reloadedSettings, &errorMessage),
+                     errorMessage.toStdString().c_str());
+    ok &= expectTrue(repository.loadModbusMappings(
+                         &reloadedMappings, &errorMessage),
+                     errorMessage.toStdString().c_str());
+    ok &= expectTrue(repository.loadGlobalTimers(
+                         &reloadedTimers, &globalTimerSettingPresent, &errorMessage),
+                     errorMessage.toStdString().c_str());
+    ok &= expectEqual(reloadedSettings.value(QStringLiteral("sys_name")),
+                      QStringLiteral("Unified Source Project"),
+                      "project.tnp reloaded sys_name");
+    ok &= expectTrue(reloadedMappings.size() == 1
+                         && reloadedMappings.constFirst().mappingId == 7
+                         && reloadedMappings.constFirst().modbusStart == 42
+                         && reloadedMappings.constFirst().targetDeviceId
+                                == QStringLiteral("modbus_tcp_001"),
+                     "project.tnp Modbus mapping should round-trip");
+    ok &= expectTrue(globalTimerSettingPresent && reloadedTimers == globalTimers,
+                     "project.tnp global timers should round-trip");
+    return ok;
+}
+
+}  // namespace
+
+int main(int argc, char *argv[])
+{
+    QCoreApplication app(argc, argv);
+
+    QTemporaryDir tempDir;
+    if (!expectTrue(tempDir.isValid(), "temporary directory should be available")) {
+        return 1;
+    }
+
+    const QString databasePath = QDir(tempDir.path()).filePath(QStringLiteral("site_settings_test.db"));
+    QString errorMessage;
+    if (!expectTrue(prepareDatabase(databasePath, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+
+    SiteSettingsRepository repository(databasePath);
+    SiteSettingsValueMap settings;
+    if (!expectTrue(repository.load(&settings, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+
+    bool ok = true;
+    const QVector<SiteSettingDefinition> definitions = siteSettingDefinitions();
+    ok &= expectEqual(QString::number(settings.size()), QString::number(definitions.size()), "definition count");
+    ok &= expectEqual(settings.value(QStringLiteral("project_version")), QStringLiteral("1.0.0"),
+                      "project_version default");
+    ok &= expectEqual(settings.value(QStringLiteral("dc_loc_id")), QStringLiteral("1001"),
+                      "dc_loc_id default");
+    ok &= expectEqual(settings.value(QStringLiteral("current_lang")), QStringLiteral("cn"), "current_lang");
+    ok &= expectEqual(settings.value(QStringLiteral("auth_mode")), siteSettingAuthModePassword(), "auth_mode");
+    ok &= expectEqual(settings.value(QStringLiteral("rfid_type")), QStringLiteral("default"),
+                      "rfid_type default");
+    ok &= expectEqual(settings.value(QStringLiteral("sys_logo")), QString(), "sys_logo default");
+    ok &= expectEqual(settings.value(QStringLiteral("sys_logo_icon")), QString(), "sys_logo_icon default");
+    ok &= expectEqual(settings.value(QStringLiteral("sys_log_level")), QStringLiteral("info"), "sys_log_level default");
+    ok &= expectEqual(settings.value(QStringLiteral("sys_runtime_home_mode")), QStringLiteral("empty"),
+                      "runtime home style default");
+    ok &= expectEqual(settings.value(QStringLiteral("remote_db_enabled")), QStringLiteral("0"),
+                      "remote database should be disabled by default");
+    ok &= expectEqual(settings.value(QStringLiteral("remote_db_collection_report_enabled")),
+                      QStringLiteral("0"), "TCE acquisition reporting should be disabled by default");
+    ok &= expectEqual(settings.value(QStringLiteral("remote_db_single_machine_mode")),
+                      QStringLiteral("1"), "TCE single-machine mode should be enabled by default");
+    ok &= expectEqual(settings.value(QStringLiteral("remote_db_server")), QStringLiteral("127.0.0.1"),
+                      "remote database server default");
+    ok &= expectEqual(settings.value(QStringLiteral("remote_db_api_key")), QString(),
+                      "remote database API key default");
+    ok &= expectEqual(settings.value(QStringLiteral("remote_db_port")), QStringLiteral("9842"),
+                      "remote database port default");
+    ok &= expectEqual(settings.value(QStringLiteral("external_http_enabled")),
+                      QStringLiteral("0"), "external HTTP should be disabled by default");
+    ok &= expectEqual(settings.value(QStringLiteral("external_http_default_path")),
+                      QStringLiteral("/action/test"), "external HTTP default path");
+    ok &= expectEqual(settings.value(QStringLiteral("external_http_success_codes")),
+                      QStringLiteral("200-299"), "external HTTP success codes");
+    ok &= expectEqual(settings.value(QStringLiteral("mqtt_report_enabled")), QStringLiteral("0"),
+                      "MQTT reporting should be disabled by default");
+    ok &= expectEqual(settings.value(QStringLiteral("mqtt_report_host")), QStringLiteral("127.0.0.1"),
+                      "MQTT reporting address default");
+    ok &= expectEqual(settings.value(QStringLiteral("mqtt_report_port")), QStringLiteral("1883"),
+                      "MQTT reporting port default");
+    ok &= expectEqual(settings.value(QStringLiteral("mqtt_report_format_json")), QString(),
+                      "MQTT reporting format default");
+    ok &= expectEqual(settings.value(QStringLiteral("http_report_method")), QStringLiteral("POST"),
+                      "HTTP reporting method default");
+    ok &= expectEqual(settings.value(QStringLiteral("http_report_host")), QStringLiteral("127.0.0.1"),
+                      "HTTP reporting address default");
+    ok &= expectEqual(settings.value(QStringLiteral("http_report_timeout_ms")), QStringLiteral("3000"),
+                      "HTTP reporting timeout default");
+    ok &= expectEqual(settings.value(QStringLiteral("rabbitmq_report_port")), QStringLiteral("5672"),
+                      "RabbitMQ reporting port default");
+    ok &= expectEqual(settings.value(QStringLiteral("rabbitmq_report_host")), QStringLiteral("127.0.0.1"),
+                      "RabbitMQ reporting address default");
+    ok &= expectEqual(settings.value(QStringLiteral("rabbitmq_report_exchange")), QString(),
+                      "RabbitMQ exchange default");
+    ok &= expectEqual(settings.value(QStringLiteral("rabbitmq_report_routing_key")), QString(),
+                      "RabbitMQ routing key default");
+    ok &= expectEqual(settings.value(QStringLiteral("redis_report_port")), QStringLiteral("6379"),
+                      "Redis reporting port default");
+    ok &= expectEqual(settings.value(QStringLiteral("redis_report_host")), QStringLiteral("127.0.0.1"),
+                      "Redis reporting address default");
+    ok &= expectEqual(settings.value(QStringLiteral("data_save_directory")), QStringLiteral("data"),
+                      "data save directory default");
+    ok &= expectEqual(settings.value(QStringLiteral("data_storage_enabled")), QStringLiteral("1"),
+                      "data storage enabled default");
+    ok &= expectEqual(settings.value(QStringLiteral("data_retention_days")), QStringLiteral("30"),
+                      "data retention days default");
+    ok &= expectEqual(settings.value(QStringLiteral("data_storage_commit_seconds")), QStringLiteral("3"),
+                      "data storage commit interval default");
+    ok &= expectEqual(settings.value(QStringLiteral("data_min_free_disk_percent")), QStringLiteral("5"),
+                      "data minimum free disk default");
+    ok &= expectEqual(settings.value(QStringLiteral("hmi_model")),
+                      QStringLiteral("TS156"), "hmi_model default");
+    ok &= expectEqual(settings.value(QStringLiteral("hmi_orientation")), QStringLiteral("landscape"),
+                      "hmi_orientation default");
+    ok &= expectEqual(settings.value(QStringLiteral("hmi_station_id")), QStringLiteral("1"),
+                      "hmi_station_id default");
+    ok &= expectEqual(settings.value(QStringLiteral("ntp_enabled")), QStringLiteral("0"),
+                      "NTP should be disabled by default");
+    ok &= expectEqual(settings.value(QStringLiteral("ntp_server_address")),
+                      QStringLiteral("ntp.aliyun.com"),
+                      "NTP default server");
+    ok &= expectEqual(settings.value(QStringLiteral("ntp_interval_sec")),
+                      QStringLiteral("21600"),
+                      "NTP default interval");
+    ok &= expectEqual(settings.value(QStringLiteral("timezone_name")),
+                      defaultProjectTimeZoneName(),
+                      "new projects should capture the designer operating-system time zone");
+    ok &= expectEqual(settings.value(QStringLiteral("hmi_modbus_tcp_port")), QStringLiteral("502"),
+                      "hmi_modbus_tcp_port default");
+    ok &= expectEqual(settings.value(QStringLiteral("enable_ice")), QStringLiteral("0"),
+                      "TCE protocol default");
+    ok &= expectEqual(settings.value(QStringLiteral("hmi_communication_delay_seconds")), QStringLiteral("1"),
+                      "communication delay default");
+    ok &= expectEqual(settings.value(QStringLiteral("sys_auto_logout_timeout_minutes")), QStringLiteral("10"),
+                      "auto logout timeout default");
+    bool pagePrinterSectionFound = false;
+    bool barcodePrinterSectionFound = false;
+    bool legacyPrinterSettingFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        pagePrinterSectionFound = pagePrinterSectionFound
+            || definition.sectionName == siteSettingSectionPagePrinter();
+        barcodePrinterSectionFound = barcodePrinterSectionFound
+            || definition.sectionName == siteSettingSectionBarcodePrinter();
+        legacyPrinterSettingFound = legacyPrinterSettingFound
+            || definition.setName.startsWith(QStringLiteral("printer_"));
+    }
+    ok &= expectTrue(!pagePrinterSectionFound && !barcodePrinterSectionFound
+                         && !legacyPrinterSettingFound,
+                     "physical printer settings should be runtime-local, not project settings");
+    ok &= expectEqual(
+        barcodePrinterModelValuesForManufacturer(QStringLiteral("zebra")).value(0),
+        QStringLiteral("zebra_zd_zt"),
+        "barcode printer manufacturer should filter model families");
+    ok &= expectEqual(
+        recommendedBarcodeLanguageForModel(QStringLiteral("zebra_zd_zt")),
+        QStringLiteral("zpl"),
+        "barcode printer model should recommend its command language");
+    ok &= expectEqual(
+        barcodePrinterModelValuesForManufacturer(QStringLiteral("hprt")).value(0),
+        QStringLiteral("hprt_ht_hd_sl"),
+        "Chinese label printer manufacturers should filter model families");
+    ok &= expectEqual(
+        recommendedBarcodeLanguageForModel(QStringLiteral("xprinter_xp_b_d")),
+        QStringLiteral("tspl"),
+        "Chinese label printer models should recommend compatible emulation");
+    ok &= expectEqual(settings.value(QStringLiteral("virtual_serial_tcp_port")), QStringLiteral("2000"),
+                      "virtual_serial_tcp_port default");
+    SiteSettingDefinition centerPortDefinition;
+    bool centerPortDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("cent_port")) {
+            centerPortDefinition = definition;
+            centerPortDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(centerPortDefinitionFound, "center port definition should exist");
+    if (centerPortDefinitionFound) {
+        ok &= expectTrue(centerPortDefinition.groupName == siteSettingGroupHmiProperties(),
+                         "center port should be configured on the HMI properties page");
+        ok &= expectTrue(centerPortDefinition.sectionName == siteSettingSectionHmiDevice(),
+                         "center port should be configured with the HMI device");
+    }
+    SiteSettingDefinition hmiStationDefinition;
+    bool hmiStationDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("hmi_station_id")) {
+            hmiStationDefinition = definition;
+            hmiStationDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(hmiStationDefinitionFound, "HMI station definition should exist");
+    if (hmiStationDefinitionFound) {
+        ok &= expectTrue(hmiStationDefinition.editorKind == SiteSettingEditorKind::Combo,
+                         "HMI station should use a combo editor");
+        ok &= expectEqual(QString::number(hmiStationDefinition.options.size()), QStringLiteral("255"),
+                          "HMI station option count");
+        ok &= expectEqual(hmiStationDefinition.options.front().value, QStringLiteral("0"),
+                          "HMI station first option");
+        ok &= expectEqual(hmiStationDefinition.options.back().value, QStringLiteral("254"),
+                          "HMI station last option");
+    }
+    SiteSettingDefinition ntpIntervalDefinition;
+    bool ntpIntervalDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("ntp_interval_sec")) {
+            ntpIntervalDefinition = definition;
+            ntpIntervalDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(ntpIntervalDefinitionFound, "NTP interval definition should exist");
+    if (ntpIntervalDefinitionFound) {
+        ok &= expectTrue(
+            ntpIntervalDefinition.groupName == siteSettingGroupHmiProperties()
+                && ntpIntervalDefinition.sectionName == siteSettingSectionTimeSync(),
+            "NTP interval should be in the HMI NTP section");
+        ok &= expectTrue(ntpIntervalDefinition.minimumValue == 3600
+                             && ntpIntervalDefinition.maximumValue == 86400,
+                         "NTP interval should be limited to 3600-86400 seconds");
+    }
+    SiteSettingDefinition hmiModelDefinition;
+    bool hmiModelDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("hmi_model")) {
+            hmiModelDefinition = definition;
+            hmiModelDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(hmiModelDefinitionFound, "HMI model definition should exist");
+    if (hmiModelDefinitionFound) {
+        ok &= expectTrue(hmiModelDefinition.editorKind == SiteSettingEditorKind::Combo,
+                         "HMI model should use a combo editor");
+        ok &= expectEqual(QString::number(hmiModelDefinition.options.size()), QStringLiteral("4"),
+                          "HMI model option count");
+        ok &= expectEqual(hmiModelDefinition.options.front().value, QStringLiteral("TS070"),
+                          "HMI model first option");
+        ok &= expectEqual(hmiModelDefinition.options.at(1).value, QStringLiteral("TS101"),
+                          "HMI model second option");
+        ok &= expectEqual(hmiModelDefinition.options.at(2).value, QStringLiteral("TS156"),
+                          "HMI model third option");
+        ok &= expectEqual(hmiModelDefinition.options.back().value, QStringLiteral("TS170"),
+                          "HMI model last option");
+    }
+    ok &= expectTrue(hmiModelDefaultResolution(QStringLiteral("TS070")) == QSize(1280, 800),
+                     "TS070 HMI model should resolve its screen size");
+    ok &= expectTrue(hmiModelDefaultResolution(QStringLiteral("TS101")) == QSize(1280, 800),
+                     "TS101 HMI model should resolve its screen size");
+    ok &= expectTrue(hmiModelDefaultResolution(QStringLiteral("TS156")) == QSize(1920, 1080),
+                     "TS156 HMI model should resolve its screen size");
+    ok &= expectTrue(hmiModelDefaultResolution(QStringLiteral("TS170")) == QSize(1280, 1024),
+                     "TS170 HMI model should resolve its screen size");
+    ok &= expectTrue(hmiModelDefaultResolution(QStringLiteral("legacy")) == QSize(1280, 800),
+                     "unknown HMI model should use the current base screen size");
+    SiteSettingsValueMap portraitHmiSettings = {
+        {QStringLiteral("hmi_model"), QStringLiteral("TS156")},
+        {QStringLiteral("hmi_orientation"), QStringLiteral("portrait")}
+    };
+    ok &= expectTrue(hmiDefaultPageSize(portraitHmiSettings) == QSize(1080, 1920),
+                     "portrait HMI should transpose the model resolution");
+    ok &= expectTrue(hmiDefaultPageSize({}) == QSize(1920, 1080),
+                     "missing HMI settings should use the default model resolution");
+    SiteSettingDefinition homeModeDefinition;
+    bool homeModeDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("sys_runtime_home_mode")) {
+            homeModeDefinition = definition;
+            homeModeDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(homeModeDefinitionFound, "runtime home style definition should exist");
+    if (homeModeDefinitionFound) {
+        ok &= expectTrue(homeModeDefinition.editorKind == SiteSettingEditorKind::Combo,
+                         "runtime home style should use a combo editor");
+        const QStringList homeModeValues = [&homeModeDefinition]() {
+            QStringList values;
+            for (const SiteSettingOption &option : homeModeDefinition.options) {
+                values.push_back(option.value);
+            }
+            return values;
+        }();
+        ok &= expectEqual(homeModeValues.join(QStringLiteral(",")),
+                          QStringLiteral("empty,single,pad,flow"),
+                          "runtime home style options");
+    }
+    ok &= expectEqual(QString::number(querySettingCount(databasePath, &errorMessage)),
+                      QString::number(definitions.size()),
+                      "inserted row count");
+
+    QString groupName;
+    if (!expectTrue(querySettingField(databasePath,
+                                      QStringLiteral("current_lang"),
+                                      QStringLiteral("group_name"),
+                                      &groupName,
+                                      &errorMessage),
+                    errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+    ok &= expectEqual(groupName, siteSettingGroupSiteBasics(), "current_lang group_name");
+
+    SiteSettingDefinition currentLanguageDefinition;
+    bool currentLanguageDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("current_lang")) {
+            currentLanguageDefinition = definition;
+            currentLanguageDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(currentLanguageDefinitionFound, "current language definition should exist");
+    if (currentLanguageDefinitionFound) {
+        QStringList languageIds;
+        for (const SiteSettingOption &option : currentLanguageDefinition.options) {
+            languageIds.push_back(option.value);
+        }
+        ok &= expectEqual(languageIds.join(QStringLiteral(",")),
+                          QStringLiteral("cn,en,tw,jp,kr,de,fr,es,ru,pt,ar,it,tr,vi,id,th"),
+                          "project language options should match page translation");
+        ok &= expectEqual(projectLanguageNativeDisplayName(QStringLiteral("es")),
+                          projectLanguageUtf16(u"Espa\u00F1ol"),
+                          "Spanish language should use its native display name");
+        ok &= expectEqual(projectLanguageNativeDisplayName(QStringLiteral("jp")),
+                          projectLanguageUtf16(u"\u65E5\u672C\u8A9E"),
+                          "Japanese language should use its native display name");
+        ok &= expectEqual(projectLanguageNativeDisplayName(QStringLiteral("kr")),
+                          projectLanguageUtf16(u"\uD55C\uAD6D\uC5B4"),
+                          "Korean language should use its native display name");
+        ok &= expectEqual(projectLanguageNativeDisplayName(QStringLiteral("ar")),
+                          projectLanguageUtf16(u"\u0627\u0644\u0639\u0631\u0628\u064A\u0629"),
+                          "Arabic language should use its native display name");
+        ok &= expectEqual(projectLanguageNativeDisplayName(QStringLiteral("id")),
+                          QStringLiteral("Bahasa Indonesia"),
+                          "Indonesian language should use its native display name");
+        ok &= expectEqual(projectLanguageNativeDisplayName(QStringLiteral("th")),
+                          projectLanguageUtf16(u"\u0E44\u0E17\u0E22"),
+                          "Thai language should use its native display name");
+    }
+
+    SiteSettingDefinition remotePortDefinition;
+    bool remotePortDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("remote_db_port")) {
+            remotePortDefinition = definition;
+            remotePortDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(remotePortDefinitionFound, "remote database port definition should exist");
+    if (remotePortDefinitionFound) {
+        ok &= expectTrue(remotePortDefinition.groupName == siteSettingGroupExternalInterfaces(),
+                         "remote database should be configured on the external interfaces page");
+        ok &= expectTrue(remotePortDefinition.editorKind == SiteSettingEditorKind::Port,
+                         "remote database port should use the port editor");
+    }
+    SiteSettingDefinition httpEnabledDefinition;
+    SiteSettingDefinition httpPasswordDefinition;
+    bool httpEnabledDefinitionFound = false;
+    bool httpPasswordDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("external_http_enabled")) {
+            httpEnabledDefinition = definition;
+            httpEnabledDefinitionFound = true;
+        } else if (definition.setName == QStringLiteral("external_http_password")) {
+            httpPasswordDefinition = definition;
+            httpPasswordDefinitionFound = true;
+        }
+    }
+    ok &= expectTrue(httpEnabledDefinitionFound,
+                     "external HTTP enabled definition should exist");
+    ok &= expectTrue(httpPasswordDefinitionFound,
+                     "external HTTP password definition should exist");
+    if (httpEnabledDefinitionFound) {
+        ok &= expectTrue(
+            httpEnabledDefinition.groupName == siteSettingGroupExternalInterfaces()
+                && httpEnabledDefinition.sectionName == siteSettingSectionHttpInterface()
+                && httpEnabledDefinition.editorKind == SiteSettingEditorKind::CheckBox,
+            "external HTTP switch should be on the HTTP interface section");
+    }
+    if (httpPasswordDefinitionFound) {
+        ok &= expectTrue(
+            httpPasswordDefinition.editorKind == SiteSettingEditorKind::Password,
+            "external HTTP password should use a masked editor");
+    }
+
+    SiteSettingDefinition communicationDelayDefinition;
+    bool communicationDelayDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("hmi_communication_delay_seconds")) {
+            communicationDelayDefinition = definition;
+            communicationDelayDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(communicationDelayDefinitionFound, "communication delay definition should exist");
+    if (communicationDelayDefinitionFound) {
+        ok &= expectTrue(communicationDelayDefinition.groupName == siteSettingGroupSiteBasics(),
+                         "communication delay should be configured on the system page");
+        ok &= expectTrue(communicationDelayDefinition.editorKind == SiteSettingEditorKind::Combo,
+                         "communication delay should use a combo editor");
+        ok &= expectEqual(QString::number(communicationDelayDefinition.options.size()), QStringLiteral("120"),
+                          "communication delay option count");
+        ok &= expectEqual(communicationDelayDefinition.options.front().value, QStringLiteral("1"),
+                          "communication delay first option");
+        ok &= expectEqual(communicationDelayDefinition.options.back().value, QStringLiteral("120"),
+                          "communication delay last option");
+    }
+
+    const SiteSettingDefinition *rfidTypeDefinition =
+        findSiteSettingDefinition(QStringLiteral("rfid_type"));
+    ok &= expectTrue(rfidTypeDefinition != nullptr, "RFID type definition should exist");
+    if (rfidTypeDefinition != nullptr) {
+        ok &= expectTrue(rfidTypeDefinition->editorKind == SiteSettingEditorKind::Combo,
+                         "RFID type should use a combo editor");
+        ok &= expectEqual(QString::number(rfidTypeDefinition->options.size()), QStringLiteral("6"),
+                          "RFID type option count");
+        ok &= expectEqual(rfidTypeDefinition->options.front().value, QStringLiteral("default"),
+                          "RFID type default option");
+        ok &= expectEqual(rfidTypeDefinition->options.back().value, QStringLiteral("com_DK16CD"),
+                          "RFID type DK16CD option");
+    }
+
+    SiteSettingDefinition autoLogoutTimeoutDefinition;
+    bool autoLogoutTimeoutDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("sys_auto_logout_timeout_minutes")) {
+            autoLogoutTimeoutDefinition = definition;
+            autoLogoutTimeoutDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(autoLogoutTimeoutDefinitionFound, "auto logout timeout definition should exist");
+    if (autoLogoutTimeoutDefinitionFound) {
+        ok &= expectEqual(QString::number(autoLogoutTimeoutDefinition.options.size()), QStringLiteral("254"),
+                          "auto logout timeout option count");
+        ok &= expectEqual(autoLogoutTimeoutDefinition.options.front().value, QStringLiteral("1"),
+                          "auto logout timeout first option");
+        ok &= expectEqual(autoLogoutTimeoutDefinition.options.back().value, QStringLiteral("254"),
+                          "auto logout timeout last option");
+    }
+
+    SiteSettingDefinition dataDiskDefinition;
+    bool dataDiskDefinitionFound = false;
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("data_min_free_disk_percent")) {
+            dataDiskDefinition = definition;
+            dataDiskDefinitionFound = true;
+            break;
+        }
+    }
+    ok &= expectTrue(dataDiskDefinitionFound, "data minimum free disk definition should exist");
+    if (dataDiskDefinitionFound) {
+        ok &= expectTrue(dataDiskDefinition.groupName == siteSettingGroupDataManagement(),
+                         "data settings should use the data management page");
+        ok &= expectTrue(dataDiskDefinition.editorKind == SiteSettingEditorKind::Integer,
+                         "data minimum free disk should use the integer editor");
+        ok &= expectEqual(QString::number(dataDiskDefinition.minimumValue), QStringLiteral("1"),
+                          "data minimum free disk lower bound");
+        ok &= expectEqual(QString::number(dataDiskDefinition.maximumValue), QStringLiteral("75"),
+                          "data minimum free disk upper bound");
+    }
+
+    settings.insert(QStringLiteral("project_version"), QStringLiteral("2.3.4"));
+    settings.insert(QStringLiteral("sys_name"), QStringLiteral("TN Test Site"));
+    settings.insert(QStringLiteral("cent_port"), QStringLiteral("8899"));
+    settings.insert(QStringLiteral("remote_db_enabled"), QStringLiteral("1"));
+    settings.insert(QStringLiteral("remote_db_collection_report_enabled"), QStringLiteral("1"));
+    settings.insert(QStringLiteral("remote_db_single_machine_mode"), QStringLiteral("0"));
+    settings.insert(QStringLiteral("remote_db_server"), QStringLiteral("10.0.0.15"));
+    settings.insert(QStringLiteral("remote_db_api_key"), QStringLiteral("ice-test-api-key"));
+    settings.insert(QStringLiteral("remote_db_port"), QStringLiteral("9010"));
+    settings.insert(QStringLiteral("sys_logo"), QStringLiteral("login_bg.png"));
+    settings.insert(QStringLiteral("sys_logo_icon"), QStringLiteral("customer_icon.svg"));
+    settings.insert(QStringLiteral("sys_log_level"), QStringLiteral("warning"));
+    settings.insert(QStringLiteral("data_save_directory"), QStringLiteral("D:/runtime-data"));
+    settings.insert(QStringLiteral("data_retention_days"), QStringLiteral("90"));
+    settings.insert(QStringLiteral("data_storage_commit_seconds"), QStringLiteral("5"));
+    settings.insert(QStringLiteral("data_min_free_disk_percent"), QStringLiteral("60"));
+    settings.insert(QStringLiteral("hmi_station_id"), QStringLiteral("2"));
+    settings.insert(QStringLiteral("hmi_modbus_tcp_port"), QStringLiteral("9000"));
+    settings.insert(QStringLiteral("virtual_serial_tcp_port"), QStringLiteral("2001"));
+    const QString mqttFormatJson = QStringLiteral(
+        R"({"version":1,"mode":"batch_device","topicTemplate":"factory/{{device.id}}/telemetry","maxBatchSize":50,"maxWaitMs":250,"fields":[{"enabled":true,"name":"tag","source":"point_id","type":"string","format":"raw","nullPolicy":"omit"},{"enabled":true,"name":"value","source":"value","type":"auto","format":"raw","nullPolicy":"omit"}]})");
+    settings.insert(QStringLiteral("mqtt_report_format_json"), mqttFormatJson);
+    if (!expectTrue(repository.save(settings, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+
+    SiteSettingsValueMap reloaded;
+    if (!expectTrue(repository.load(&reloaded, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+
+    ok &= expectEqual(reloaded.value(QStringLiteral("project_version")), QStringLiteral("2.3.4"),
+                      "project_version");
+    ok &= expectEqual(reloaded.value(QStringLiteral("sys_name")), QStringLiteral("TN Test Site"), "sys_name");
+    ok &= expectEqual(reloaded.value(QStringLiteral("cent_port")), QStringLiteral("8899"), "cent_port");
+    ok &= expectEqual(reloaded.value(QStringLiteral("remote_db_enabled")), QStringLiteral("1"), "remote_db_enabled");
+    ok &= expectEqual(reloaded.value(QStringLiteral("remote_db_collection_report_enabled")),
+                      QStringLiteral("1"), "remote_db_collection_report_enabled");
+    ok &= expectEqual(reloaded.value(QStringLiteral("remote_db_single_machine_mode")),
+                      QStringLiteral("0"), "remote_db_single_machine_mode");
+    ok &= expectEqual(reloaded.value(QStringLiteral("remote_db_server")), QStringLiteral("10.0.0.15"), "remote_db_server");
+    ok &= expectEqual(reloaded.value(QStringLiteral("remote_db_api_key")),
+                      QStringLiteral("ice-test-api-key"), "remote_db_api_key");
+    ok &= expectEqual(reloaded.value(QStringLiteral("remote_db_port")), QStringLiteral("9010"), "remote_db_port");
+    ok &= expectEqual(reloaded.value(QStringLiteral("sys_logo")), QStringLiteral("login_bg.png"), "sys_logo");
+    ok &= expectEqual(reloaded.value(QStringLiteral("sys_logo_icon")), QStringLiteral("customer_icon.svg"), "sys_logo_icon");
+    ok &= expectEqual(reloaded.value(QStringLiteral("sys_log_level")), QStringLiteral("warning"), "sys_log_level");
+    ok &= expectEqual(reloaded.value(QStringLiteral("data_save_directory")), QStringLiteral("D:/runtime-data"), "data_save_directory");
+    ok &= expectEqual(reloaded.value(QStringLiteral("data_retention_days")), QStringLiteral("90"), "data_retention_days");
+    ok &= expectEqual(reloaded.value(QStringLiteral("data_storage_commit_seconds")), QStringLiteral("5"),
+                      "data_storage_commit_seconds");
+    ok &= expectEqual(reloaded.value(QStringLiteral("data_min_free_disk_percent")), QStringLiteral("60"), "data_min_free_disk_percent");
+    ok &= expectEqual(reloaded.value(QStringLiteral("hmi_station_id")), QStringLiteral("2"), "hmi_station_id");
+    ok &= expectEqual(reloaded.value(QStringLiteral("hmi_modbus_tcp_port")), QStringLiteral("9000"), "hmi_modbus_tcp_port");
+    ok &= expectEqual(reloaded.value(QStringLiteral("virtual_serial_tcp_port")), QStringLiteral("2001"), "virtual_serial_tcp_port");
+    ok &= expectEqual(reloaded.value(QStringLiteral("mqtt_report_format_json")), mqttFormatJson,
+                      "MQTT reporting format JSON");
+    ok &= expectEqual(QString::number(querySettingCount(databasePath, &errorMessage)),
+                      QString::number(definitions.size()), "updated row count");
+
+    reloaded.insert(QStringLiteral("hmi_modbus_tcp_port"), QStringLiteral("9100"));
+    if (!expectTrue(repository.save(reloaded, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+    SiteSettingsValueMap updated;
+    if (!expectTrue(repository.load(&updated, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+    ok &= expectEqual(updated.value(QStringLiteral("hmi_modbus_tcp_port")), QStringLiteral("9100"),
+                      "updated hmi_modbus_tcp_port");
+    ok &= expectEqual(QString::number(querySettingCount(databasePath, &errorMessage)),
+                      QString::number(definitions.size()), "row count after update");
+
+    const QJsonArray globalTimers{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("timer-db-1")},
+                    {QStringLiteral("name"), QStringLiteral("Database Timer")},
+                    {QStringLiteral("enabled"), true},
+                    {QStringLiteral("timer"),
+                     QJsonObject{{QStringLiteral("scope"), QStringLiteral("global")},
+                                 {QStringLiteral("mode"), QStringLiteral("pulse")}}}}
+    };
+    if (!expectTrue(repository.save(
+                        updated, ModbusServerMappingList{}, globalTimers, &errorMessage),
+                    errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+    QJsonArray loadedGlobalTimers;
+    bool globalTimerSettingPresent = false;
+    ok &= expectTrue(repository.loadGlobalTimers(
+                         &loadedGlobalTimers, &globalTimerSettingPresent, &errorMessage),
+                     errorMessage.toStdString().c_str());
+    ok &= expectTrue(globalTimerSettingPresent && loadedGlobalTimers == globalTimers,
+                     "database global timers should round-trip");
+    ok &= expectEqual(QString::number(querySettingCount(databasePath, &errorMessage)),
+                      QString::number(definitions.size() + 1),
+                      "global timer setting row count");
+
+    const QString legacySystemName = utf8Text("\xE6\xB5\x8B\xE8\xAF\x95\xE7\xAB\x99\xE7\x82\xB9");
+    if (!expectTrue(updateSettingValueAsTextBytes(databasePath,
+                                                  QStringLiteral("sys_name"),
+                                                  gbkBytes(legacySystemName),
+                                                  &errorMessage),
+                    errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+
+    SiteSettingsValueMap legacyReloaded;
+    if (!expectTrue(repository.load(&legacyReloaded, &errorMessage), errorMessage.toStdString().c_str())) {
+        return 1;
+    }
+    ok &= expectEqual(legacyReloaded.value(QStringLiteral("sys_name")),
+                      legacySystemName,
+                      "legacy gbk sys_name");
+    ok &= verifySourceProjectStorage(tempDir.path());
+    const QString fixedRecord = QStringLiteral("pbkdf2-sha256$600000$000102030405060708090a0b0c0d0e0f$"
+        "4d7d22e90ba95b17acaef8bcb6bcff4c17dffdeb8b2ab0e3b75990051f925a23");
+    ok &= expectTrue(ProjectPassword::verify(fixedRecord, QStringLiteral("project-test")),
+                     "PBKDF2 verifier matches independent hashlib reference");
+    ok &= expectTrue(!ProjectPassword::verify(fixedRecord, QStringLiteral("wrong"))
+                     && !ProjectPassword::verify(fixedRecord, QString())
+                     && !ProjectPassword::verify(QStringLiteral("invalid"), QStringLiteral("project-test")),
+                     "wrong, empty and malformed passwords fail closed");
+    const QString password = QString::fromUtf8("  工程'密码  ");
+    const QString verifier = ProjectPassword::create(password);
+    ok &= expectTrue(!verifier.isEmpty() && verifier != ProjectPassword::create(password)
+                     && ProjectPassword::verify(verifier, password)
+                     && !ProjectPassword::verify(verifier, password.trimmed()),
+                     "random salt, Unicode and exact whitespace are preserved");
+    updated.insert(ProjectPassword::settingKey(), verifier);
+    ok &= expectTrue(repository.save(updated, &errorMessage), "password verifier persists in legacy setting storage");
+    SiteSettingsValueMap passwordReloaded;
+    ok &= expectTrue(repository.load(&passwordReloaded, &errorMessage)
+                     && passwordReloaded.value(ProjectPassword::settingKey()) == verifier,
+                     "legacy password setting round-trips without plaintext");
+    const QString protectedManifest = QDir(tempDir.path()).filePath(QStringLiteral("password.tnp"));
+    QFile manifestFile(protectedManifest);
+    ok &= expectTrue(manifestFile.open(QIODevice::WriteOnly), "create password source fixture");
+    manifestFile.write(QJsonDocument(QJsonObject{{QStringLiteral("settings"), QJsonObject{
+        {QStringLiteral("site"), QJsonObject{{ProjectPassword::settingKey(), verifier}}}}}}).toJson());
+    manifestFile.close();
+    QString loadedVerifier;
+    ok &= expectTrue(ProjectPassword::read(protectedManifest, &loadedVerifier, &errorMessage)
+                     && loadedVerifier == verifier, "source manifest password preflight reads verifier");
+    SiteSettingsRepository sourceRepository(protectedManifest);
+    SiteSettingsValueMap sourceSettings;
+    ok &= expectTrue(sourceRepository.load(&sourceSettings, &errorMessage)
+                     && sourceSettings.value(ProjectPassword::settingKey()) == verifier,
+                     "source settings retain verifier");
+    sourceSettings.insert(ProjectPassword::settingKey(), QString());
+    ok &= expectTrue(sourceRepository.save(sourceSettings, &errorMessage)
+                     && ProjectPassword::read(protectedManifest, &loadedVerifier, &errorMessage)
+                     && loadedVerifier.isEmpty(), "explicit removal restores unprotected default");
+    manifestFile.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    manifestFile.write(QJsonDocument(QJsonObject{{QStringLiteral("settings"), QJsonObject{
+        {QStringLiteral("site"), QJsonObject{{ProjectPassword::settingKey(), false}}}}}}).toJson());
+    manifestFile.close();
+    ok &= expectTrue(!ProjectPassword::read(protectedManifest, &loadedVerifier, &errorMessage),
+                     "present non-string password settings cannot bypass authentication");
+    return ok ? 0 : 1;
+}

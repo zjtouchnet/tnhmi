@@ -1,0 +1,854 @@
+#include "editor/PageView.h"
+
+#include "editor/CanvasPerformanceTrace.h"
+#include "editor/PageScene.h"
+
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QJsonDocument>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QMimeData>
+#include <QOpenGLWidget>
+#include <QPainter>
+#include <QJsonObject>
+#include <QSurfaceFormat>
+#include <QTimer>
+#include <QWheelEvent>
+
+#include <QScreen>
+#include <QScrollBar>
+#include <QGuiApplication>
+#include <QApplication>
+#include <QGraphicsItem>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QPaintEvent>
+#include <QPainterPath>
+#include <QRubberBand>
+#include <QStandardPaths>
+#include <QTextStream>
+#include <QWindow>
+
+namespace {
+
+constexpr const char *kUseOpenGlViewportProperty = "tn.pageView.useOpenGlViewport";
+constexpr auto kAddressBindingMimeType = "application/x-tn-address-binding";
+constexpr auto kSystemActionMimeType = "application/x-tn-system-action";
+constexpr auto kPictureResourceMimeType = "application/x-tn-picture-resource";
+
+bool shouldUseOpenGlViewport()
+{
+    const QCoreApplication *app = QCoreApplication::instance();
+    return app != nullptr && app->property(kUseOpenGlViewportProperty).toBool();
+}
+
+QWidget *createConfiguredViewport(QWidget *parent)
+{
+    QWidget *viewportWidget = nullptr;
+    if (shouldUseOpenGlViewport()) {
+        auto *openGlViewport = new QOpenGLWidget(parent);
+        QSurfaceFormat format = openGlViewport->format();
+        format.setRenderableType(QSurfaceFormat::OpenGL);
+        format.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+        format.setSwapInterval(1);
+        openGlViewport->setFormat(format);
+        // The scene is responsible for both the gray work area and the page
+        // fill.  Retaining an OpenGL framebuffer can keep an old view-brush
+        // frame after a background-layer invalidation, so make each repaint
+        // start from a fresh framebuffer.
+        openGlViewport->setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+        viewportWidget = openGlViewport;
+    } else {
+        viewportWidget = new QWidget(parent);
+    }
+
+    viewportWidget->setAutoFillBackground(false);
+    viewportWidget->setAttribute(Qt::WA_OpaquePaintEvent, true);
+    viewportWidget->setAttribute(Qt::WA_NoSystemBackground, true);
+    return viewportWidget;
+}
+
+QVariantMap addressBindingPayload(const QMimeData *mimeData)
+{
+    if (mimeData == nullptr || !mimeData->hasFormat(QString::fromLatin1(kAddressBindingMimeType))) {
+        return QVariantMap();
+    }
+
+    const QJsonDocument document = QJsonDocument::fromJson(
+        mimeData->data(QString::fromLatin1(kAddressBindingMimeType)));
+    return document.isObject() ? document.object().toVariantMap() : QVariantMap();
+}
+
+QVariantMap pictureResourcePayload(const QMimeData *mimeData)
+{
+    if (mimeData == nullptr || !mimeData->hasFormat(QString::fromLatin1(kPictureResourceMimeType))) {
+        return QVariantMap();
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(
+        mimeData->data(QString::fromLatin1(kPictureResourceMimeType)));
+    return document.isObject() ? document.object().toVariantMap() : QVariantMap();
+}
+
+QVariantMap systemActionPayload(const QMimeData *mimeData)
+{
+    if (mimeData == nullptr || !mimeData->hasFormat(QString::fromLatin1(kSystemActionMimeType))) {
+        return QVariantMap();
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(
+        mimeData->data(QString::fromLatin1(kSystemActionMimeType)));
+    return document.isObject() ? document.object().toVariantMap() : QVariantMap();
+}
+
+QString canvasPerformanceLogPath()
+{
+    const QString directory = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    return QDir(directory).filePath(QStringLiteral("tn_hmi_canvas_performance.log"));
+}
+
+QString addressDropTraceLogPath()
+{
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+        .filePath(QStringLiteral("tn_hmi_grid_binding_drag.log"));
+}
+
+void appendAddressDropTrace(const QString &message)
+{
+    QFile file(addressDropTraceLogPath());
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        return;
+    }
+    QTextStream stream(&file);
+    stream << QDateTime::currentDateTime().toString(Qt::ISODateWithMs)
+           << " | canvas " << message << '\n';
+}
+
+void appendCanvasPerformanceLog(const QString &line)
+{
+    QFile file(canvasPerformanceLogPath());
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        return;
+    }
+    QTextStream stream(&file);
+    stream << line << '\n';
+}
+
+} // namespace
+
+
+PageView::PageView(QWidget *parent)
+    : QGraphicsView(parent)
+{
+    const bool useOpenGlViewport = shouldUseOpenGlViewport();
+    setViewport(createConfiguredViewport(this));
+    setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
+    setDragMode(QGraphicsView::RubberBandDrag);
+    // QGraphicsView only repaints the exposed rectangle with the normal widget
+    // viewport.  With a QOpenGLWidget, that leaves the scene's BackgroundLayer
+    // (the page fill) in an undefined/stale framebuffer region: the view brush
+    // then becomes visible across the canvas.  Render the whole viewport and
+    // do not cache its background in that mode, so page and work-area paints
+    // always come from PageScene::drawBackground().
+    setViewportUpdateMode(useOpenGlViewport ? QGraphicsView::FullViewportUpdate
+                                            : QGraphicsView::BoundingRectViewportUpdate);
+    // Do not cache the background.  The cached image is viewport-sized rather
+    // than page-sized, so after a page-size/background change it can retain the
+    // old work-area colour across both regions.  Raster still keeps bounded
+    // item updates; PageScene's background itself is inexpensive to redraw.
+    setCacheMode(QGraphicsView::CacheNone);
+    // The QGraphicsView brush paints only outside PageScene::sceneRect.  Keep
+    // it visibly darker than the runtime page, including pages whose own
+    // background is a light gray.
+    setBackgroundBrush(QColor(QStringLiteral("#808080")));
+    setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+    setResizeAnchor(QGraphicsView::AnchorViewCenter);
+    setMouseTracking(true);
+    setAcceptDrops(true);
+    if (viewport() != nullptr) {
+        viewport()->setMouseTracking(true);
+        viewport()->setAcceptDrops(true);
+        viewport()->installEventFilter(this);
+    }
+    setMouseTracking(true);
+    if (viewport() != nullptr) {
+        viewport()->setMouseTracking(true);
+    }
+
+    // Qt 6 always applies high-DPI scaling. Qt 5 retains the legacy fallback.
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    if (!QCoreApplication::testAttribute(Qt::AA_EnableHighDpiScaling)) {
+        if (QScreen *screen = QGuiApplication::primaryScreen()) {
+            qreal logicalDpi = screen->logicalDotsPerInch();
+            qreal scaleRatio = logicalDpi / 96.0;
+            if (scaleRatio > 1.0) {
+                scale(scaleRatio, scaleRatio);
+                m_zoomFactor = scaleRatio;
+            }
+        }
+    }
+#endif
+}
+
+void PageView::zoomIn()
+{
+    applyScale(1.1);
+}
+
+void PageView::zoomOut()
+{
+    applyScale(1.0 / 1.1);
+}
+
+void PageView::resetZoom()
+{
+    resetTransform();
+    m_zoomFactor = 1.0;
+    applyCanvasPosition(false);
+    emit zoomFactorChanged(m_zoomFactor);
+}
+
+bool PageView::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == viewport() && (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide)) {
+        cancelDeferredSelection();
+    }
+    if (watched == viewport() && handleViewportDropEvent(event)) {
+        return true;
+    }
+    return QGraphicsView::eventFilter(watched, event);
+}
+
+bool PageView::handleViewportDropEvent(QEvent *event)
+{
+    if (event == nullptr
+        || (event->type() != QEvent::DragEnter
+            && event->type() != QEvent::DragMove
+            && event->type() != QEvent::Drop)) {
+        return false;
+    }
+
+    const QMimeData *mimeData = nullptr;
+    if (event->type() == QEvent::Drop) {
+        mimeData = static_cast<QDropEvent *>(event)->mimeData();
+    } else {
+        mimeData = static_cast<QDragMoveEvent *>(event)->mimeData();
+    }
+    const QVariantMap payload = addressBindingPayload(mimeData);
+    const QVariantMap actionPayload = systemActionPayload(mimeData);
+    const QVariantMap picturePayload = pictureResourcePayload(mimeData);
+    if (payload.isEmpty() && actionPayload.isEmpty() && picturePayload.isEmpty()) {
+        return false;
+    }
+
+    if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+        static_cast<QDragMoveEvent *>(event)->acceptProposedAction();
+        return true;
+    }
+
+    auto *dropEvent = static_cast<QDropEvent *>(event);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const QPointF scenePos = mapToScene(dropEvent->position().toPoint());
+#else
+    const QPointF scenePos = mapToScene(dropEvent->pos());
+#endif
+    if (!payload.isEmpty()) {
+        appendAddressDropTrace(QStringLiteral("viewport-drop address=%1 segment=%2")
+                                   .arg(payload.value(QStringLiteral("address")).toString(),
+                                        payload.value(QStringLiteral("segment")).toString()));
+        emit addressBindingDropped(scenePos, payload);
+    } else if (!actionPayload.isEmpty()) {
+        appendAddressDropTrace(QStringLiteral("viewport-drop system-action=%1")
+                                   .arg(actionPayload.value(QStringLiteral("actionId")).toString()));
+        emit systemActionDropped(scenePos, actionPayload);
+    } else {
+        emit pictureResourceDropped(scenePos, picturePayload);
+    }
+    dropEvent->acceptProposedAction();
+    return true;
+}
+
+void PageView::scrollToSceneOrigin()
+{
+    // DocumentHostWidget asks every newly activated editor to scroll to the
+    // page origin.  In centered-canvas mode that request must preserve the
+    // selected viewport policy; forcing both scroll bars to their minimum
+    // moves the page to the lower-right of the viewport after a page switch.
+    if (m_canvasPosition == CanvasPosition::Center) {
+        applyCanvasPosition(false);
+        return;
+    }
+
+    if (QScrollBar *horizontalBar = horizontalScrollBar(); horizontalBar != nullptr) {
+        horizontalBar->setValue(horizontalBar->minimum());
+    }
+    if (QScrollBar *verticalBar = verticalScrollBar(); verticalBar != nullptr) {
+        verticalBar->setValue(verticalBar->minimum());
+    }
+}
+
+void PageView::setCanvasPosition(CanvasPosition position)
+{
+    if (m_canvasPosition == position) {
+        refreshCanvasPosition();
+        return;
+    }
+    m_canvasPosition = position;
+    applyCanvasPosition(true);
+}
+
+PageView::CanvasPosition PageView::canvasPosition() const
+{
+    return m_canvasPosition;
+}
+
+void PageView::refreshCanvasPosition()
+{
+    applyCanvasPosition(m_canvasPosition == CanvasPosition::Center);
+}
+
+void PageView::resizeEvent(QResizeEvent *event)
+{
+    const bool outerSizeChanged = m_lastOuterSize != size();
+    m_lastOuterSize = size();
+    QGraphicsView::resizeEvent(event);
+    // Scroll bars can resize the viewport after a wheel event has returned.
+    // That is not a user resize and must not discard its chosen zoom anchor.
+    if (outerSizeChanged && !m_adjustingWheelZoom) {
+        applyCanvasPosition(false);
+    }
+}
+
+QRectF PageView::canvasSceneRect() const
+{
+    const auto *pageScene = qobject_cast<const PageScene *>(scene());
+    if (pageScene == nullptr) {
+        return sceneRect();
+    }
+
+    const QRectF page = pageScene->pageRect();
+    if (m_canvasPosition == CanvasPosition::Center) {
+        return page;
+    }
+
+    // The work-area margin is useful for scrolling past a large page, but it
+    // must not create a scroll bar when the page itself fits in the view.
+    const QSize available = maximumViewportSize();
+    const QSizeF scaledPage = transform().mapRect(page).size();
+    const int verticalBarWidth = verticalScrollBar()->sizeHint().width();
+    const int horizontalBarHeight = horizontalScrollBar()->sizeHint().height();
+    bool vertical = scaledPage.height() > available.height();
+    bool horizontal = scaledPage.width() > available.width() - (vertical ? verticalBarWidth : 0);
+    vertical = scaledPage.height() > available.height() - (horizontal ? horizontalBarHeight : 0);
+    horizontal = scaledPage.width() > available.width() - (vertical ? verticalBarWidth : 0);
+    return page.adjusted(0.0, 0.0,
+                         horizontal ? pageScene->sceneRect().right() - page.right() : 0.0,
+                         vertical ? pageScene->sceneRect().bottom() - page.bottom() : 0.0);
+}
+
+void PageView::applyCanvasPosition(bool resetViewport)
+{
+    auto *pageScene = qobject_cast<PageScene *>(scene());
+    if (pageScene == nullptr) {
+        return;
+    }
+
+    if (m_canvasPosition == CanvasPosition::Center) {
+        // The scene also contains a right/bottom work-area reserve.  Use the
+        // persisted page rect here so the actual drawing page, not that reserve,
+        // is centred in the viewport.
+        setSceneRect(canvasSceneRect());
+        setAlignment(Qt::AlignCenter);
+        centerOn(pageScene->pageRect().center());
+        if (resetViewport) {
+            QTimer::singleShot(0, this, [this]() { applyCanvasPosition(false); });
+        }
+        return;
+    }
+
+    setSceneRect(canvasSceneRect());
+    setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    if (resetViewport) {
+        scrollToSceneOrigin();
+    }
+}
+
+void PageView::paintEvent(QPaintEvent *event)
+{
+    if (!canvasPerformanceTraceEnabled()) {
+        QGraphicsView::paintEvent(event);
+        return;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    QGraphicsView::paintEvent(event);
+    recordCanvasPaint(timer.elapsed(), event);
+}
+
+void PageView::recordCanvasPaint(qint64 elapsedMs, const QPaintEvent *event)
+{
+    // This is intentionally aggregate-only.  It records one line per second
+    // and does not inspect scene items during paint, so the measurement itself
+    // cannot turn a large page into a slower page.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_canvasPaintWindowStartedMs == 0) {
+        m_canvasPaintWindowStartedMs = nowMs;
+    }
+
+    ++m_canvasPaintCount;
+    m_canvasPaintTotalMs += elapsedMs;
+    m_canvasPaintMaxMs = qMax(m_canvasPaintMaxMs, elapsedMs);
+    if (elapsedMs >= 16) {
+        ++m_canvasSlowPaintCount;
+    }
+
+    if (nowMs - m_canvasPaintWindowStartedMs < 1000) {
+        return;
+    }
+
+    const QRect dirtyRect = event != nullptr ? event->region().boundingRect() : QRect();
+    const QString updateMode = viewportUpdateMode() == QGraphicsView::FullViewportUpdate
+        ? QStringLiteral("full")
+        : QStringLiteral("bounding");
+    const QString backend = qobject_cast<QOpenGLWidget *>(viewport()) != nullptr
+        ? QStringLiteral("opengl")
+        : QStringLiteral("raster");
+    const double averageMs = m_canvasPaintCount > 0
+        ? static_cast<double>(m_canvasPaintTotalMs) / m_canvasPaintCount
+        : 0.0;
+    appendCanvasPerformanceLog(QStringLiteral(
+        "%1 CANVAS_PAINT window=%2ms frames=%3 avg=%4ms max=%5ms slow16=%6 backend=%7 update=%8 "
+        "dirty=%9x%10 viewport=%11x%12 zoom=%13")
+        .arg(QDateTime::currentDateTime().toString(Qt::ISODateWithMs))
+        .arg(nowMs - m_canvasPaintWindowStartedMs)
+        .arg(m_canvasPaintCount)
+        .arg(averageMs, 0, 'f', 2)
+        .arg(m_canvasPaintMaxMs)
+        .arg(m_canvasSlowPaintCount)
+        .arg(backend)
+        .arg(updateMode)
+        .arg(dirtyRect.width())
+        .arg(dirtyRect.height())
+        .arg(viewport() != nullptr ? viewport()->width() : 0)
+        .arg(viewport() != nullptr ? viewport()->height() : 0)
+        .arg(m_zoomFactor, 0, 'f', 3));
+
+    m_canvasPaintWindowStartedMs = nowMs;
+    m_canvasPaintTotalMs = 0;
+    m_canvasPaintMaxMs = 0;
+    m_canvasPaintCount = 0;
+    m_canvasSlowPaintCount = 0;
+}
+
+double PageView::zoomFactor() const
+{
+    return m_zoomFactor;
+}
+
+void PageView::keyPressEvent(QKeyEvent *event)
+{
+    const auto *pageScene = qobject_cast<PageScene *>(scene());
+    if (pageScene != nullptr && pageScene->isTranslatePathDrawing()) {
+        // Recording a path is an exclusive canvas operation. Shortcuts must
+        // not delete, move, select or copy the controls underneath it.
+        if (event->key() == Qt::Key_Escape) {
+            cancelDeferredSelection();
+            emit escapePressed();
+        }
+        event->accept();
+        return;
+    }
+    if (event->matches(QKeySequence::Undo)) {
+        emit undoPressed();
+        event->accept();
+        return;
+    }
+    if (event->matches(QKeySequence::Redo)
+        || (event->key() == Qt::Key_Y && (event->modifiers() & Qt::ControlModifier) != 0)) {
+        emit redoPressed();
+        event->accept();
+        return;
+    }
+    if (event->matches(QKeySequence::SelectAll)) {
+        emit selectAllPressed();
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Escape) {
+        cancelDeferredSelection();
+        emit escapePressed();
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Delete && event->modifiers() == Qt::NoModifier) {
+        emit deletePressed();
+        event->accept();
+        return;
+    }
+    const Qt::KeyboardModifiers modifiers = event->modifiers();
+    const bool allowNudge = (modifiers == Qt::NoModifier || modifiers == Qt::AltModifier);
+    if (allowNudge && scene() != nullptr && !scene()->selectedItems().isEmpty()) {
+        const int step = (modifiers == Qt::AltModifier) ? 1 : 10;
+        if (event->key() == Qt::Key_Left) {
+            emit nudgeSelectionRequested(-step, 0);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Right) {
+            emit nudgeSelectionRequested(step, 0);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Up) {
+            emit nudgeSelectionRequested(0, -step);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Down) {
+            emit nudgeSelectionRequested(0, step);
+            event->accept();
+            return;
+        }
+    }
+
+    QGraphicsView::keyPressEvent(event);
+}
+
+void PageView::wheelEvent(QWheelEvent *event)
+{
+    if ((event->modifiers() & Qt::ControlModifier) != 0 && scene() != nullptr) {
+        const int delta = event->angleDelta().y() != 0
+            ? event->angleDelta().y() : event->pixelDelta().y();
+        const double factor = delta > 0 ? 1.1 : (1.0 / 1.1);
+        const double nextZoom = m_zoomFactor * factor;
+        if (delta == 0 || nextZoom < 0.2 || nextZoom > 5.0) {
+            event->accept();
+            return;
+        }
+        auto *pageScene = qobject_cast<PageScene *>(scene());
+        const QRectF pageRect = pageScene != nullptr ? pageScene->pageRect() : scene()->sceneRect();
+        const QPoint pointer = event->position().toPoint();
+        const QPointF pointerScene = mapToScene(pointer);
+        const bool overPage = pageRect.contains(pointerScene);
+        const QPointF anchorScene = overPage ? pointerScene : pageRect.center();
+        const QPoint anchorViewport = overPage ? pointer : mapFromScene(anchorScene);
+        const ViewportAnchor oldAnchor = transformationAnchor();
+        m_adjustingWheelZoom = true;
+        setTransformationAnchor(QGraphicsView::NoAnchor);
+        // A page smaller than the viewport has no scroll range. Reserve workspace
+        // on all sides so even that page can keep the chosen point stationary.
+        const qreal reserveX = viewport()->width() / nextZoom;
+        const qreal reserveY = viewport()->height() / nextZoom;
+        setSceneRect(pageRect.adjusted(-reserveX, -reserveY, reserveX, reserveY));
+        scale(factor, factor);
+        setSceneRect(canvasSceneRect());
+        const QPointF offset = mapToScene(anchorViewport)
+            - mapToScene(viewport()->rect().center());
+        centerOn(anchorScene - offset);
+        setTransformationAnchor(oldAnchor);
+        m_adjustingWheelZoom = false;
+        m_zoomFactor = nextZoom;
+        // A newly visible scroll bar can change the viewport one event later.
+        // Reapply the same anchor after that layout, not the page-center policy.
+        QTimer::singleShot(0, this, [this, anchorScene, anchorViewport, nextZoom]() {
+            if (!qFuzzyCompare(m_zoomFactor, nextZoom)) return;
+            const QPointF offset = mapToScene(anchorViewport)
+                - mapToScene(viewport()->rect().center());
+            centerOn(anchorScene - offset);
+        });
+        emit zoomFactorChanged(m_zoomFactor);
+        event->accept();
+        return;
+    }
+
+    QGraphicsView::wheelEvent(event);
+}
+
+bool PageView::canStartDeferredSelection(const QPoint &position) const
+{
+    const auto *pageScene = qobject_cast<PageScene *>(scene());
+    if (pageScene != nullptr && (pageScene->isInsertMode() || pageScene->isTranslatePathDrawing())) {
+        return false;
+    }
+    // Decorations and non-interactive layer items are still canvas background.
+    // Look through them, but preserve control dragging, handles and inline editing.
+    for (QGraphicsItem *item : items(position)) {
+        for (QGraphicsItem *candidate = item; candidate != nullptr; candidate = candidate->parentItem()) {
+            const auto flags = candidate->flags();
+            if (candidate->isEnabled() && candidate->isVisible()
+                && (candidate->acceptedMouseButtons() & Qt::LeftButton)
+                && (candidate->isWidget() || (flags & (QGraphicsItem::ItemIsSelectable
+                    | QGraphicsItem::ItemIsMovable | QGraphicsItem::ItemIsFocusable)))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void PageView::cancelDeferredSelection()
+{
+    if (m_deferredSelectionBand != nullptr) m_deferredSelectionBand->hide();
+    m_deferredSelectionCandidate = false;
+    m_deferredSelectionDragging = false;
+}
+
+void PageView::mousePressEvent(QMouseEvent *event)
+{
+    const auto *pageScene = qobject_cast<PageScene *>(scene());
+    if (pageScene != nullptr && pageScene->isTranslatePathDrawing()) {
+        cancelDeferredSelection();
+        m_copyDragCandidate = false;
+        m_copyDragActive = false;
+        QGraphicsView::mousePressEvent(event);
+        return;
+    }
+    if (event->button() == Qt::LeftButton
+        && (event->modifiers() & Qt::ControlModifier) != 0
+        && scene() != nullptr && !scene()->selectedItems().isEmpty()) {
+        QGraphicsItem *clickedItem = itemAt(event->pos());
+        if (clickedItem != nullptr && clickedItem->isSelected()) {
+            m_copyDragCandidate = true;
+            m_copyDragActive = false;
+            m_copyDragPressPos = event->pos();
+            m_copyDragLastPos = event->pos();
+            event->accept();
+            return;
+        }
+    }
+    if (event->button() == Qt::LeftButton
+        && dragMode() == QGraphicsView::RubberBandDrag
+        && scene() != nullptr && canStartDeferredSelection(event->pos())) {
+        // Leave the scene selection untouched until the marquee is released.
+        // Qt's built-in rubber band updates it on every mouse move.
+        m_deferredSelectionCandidate = true;
+        m_deferredSelectionDragging = false;
+        m_deferredSelectionPressPos = event->pos();
+        m_deferredSelectionModifiers = event->modifiers();
+        event->accept();
+        return;
+    }
+    QGraphicsView::mousePressEvent(event);
+}
+
+void PageView::mouseMoveEvent(QMouseEvent *event)
+{
+    emit sceneMouseMoved(mapToScene(event->pos()));
+    if (m_deferredSelectionCandidate) {
+        if ((event->buttons() & Qt::LeftButton) == 0) {
+            cancelDeferredSelection();
+            event->accept();
+            return;
+        } else {
+            if (!m_deferredSelectionDragging
+                && (event->pos() - m_deferredSelectionPressPos).manhattanLength()
+                    >= QApplication::startDragDistance()) {
+                m_deferredSelectionDragging = true;
+                if (m_deferredSelectionBand == nullptr) {
+                    m_deferredSelectionBand = new QRubberBand(QRubberBand::Rectangle, viewport());
+                    m_deferredSelectionBand->setAttribute(Qt::WA_TransparentForMouseEvents);
+                }
+            }
+            if (m_deferredSelectionDragging) {
+                m_deferredSelectionBand->setGeometry(
+                    QRect(m_deferredSelectionPressPos, event->pos()).normalized());
+                m_deferredSelectionBand->show();
+            }
+            event->accept();
+            return;
+        }
+    }
+    if (m_copyDragCandidate) {
+        if (!m_copyDragActive
+            && (event->pos() - m_copyDragPressPos).manhattanLength()
+                >= QApplication::startDragDistance()) {
+            m_copyDragActive = true;
+            emit copyDragStarted();
+        }
+        if (m_copyDragActive) {
+            emit copyDragMoved(mapToScene(event->pos()) - mapToScene(m_copyDragLastPos));
+            m_copyDragLastPos = event->pos();
+        }
+        event->accept();
+        return;
+    }
+    QGraphicsView::mouseMoveEvent(event);
+}
+
+void PageView::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton && m_deferredSelectionCandidate) {
+        const bool dragging = m_deferredSelectionDragging;
+        const QPoint pressPosition = m_deferredSelectionPressPos;
+        const bool addToSelection =
+            (m_deferredSelectionModifiers & (Qt::ControlModifier | Qt::ShiftModifier)) != 0;
+        cancelDeferredSelection();
+        event->accept();
+        if (scene() != nullptr) {
+            if (dragging) {
+                const QRect selectionRect(
+                    QRect(pressPosition, event->pos()).normalized());
+                QPainterPath selectionArea;
+                selectionArea.addPolygon(mapToScene(selectionRect));
+                selectionArea.closeSubpath();
+                scene()->setSelectionArea(selectionArea,
+                                          addToSelection ? Qt::AddToSelection
+                                                         : Qt::ReplaceSelection,
+                                          rubberBandSelectionMode(), viewportTransform());
+            } else if (!addToSelection) {
+                scene()->clearSelection();
+            }
+        }
+        return;
+    }
+    if (event->button() == Qt::LeftButton && m_copyDragCandidate) {
+        if (m_copyDragActive) emit copyDragFinished();
+        else emit selectedItemCtrlClicked(mapToScene(event->pos()));
+        m_copyDragCandidate = false;
+        m_copyDragActive = false;
+        event->accept();
+        return;
+    }
+    QGraphicsView::mouseReleaseEvent(event);
+}
+
+void PageView::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    const auto *pageScene = qobject_cast<PageScene *>(scene());
+    if (pageScene != nullptr && pageScene->isTranslatePathDrawing()) {
+        // Do not open an inline/property editor over the path-recording mode.
+        event->accept();
+        return;
+    }
+    const bool leftButton = event->button() == Qt::LeftButton;
+    const QPointF scenePosition = mapToScene(event->pos());
+    QGraphicsView::mouseDoubleClickEvent(event);
+    if (leftButton) {
+        // Let QGraphicsView finish routing this mouse event to the scene before
+        // opening an inline editor or a modal control-properties dialog.
+        QTimer::singleShot(0, this, [this, scenePosition]() {
+            emit sceneDoubleClicked(scenePosition);
+        });
+    }
+}
+
+void PageView::leaveEvent(QEvent *event)
+{
+    emit sceneMouseLeft();
+    QGraphicsView::leaveEvent(event);
+}
+
+void PageView::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (!addressBindingPayload(event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    if (!pictureResourcePayload(event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    if (!systemActionPayload(event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    const QList<QUrl> urls = event->mimeData()->urls();
+    if (urls.size() == 1 && urls.first().isLocalFile()
+        && (urls.first().toLocalFile().endsWith(QStringLiteral(".xui"), Qt::CaseInsensitive)
+            || urls.first().toLocalFile().endsWith(QStringLiteral(".tui"), Qt::CaseInsensitive))) {
+        event->acceptProposedAction();
+        return;
+    }
+    QGraphicsView::dragEnterEvent(event);
+}
+
+void PageView::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (!addressBindingPayload(event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    if (!pictureResourcePayload(event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    if (!systemActionPayload(event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    const QList<QUrl> urls = event->mimeData()->urls();
+    if (urls.size() == 1 && urls.first().isLocalFile()
+        && (urls.first().toLocalFile().endsWith(QStringLiteral(".xui"), Qt::CaseInsensitive)
+            || urls.first().toLocalFile().endsWith(QStringLiteral(".tui"), Qt::CaseInsensitive))) {
+        event->acceptProposedAction();
+        return;
+    }
+    QGraphicsView::dragMoveEvent(event);
+}
+
+void PageView::dropEvent(QDropEvent *event)
+{
+    const QVariantMap payload = addressBindingPayload(event->mimeData());
+    if (!payload.isEmpty()) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        emit addressBindingDropped(mapToScene(event->position().toPoint()), payload);
+#else
+        emit addressBindingDropped(mapToScene(event->pos()), payload);
+#endif
+        event->acceptProposedAction();
+        return;
+    }
+    const QVariantMap actionPayload = systemActionPayload(event->mimeData());
+    if (!actionPayload.isEmpty()) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        emit systemActionDropped(mapToScene(event->position().toPoint()), actionPayload);
+#else
+        emit systemActionDropped(mapToScene(event->pos()), actionPayload);
+#endif
+        event->acceptProposedAction();
+        return;
+    }
+    const QVariantMap picturePayload = pictureResourcePayload(event->mimeData());
+    if (!picturePayload.isEmpty()) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        emit pictureResourceDropped(mapToScene(event->position().toPoint()), picturePayload);
+#else
+        emit pictureResourceDropped(mapToScene(event->pos()), picturePayload);
+#endif
+        event->acceptProposedAction();
+        return;
+    }
+    const QList<QUrl> urls = event->mimeData()->urls();
+    if (urls.size() == 1 && urls.first().isLocalFile()) {
+        const QString pagePath = urls.first().toLocalFile();
+        if (pagePath.endsWith(QStringLiteral(".xui"), Qt::CaseInsensitive)) {
+            emit legacyXuiFileDropped(pagePath);
+            event->acceptProposedAction();
+            return;
+        }
+        if (pagePath.endsWith(QStringLiteral(".tui"), Qt::CaseInsensitive)) {
+            emit pageBundleUiFileDropped(pagePath);
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    QGraphicsView::dropEvent(event);
+}
+
+void PageView::applyScale(double factor)
+{
+    const double nextZoom = m_zoomFactor * factor;
+    if (nextZoom < 0.2 || nextZoom > 5.0) {
+        return;
+    }
+
+    scale(factor, factor);
+    m_zoomFactor = nextZoom;
+    setSceneRect(canvasSceneRect());
+    emit zoomFactorChanged(m_zoomFactor);
+}

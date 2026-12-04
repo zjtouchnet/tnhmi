@@ -1,0 +1,436 @@
+#include "common/SshClient.h"
+
+#include <libssh/libssh.h>
+#include <libssh/sftp.h>
+
+#include <QByteArray>
+#include <QFile>
+#include <QtGlobal>
+
+#include <fcntl.h>
+
+namespace {
+bool ensureSshInitialized()
+{
+    static bool initialized = false;
+    if (!initialized) {
+        ssh_init();
+        initialized = true;
+    }
+    return true;
+}
+const bool g_sshInitialized = ensureSshInitialized();
+} // namespace
+
+class SshClientPrivate
+{
+public:
+    ssh_session session = nullptr;
+    std::atomic<bool> transferCancelled{false};
+};
+
+namespace {
+
+int authenticateWithPublicKey(ssh_session session, const SshConnectionConfig &config)
+{
+    if (config.privateKeyFile.trimmed().isEmpty()) {
+        const QByteArray passphraseUtf8 = config.passphrase.toUtf8();
+        return ssh_userauth_publickey_auto(session,
+                                           nullptr,
+                                           config.passphrase.isEmpty() ? nullptr : passphraseUtf8.constData());
+    }
+
+    const QByteArray privateKeyUtf8 = config.privateKeyFile.toUtf8();
+    const QByteArray passphraseUtf8 = config.passphrase.toUtf8();
+    ssh_key privateKey = nullptr;
+    const int importResult = ssh_pki_import_privkey_file(privateKeyUtf8.constData(),
+                                                         config.passphrase.isEmpty() ? nullptr : passphraseUtf8.constData(),
+                                                         nullptr,
+                                                         nullptr,
+                                                         &privateKey);
+    if (importResult != SSH_OK) {
+        return SSH_AUTH_ERROR;
+    }
+
+    const int authResult = ssh_userauth_publickey(session, nullptr, privateKey);
+    ssh_key_free(privateKey);
+    return authResult;
+}
+
+void assignError(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) {
+        *errorMessage = message;
+    }
+}
+
+QString sessionErrorText(ssh_session session)
+{
+    if (session == nullptr) {
+        return QStringLiteral("SSH session is not initialized.");
+    }
+    const char *errorText = ssh_get_error(session);
+    return errorText != nullptr ? QString::fromUtf8(errorText)
+                                : QStringLiteral("Unknown SSH error.");
+}
+
+bool writeRemoteFile(sftp_file remoteFile,
+                     QFile &localFile,
+                     SshTransferResult *result,
+                     qint64 totalBytes,
+                     const SshClient::TransferProgressCallback &progressCallback,
+                     const std::atomic<bool> *cancelFlag)
+{
+    QByteArray buffer(64 * 1024, Qt::Uninitialized);
+    if (progressCallback) {
+        progressCallback(0, totalBytes);
+    }
+    while (!localFile.atEnd()) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed)) {
+            result->errorMessage = QStringLiteral("Transfer cancelled.");
+            return false;
+        }
+        const qint64 readBytes = localFile.read(buffer.data(), buffer.size());
+        if (readBytes < 0) {
+            result->errorMessage = localFile.errorString();
+            return false;
+        }
+        if (readBytes == 0) {
+            break;
+        }
+
+        qint64 chunkTransferred = 0;
+        QString writeError;
+        if (!SshTransferHelpers::writeAll(QByteArray(buffer.constData(), static_cast<int>(readBytes)),
+                                          [remoteFile](const char *data, size_t size) -> int {
+                                              return sftp_write(remoteFile, data, size);
+                                          },
+                                          &chunkTransferred,
+                                          &writeError)) {
+            result->errorMessage = writeError;
+            return false;
+        }
+        result->bytesTransferred += chunkTransferred;
+        if (progressCallback) {
+            progressCallback(result->bytesTransferred, totalBytes);
+        }
+    }
+
+    return true;
+}
+
+bool readRemoteFile(sftp_file remoteFile,
+                    QFile &localFile,
+                    SshTransferResult *result,
+                    qint64 totalBytes,
+                    const SshClient::TransferProgressCallback &progressCallback,
+                    const std::atomic<bool> *cancelFlag)
+{
+    QByteArray buffer(64 * 1024, Qt::Uninitialized);
+    if (progressCallback) {
+        progressCallback(0, totalBytes);
+    }
+    while (true) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed)) {
+            result->errorMessage = QStringLiteral("Transfer cancelled.");
+            return false;
+        }
+        const int readBytes = sftp_read(remoteFile, buffer.data(), buffer.size());
+        if (readBytes < 0) {
+            result->errorMessage = QStringLiteral("Failed to read remote file.");
+            return false;
+        }
+        if (readBytes == 0) {
+            break;
+        }
+
+        const qint64 writtenBytes = localFile.write(buffer.constData(), readBytes);
+        if (writtenBytes != readBytes) {
+            result->errorMessage = localFile.errorString();
+            return false;
+        }
+        result->bytesTransferred += writtenBytes;
+        if (progressCallback) {
+            progressCallback(result->bytesTransferred, totalBytes);
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+namespace SshTransferHelpers {
+
+bool writeAll(const QByteArray &data,
+              const std::function<int(const char *data, size_t size)> &writeBlock,
+              qint64 *bytesTransferred,
+              QString *errorMessage)
+{
+    if (bytesTransferred != nullptr) {
+        *bytesTransferred = 0;
+    }
+    if (!writeBlock) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Write callback is not configured.");
+        }
+        return false;
+    }
+
+    qint64 offset = 0;
+    const qint64 totalSize = data.size();
+    while (offset < totalSize) {
+        const char *chunkData = data.constData() + offset;
+        const size_t remainingSize = static_cast<size_t>(totalSize - offset);
+        const int writtenBytes = writeBlock(chunkData, remainingSize);
+        if (writtenBytes <= 0) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Failed to write remote file.");
+            }
+            return false;
+        }
+
+        offset += writtenBytes;
+        if (bytesTransferred != nullptr) {
+            *bytesTransferred = offset;
+        }
+    }
+
+    return true;
+}
+
+} // namespace SshTransferHelpers
+
+SshClient::SshClient()
+    : d_ptr(new SshClientPrivate())
+{
+}
+
+SshClient::~SshClient()
+{
+    disconnectFromHost();
+    delete d_ptr;
+    d_ptr = nullptr;
+}
+
+bool SshClient::connectToHost(const SshConnectionConfig &config, QString *errorMessage)
+{
+    disconnectFromHost();
+
+    d_ptr->session = ssh_new();
+    if (d_ptr->session == nullptr) {
+        assignError(errorMessage, QStringLiteral("Failed to create SSH session."));
+        return false;
+    }
+
+    const QByteArray hostUtf8 = config.host.toUtf8();
+    const QByteArray userUtf8 = config.user.toUtf8();
+    ssh_options_set(d_ptr->session, SSH_OPTIONS_HOST, hostUtf8.constData());
+    ssh_options_set(d_ptr->session, SSH_OPTIONS_USER, userUtf8.constData());
+    ssh_options_set(d_ptr->session, SSH_OPTIONS_PORT, &config.port);
+    const long timeoutSeconds = qMax(1L, static_cast<long>(config.connectTimeoutMs / 1000));
+    ssh_options_set(d_ptr->session, SSH_OPTIONS_TIMEOUT, &timeoutSeconds);
+
+    if (ssh_connect(d_ptr->session) != SSH_OK) {
+        assignError(errorMessage, sessionErrorText(d_ptr->session));
+        disconnectFromHost();
+        return false;
+    }
+
+    int authResult = SSH_AUTH_ERROR;
+    if (config.authType == SshAuthType::PublicKey) {
+        authResult = authenticateWithPublicKey(d_ptr->session, config);
+    } else {
+        const QByteArray passwordUtf8 = config.password.toUtf8();
+        authResult = ssh_userauth_password(d_ptr->session, nullptr, passwordUtf8.constData());
+    }
+
+    if (authResult != SSH_AUTH_SUCCESS) {
+        assignError(errorMessage, sessionErrorText(d_ptr->session));
+        disconnectFromHost();
+        return false;
+    }
+
+    return true;
+}
+
+void SshClient::disconnectFromHost()
+{
+    if (d_ptr == nullptr || d_ptr->session == nullptr) {
+        return;
+    }
+
+    if (ssh_is_connected(d_ptr->session)) {
+        ssh_disconnect(d_ptr->session);
+    }
+    ssh_free(d_ptr->session);
+    d_ptr->session = nullptr;
+}
+
+bool SshClient::isConnected() const
+{
+    return d_ptr != nullptr
+        && d_ptr->session != nullptr
+        && ssh_is_connected(d_ptr->session) != 0;
+}
+
+SshExecResult SshClient::exec(const QString &command)
+{
+    SshExecResult result;
+    if (!isConnected()) {
+        result.errorMessage = QStringLiteral("SSH client is not connected.");
+        return result;
+    }
+
+    ssh_channel channel = ssh_channel_new(d_ptr->session);
+    if (channel == nullptr) {
+        result.errorMessage = QStringLiteral("Failed to create SSH channel.");
+        return result;
+    }
+
+    if (ssh_channel_open_session(channel) != SSH_OK) {
+        result.errorMessage = sessionErrorText(d_ptr->session);
+        ssh_channel_free(channel);
+        return result;
+    }
+
+    const QByteArray commandUtf8 = command.toUtf8();
+    if (ssh_channel_request_exec(channel, commandUtf8.constData()) != SSH_OK) {
+        result.errorMessage = sessionErrorText(d_ptr->session);
+        ssh_channel_close(channel);
+        ssh_channel_free(channel);
+        return result;
+    }
+
+    QByteArray buffer(4096, Qt::Uninitialized);
+    while (true) {
+        const int readBytes = ssh_channel_read(channel, buffer.data(), buffer.size(), 0);
+        if (readBytes <= 0) {
+            break;
+        }
+        result.stdOut += QString::fromUtf8(buffer.constData(), readBytes);
+    }
+
+    while (true) {
+        const int readBytes = ssh_channel_read(channel, buffer.data(), buffer.size(), 1);
+        if (readBytes <= 0) {
+            break;
+        }
+        result.stdErr += QString::fromUtf8(buffer.constData(), readBytes);
+    }
+
+    result.exitCode = ssh_channel_get_exit_status(channel);
+    result.success = (result.exitCode == 0);
+
+    ssh_channel_send_eof(channel);
+    ssh_channel_close(channel);
+    ssh_channel_free(channel);
+    return result;
+}
+
+SshTransferResult SshClient::uploadFile(const QString &localPath,
+                                        const QString &remotePath,
+                                        TransferProgressCallback progressCallback)
+{
+    SshTransferResult result;
+    result.localPath = localPath;
+    result.remotePath = remotePath;
+
+    if (!isConnected()) {
+        result.errorMessage = QStringLiteral("SSH client is not connected.");
+        return result;
+    }
+
+    d_ptr->transferCancelled.store(false, std::memory_order_relaxed);
+
+    QFile localFile(localPath);
+    if (!localFile.open(QIODevice::ReadOnly)) {
+        result.errorMessage = localFile.errorString();
+        return result;
+    }
+    const qint64 totalBytes = localFile.size();
+
+    sftp_session sftp = sftp_new(d_ptr->session);
+    if (sftp == nullptr || sftp_init(sftp) != SSH_OK) {
+        result.errorMessage = QStringLiteral("Failed to initialize SFTP session.");
+        if (sftp != nullptr) {
+            sftp_free(sftp);
+        }
+        return result;
+    }
+
+    sftp_file remoteFile = sftp_open(sftp,
+                                     remotePath.toUtf8().constData(),
+                                     O_WRONLY | O_CREAT | O_TRUNC,
+                                     0644);
+    if (remoteFile == nullptr) {
+        result.errorMessage = QStringLiteral("Failed to open remote file for writing.");
+        sftp_free(sftp);
+        return result;
+    }
+
+    result.success = writeRemoteFile(remoteFile, localFile, &result, totalBytes, progressCallback, &d_ptr->transferCancelled);
+    sftp_close(remoteFile);
+    sftp_free(sftp);
+    return result;
+}
+
+SshTransferResult SshClient::downloadFile(const QString &remotePath,
+                                          const QString &localPath,
+                                          TransferProgressCallback progressCallback)
+{
+    SshTransferResult result;
+    result.localPath = localPath;
+    result.remotePath = remotePath;
+
+    if (!isConnected()) {
+        result.errorMessage = QStringLiteral("SSH client is not connected.");
+        return result;
+    }
+
+    d_ptr->transferCancelled.store(false, std::memory_order_relaxed);
+
+    QFile localFile(localPath);
+    if (!localFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        result.errorMessage = localFile.errorString();
+        return result;
+    }
+
+    sftp_session sftp = sftp_new(d_ptr->session);
+    if (sftp == nullptr || sftp_init(sftp) != SSH_OK) {
+        result.errorMessage = QStringLiteral("Failed to initialize SFTP session.");
+        if (sftp != nullptr) {
+            sftp_free(sftp);
+        }
+        return result;
+    }
+
+    qint64 totalBytes = 0;
+    sftp_attributes attrs = sftp_stat(sftp, remotePath.toUtf8().constData());
+    if (attrs != nullptr) {
+        totalBytes = attrs->size;
+        sftp_attributes_free(attrs);
+    }
+
+    sftp_file remoteFile = sftp_open(sftp,
+                                     remotePath.toUtf8().constData(),
+                                     O_RDONLY,
+                                     0);
+    if (remoteFile == nullptr) {
+        result.errorMessage = QStringLiteral("Failed to open remote file for reading.");
+        sftp_free(sftp);
+        return result;
+    }
+
+    result.success = readRemoteFile(remoteFile, localFile, &result, totalBytes, progressCallback, &d_ptr->transferCancelled);
+    sftp_close(remoteFile);
+    sftp_free(sftp);
+    return result;
+}
+
+void SshClient::cancelTransfer()
+{
+    if (d_ptr != nullptr) {
+        d_ptr->transferCancelled.store(true, std::memory_order_relaxed);
+    }
+}

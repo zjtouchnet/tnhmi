@@ -1,0 +1,2813 @@
+#include "editor/PageWidgetItem.h"
+
+#include "editor/CanvasPerformanceTrace.h"
+#include "editor/DesignerAnimationPreview.h"
+
+#include "common/CommonPictureCatalog.h"
+#include "common/TranslationManager.h"
+#include "document/LocalHmiBindingUtils.h"
+#include "editor/IWidgetRenderer.h"
+#include "workspace/animation/animation_capability_registry.h"
+#include "editor/PageEditorWidget.h"
+#include "editor/PageScene.h"
+#include "editor/PipeControl.h"
+#include "editor/ShapeHandleEditor.h"
+#include "editor/WidgetDefaults.h"
+#include "editor/WidgetRendererRegistry.h"
+#include "editor/bcg_chart_gauge/BCGChartGaugeCatalog.h"
+#include "editor/shapes/LineGeometry.h"
+
+#include <QColor>
+#include <QCursor>
+#include <QElapsedTimer>
+#include <QGraphicsScene>
+#include <QGraphicsSceneHoverEvent>
+#include <QGraphicsSceneMouseEvent>
+#include <QHash>
+#include <QImage>
+#include <QLineF>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPainterPathStroker>
+#include <QPen>
+#include <QPolygonF>
+#include <QStringList>
+#include <QSvgRenderer>
+#include <QtMath>
+#include <QVector>
+
+#include "../../../draw_meta/drawlib/backsrc/tn_draw_pipe_render_internal.h"
+
+#include <cmath>
+#include <limits>
+
+namespace {
+
+constexpr qreal kBadgeHeight = 18.0;
+constexpr qreal kBadgePadding = 6.0;
+constexpr qreal kBadgeSpacing = 4.0;
+constexpr qreal kSelectionMargin = 1.0;
+constexpr qreal kHandleSize = 6.0;
+constexpr qreal kHandleHitRadius = 10.0;
+constexpr qreal kStandardHandleHitRadius = 20.0;
+constexpr qreal kStandardHandleOffset = 0.0;
+// Keep the resize handles just outside a fulldraw primitive.  A wide offset
+// makes the selection frame look substantially larger than the graphic.
+constexpr qreal kShapeBoxHandleOffset = 2.0;
+constexpr qreal kInteractionMargin = 16.0;
+constexpr qreal kMinPipeWidth = 8.0;
+constexpr qreal kMinPipeBodyHeight = 8.0;
+constexpr qreal kMinPipeRectHeight = 8.0;
+constexpr qreal kPipeHandleHitRadius = 12.0;
+constexpr qreal kPipeRotationHandleOffset = 28.0;
+constexpr qreal kShapeHandleHitRadius = 10.0;
+constexpr qreal kPipeDeferredSelectionDragThreshold = 4.0;
+constexpr qreal kPipeRotationSnapToleranceDegrees = 8.0;
+
+QVariantList translationPathPointList(const QVariantMap &params)
+{
+    QVariantList storedPoints = params.value(QStringLiteral("pathPoints")).toList();
+    if (storedPoints.size() >= 2) {
+        QVariantMap startPoint = storedPoints.constFirst().toMap();
+        startPoint.insert(QStringLiteral("x"), 0.0);
+        startPoint.insert(QStringLiteral("y"), 0.0);
+        storedPoints[0] = startPoint;
+        return storedPoints;
+    }
+
+    QVariantMap startPoint;
+    startPoint.insert(QStringLiteral("x"), 0.0);
+    startPoint.insert(QStringLiteral("y"), 0.0);
+    QVariantMap endPoint;
+    endPoint.insert(QStringLiteral("x"), params.value(QStringLiteral("endOffsetX"),
+                                                         params.value(QStringLiteral("offsetX"), 0.0)).toDouble());
+    endPoint.insert(QStringLiteral("y"), params.value(QStringLiteral("endOffsetY"),
+                                                         params.value(QStringLiteral("offsetY"), 0.0)).toDouble());
+    return {startPoint, endPoint};
+}
+
+QVariantList translationPathPointList(const QVector<QPointF> &points, const QPointF &center)
+{
+    QVariantList storedPoints;
+    for (int index = 0; index < points.size(); ++index) {
+        const QPointF point = points.at(index);
+        QVariantMap storedPoint;
+        storedPoint.insert(QStringLiteral("x"),
+                           index == 0 ? 0.0 : point.x() - center.x());
+        storedPoint.insert(QStringLiteral("y"),
+                           index == 0 ? 0.0 : point.y() - center.y());
+        storedPoints.append(storedPoint);
+    }
+    return storedPoints;
+}
+
+qreal minimumPipeRectHeight(TnDrawPipeMainType type)
+{
+    return (type == TnDrawPipeMainType::Straight
+            || type == TnDrawPipeMainType::StraightCoupling)
+        ? kMinPipeBodyHeight
+        : kMinPipeRectHeight;
+}
+
+bool usesIntrinsicVerticalStraightLayout(const TnDrawPipeMainType type,
+                                         const TnDrawPipeProperties &properties)
+{
+    if ((type != TnDrawPipeMainType::Straight
+         && type != TnDrawPipeMainType::StraightCoupling)
+        || std::abs(properties.rotation.angle_degrees) > 0.0001) {
+        return false;
+    }
+
+    const TnDrawPipeOrientation orientation =
+        tn_draw_pipe_render_internal::effectiveOrthogonalOrientation(properties);
+    return orientation == TnDrawPipeOrientation::Down
+        || orientation == TnDrawPipeOrientation::Up;
+}
+
+QVector<QPointF> standardHandleCenters(const QRectF &rect, qreal offset)
+{
+    return {
+        rect.topLeft() + QPointF(-offset, -offset),
+        QPointF(rect.center().x(), rect.top() - offset),
+        rect.topRight() + QPointF(offset, -offset),
+        QPointF(rect.left() - offset, rect.center().y()),
+        QPointF(rect.right() + offset, rect.center().y()),
+        rect.bottomLeft() + QPointF(-offset, offset),
+        QPointF(rect.center().x(), rect.bottom() + offset),
+        rect.bottomRight() + QPointF(offset, offset)
+    };
+}
+
+QString fulldrawShapeLeaf(const QVariantMap &props)
+{
+    const QString groupKey = CommonPictureCatalog::groupForProps(props);
+    const QStringList parts = groupKey.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) {
+        return QString();
+    }
+    return parts.constLast().compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0
+            && parts.size() >= 2
+        ? parts.at(parts.size() - 2).trimmed()
+        : parts.constLast().trimmed();
+}
+
+bool isExternalBoxOnlyFulldrawShape(const QVariantMap &props)
+{
+    const QString leaf = fulldrawShapeLeaf(props);
+    return leaf == QStringLiteral("rectangle")
+        || leaf == QStringLiteral("rounded_rectangle")
+        || leaf == QStringLiteral("circle")
+        || leaf == QStringLiteral("ellipse");
+}
+
+bool isCenteredFulldrawCircle(const QVariantMap &props)
+{
+    return fulldrawShapeLeaf(props) == QStringLiteral("circle");
+}
+
+qreal shapeBoxHandleOffset(const QVariantMap &props)
+{
+    return isExternalBoxOnlyFulldrawShape(props) ? 0.0 : kShapeBoxHandleOffset;
+}
+
+struct BadgeDescriptor
+{
+    QString text;
+    QColor color;
+};
+
+struct StateIconDescriptor
+{
+    QString resource;
+    QString tooltip;
+};
+
+BadgeDescriptor makeBadge(const char *text, const char *color)
+{
+    BadgeDescriptor badge;
+    badge.text = QString::fromLatin1(text);
+    badge.color = QColor(QString::fromLatin1(color));
+    return badge;
+}
+
+int effectiveSecurityLevel(const WidgetRenderState &state)
+{
+    const int storedLevel = state.props.value(QStringLiteral("rightLevel"), 0).toInt();
+    return qMax(0, storedLevel);
+}
+
+QVector<BadgeDescriptor> buildLeftBadges(const WidgetRenderState &state)
+{
+    QVector<BadgeDescriptor> badges;
+    if (!state.enabled) {
+        badges.push_back(makeBadge("DIS", "#9CA3AF"));
+    }
+    return badges;
+}
+
+QVector<BadgeDescriptor> buildRightBadges(const WidgetRenderState &state)
+{
+    QVector<BadgeDescriptor> badges;
+    if (state.hasError) {
+        badges.push_back(makeBadge("MISS", "#DC2626"));
+    }
+    if (state.hasBinding) {
+        badges.push_back(makeBadge("BIND", "#2563EB"));
+    }
+    const int securityLevel = effectiveSecurityLevel(state);
+    if (securityLevel > 0) {
+        BadgeDescriptor badge;
+        badge.text = QStringLiteral("s%1").arg(securityLevel);
+        badge.color = QColor(QStringLiteral("#D97706"));
+        badges.push_back(badge);
+    }
+    if (state.hasDynamic) {
+        badges.push_back(makeBadge("DYN", "#EA580C"));
+    }
+    return badges;
+}
+
+qreal badgeWidth(const QFontMetricsF &metrics, const QString &text)
+{
+    return qMax<qreal>(18.0, metrics.horizontalAdvance(text) + kBadgePadding * 2.0);
+}
+
+QVector<StateIconDescriptor> buildStateIcons(const WidgetRenderState &state)
+{
+    QVector<StateIconDescriptor> icons;
+    if (!state.visible) {
+        icons.push_back({QStringLiteral(":/app/icons/ribbon/fluent_eye_off.svg"), QStringLiteral("Hidden")});
+    }
+    if (state.locked) {
+        icons.push_back({QStringLiteral(":/app/icons/ribbon/fluent_lock_closed.svg"), QStringLiteral("Locked")});
+    }
+    return icons;
+}
+
+int multiBindingCount(const WidgetRenderState &state)
+{
+    const bool isGrid = state.widgetType.compare(QStringLiteral("grid"), Qt::CaseInsensitive) == 0;
+    const bool isChart = state.widgetType.compare(QStringLiteral("chart"), Qt::CaseInsensitive) == 0
+        || state.props.value(QStringLiteral("bcg.kind")).toString() == QStringLiteral("chart");
+    const QString property = isGrid ? QStringLiteral("gridBindings")
+        : (isChart ? QStringLiteral("chartBindings") : QString());
+    if (property.isEmpty()) {
+        return 0;
+    }
+
+    int count = 0;
+    for (const QVariant &entryValue : state.props.value(property).toList()) {
+        const QVariantMap readDevice = entryValue.toMap().value(QStringLiteral("binding")).toMap()
+            .value(QStringLiteral("readDevice")).toMap();
+        if (readDevice.value(QStringLiteral("enabled")).toBool()
+            && !readDevice.value(QStringLiteral("address")).toString().trimmed().isEmpty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void paintBadge(QPainter *painter, const QRectF &rect, const BadgeDescriptor &badge)
+{
+    painter->save();
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(badge.color);
+    painter->drawRoundedRect(rect, 9.0, 9.0);
+    painter->setPen(Qt::white);
+    QFont font = painter->font();
+    font.setPointSizeF(qMax(8.0, font.pointSizeF() - 1.0));
+    font.setBold(true);
+    painter->setFont(font);
+    painter->drawText(rect, Qt::AlignCenter, badge.text);
+    painter->restore();
+}
+
+void paintStateIcon(QPainter *painter, const QRectF &rect, const StateIconDescriptor &icon)
+{
+    // Render SVGs directly: the designer does not deploy Qt's SVG icon engine.
+    // Cache the two renderers because this runs for every canvas repaint.
+    static QSvgRenderer hiddenRenderer(
+        QStringLiteral(":/app/icons/ribbon/fluent_eye_off.svg"));
+    static QSvgRenderer lockedRenderer(
+        QStringLiteral(":/app/icons/ribbon/fluent_lock_closed.svg"));
+    QSvgRenderer *renderer = nullptr;
+    if (icon.resource.endsWith(QStringLiteral("fluent_lock_closed.svg")))
+        renderer = &lockedRenderer;
+    else if (icon.resource.endsWith(QStringLiteral("fluent_eye_off.svg")))
+        renderer = &hiddenRenderer;
+    if (renderer == nullptr) return;
+    if (!renderer->isValid()) return;
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setPen(QPen(QColor("#CBD5E1"), 1.0));
+    painter->setBrush(QColor(255, 255, 255, 248));
+    painter->drawRoundedRect(rect, 4.0, 4.0);
+
+    renderer->render(painter, rect.adjusted(3.0, 3.0, -3.0, -3.0));
+    painter->restore();
+}
+
+const PageScene *pageSceneForItem(const PageWidgetItem *item)
+{
+    if (item == nullptr || item->scene() == nullptr) {
+        return nullptr;
+    }
+    return qobject_cast<const PageScene *>(item->scene());
+}
+
+PageEditorWidget *pageEditorForItem(const PageWidgetItem *item)
+{
+    if (item == nullptr || item->scene() == nullptr) {
+        return nullptr;
+    }
+    return qobject_cast<PageEditorWidget *>(item->scene()->parent());
+}
+
+QString bindingDisplayText(const WidgetRenderState &state)
+{
+    const QVariantMap readDevice = state.props.value(QStringLiteral("readDevice")).toMap();
+    const QString readSegment = readDevice.value(QStringLiteral("segment")).toString().trimmed();
+    const QString readAddress = readDevice.value(QStringLiteral("address")).toString().trimmed();
+    const QString readText = bindingAddressDisplayText(readSegment, readAddress);
+
+    const QVariantMap writeDevice = state.props.value(QStringLiteral("writeDevice")).toMap();
+    QString writeText;
+    if (writeDevice.value(QStringLiteral("enabled")).toBool()) {
+        const QString writeSegment = writeDevice.value(QStringLiteral("segment")).toString().trimmed();
+        const QString writeAddress = writeDevice.value(QStringLiteral("address")).toString().trimmed();
+        if (!writeAddress.isEmpty()) {
+            writeText = bindingAddressDisplayText(writeSegment, writeAddress);
+        } else if (!writeDevice.value(QStringLiteral("useDiffAddress")).toBool()) {
+            writeText = readText;
+        }
+    }
+
+    if (readText.isEmpty()) {
+        return writeText.isEmpty() ? QString() : QStringLiteral("/%1").arg(writeText);
+    }
+    if (writeText.isEmpty() || writeText.compare(readText, Qt::CaseInsensitive) == 0) {
+        return readText;
+    }
+    return QStringLiteral("%1/%2").arg(readText, writeText);
+}
+
+void paintBindingAddressLabel(QPainter *painter,
+                              const QRectF &rect,
+                              const QString &text,
+                              bool centered = false)
+{
+    if (text.trimmed().isEmpty() || rect.width() < 28.0 || rect.height() < 18.0) {
+        return;
+    }
+
+    painter->save();
+    QFont font = painter->font();
+    font.setPointSizeF(7.0);
+    font.setWeight(QFont::Normal);
+    painter->setFont(font);
+
+    const QFontMetricsF metrics(font);
+    const qreal maxWidth = qMax<qreal>(24.0, rect.width() - 6.0);
+    const QString elided = metrics.elidedText(text, Qt::ElideLeft, maxWidth);
+    const qreal width = qMin(maxWidth, metrics.horizontalAdvance(elided));
+    const QRectF textRect(centered ? rect.center().x() - width / 2.0
+                                   : rect.right() - width - 3.0,
+                          rect.center().y() - (metrics.height() / 2.0),
+                          width,
+                          metrics.height());
+
+    painter->setPen(QColor(15, 23, 42, 220));
+    painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
+    painter->restore();
+}
+
+bool isPointToPointCreation(const WidgetRenderState &state)
+{
+    return state.widgetType == QStringLiteral("line");
+}
+
+WidgetRenderState normalizedBcgGaugeState(const WidgetRenderState &state)
+{
+    WidgetRenderState normalized = state;
+    QString commandKey = BCGChartGaugeCatalog::normalizeGaugeCommandKey(
+        normalized.props.value(QStringLiteral("bcg.commandKey")).toString());
+    if (commandKey.isEmpty()) {
+        commandKey = BCGChartGaugeCatalog::normalizeGaugeCommandKey(normalized.widgetType);
+    }
+
+    if (!BCGChartGaugeCatalog::isGaugeCommand(commandKey)) {
+        return normalized;
+    }
+
+    normalized.widgetType = BCGChartGaugeCatalog::editorType(commandKey);
+    normalized.props = BCGChartGaugeCatalog::normalizedGaugeProps(commandKey, normalized.props);
+    normalized.props.insert(QStringLiteral("bcg.kind"), QStringLiteral("gauge"));
+    normalized.props.insert(QStringLiteral("bcg.commandKey"), commandKey);
+    if (normalized.displayName.trimmed().isEmpty()) {
+        normalized.displayName = trs(BCGChartGaugeCatalog::displayName(commandKey));
+    }
+    return normalized;
+}
+
+QPainterPath selectionHandleHitPath(const QVector<QPointF> &centers, qreal size)
+{
+    QPainterPath path;
+    path.setFillRule(Qt::WindingFill);
+    for (const QPointF &center : centers) {
+        path.addRect(QRectF(center.x() - size / 2.0,
+                            center.y() - size / 2.0,
+                            size,
+                            size));
+    }
+    return path;
+}
+
+QPainterPath selectionHandleHitPath(const QVector<QPointF> &centers)
+{
+    return selectionHandleHitPath(centers, kHandleHitRadius);
+}
+
+qreal orientationDegrees(TnDrawPipeOrientation orientation)
+{
+    switch (orientation) {
+    case TnDrawPipeOrientation::Right:
+        return 0.0;
+    case TnDrawPipeOrientation::Down:
+        return 90.0;
+    case TnDrawPipeOrientation::Left:
+        return 180.0;
+    case TnDrawPipeOrientation::Up:
+        return 270.0;
+    }
+    return 0.0;
+}
+
+qreal normalizeDegrees(qreal degrees)
+{
+    qreal value = std::fmod(degrees, 360.0);
+    if (value < 0.0) {
+        value += 360.0;
+    }
+    return value;
+}
+
+qreal shortestAngleDelta(qreal fromDegrees, qreal toDegrees)
+{
+    qreal delta = normalizeDegrees(toDegrees) - normalizeDegrees(fromDegrees);
+    if (delta > 180.0) {
+        delta -= 360.0;
+    }
+    if (delta < -180.0) {
+        delta += 360.0;
+    }
+    return delta;
+}
+
+qreal vectorAngleDegrees(const QPointF &vector)
+{
+    return std::atan2(vector.y(), vector.x()) * 180.0 / 3.14159265358979323846;
+}
+
+qreal pointDistance(const QPointF &a, const QPointF &b)
+{
+    const qreal dx = a.x() - b.x();
+    const qreal dy = a.y() - b.y();
+    return std::sqrt((dx * dx) + (dy * dy));
+}
+
+bool isElbowType(TnDrawPipeMainType type)
+{
+    return type == TnDrawPipeMainType::ElbowEast
+        || type == TnDrawPipeMainType::ElbowSouth
+        || type == TnDrawPipeMainType::ElbowWest
+        || type == TnDrawPipeMainType::ElbowNorth;
+}
+
+bool usesUnifiedOuterWidthOverride(TnDrawPipeMainType type)
+{
+    return isElbowType(type)
+        || type == TnDrawPipeMainType::MultiBendSpool
+        || type == TnDrawPipeMainType::UShapeTray;
+}
+
+bool supportsLockedPivotStretch(TnDrawPipeMainType type)
+{
+    switch (type) {
+    case TnDrawPipeMainType::ElbowEast:
+    case TnDrawPipeMainType::ElbowSouth:
+    case TnDrawPipeMainType::ElbowWest:
+    case TnDrawPipeMainType::ElbowNorth:
+    case TnDrawPipeMainType::Tee:
+    case TnDrawPipeMainType::Cross:
+    case TnDrawPipeMainType::FourCornerBypass:
+    case TnDrawPipeMainType::StraightCoupling:
+    case TnDrawPipeMainType::MultiBendSpool:
+    case TnDrawPipeMainType::UShapeTray:
+        return true;
+    case TnDrawPipeMainType::Straight:
+    case TnDrawPipeMainType::Unknown:
+        return false;
+    }
+    return false;
+}
+
+bool endpointAnchorForKey(const TnDrawPipeGeometryMetadata &geometry,
+                          const QString &key,
+                          QPointF *anchor)
+{
+    if (anchor == nullptr || key.isEmpty()) {
+        return false;
+    }
+    for (const TnDrawPipeEndpointMetadata &endpoint : geometry.endpoints) {
+        if (endpoint.key == key) {
+            *anchor = endpoint.anchor;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isComplexPolylineLike(TnDrawPipeMainType type)
+{
+    return type == TnDrawPipeMainType::FourCornerBypass
+        || type == TnDrawPipeMainType::MultiBendSpool
+        || type == TnDrawPipeMainType::UShapeTray;
+}
+
+QPointF normalizeVector(const QPointF &vector)
+{
+    const qreal length = std::sqrt((vector.x() * vector.x()) + (vector.y() * vector.y()));
+    if (length <= 0.0001) {
+        return QPointF();
+    }
+    return QPointF(vector.x() / length, vector.y() / length);
+}
+
+Qt::CursorShape resizeCursorShapeForVector(const QPointF &vector)
+{
+    const QPointF unit = normalizeVector(vector);
+    if (unit.isNull()) {
+        return Qt::OpenHandCursor;
+    }
+
+    const qreal angle = normalizeDegrees(vectorAngleDegrees(unit));
+    if (angle < 22.5 || angle >= 337.5 || (angle >= 157.5 && angle < 202.5)) {
+        return Qt::SizeHorCursor;
+    }
+    if ((angle >= 67.5 && angle < 112.5) || (angle >= 247.5 && angle < 292.5)) {
+        return Qt::SizeVerCursor;
+    }
+    return (unit.x() * unit.y() >= 0.0) ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor;
+}
+
+QRectF scaleRectFromCenter(const QRectF &rect, qreal factor)
+{
+    const qreal clampedFactor = qBound<qreal>(0.35, factor, 4.0);
+    const QPointF center = rect.center();
+    return QRectF(center.x() - (rect.width() * clampedFactor * 0.5),
+                  center.y() - (rect.height() * clampedFactor * 0.5),
+                  rect.width() * clampedFactor,
+                  rect.height() * clampedFactor);
+}
+
+qreal clampPipeAnchorForType(TnDrawPipeMainType type, qreal value)
+{
+    if (type == TnDrawPipeMainType::MultiBendSpool) {
+        return qBound<qreal>(-1.5, value, 2.5);
+    }
+    if (type == TnDrawPipeMainType::UShapeTray) {
+        return qBound<qreal>(0.02, value, 0.98);
+    }
+    return qBound<qreal>(0.12, value, 0.88);
+}
+
+QRectF pipeGeometryBoundsForRect(TnDrawPipeMainType type,
+                                 const QSizeF &size,
+                                 const TnDrawPipeProperties &properties)
+{
+    const QRectF renderRect(QPointF(0.0, 0.0), size);
+    const TnDrawPipeGeometryMetadata geometry =
+        tnDrawPipeResolvedGeometryMetadata(type, renderRect, properties);
+    return geometry.bounds.isValid() ? geometry.bounds : renderRect;
+}
+
+QPointF normalizedPointInRect(const QRectF &rect, const QPointF &scenePoint)
+{
+    const qreal width = qMax<qreal>(1.0, rect.width());
+    const qreal height = qMax<qreal>(1.0, rect.height());
+    return QPointF((scenePoint.x() - rect.left()) / width,
+                   (scenePoint.y() - rect.top()) / height);
+}
+
+QRectF swapRectAxesAroundCenter(const QRectF &rect)
+{
+    const QPointF center = rect.center();
+    return QRectF(center.x() - (rect.height() * 0.5),
+                  center.y() - (rect.width() * 0.5),
+                  rect.height(),
+                  rect.width());
+}
+
+} // namespace
+
+
+PageWidgetItem::PageWidgetItem(const WidgetRenderState &state)
+    : m_state(normalizedBcgGaugeState(state))
+    , m_renderer(WidgetRendererRegistry::instance().rendererForType(m_state.widgetType))
+{
+    normalizeWidgetRuntimeState(m_state);
+    setFlags(QGraphicsItem::ItemIsSelectable | QGraphicsItem::ItemSendsGeometryChanges);
+    setFlag(QGraphicsItem::ItemIsMovable, !m_state.locked);
+    setAcceptHoverEvents(true);
+    // Animation preview owns opacity at paint time so the finished designer
+    // frame is not multiplied by QGraphicsItem's persisted base opacity.
+    setOpacity(1.0);
+}
+
+QRectF PageWidgetItem::boundingRect() const
+{
+    if (isPipeSymbolItem()) {
+        const QRectF geometryBounds = pipeGeometryBounds().united(pipeRenderRect());
+        QRectF bounds = geometryBounds.adjusted(-14.0, -14.0, 14.0, 14.0);
+        for (const PipeHandleInfo &handle : buildPipeHandles(pipeRenderRect(), m_state.props)) {
+            if (handle.action != PipeHandleAction::Rotate) {
+                continue;
+            }
+            bounds = bounds.united(QRectF(
+                handle.position - QPointF(kPipeHandleHitRadius, kPipeHandleHitRadius),
+                QSizeF(kPipeHandleHitRadius * 2.0, kPipeHandleHitRadius * 2.0)));
+        }
+        return bounds;
+    }
+
+    QRectF bounds;
+    if (isFulldrawShapeItem()) {
+        bounds = contentRect().adjusted(-14.0, -14.0, 14.0, 14.0);
+    } else if (usesPathInteraction()) {
+        bounds = interactionGeometryPath().boundingRect().adjusted(-kInteractionMargin, -28.0, kInteractionMargin, kInteractionMargin);
+    }
+    if (!bounds.isValid()) {
+        bounds = contentRect().adjusted(-kInteractionMargin, -28.0, kInteractionMargin, kInteractionMargin);
+    }
+
+    if (hasEditableTranslationPath()) {
+        const QVector<QPointF> points = translationPathPoints();
+        if (points.size() >= 2) {
+            bounds = bounds.united(QPolygonF(points).boundingRect()
+                                      .adjusted(-kStandardHandleHitRadius,
+                                                -kStandardHandleHitRadius,
+                                                kStandardHandleHitRadius,
+                                                kStandardHandleHitRadius));
+        }
+    }
+    const DesignerAnimationPreview preview = designerAnimationFinalPreview(m_state, renderRect());
+    if (preview.hasGeometryTransform) {
+        bounds = bounds.united(preview.transform.mapRect(renderRect())
+                                   .adjusted(-kInteractionMargin,
+                                             -kInteractionMargin,
+                                             kInteractionMargin,
+                                             kInteractionMargin));
+    }
+    return bounds;
+}
+
+QPainterPath PageWidgetItem::shape() const
+{
+    if (isPipeSymbolItem()) {
+        QPainterPath hitPath = interactionGeometryPath();
+        hitPath.setFillRule(Qt::WindingFill);
+        if (hasEditablePipeSemanticHandles()) {
+            hitPath.addPath(selectionHandleHitPath(pipeSelectionHandleCenters(renderRect()),
+                                                   kPipeHandleHitRadius));
+        }
+        return hitPath;
+    }
+
+    if (isFulldrawShapeItem()) {
+        QPainterPath hitPath;
+        hitPath.setFillRule(Qt::WindingFill);
+        hitPath.addRect(contentRect());
+        if (hasEditableShapeHandles()) {
+            hitPath.addPath(selectionHandleHitPath(standardHandleCenters(contentRect(), shapeBoxHandleOffset(m_state.props)),
+                                                   kStandardHandleHitRadius));
+            if (!isExternalBoxOnlyFulldrawShape(m_state.props)) {
+                const QString groupKey = CommonPictureCatalog::groupForProps(m_state.props);
+                const QVector<QPointF> points = ShapeHandleEditor::pointsFromProps(groupKey, m_state.props);
+                const QVector<QPointF> canvasPoints = ShapeHandleEditor::denormalizePoints(points, contentRect());
+                hitPath.addPath(selectionHandleHitPath(canvasPoints, kPipeHandleHitRadius));
+            }
+        }
+        return hitPath;
+    }
+
+    if (usesPathInteraction()) {
+        QPainterPathStroker stroker;
+        stroker.setWidth(kInteractionMargin);
+        stroker.setCapStyle(Qt::RoundCap);
+        stroker.setJoinStyle(Qt::RoundJoin);
+        QPainterPath hitPath = stroker.createStroke(interactionGeometryPath());
+        hitPath.setFillRule(Qt::WindingFill);
+        if (isSelected()) {
+            hitPath.addPath(selectionHandleHitPath(selectionHandleCenters(contentRect()),
+                                                  kStandardHandleHitRadius));
+            if (hasEditableTranslationPath()) {
+                const QVector<QPointF> points = translationPathPoints();
+                if (points.size() >= 2) {
+                    QPainterPath translationLine;
+                    translationLine.moveTo(points.at(0));
+                    for (int index = 1; index < points.size(); ++index) {
+                        translationLine.lineTo(points.at(index));
+                    }
+                    QPainterPathStroker translationStroker;
+                    translationStroker.setWidth(kStandardHandleHitRadius);
+                    hitPath.addPath(translationStroker.createStroke(translationLine));
+                    hitPath.addPath(selectionHandleHitPath(points, kStandardHandleHitRadius));
+                }
+            }
+        }
+        return hitPath;
+    }
+    QPainterPath path;
+    path.setFillRule(Qt::WindingFill);
+    path.addRect(contentRect().adjusted(-kInteractionMargin / 2.0,
+                                        -kInteractionMargin / 2.0,
+                                        kInteractionMargin / 2.0,
+                                        kInteractionMargin / 2.0));
+    if (isSelected()) {
+        path.addPath(selectionHandleHitPath(selectionHandleCenters(contentRect()),
+                                            kStandardHandleHitRadius));
+        if (hasEditableTranslationPath()) {
+            const QVector<QPointF> points = translationPathPoints();
+            if (points.size() >= 2) {
+                QPainterPath pathLine;
+                pathLine.moveTo(points.at(0));
+                for (int index = 1; index < points.size(); ++index) {
+                    pathLine.lineTo(points.at(index));
+                }
+                QPainterPathStroker stroker;
+                stroker.setWidth(kStandardHandleHitRadius);
+                path.addPath(stroker.createStroke(pathLine));
+                path.addPath(selectionHandleHitPath(points, kStandardHandleHitRadius));
+            }
+        }
+    }
+    return path;
+}
+
+void PageWidgetItem::paint(QPainter *painter,
+                           const QStyleOptionGraphicsItem *option,
+                           QWidget *widget)
+{
+    const bool traceCanvasPaint = canvasPerformanceTraceEnabled();
+    QElapsedTimer paintTimer;
+    if (traceCanvasPaint) {
+        paintTimer.start();
+    }
+    Q_UNUSED(option)
+    Q_UNUSED(widget)
+
+    const QRectF rect = renderRect();
+    const DesignerAnimationPreview preview = designerAnimationFinalPreview(m_state, rect);
+    if (m_renderer != nullptr && preview.visible) {
+        painter->save();
+        QRectF clipRect = rect;
+        if (isPipeSymbolItem()) {
+            clipRect = pipeGeometryBounds().united(pipeRenderRect()).adjusted(-14.0, -14.0, 14.0, 14.0);
+        } else if (isFulldrawShapeItem()) {
+            clipRect = contentRect().adjusted(-14.0, -14.0, 14.0, 14.0);
+        } else if (usesPathInteraction()) {
+            clipRect = interactionGeometryPath().boundingRect().adjusted(-kInteractionMargin,
+                                                                         -kInteractionMargin,
+                                                                         kInteractionMargin,
+                                                                         kInteractionMargin);
+        }
+        if (preview.hasGeometryTransform) {
+            painter->setWorldTransform(preview.transform, true);
+        }
+        painter->setOpacity(preview.opacity);
+        painter->setClipRect(clipRect);
+        m_renderer->paint(painter, preview.state, rect);
+        painter->restore();
+
+    }
+
+    if (!m_state.enabled && preview.visible) {
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(255, 255, 255, 80));
+        if (isPipeSymbolItem()) {
+            painter->drawRoundedRect(pipeGeometryBounds(), 6.0, 6.0);
+        } else {
+            painter->drawRoundedRect(rect, 6.0, 6.0);
+        }
+        painter->restore();
+    }
+
+    const PageScene *pageScene = pageSceneForItem(this);
+    const QRectF overlayRect = (isPipeSymbolItem() || isFulldrawShapeItem()) ? contentRect() : rect;
+    const bool suppressBadges = isPipeSymbolItem() || isFulldrawShapeItem();
+    if (!suppressBadges) {
+        paintStateIcons(painter, overlayRect);
+    }
+    if (!suppressBadges && pageScene != nullptr && pageScene->showDesignBadges()) {
+        paintBadges(painter, overlayRect);
+    }
+
+    const QString bindingText = pageScene != nullptr && pageScene->showBindingVariables()
+        ? bindingDisplayText(m_state)
+        : QString();
+    if (!bindingText.isEmpty()) {
+        QRectF bindingRect = overlayRect;
+        bool centerBindingText = false;
+        if (isPipeSymbolItem()) {
+            const QPointF anchor = pipeBindingLabelAnchor(pipeRenderRect(), m_state.props);
+            if (!anchor.isNull()) {
+                bindingRect.moveCenter(anchor);
+                centerBindingText = true;
+            }
+        }
+        paintBindingAddressLabel(painter, bindingRect, bindingText, centerBindingText);
+    }
+    if (!suppressBadges && pageScene != nullptr && pageScene->showBindingVariables()) {
+        paintMultiBindingCount(painter, overlayRect);
+    }
+
+    if (isSelected()) {
+        paintSelection(painter, overlayRect);
+    }
+    if (traceCanvasPaint) {
+        recordCanvasWidgetPaint(m_state.widgetType, paintTimer.elapsed());
+    }
+}
+
+WidgetRenderState PageWidgetItem::renderState() const
+{
+    return m_state;
+}
+
+QString PageWidgetItem::widgetType() const
+{
+    return m_state.widgetType;
+}
+
+void PageWidgetItem::setRenderState(const WidgetRenderState &state)
+{
+    prepareGeometryChange();
+    m_state = normalizedBcgGaugeState(state);
+    invalidateEditablePipeSymbolPropsCache();
+    normalizeWidgetRuntimeState(m_state);
+    m_renderer = WidgetRendererRegistry::instance().rendererForType(m_state.widgetType);
+    setFlag(QGraphicsItem::ItemIsMovable, !m_state.locked);
+    setOpacity(1.0);
+    update();
+}
+
+void PageWidgetItem::setEditorLayerPresentation(bool visible, bool selectable)
+{
+    if ((!visible || !selectable) && isSelected()) {
+        setSelected(false);
+    }
+    setVisible(visible);
+    setFlag(QGraphicsItem::ItemIsSelectable, visible && selectable);
+    setFlag(QGraphicsItem::ItemIsMovable, visible && selectable && !m_state.locked);
+}
+
+QSizeF PageWidgetItem::widgetSize() const
+{
+    return m_state.size;
+}
+
+void PageWidgetItem::setWidgetSize(const QSizeF &size)
+{
+    WidgetRenderState nextState = m_state;
+    const QSizeF minSize = minimumSize();
+    nextState.size = QSizeF(qMax(minSize.width(), size.width()),
+                            qMax(minSize.height(), size.height()));
+    setRenderState(nextState);
+}
+
+QVector<QPointF> PageWidgetItem::debugSelectionHandleSceneCenters() const
+{
+    const QVector<QPointF> localCenters = selectionHandleCenters(
+        isPipeSymbolItem() ? renderRect() : contentRect());
+    QVector<QPointF> sceneCenters;
+    sceneCenters.reserve(localCenters.size());
+    for (const QPointF &center : localCenters) {
+        sceneCenters.push_back(mapToScene(center));
+    }
+    return sceneCenters;
+}
+
+QString PageWidgetItem::debugPointerHitText(const QPointF &scenePos) const
+{
+    const QPointF localPos = mapFromScene(scenePos);
+    const auto handleName = [](ResizeHandle handle) {
+        switch (handle) {
+        case ResizeHandle::None:
+            return QStringLiteral("None");
+        case ResizeHandle::PipeSemantic:
+            return QStringLiteral("PipeSemantic");
+        case ResizeHandle::StartPoint:
+            return QStringLiteral("StartPoint");
+        case ResizeHandle::EndPoint:
+            return QStringLiteral("EndPoint");
+        case ResizeHandle::TopLeft:
+            return QStringLiteral("TopLeft");
+        case ResizeHandle::Top:
+            return QStringLiteral("Top");
+        case ResizeHandle::TopRight:
+            return QStringLiteral("TopRight");
+        case ResizeHandle::Left:
+            return QStringLiteral("Left");
+        case ResizeHandle::Right:
+            return QStringLiteral("Right");
+        case ResizeHandle::BottomLeft:
+            return QStringLiteral("BottomLeft");
+        case ResizeHandle::Bottom:
+            return QStringLiteral("Bottom");
+        case ResizeHandle::BottomRight:
+            return QStringLiteral("BottomRight");
+        default:
+            return QStringLiteral("Unknown");
+        }
+    };
+    QStringList lines;
+    lines.push_back(QStringLiteral("selected_item=%1 (%2)")
+                        .arg(m_state.widgetId, m_state.widgetType));
+    lines.push_back(QStringLiteral("mouse_local=(%1, %2)")
+                        .arg(QString::number(localPos.x(), 'f', 2),
+                             QString::number(localPos.y(), 'f', 2)));
+    lines.push_back(QStringLiteral("bounding_contains=%1")
+                        .arg(boundingRect().contains(localPos) ? QStringLiteral("1") : QStringLiteral("0")));
+    lines.push_back(QStringLiteral("shape_contains=%1")
+                        .arg(shape().contains(localPos) ? QStringLiteral("1") : QStringLiteral("0")));
+    lines.push_back(QStringLiteral("hit_func=resizeHandleAt"));
+    lines.push_back(QStringLiteral("hit_result=%1")
+                        .arg(handleName(resizeHandleAt(localPos))));
+
+    return lines.join(QStringLiteral("\n"));
+}
+
+QRectF PageWidgetItem::contentRect() const
+{
+    return QRectF(QPointF(0.0, 0.0), m_state.size);
+}
+
+bool PageWidgetItem::usesPathInteraction() const
+{
+    return isPointToPointCreation(m_state);
+}
+
+bool PageWidgetItem::isPipeSymbolItem() const
+{
+    return m_state.widgetType == QStringLiteral("pipe");
+}
+
+bool PageWidgetItem::usesFallbackPipeBoxHandles() const
+{
+    return false;
+}
+
+bool PageWidgetItem::suppressStandardPipeBoxHandles() const
+{
+    return hasEditablePipeSemanticHandles();
+}
+
+bool PageWidgetItem::hasEditablePipeSemanticHandles() const
+{
+    return isPipeSymbolItem() && isSelected() && !m_state.locked;
+}
+
+bool PageWidgetItem::isFulldrawShapeItem() const
+{
+    return m_state.widgetType == QStringLiteral("shape")
+        && ShapeHandleEditor::isFulldrawShapeProps(m_state.props);
+}
+
+bool PageWidgetItem::hasEditableShapeHandles() const
+{
+    return isFulldrawShapeItem() && isSelected() && !m_state.locked;
+}
+
+QRectF PageWidgetItem::renderRect() const
+{
+    if (isPipeSymbolItem()) {
+        return pipeRenderRect();
+    }
+    return contentRect();
+}
+
+QRectF PageWidgetItem::pipeRenderRect() const
+{
+    return contentRect();
+}
+
+QRectF PageWidgetItem::pipeGeometryBounds() const
+{
+    const QVariantMap normalized = normalizedPipeProps(m_state.props);
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+    const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+    const TnDrawPipeGeometryMetadata geometry =
+        tnDrawPipeResolvedGeometryMetadata(type, pipeRenderRect(), properties);
+    return geometry.bounds.isValid() ? geometry.bounds : pipeRenderRect();
+}
+
+QPainterPath PageWidgetItem::interactionGeometryPath() const
+{
+    if (isPipeSymbolItem()) {
+        QPainterPath path;
+        path.addRect(pipeGeometryBounds());
+        return path;
+    }
+    if (!usesPathInteraction()) {
+        QPainterPath path;
+        path.addRect(contentRect());
+        return path;
+    }
+
+    if (m_state.widgetType == QStringLiteral("line")) {
+        return LineGeometry::interactionPath(contentRect(), m_state.props);
+    }
+    QPainterPath path;
+    path.addRect(renderRect());
+    return path;
+}
+
+QVector<QPointF> PageWidgetItem::selectionHandleCenters(const QRectF &rect) const
+{
+    if (usesPathInteraction()) {
+        const QVariantMap geometry = m_state.props.value(QStringLiteral("geometry")).toMap();
+        const QVariantList polylinePoints = geometry.value(QStringLiteral("polylinePoints")).toList();
+        const auto mapPoint = [&rect, &geometry](const QString &xKey, const QString &yKey, const QPointF &fallback) {
+            const qreal nx = geometry.value(xKey, fallback.x()).toDouble();
+            const qreal ny = geometry.value(yKey, fallback.y()).toDouble();
+            return QPointF(rect.left() + qBound(0.0, nx, 1.0) * rect.width(),
+                           rect.top() + qBound(0.0, ny, 1.0) * rect.height());
+        };
+        if (polylinePoints.size() >= 2) {
+            const auto mapPolylinePoint = [&rect](const QVariant &entry) {
+                const QVariantMap pointMap = entry.toMap();
+                return QPointF(rect.left() + qBound(0.0, pointMap.value(QStringLiteral("x")).toDouble(), 1.0) * rect.width(),
+                               rect.top() + qBound(0.0, pointMap.value(QStringLiteral("y")).toDouble(), 1.0) * rect.height());
+            };
+            return {
+                mapPolylinePoint(polylinePoints.first()),
+                mapPolylinePoint(polylinePoints.last())
+            };
+        }
+        return {
+            mapPoint(QStringLiteral("startX"), QStringLiteral("startY"), QPointF(0.0, 0.0)),
+            mapPoint(QStringLiteral("endX"), QStringLiteral("endY"), QPointF(1.0, 1.0))
+        };
+    }
+
+    if (isPipeSymbolItem()) {
+        return pipeSelectionHandleCenters(rect);
+    }
+
+    return standardHandleCenters(rect, kStandardHandleOffset);
+}
+
+QVector<QPointF> PageWidgetItem::pipeSelectionHandleCenters(const QRectF &rect) const
+{
+    if (!isPipeSymbolItem()) {
+        return {};
+    }
+
+    QVector<QPointF> centers;
+    const QVector<PipeHandleInfo> handles = buildPipeHandles(rect, m_state.props);
+    centers.reserve(handles.size());
+    for (const PipeHandleInfo &handle : handles) {
+        centers.push_back(handle.position);
+    }
+    return centers;
+}
+
+QVector<PageWidgetItem::PipeHandleInfo> PageWidgetItem::buildPipeHandles(const QRectF &rect,
+                                                                         const QVariantMap &props) const
+{
+    QVector<PipeHandleInfo> handles;
+    if (!isPipeSymbolItem()) {
+        return handles;
+    }
+
+    const QVariantMap normalized = normalizedPipeProps(props);
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+    const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+    const bool verticalStraight = usesIntrinsicVerticalStraightLayout(type, properties);
+    const TnDrawPipeGeometryMetadata geometry =
+        tnDrawPipeResolvedGeometryMetadata(type, rect, properties);
+    const TnDrawPipeGeometryMetadata normalizedGeometry =
+        tnDrawPipeNormalizedGeometryMetadata(type);
+
+    QHash<QString, QPointF> normalizedPositions;
+    for (const TnDrawPipeEditPointMetadata &point : normalizedGeometry.edit_points) {
+        normalizedPositions.insert(point.key, point.anchor);
+    }
+
+    const auto rotationHandlePosition = [&geometry, type]() {
+        QPointF openQuadrant;
+        switch (type) {
+        case TnDrawPipeMainType::ElbowEast:
+            openQuadrant = QPointF(1.0, 1.0);
+            break;
+        case TnDrawPipeMainType::ElbowSouth:
+            openQuadrant = QPointF(-1.0, 1.0);
+            break;
+        case TnDrawPipeMainType::ElbowWest:
+            openQuadrant = QPointF(-1.0, -1.0);
+            break;
+        case TnDrawPipeMainType::ElbowNorth:
+            openQuadrant = QPointF(1.0, -1.0);
+            break;
+        default:
+            return geometry.center;
+        }
+        const qreal length = std::hypot(openQuadrant.x(), openQuadrant.y());
+        return geometry.center
+            + (openQuadrant * (kPipeRotationHandleOffset / qMax<qreal>(1.0, length)));
+    };
+
+    const auto scaleHandlePosition = [&geometry]() {
+        return geometry.bounds.bottomRight() + QPointF(18.0, 18.0);
+    };
+    const auto appendOverallThicknessHandle = [&](const QString &key, const QPointF &position) {
+        PipeHandleInfo handle;
+        handle.key = key;
+        handle.position = position;
+        handle.normalizedAnchor = QPointF(0.5, 0.0);
+        handle.action = PipeHandleAction::Resize;
+        handle.adjustsThickness = true;
+        handle.adjustsHeight = true;
+        handle.thicknessNormal = QPointF(0.0, -1.0);
+        handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+        handles.push_back(handle);
+    };
+
+    if (isElbowType(type)) {
+        PipeHandleInfo rotationHandle;
+        rotationHandle.key = QStringLiteral("__rotation_center");
+        rotationHandle.position = rotationHandlePosition();
+        rotationHandle.action = PipeHandleAction::Rotate;
+        rotationHandle.normalizedAnchor = QPointF(0.5, 0.5);
+        handles.push_back(rotationHandle);
+    }
+
+    for (const TnDrawPipeEditPointMetadata &point : geometry.edit_points) {
+        if (!point.visible) {
+            continue;
+        }
+        if ((isElbowType(type)
+             || type == TnDrawPipeMainType::MultiBendSpool
+             || type == TnDrawPipeMainType::UShapeTray)
+            && point.key == QStringLiteral("center")) {
+            continue;
+        }
+
+        PipeHandleInfo handle;
+        handle.key = point.key;
+        handle.position = point.anchor;
+        handle.normalizedAnchor = normalizedPositions.value(point.key, QPointF(0.5, 0.5));
+        if (verticalStraight
+            && (point.key == QStringLiteral("start")
+                || point.key == QStringLiteral("end"))) {
+            handle.normalizedAnchor = normalizedPointInRect(rect, point.anchor);
+        }
+
+        if (point.affects_rotation) {
+            PipeHandleInfo rotationHandle;
+            rotationHandle.key = QStringLiteral("__rotation_center");
+            rotationHandle.position = rotationHandlePosition();
+            rotationHandle.action = PipeHandleAction::Rotate;
+            rotationHandle.normalizedAnchor = QPointF(0.5, 0.5);
+            handles.push_back(rotationHandle);
+            continue;
+        }
+
+        if (point.affects_size) {
+            handle.action = PipeHandleAction::Resize;
+            if ((type == TnDrawPipeMainType::Straight
+                        || type == TnDrawPipeMainType::StraightCoupling)
+                && point.key == QStringLiteral("wall_size")) {
+                handle.adjustsThickness = true;
+                handle.adjustsHeight = true;
+                handle.thicknessNormal = QPointF(0.0, -1.0);
+                handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+            } else if (isElbowType(type)) {
+                if (point.key == QStringLiteral("west") || point.key == QStringLiteral("east")) {
+                    handle.adjustsWidth = true;
+                } else if (point.key == QStringLiteral("north") || point.key == QStringLiteral("south")) {
+                    handle.adjustsHeight = true;
+                } else if (point.key == QStringLiteral("outer_wall_size")) {
+                    handle.adjustsThickness = true;
+                    handle.adjustsWidth = true;
+                    handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+                    if (type == TnDrawPipeMainType::ElbowEast) {
+                        handle.thicknessNormal = QPointF(1.0, -1.0);
+                    } else if (type == TnDrawPipeMainType::ElbowSouth) {
+                        handle.thicknessNormal = QPointF(1.0, 1.0);
+                    } else if (type == TnDrawPipeMainType::ElbowWest) {
+                        handle.thicknessNormal = QPointF(-1.0, 1.0);
+                    } else {
+                        handle.thicknessNormal = QPointF(-1.0, -1.0);
+                    }
+                }
+            } else if (type == TnDrawPipeMainType::Tee
+                       && (point.key == QStringLiteral("main_size")
+                           || point.key == QStringLiteral("branch_size"))) {
+                handle.adjustsThickness = true;
+                if (point.key == QStringLiteral("main_size")) {
+                    handle.adjustsHeight = true;
+                    handle.thicknessNormal = QPointF(0.0, -1.0);
+                    handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+                } else {
+                    handle.adjustsWidth = true;
+                    handle.thicknessNormal = QPointF(1.0, 0.0);
+                    handle.thicknessRole = TnDrawPipeGeometryRole::BranchRun;
+                }
+            } else if (type == TnDrawPipeMainType::Cross
+                       && (point.key == QStringLiteral("west_size")
+                           || point.key == QStringLiteral("east_size")
+                           || point.key == QStringLiteral("north_size")
+                           || point.key == QStringLiteral("south_size"))) {
+                handle.adjustsThickness = true;
+                if (point.key == QStringLiteral("west_size")) {
+                    handle.adjustsHeight = true;
+                    handle.thicknessNormal = QPointF(0.0, -1.0);
+                    handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+                } else if (point.key == QStringLiteral("east_size")) {
+                    handle.adjustsHeight = true;
+                    handle.thicknessNormal = QPointF(0.0, 1.0);
+                    handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+                } else if (point.key == QStringLiteral("north_size")) {
+                    handle.adjustsWidth = true;
+                    handle.thicknessNormal = QPointF(-1.0, 0.0);
+                    handle.thicknessRole = TnDrawPipeGeometryRole::BranchRun;
+                } else {
+                    handle.adjustsWidth = true;
+                    handle.thicknessNormal = QPointF(1.0, 0.0);
+                    handle.thicknessRole = TnDrawPipeGeometryRole::BranchRun;
+                }
+            } else if (type == TnDrawPipeMainType::UShapeTray
+                       && (point.key == QStringLiteral("entry")
+                           || point.key == QStringLiteral("exit"))) {
+                handle.adjustsWidth = true;
+            } else if (type == TnDrawPipeMainType::FourCornerBypass
+                       && point.key == QStringLiteral("outer_wall_size")) {
+                handle.adjustsThickness = true;
+                handle.adjustsWidth = true;
+                handle.thicknessNormal = QPointF(1.0, 0.0);
+                handle.thicknessRole = TnDrawPipeGeometryRole::MainRun;
+            } else if (type == TnDrawPipeMainType::FourCornerBypass
+                       && (point.key == QStringLiteral("top_outer")
+                           || point.key == QStringLiteral("bottom_outer"))) {
+                handle.adjustsHeight = true;
+            } else if (type == TnDrawPipeMainType::FourCornerBypass
+                       && (point.key == QStringLiteral("corner_bottom_left")
+                           || point.key == QStringLiteral("corner_bottom_right"))) {
+                handle.adjustsWidth = true;
+            } else if (type == TnDrawPipeMainType::MultiBendSpool
+                       && (point.key == QStringLiteral("loop_rise")
+                           || point.key == QStringLiteral("loop_top")
+                           || point.key == QStringLiteral("loop_drop")
+                           || point.key == QStringLiteral("loop_bottom")
+                           || point.key == QStringLiteral("rejoin"))) {
+                handle.adjustsWidth = true;
+                handle.adjustsHeight = true;
+            } else {
+                handle.adjustsWidth = std::abs(handle.normalizedAnchor.x() - 0.5) >= 0.16;
+                handle.adjustsHeight = std::abs(handle.normalizedAnchor.y() - 0.5) >= 0.16;
+            }
+
+            if (point.role == TnDrawPipeGeometryRole::Coupling
+                && !handle.adjustsWidth && !handle.adjustsHeight) {
+                continue;
+            }
+        }
+
+        handles.push_back(handle);
+    }
+
+    if (type == TnDrawPipeMainType::MultiBendSpool) {
+        appendOverallThicknessHandle(QStringLiteral("__overall_outer_width"),
+                                     QPointF(geometry.bounds.center().x(), geometry.bounds.top()));
+    } else if (type == TnDrawPipeMainType::UShapeTray) {
+        appendOverallThicknessHandle(QStringLiteral("__overall_outer_width"),
+                                     QPointF(geometry.bounds.center().x(), geometry.bounds.top()));
+    }
+
+    return handles;
+}
+
+PageWidgetItem::PipeHandleInfo PageWidgetItem::pipeHandleAt(const QPointF &pos,
+                                                            const QRectF &rect,
+                                                            const QVariantMap &props) const
+{
+    PipeHandleInfo passiveFallback;
+    const QVector<PipeHandleInfo> handles = buildPipeHandles(rect, props);
+    for (auto it = handles.crbegin(); it != handles.crend(); ++it) {
+        if (pointDistance(pos, it->position) <= kPipeHandleHitRadius) {
+            if (it->action != PipeHandleAction::Passive) {
+                return *it;
+            }
+            if (passiveFallback.key.isEmpty()) {
+                passiveFallback = *it;
+            }
+        }
+    }
+    return passiveFallback;
+}
+
+void PageWidgetItem::paintBadges(QPainter *painter, const QRectF &rect) const
+{
+    const QFontMetricsF metrics(painter->font());
+    const QVector<BadgeDescriptor> leftBadges = buildLeftBadges(m_state);
+    const QVector<BadgeDescriptor> rightBadges = buildRightBadges(m_state);
+    const int stateIconCount = buildStateIcons(m_state).size();
+
+    qreal leftX = rect.left();
+    for (const BadgeDescriptor &badge : leftBadges) {
+        const qreal width = badgeWidth(metrics, badge.text);
+        paintBadge(painter, QRectF(leftX, -20.0, width, kBadgeHeight), badge);
+        leftX += width + kBadgeSpacing;
+    }
+
+    qreal rightX = rect.right() - stateIconCount * (16.0 + kBadgeSpacing);
+    for (const BadgeDescriptor &badge : rightBadges) {
+        const qreal width = badgeWidth(metrics, badge.text);
+        rightX -= width;
+        paintBadge(painter, QRectF(rightX, -20.0, width, kBadgeHeight), badge);
+        rightX -= kBadgeSpacing;
+    }
+}
+
+void PageWidgetItem::paintStateIcons(QPainter *painter, const QRectF &rect) const
+{
+    const QVector<StateIconDescriptor> stateIcons = buildStateIcons(m_state);
+    constexpr qreal inset = 2.0;
+    const qreal iconSize = qMin<qreal>(16.0, qMin(rect.width() - inset * 2.0, rect.height() - inset * 2.0));
+    if (stateIcons.isEmpty() || iconSize < 8.0) {
+        return;
+    }
+
+    painter->save();
+    painter->setClipRect(rect);
+    qreal rightX = rect.right() - inset;
+    for (const StateIconDescriptor &icon : stateIcons) {
+        rightX -= iconSize;
+        if (rightX < rect.left() + inset) {
+            break;
+        }
+        paintStateIcon(painter, QRectF(rightX, rect.top() + inset, iconSize, iconSize), icon);
+        rightX -= kBadgeSpacing;
+    }
+    painter->restore();
+}
+
+void PageWidgetItem::paintMultiBindingCount(QPainter *painter, const QRectF &rect) const
+{
+    const int count = multiBindingCount(m_state);
+    if (count <= 0 || rect.width() < 18.0 || rect.height() < 18.0) {
+        return;
+    }
+
+    painter->save();
+    QFont font = painter->font();
+    font.setBold(true);
+    font.setPointSizeF(8.0);
+    painter->setFont(font);
+    const QFontMetricsF metrics(font);
+    const QString text = count > 99 ? QStringLiteral("99+") : QString::number(count);
+    const qreal width = qMax<qreal>(16.0, metrics.horizontalAdvance(text) + 8.0);
+    const QRectF badgeRect(rect.right() - width - 3.0, rect.top() + 3.0, width, 16.0);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor(QStringLiteral("#2563EB")));
+    painter->drawRoundedRect(badgeRect, 8.0, 8.0);
+    painter->setPen(Qt::white);
+    painter->drawText(badgeRect, Qt::AlignCenter, text);
+    painter->restore();
+}
+
+void PageWidgetItem::paintSelection(QPainter *painter, const QRectF &rect) const
+{
+    if (isPipeSymbolItem()) {
+        paintPipeSelection(painter);
+        return;
+    }
+
+    if (isFulldrawShapeItem()) {
+        paintShapeSelection(painter);
+        return;
+    }
+
+    painter->save();
+    paintTranslationPath(painter);
+    const QVector<QPointF> handleCenters = selectionHandleCenters(usesPathInteraction() ? contentRect() : rect);
+    if (usesPathInteraction() || isPipeSymbolItem()) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor("#2563EB"));
+        for (const QPointF &center : handleCenters) {
+            painter->drawEllipse(center, kHandleSize / 2.0, kHandleSize / 2.0);
+        }
+        painter->restore();
+        return;
+    }
+
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor("#2563EB"));
+    for (const QPointF &center : handleCenters) {
+        painter->drawRect(QRectF(center.x() - kHandleSize / 2.0,
+                                 center.y() - kHandleSize / 2.0,
+                                 kHandleSize,
+                                 kHandleSize));
+    }
+    painter->restore();
+}
+
+bool PageWidgetItem::hasEditableTranslationPath() const
+{
+    if (isPipeSymbolItem() || isFulldrawShapeItem()) {
+        return false;
+    }
+    if (!WorkspaceAnimation::supportsAnimationKey(m_state.widgetType,
+                                                  QStringLiteral("translate"))) {
+        return false;
+    }
+    const QVariantMap animation = m_state.props.value(QStringLiteral("animations"))
+                                      .toMap()
+                                      .value(QStringLiteral("translate"))
+                                      .toMap();
+    return animation.value(QStringLiteral("enabled")).toBool();
+}
+
+QVector<QPointF> PageWidgetItem::translationPathPoints() const
+{
+    if (!hasEditableTranslationPath()) {
+        return {};
+    }
+
+    const QVariantMap animation = m_state.props.value(QStringLiteral("animations"))
+                                      .toMap()
+                                      .value(QStringLiteral("translate"))
+                                      .toMap();
+    const QVariantMap params = animation.value(QStringLiteral("params")).toMap();
+    const QPointF center = contentRect().center();
+    const QVariantList storedPoints = translationPathPointList(params);
+    QVector<QPointF> points;
+    points.reserve(storedPoints.size());
+    for (const QVariant &storedPoint : storedPoints) {
+        const QVariantMap point = storedPoint.toMap();
+        points.append(center + QPointF(point.value(QStringLiteral("x")).toDouble(),
+                                       point.value(QStringLiteral("y")).toDouble()));
+    }
+    return points;
+}
+
+void PageWidgetItem::paintTranslationPath(QPainter *painter) const
+{
+    const QVector<QPointF> points = translationPathPoints();
+    if (points.size() < 2) {
+        return;
+    }
+
+    const QPointF start = points.constFirst();
+    const QPointF end = points.constLast();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setPen(QPen(QColor(37, 99, 235, 220), 1.5, Qt::DashLine, Qt::RoundCap));
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPolyline(points.constData(), points.size());
+    const QVariantMap animation = m_state.props.value(QStringLiteral("animations"))
+                                      .toMap()
+                                      .value(QStringLiteral("translate"))
+                                      .toMap();
+    const QVariantMap params = animation.value(QStringLiteral("params")).toMap();
+    if (params.value(QStringLiteral("closed")).toBool()
+        || params.value(QStringLiteral("cycleMode")).toString() == QStringLiteral("closedLoop")) {
+        painter->drawLine(end, start);
+    }
+
+    const QLineF pathLine(points.at(points.size() - 2), end);
+    if (pathLine.length() > 0.5) {
+        const QPointF unit =
+            (end - points.at(points.size() - 2)) / pathLine.length();
+        const QPointF normal(-unit.y(), unit.x());
+        const QPointF arrowBack = end - unit * 10.0;
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(37, 99, 235, 230));
+        QPolygonF arrowHead;
+        arrowHead << end << arrowBack + normal * 4.0 << arrowBack - normal * 4.0;
+        painter->drawPolygon(arrowHead);
+    }
+
+    painter->setPen(QPen(Qt::white, 1.0));
+    for (int index = 0; index < points.size(); ++index) {
+        if (index == 0) {
+            painter->setBrush(QColor(34, 197, 94));
+        } else if (index == points.size() - 1) {
+            painter->setBrush(QColor(249, 115, 22));
+        } else {
+            painter->setBrush(QColor(37, 99, 235));
+        }
+        painter->drawEllipse(points.at(index), 4.0, 4.0);
+    }
+}
+
+void PageWidgetItem::applyTranslationPathHandleDrag(const QPointF &scenePos)
+{
+    if (m_activeHandle != ResizeHandle::TranslationPoint || m_activeTranslationPointIndex <= 0) {
+        return;
+    }
+
+    const QPointF center = QRectF(QPointF(), m_pressSize).center();
+    const QPointF localPoint = scenePos - m_pressItemPos;
+    QVariantMap nextAnimations = m_pressProps.value(QStringLiteral("animations")).toMap();
+    QVariantMap translateAnimation = nextAnimations.value(QStringLiteral("translate")).toMap();
+    QVariantMap params = translateAnimation.value(QStringLiteral("params")).toMap();
+    QVariantList pathPoints = translationPathPointList(params);
+    if (m_activeTranslationPointIndex >= pathPoints.size()) return;
+    QVariantMap point = pathPoints.at(m_activeTranslationPointIndex).toMap();
+    QPointF offset = localPoint - center;
+    const QString movementType = params.value(QStringLiteral("movementType"),
+                                               QStringLiteral("arbitrary")).toString();
+    if (!pathPoints.isEmpty()) {
+        const QVariantMap anchor = pathPoints.constFirst().toMap();
+        if (movementType == QStringLiteral("horizontal")) {
+            offset.setY(anchor.value(QStringLiteral("y")).toDouble());
+        } else if (movementType == QStringLiteral("vertical")) {
+            offset.setX(anchor.value(QStringLiteral("x")).toDouble());
+        }
+    }
+    point.insert(QStringLiteral("x"), offset.x());
+    point.insert(QStringLiteral("y"), offset.y());
+    pathPoints[m_activeTranslationPointIndex] = point;
+    params.insert(QStringLiteral("pathPoints"), pathPoints);
+    params.insert(QStringLiteral("pathMode"), QStringLiteral("polyline"));
+    translateAnimation.insert(QStringLiteral("params"), params);
+    nextAnimations.insert(QStringLiteral("translate"), translateAnimation);
+
+    WidgetRenderState nextState = m_pressState;
+    nextState.props.insert(QStringLiteral("animations"), nextAnimations);
+    setRenderState(nextState);
+}
+
+bool PageWidgetItem::insertTranslationPathPoint(const QPointF &scenePos)
+{
+    const QVector<QPointF> currentPoints = translationPathPoints();
+    if (currentPoints.size() < 2) return false;
+
+    int insertIndex = 1;
+    qreal nearestDistance = std::numeric_limits<qreal>::max();
+    for (int index = 0; index + 1 < currentPoints.size(); ++index) {
+        const QLineF segment(currentPoints.at(index), currentPoints.at(index + 1));
+        const qreal length = segment.length();
+        if (length < 0.001) continue;
+        const QPointF unit = (segment.p2() - segment.p1()) / length;
+        const qreal projection = qBound<qreal>(0.0, QPointF::dotProduct(scenePos - segment.p1(), unit), length);
+        const qreal distance = QLineF(scenePos, segment.p1() + unit * projection).length();
+        if (distance < nearestDistance) {
+            nearestDistance = distance;
+            insertIndex = index + 1;
+        }
+    }
+    if (nearestDistance > kStandardHandleHitRadius) return false;
+
+    QVector<QPointF> nextPoints = currentPoints;
+    nextPoints.insert(insertIndex, scenePos);
+    QVariantMap nextAnimations = m_state.props.value(QStringLiteral("animations")).toMap();
+    QVariantMap translateAnimation = nextAnimations.value(QStringLiteral("translate")).toMap();
+    QVariantMap params = translateAnimation.value(QStringLiteral("params")).toMap();
+    if (params.value(QStringLiteral("movementType"), QStringLiteral("arbitrary")).toString()
+        != QStringLiteral("arbitrary")) {
+        return false;
+    }
+    params.insert(QStringLiteral("pathPoints"), translationPathPointList(nextPoints, contentRect().center()));
+    params.insert(QStringLiteral("pathMode"), QStringLiteral("polyline"));
+    translateAnimation.insert(QStringLiteral("params"), params);
+    nextAnimations.insert(QStringLiteral("translate"), translateAnimation);
+    WidgetRenderState nextState = m_state;
+    nextState.props.insert(QStringLiteral("animations"), nextAnimations);
+    setRenderState(nextState);
+    return true;
+}
+
+void PageWidgetItem::paintPipeSelection(QPainter *painter) const
+{
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    const QVector<PipeHandleInfo> handles = buildPipeHandles(renderRect(), m_state.props);
+    for (const PipeHandleInfo &handle : handles) {
+        QColor fill(208, 218, 228, 172);
+        if (handle.action == PipeHandleAction::Resize) {
+            fill = QColor(76, 200, 255, 228);
+        } else if (handle.action == PipeHandleAction::Rotate) {
+            fill = QColor(255, 182, 72, 232);
+        } else if (handle.action == PipeHandleAction::Scale) {
+            fill = QColor(168, 85, 247, 232);
+        }
+        painter->setPen(QPen(QColor(18, 24, 32, 220), 1.0));
+        painter->setBrush(fill);
+        painter->drawEllipse(handle.position, kHandleSize / 2.0, kHandleSize / 2.0);
+    }
+
+    if (m_pipeRotationHintVisible
+        && m_activePipeHandleInfo.action == PipeHandleAction::Rotate) {
+        const QRectF rect = contentRect();
+        const int angle = (qRound(m_pipeRotationHintDegrees) % 360 + 360) % 360;
+        if (m_pipeRotationSnapped) {
+            painter->setPen(QPen(QColor(34, 197, 94, 220), 1.5, Qt::DashLine));
+            const bool vertical = angle == 90 || angle == 270;
+            painter->drawLine(vertical
+                                  ? QLineF(rect.center().x(), rect.top(),
+                                           rect.center().x(), rect.bottom())
+                                  : QLineF(rect.left(), rect.center().y(),
+                                           rect.right(), rect.center().y()));
+        }
+
+        QFont font = painter->font();
+        font.setPointSizeF(8.0);
+        font.setBold(true);
+        painter->setFont(font);
+        const QString text = QStringLiteral("%1\u00b0").arg(angle);
+        const QFontMetricsF metrics(font);
+        const qreal badgeWidth = qMax<qreal>(38.0, metrics.horizontalAdvance(text) + 12.0);
+        const QRectF badge(rect.left() + 4.0, rect.top() + 4.0, badgeWidth, 20.0);
+        painter->setPen(QPen(QColor(15, 23, 42, 210), 1.0));
+        painter->setBrush(m_pipeRotationSnapped
+                              ? QColor(22, 163, 74, 238)
+                              : QColor(51, 65, 85, 225));
+        painter->drawRoundedRect(badge, 5.0, 5.0);
+        painter->setPen(Qt::white);
+        painter->drawText(badge, Qt::AlignCenter, text);
+    }
+    painter->restore();
+}
+
+void PageWidgetItem::paintShapeSelection(QPainter *painter) const
+{
+    if (!isExternalBoxOnlyFulldrawShape(m_state.props)) {
+        const QString groupKey = CommonPictureCatalog::groupForProps(m_state.props);
+        const QVector<QPointF> points = ShapeHandleEditor::pointsFromProps(groupKey, m_state.props);
+        if (!points.isEmpty()) {
+            const QVector<QPointF> canvasPoints = ShapeHandleEditor::denormalizePoints(points, contentRect());
+            const QVector<ShapeHandleEditor::HandleInfo> handleInfos =
+                ShapeHandleEditor::handles(groupKey, points);
+            ShapeHandleEditor::paintHandles(painter, handleInfos, canvasPoints, m_activeShapeHandleIndex);
+        }
+    }
+
+    painter->save();
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor("#2563EB"));
+    const QVector<QPointF> boxHandles = standardHandleCenters(contentRect(), shapeBoxHandleOffset(m_state.props));
+    for (const QPointF &center : boxHandles) {
+        painter->drawRect(QRectF(center.x() - kHandleSize / 2.0,
+                                 center.y() - kHandleSize / 2.0,
+                                 kHandleSize,
+                                 kHandleSize));
+    }
+    painter->restore();
+}
+
+PageWidgetItem::ResizeHandle PageWidgetItem::resizeHandleAt(const QPointF &pos) const
+{
+    if (!isSelected() || m_state.locked) {
+        return ResizeHandle::None;
+    }
+
+    const QRectF rect = contentRect();
+    if (hasEditableTranslationPath()) {
+        const QVector<QPointF> points = translationPathPoints();
+        if (points.size() >= 2) {
+            const auto hitRectForPoint = [](const QPointF &point) {
+                return QRectF(point - QPointF(kStandardHandleHitRadius / 2.0,
+                                               kStandardHandleHitRadius / 2.0),
+                              QSizeF(kStandardHandleHitRadius, kStandardHandleHitRadius));
+            };
+            for (int index = 1; index < points.size(); ++index) {
+                if (hitRectForPoint(points.at(index)).contains(pos)) {
+                    return ResizeHandle::TranslationPoint;
+                }
+            }
+        }
+    }
+    if (usesPathInteraction()) {
+        const QVector<QPointF> points = selectionHandleCenters(contentRect());
+        if (points.size() >= 2) {
+            const QRectF startRect(points.at(0) - QPointF(kStandardHandleHitRadius / 2.0, kStandardHandleHitRadius / 2.0),
+                                   QSizeF(kStandardHandleHitRadius, kStandardHandleHitRadius));
+            const QRectF endRect(points.at(1) - QPointF(kStandardHandleHitRadius / 2.0, kStandardHandleHitRadius / 2.0),
+                                 QSizeF(kStandardHandleHitRadius, kStandardHandleHitRadius));
+            if (startRect.contains(pos)) {
+                return ResizeHandle::StartPoint;
+            }
+            if (endRect.contains(pos)) {
+                return ResizeHandle::EndPoint;
+            }
+        }
+        return ResizeHandle::None;
+    }
+    if (hasEditablePipeSemanticHandles()
+        && !pipeHandleAt(pos, renderRect(), m_state.props).key.isEmpty()) {
+        return ResizeHandle::PipeSemantic;
+    }
+    if (isPipeSymbolItem() && suppressStandardPipeBoxHandles()) {
+        return ResizeHandle::None;
+    }
+    if (hasEditableShapeHandles()) {
+        const QVector<QPointF> points = standardHandleCenters(rect, shapeBoxHandleOffset(m_state.props));
+        if (points.size() >= 8) {
+            const auto hitRectForPoint = [](const QPointF &point) {
+                return QRectF(point - QPointF(kStandardHandleHitRadius / 2.0, kStandardHandleHitRadius / 2.0),
+                              QSizeF(kStandardHandleHitRadius, kStandardHandleHitRadius));
+            };
+            if (hitRectForPoint(points.at(0)).contains(pos)) {
+                return ResizeHandle::TopLeft;
+            }
+            if (hitRectForPoint(points.at(1)).contains(pos)) {
+                return ResizeHandle::Top;
+            }
+            if (hitRectForPoint(points.at(2)).contains(pos)) {
+                return ResizeHandle::TopRight;
+            }
+            if (hitRectForPoint(points.at(3)).contains(pos)) {
+                return ResizeHandle::Left;
+            }
+            if (hitRectForPoint(points.at(4)).contains(pos)) {
+                return ResizeHandle::Right;
+            }
+            if (hitRectForPoint(points.at(5)).contains(pos)) {
+                return ResizeHandle::BottomLeft;
+            }
+            if (hitRectForPoint(points.at(6)).contains(pos)) {
+                return ResizeHandle::Bottom;
+            }
+            if (hitRectForPoint(points.at(7)).contains(pos)) {
+                return ResizeHandle::BottomRight;
+            }
+        }
+        if (!isExternalBoxOnlyFulldrawShape(m_state.props)) {
+            const int index = shapeHandleIndexAt(pos);
+            if (index >= 0) {
+                return ResizeHandle::ShapeSemantic;
+            }
+        }
+        return ResizeHandle::None;
+    }
+    const QVector<QPointF> points = selectionHandleCenters(rect);
+    if (points.size() < 8) {
+        return ResizeHandle::None;
+    }
+    const auto hitRectForPoint = [](const QPointF &point) {
+        return QRectF(point - QPointF(kStandardHandleHitRadius / 2.0, kStandardHandleHitRadius / 2.0),
+                      QSizeF(kStandardHandleHitRadius, kStandardHandleHitRadius));
+    };
+    const QRectF topLeft = hitRectForPoint(points.at(0));
+    const QRectF top = hitRectForPoint(points.at(1));
+    const QRectF topRight = hitRectForPoint(points.at(2));
+    const QRectF left = hitRectForPoint(points.at(3));
+    const QRectF right = hitRectForPoint(points.at(4));
+    const QRectF bottomLeft = hitRectForPoint(points.at(5));
+    const QRectF bottom = hitRectForPoint(points.at(6));
+    const QRectF bottomRight = hitRectForPoint(points.at(7));
+
+    if (topLeft.contains(pos)) {
+        return ResizeHandle::TopLeft;
+    }
+    if (top.contains(pos)) {
+        return ResizeHandle::Top;
+    }
+    if (topRight.contains(pos)) {
+        return ResizeHandle::TopRight;
+    }
+    if (left.contains(pos)) {
+        return ResizeHandle::Left;
+    }
+    if (right.contains(pos)) {
+        return ResizeHandle::Right;
+    }
+    if (bottomLeft.contains(pos)) {
+        return ResizeHandle::BottomLeft;
+    }
+    if (bottom.contains(pos)) {
+        return ResizeHandle::Bottom;
+    }
+    if (bottomRight.contains(pos)) {
+        return ResizeHandle::BottomRight;
+    }
+    return ResizeHandle::None;
+}
+
+Qt::CursorShape PageWidgetItem::cursorForHandle(ResizeHandle handle) const
+{
+    switch (handle) {
+    case ResizeHandle::PipeSemantic:
+        return Qt::CrossCursor;
+    case ResizeHandle::StartPoint:
+    case ResizeHandle::EndPoint:
+    case ResizeHandle::TranslationPoint:
+        return Qt::CrossCursor;
+    case ResizeHandle::TopLeft:
+    case ResizeHandle::BottomRight:
+        return Qt::SizeFDiagCursor;
+    case ResizeHandle::TopRight:
+    case ResizeHandle::BottomLeft:
+        return Qt::SizeBDiagCursor;
+    case ResizeHandle::Left:
+    case ResizeHandle::Right:
+        return Qt::SizeHorCursor;
+    case ResizeHandle::Top:
+    case ResizeHandle::Bottom:
+        return Qt::SizeVerCursor;
+    case ResizeHandle::None:
+    default:
+        return Qt::ArrowCursor;
+    }
+}
+
+QSizeF PageWidgetItem::minimumSize() const
+{
+    if (usesPathInteraction()) {
+        return QSizeF(2.0, 2.0);
+    }
+    if (isPipeSymbolItem()) {
+        const TnDrawPipeMainType type = pipeMainTypeFromProps(normalizedPipeProps(m_state.props));
+        return QSizeF(kMinPipeWidth, minimumPipeRectHeight(type));
+    }
+    if (m_state.widgetType == QStringLiteral("spliter")) {
+        return QSizeF(2.0, 2.0);
+    }
+    return minimumWidgetSize(m_state.widgetType);
+}
+
+QString PageWidgetItem::pipeHandleKeyAt(const QPointF &pos) const
+{
+    if (!hasEditablePipeSemanticHandles()) {
+        return {};
+    }
+    return pipeHandleAt(pos, renderRect(), m_state.props).key;
+}
+
+int PageWidgetItem::shapeHandleIndexAt(const QPointF &pos) const
+{
+    if (!hasEditableShapeHandles()) {
+        return -1;
+    }
+    const QString groupKey = CommonPictureCatalog::groupForProps(m_state.props);
+    const QVector<QPointF> points = ShapeHandleEditor::pointsFromProps(groupKey, m_state.props);
+    const QVector<QPointF> canvasPoints = ShapeHandleEditor::denormalizePoints(points, contentRect());
+    return ShapeHandleEditor::nearestHandleIndex(canvasPoints, pos, kShapeHandleHitRadius);
+}
+
+void PageWidgetItem::applyShapeHandleDrag(const QPointF &scenePos)
+{
+    if (m_activeShapeHandleIndex < 0 || m_shapePressPoints.isEmpty()) {
+        return;
+    }
+
+    const QString groupKey = CommonPictureCatalog::groupForProps(m_state.props);
+    const QPointF localPos = scenePos - pos();
+    const QPointF handleCenter = localPos - m_shapeDragOffset;
+    QPointF newPoint = ShapeHandleEditor::normalizePoint(handleCenter, contentRect());
+
+    // Apply geometric constraints (arc/sector/pie radius locks direction, semi_circle keeps horizontal, etc.)
+    newPoint = ShapeHandleEditor::constrainDraggedPoint(groupKey, m_activeShapeHandleIndex,
+                                                         newPoint, m_shapePressPoints, m_state.props);
+
+    // Update point list
+    QVector<QPointF> updatedPoints = m_shapePressPoints;
+    if (m_activeShapeHandleIndex < updatedPoints.size()) {
+        updatedPoints[m_activeShapeHandleIndex] = newPoint;
+    }
+
+    // Write back to props
+    WidgetRenderState nextState = m_state;
+    nextState.props.insert(QStringLiteral("points"), ShapeHandleEditor::pointsToText(updatedPoints));
+    setRenderState(nextState);
+}
+
+void PageWidgetItem::applyPipeHandleDrag(const QPointF &scenePos)
+{
+    if (!isPipeSymbolItem() || m_activePipeHandleKey.isEmpty()) {
+        return;
+    }
+
+    const QVariantMap baseProps = normalizedPipeProps(m_pressProps);
+    const TnDrawPipeMainType type = pipeMainTypeFromProps(baseProps);
+    TnDrawPipeProperties properties = pipePropertiesFromProps(baseProps);
+    const QRectF startSceneRect(m_pressItemPos, m_pressSize);
+    if (!startSceneRect.isValid()) {
+        return;
+    }
+
+    QPointF dragScenePos = scenePos;
+    if (m_activePipeHandleInfo.action == PipeHandleAction::Resize) {
+        dragScenePos = m_pipeStartHandleScene + (scenePos - m_pipePressMouseScene);
+    }
+
+    const auto commitPipeState = [this, &baseProps](const QRectF &sceneRect,
+                                                    const TnDrawPipeProperties &nextProperties) {
+        QRectF nextRect = sceneRect.normalized();
+        const TnDrawPipeMainType type = pipeMainTypeFromProps(normalizedPipeProps(baseProps));
+        nextRect.setWidth(qMax(nextRect.width(), kMinPipeWidth));
+        nextRect.setHeight(qMax(nextRect.height(), minimumPipeRectHeight(type)));
+
+        WidgetRenderState nextState = m_state;
+        nextState.size = nextRect.size();
+        nextState.props = pipePropsWithProperties(baseProps, nextProperties);
+        setRenderState(nextState);
+        setPos(nextRect.topLeft());
+    };
+
+    if (m_activePipeHandleInfo.action == PipeHandleAction::Rotate) {
+        const TnDrawPipeProperties startProperties = pipePropertiesFromProps(baseProps);
+        const qreal startAngle = vectorAngleDegrees(m_pressScenePos - m_pipeStartCenterScene);
+        const qreal currentAngle = vectorAngleDegrees(dragScenePos - m_pipeStartCenterScene);
+        if (isElbowType(type)) {
+            const qreal rawElbowAngle = normalizeDegrees(
+                elbowPipeOrientationDegrees(type)
+                + shortestAngleDelta(startAngle, currentAngle));
+            const TnDrawPipeMainType nextType = elbowPipeTypeForDegrees(rawElbowAngle);
+            const qreal nextAngle = elbowPipeOrientationDegrees(nextType);
+            m_pipeRotationSnapped = true;
+            m_pipeRotationHintDegrees = nextAngle;
+            m_pipeRotationHintVisible = true;
+
+            const int startQuarter = qRound(elbowPipeOrientationDegrees(type) / 90.0);
+            const int nextQuarter = qRound(nextAngle / 90.0);
+            const bool swapsAxes = (std::abs(nextQuarter - startQuarter) % 2) != 0;
+            const QRectF nextRect = swapsAxes
+                ? swapRectAxesAroundCenter(startSceneRect)
+                : startSceneRect;
+
+            properties.rotation.orientation = TnDrawPipeOrientation::Right;
+            properties.rotation.angle_degrees = 0.0;
+            QVariantMap nextBaseProps = baseProps;
+            nextBaseProps.insert(QStringLiteral("pipe.type"),
+                                 tnDrawPipeTypeMetadata(nextType).key);
+            nextBaseProps.remove(QStringLiteral("pipe.preset_id"));
+
+            WidgetRenderState nextState = m_state;
+            nextState.size = nextRect.size();
+            nextState.props = pipePropsWithProperties(nextBaseProps, properties);
+            setRenderState(nextState);
+            setPos(nextRect.topLeft());
+            return;
+        }
+        const qreal rawAngleDegrees = normalizeDegrees(
+            startProperties.rotation.angle_degrees
+            + shortestAngleDelta(startAngle, currentAngle));
+        const qreal orientationAngle = orientationDegrees(startProperties.rotation.orientation);
+        const qreal effectiveAngle = snapPipeRotationToOrthogonal(
+            orientationAngle + rawAngleDegrees,
+            kPipeRotationSnapToleranceDegrees,
+            &m_pipeRotationSnapped);
+        properties.rotation.angle_degrees = normalizeDegrees(effectiveAngle - orientationAngle);
+        m_pipeRotationHintDegrees = effectiveAngle;
+        m_pipeRotationHintVisible = true;
+        QRectF nextRotateRect = startSceneRect;
+        if (type == TnDrawPipeMainType::Straight
+            || type == TnDrawPipeMainType::StraightCoupling) {
+            const bool startUsesIntrinsicVertical =
+                usesIntrinsicVerticalStraightLayout(type, startProperties);
+            const bool nextUsesIntrinsicVertical =
+                usesIntrinsicVerticalStraightLayout(type, properties);
+            if (startUsesIntrinsicVertical != nextUsesIntrinsicVertical) {
+                nextRotateRect = swapRectAxesAroundCenter(startSceneRect);
+            }
+        }
+        commitPipeState(nextRotateRect, properties);
+        return;
+    }
+
+    if (m_activePipeHandleInfo.action == PipeHandleAction::Scale) {
+        const qreal factor =
+            pointDistance(m_pipeStartCenterScene, dragScenePos) / qMax<qreal>(1.0, m_pipeStartDistance);
+        commitPipeState(scaleRectFromCenter(startSceneRect, factor), properties);
+        return;
+    }
+
+    const qreal templateRotation = isElbowType(type) ? 0.0
+        : tn_draw_pipe_render_internal::effectiveRotationDegrees(properties);
+    const qreal geometryRotation = isElbowType(type) ? 0.0
+        : tn_draw_pipe_render_internal::effectiveTemplateRotationDegrees(type, properties);
+    const bool useGeometryAlignedEndpointDrag =
+        usesIntrinsicVerticalStraightLayout(type, properties)
+        && !m_activePipeHandleInfo.adjustsThickness
+        && (m_activePipeHandleKey == QStringLiteral("start")
+            || m_activePipeHandleKey == QStringLiteral("end"));
+    const qreal rotation = useGeometryAlignedEndpointDrag ? geometryRotation : templateRotation;
+    const QPointF unrotated =
+        tn_draw_pipe_render_internal::rotatePoint(dragScenePos, startSceneRect.center(), -rotation);
+    const QPointF startAnchorUnrotated =
+        tn_draw_pipe_render_internal::rotatePoint(m_pipeStartHandleScene, startSceneRect.center(), -rotation);
+    const QPointF stretchDelta = unrotated - startAnchorUnrotated;
+    QRectF nextRect = startSceneRect;
+    const QPointF fixedPivotLocal = tn_draw_pipe_render_internal::mapNormalizedPoint(
+        startSceneRect,
+        tn_draw_pipe_render_internal::normalizedRotationPivot(type, properties));
+
+    const TnDrawPipeGeometryMetadata normalizedGeometry = tnDrawPipeNormalizedGeometryMetadata(type);
+    TnDrawPipeEditPointKind handleKind = TnDrawPipeEditPointKind::Center;
+    TnDrawPipeGeometryRole handleRole = TnDrawPipeGeometryRole::Center;
+    for (const TnDrawPipeEditPointMetadata &point : normalizedGeometry.edit_points) {
+        if (point.key == m_activePipeHandleKey) {
+            handleKind = point.kind;
+            handleRole = point.role;
+            break;
+        }
+    }
+
+    const auto clampX = [type](qreal value) { return clampPipeAnchorForType(type, value); };
+    const auto clampY = [type](qreal value) { return clampPipeAnchorForType(type, value); };
+    const auto normalizedPos = [&]() {
+        return QPointF((unrotated.x() - startSceneRect.left()) / qMax<qreal>(1.0, startSceneRect.width()),
+                       (unrotated.y() - startSceneRect.top()) / qMax<qreal>(1.0, startSceneRect.height()));
+    };
+    const auto propertiesForRectKeepingPivot =
+        [&](const QRectF &nextSceneRect, const TnDrawPipeProperties &baseProperties) {
+            TnDrawPipeProperties nextProperties = baseProperties;
+            if (!supportsLockedPivotStretch(type) || !nextSceneRect.isValid()) {
+                return nextProperties;
+            }
+            if (type == TnDrawPipeMainType::MultiBendSpool
+                || type == TnDrawPipeMainType::UShapeTray
+                || type == TnDrawPipeMainType::FourCornerBypass) {
+                return nextProperties;
+            }
+            if (nextSceneRect.width() > 0.0) {
+                nextProperties.geometry_anchor_x =
+                    clampX((fixedPivotLocal.x() - nextSceneRect.left()) / nextSceneRect.width());
+            }
+            if (nextSceneRect.height() > 0.0 && type != TnDrawPipeMainType::StraightCoupling) {
+                nextProperties.geometry_anchor_y =
+                    clampY((fixedPivotLocal.y() - nextSceneRect.top()) / nextSceneRect.height());
+            }
+            return nextProperties;
+        };
+    const auto propertiesForComplexEndpointStretch =
+        [&](const QRectF &nextSceneRect, const TnDrawPipeProperties &baseProperties) {
+            TnDrawPipeProperties nextProperties = baseProperties;
+            if (!nextSceneRect.isValid() || !isComplexPolylineLike(type)
+                || nextSceneRect.width() <= 0.0 || nextSceneRect.height() <= 0.0) {
+                return nextProperties;
+            }
+
+            const QPointF primaryAbs = tn_draw_pipe_render_internal::mapNormalizedPoint(
+                startSceneRect,
+                tn_draw_pipe_render_internal::normalizedRotationPivot(type, properties));
+            const QPointF secondaryAbs = tn_draw_pipe_render_internal::mapNormalizedPoint(
+                startSceneRect,
+                QPointF(tn_draw_pipe_render_internal::resolvedSecondaryAnchorX(type, properties),
+                        tn_draw_pipe_render_internal::resolvedSecondaryAnchorY(type, properties)));
+            nextProperties.geometry_anchor_x =
+                clampX((primaryAbs.x() - nextSceneRect.left()) / nextSceneRect.width());
+            nextProperties.geometry_anchor_y =
+                clampY((primaryAbs.y() - nextSceneRect.top()) / nextSceneRect.height());
+            nextProperties.secondary_geometry_anchor_x =
+                clampX((secondaryAbs.x() - nextSceneRect.left()) / nextSceneRect.width());
+            nextProperties.secondary_geometry_anchor_y =
+                clampY((secondaryAbs.y() - nextSceneRect.top()) / nextSceneRect.height());
+            if (type == TnDrawPipeMainType::MultiBendSpool) {
+                const qreal tertiaryAbsX = tn_draw_pipe_render_internal::mapNormalizedPoint(
+                    startSceneRect,
+                    QPointF(tn_draw_pipe_render_internal::resolvedTertiaryAnchorX(type, properties), 0.5)).x();
+                nextProperties.tertiary_geometry_anchor_x =
+                    clampX((tertiaryAbsX - nextSceneRect.left()) / nextSceneRect.width());
+                const qreal quaternaryAbsY = tn_draw_pipe_render_internal::mapNormalizedPoint(
+                    startSceneRect,
+                    QPointF(0.72, tn_draw_pipe_render_internal::resolvedQuaternaryAnchorY(type, properties))).y();
+                nextProperties.quaternary_geometry_anchor_y = qBound<qreal>(
+                    0.04, (quaternaryAbsY - nextSceneRect.top()) / nextSceneRect.height(), 0.96);
+            } else if (type == TnDrawPipeMainType::FourCornerBypass) {
+                const qreal topOuterAbsY = tn_draw_pipe_render_internal::mapNormalizedPoint(
+                    startSceneRect,
+                    QPointF(0.5, tn_draw_pipe_render_internal::resolvedQuaternaryAnchorY(type, properties))).y();
+                const qreal bottomOuterAbsY = tn_draw_pipe_render_internal::mapNormalizedPoint(
+                    startSceneRect,
+                    QPointF(0.5, tn_draw_pipe_render_internal::resolvedQuinaryAnchorY(type, properties))).y();
+                nextProperties.quaternary_geometry_anchor_y = qBound<qreal>(
+                    0.02, (topOuterAbsY - nextSceneRect.top()) / nextSceneRect.height(), 0.98);
+                nextProperties.quinary_geometry_anchor_y = qBound<qreal>(
+                    0.02, (bottomOuterAbsY - nextSceneRect.top()) / nextSceneRect.height(), 0.98);
+            }
+            return nextProperties;
+        };
+    const auto resolvedOuterWidthForRole =
+        [&](const QRectF &rect, const TnDrawPipeProperties &nextProperties, TnDrawPipeGeometryRole role) {
+            const TnDrawPipeResolvedStyle style =
+                tn_draw_pipe_render_internal::resolveStyle(type, rect, nextProperties);
+            return tn_draw_pipe_render_internal::resolvedOuterWidthForRole(style, nextProperties, role);
+        };
+
+    if (type == TnDrawPipeMainType::MultiBendSpool) {
+        const QPointF nextNorm = normalizedPos();
+        if (m_activePipeHandleKey == QStringLiteral("loop_rise")) {
+            properties.geometry_anchor_x = clampX(nextNorm.x());
+            properties.geometry_anchor_y = clampY(nextNorm.y());
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+        if (m_activePipeHandleKey == QStringLiteral("loop_top")) {
+            properties.secondary_geometry_anchor_x = clampX(nextNorm.x());
+            properties.geometry_anchor_y = clampY(nextNorm.y());
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+        if (m_activePipeHandleKey == QStringLiteral("loop_drop")) {
+            properties.secondary_geometry_anchor_x = clampX(nextNorm.x());
+            properties.secondary_geometry_anchor_y = clampY(nextNorm.y());
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+        if (m_activePipeHandleKey == QStringLiteral("loop_bottom")) {
+            properties.tertiary_geometry_anchor_x = clampX(nextNorm.x());
+            properties.secondary_geometry_anchor_y = clampY(nextNorm.y());
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+        if (m_activePipeHandleKey == QStringLiteral("rejoin")) {
+            properties.tertiary_geometry_anchor_x = clampX(nextNorm.x());
+            properties.quaternary_geometry_anchor_y = clampY(nextNorm.y());
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+    }
+
+    if (type == TnDrawPipeMainType::FourCornerBypass) {
+        const qreal currentLeft =
+            tn_draw_pipe_render_internal::normalizedRotationPivot(type, properties).x();
+        const qreal currentRight =
+            tn_draw_pipe_render_internal::resolvedSecondaryAnchorX(type, properties);
+        const qreal startMidWidth = currentRight - currentLeft;
+        const qreal centerX = (currentLeft + currentRight) * 0.5;
+        const QPointF nextNorm(normalizedPos());
+        constexpr qreal kFourCornerGap = 0.06;
+        if (m_activePipeHandleKey == QStringLiteral("corner_bottom_left")
+            || m_activePipeHandleKey == QStringLiteral("corner_bottom_right")) {
+            qreal halfWidth = startMidWidth * 0.5;
+            if (m_activePipeHandleKey == QStringLiteral("corner_bottom_left")) {
+                halfWidth = qBound<qreal>(kFourCornerGap * 0.5,
+                                          centerX - nextNorm.x(),
+                                          qMax<qreal>(kFourCornerGap * 0.5, centerX - 0.02));
+            } else {
+                const qreal maxHalfWidth = qMax<qreal>(kFourCornerGap * 0.5,
+                    qMin(centerX - 0.02, 0.98 - centerX));
+                halfWidth = qBound<qreal>(kFourCornerGap * 0.5,
+                                          nextNorm.x() - centerX,
+                                          maxHalfWidth);
+            }
+            properties.geometry_anchor_x = centerX - halfWidth;
+            properties.secondary_geometry_anchor_x = centerX + halfWidth;
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+        if (m_activePipeHandleKey == QStringLiteral("top_outer")) {
+            properties.quaternary_geometry_anchor_y = qBound<qreal>(0.02, nextNorm.y(), 0.98);
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+        if (m_activePipeHandleKey == QStringLiteral("bottom_outer")) {
+            properties.quinary_geometry_anchor_y = qBound<qreal>(0.02, nextNorm.y(), 0.98);
+            commitPipeState(startSceneRect, properties);
+            return;
+        }
+    }
+
+    if (type == TnDrawPipeMainType::UShapeTray
+        && m_activePipeHandleKey == QStringLiteral("u_bottom")) {
+        properties.secondary_geometry_anchor_y = qBound<qreal>(0.12, normalizedPos().y(), 0.88);
+        commitPipeState(startSceneRect, properties);
+        return;
+    }
+
+    if (m_activePipeHandleInfo.adjustsThickness) {
+        const qreal startWidth = resolvedOuterWidthForRole(
+            startSceneRect, pipePropertiesFromProps(baseProps), m_activePipeHandleInfo.thicknessRole);
+        const QPointF startAnchorScene = m_pressItemPos + m_activePipeHandleInfo.position;
+        const QPointF thicknessStartAnchorUnrotated = tn_draw_pipe_render_internal::rotatePoint(
+            startAnchorScene, startSceneRect.center(), -rotation);
+        const QPointF dragDelta = unrotated - thicknessStartAnchorUnrotated;
+        const QPointF normal = m_activePipeHandleInfo.thicknessNormal;
+        const qreal outwardDelta = (dragDelta.x() * normal.x()) + (dragDelta.y() * normal.y());
+        qreal maxWidth = (m_activePipeHandleInfo.thicknessRole == TnDrawPipeGeometryRole::MainRun)
+            ? (startSceneRect.height() * 0.94)
+            : (startSceneRect.width() * 0.72);
+        qreal minWidth = 8.0;
+        if (type == TnDrawPipeMainType::Straight || type == TnDrawPipeMainType::StraightCoupling) {
+            maxWidth = qMax<qreal>(220.0, startWidth + 220.0);
+            minWidth = kMinPipeBodyHeight;
+        }
+        const qreal nextWidth = qBound<qreal>(minWidth, startWidth + (outwardDelta * 2.0),
+                                              qMax<qreal>(22.0, maxWidth));
+        if (usesUnifiedOuterWidthOverride(type)) {
+            properties.outer_width_override = nextWidth;
+            properties.main_run_outer_width_override = 0.0;
+            properties.branch_run_outer_width_override = 0.0;
+        } else if (m_activePipeHandleInfo.thicknessRole == TnDrawPipeGeometryRole::MainRun) {
+            if (type == TnDrawPipeMainType::Straight
+                || type == TnDrawPipeMainType::StraightCoupling) {
+                properties.outer_width_override = nextWidth;
+            } else {
+                properties.main_run_outer_width_override = nextWidth;
+            }
+        } else {
+            properties.branch_run_outer_width_override = nextWidth;
+        }
+        if (type == TnDrawPipeMainType::Straight
+            || type == TnDrawPipeMainType::StraightCoupling) {
+            QRectF nextThicknessRect = startSceneRect;
+            if (usesIntrinsicVerticalStraightLayout(type, properties)) {
+                const qreal centerX = startSceneRect.center().x();
+                nextThicknessRect.setLeft(centerX - (nextWidth * 0.5));
+                nextThicknessRect.setRight(centerX + (nextWidth * 0.5));
+            } else {
+                const qreal centerY = startSceneRect.center().y();
+                nextThicknessRect.setTop(centerY - (nextWidth * 0.5));
+                nextThicknessRect.setBottom(centerY + (nextWidth * 0.5));
+            }
+            commitPipeState(nextThicknessRect, properties);
+            return;
+        }
+        QRectF nextThicknessRect = startSceneRect;
+        commitPipeState(nextThicknessRect, properties);
+        return;
+    }
+
+    const bool isCornerOrBranchHandle =
+        handleKind == TnDrawPipeEditPointKind::Corner
+        || handleKind == TnDrawPipeEditPointKind::Endpoint
+        || handleKind == TnDrawPipeEditPointKind::BranchEndpoint
+        || handleRole == TnDrawPipeGeometryRole::BranchRun
+        || handleRole == TnDrawPipeGeometryRole::Corner;
+    const bool useDeltaEndpointStretch =
+        (type == TnDrawPipeMainType::Straight || type == TnDrawPipeMainType::StraightCoupling)
+        && !m_activePipeHandleInfo.adjustsThickness
+        && (handleKind == TnDrawPipeEditPointKind::Endpoint
+            || handleKind == TnDrawPipeEditPointKind::BranchEndpoint);
+
+    if (supportsLockedPivotStretch(type) && isCornerOrBranchHandle) {
+        qreal newLeft = startSceneRect.left();
+        qreal newRight = startSceneRect.right();
+        qreal newTop = startSceneRect.top();
+        qreal newBottom = startSceneRect.bottom();
+        if (m_activePipeHandleInfo.adjustsWidth) {
+            if (m_activePipeHandleInfo.normalizedAnchor.x() < 0.5) {
+                const qreal candidateLeft = useDeltaEndpointStretch
+                    ? (startSceneRect.left() + stretchDelta.x())
+                    : unrotated.x();
+                newLeft = qMin(candidateLeft, startSceneRect.right() - kMinPipeWidth);
+            } else if (m_activePipeHandleInfo.normalizedAnchor.x() > 0.5) {
+                const qreal candidateRight = useDeltaEndpointStretch
+                    ? (startSceneRect.right() + stretchDelta.x())
+                    : unrotated.x();
+                newRight = qMax(candidateRight, startSceneRect.left() + kMinPipeWidth);
+            }
+        }
+        if (m_activePipeHandleInfo.adjustsHeight) {
+            if (m_activePipeHandleInfo.normalizedAnchor.y() < 0.5) {
+                const qreal candidateTop = useDeltaEndpointStretch
+                    ? (startSceneRect.top() + stretchDelta.y())
+                    : unrotated.y();
+                newTop = qMin(candidateTop, startSceneRect.bottom() - minimumPipeRectHeight(type));
+            } else if (m_activePipeHandleInfo.normalizedAnchor.y() > 0.5) {
+                const qreal candidateBottom = useDeltaEndpointStretch
+                    ? (startSceneRect.bottom() + stretchDelta.y())
+                    : unrotated.y();
+                newBottom = qMax(candidateBottom, startSceneRect.top() + minimumPipeRectHeight(type));
+            }
+        }
+        nextRect = QRectF(QPointF(newLeft, newTop), QPointF(newRight, newBottom));
+    } else {
+        if (m_activePipeHandleInfo.adjustsWidth) {
+            if (m_activePipeHandleInfo.normalizedAnchor.x() < 0.5) {
+                const qreal candidateLeft = useDeltaEndpointStretch
+                    ? (startSceneRect.left() + stretchDelta.x())
+                    : unrotated.x();
+                nextRect.setLeft(qMin(candidateLeft, startSceneRect.right() - kMinPipeWidth));
+            } else {
+                const qreal candidateRight = useDeltaEndpointStretch
+                    ? (startSceneRect.right() + stretchDelta.x())
+                    : unrotated.x();
+                nextRect.setRight(qMax(candidateRight, startSceneRect.left() + kMinPipeWidth));
+            }
+        }
+        if (m_activePipeHandleInfo.adjustsHeight) {
+            if (m_activePipeHandleInfo.normalizedAnchor.y() < 0.5) {
+                const qreal candidateTop = useDeltaEndpointStretch
+                    ? (startSceneRect.top() + stretchDelta.y())
+                    : unrotated.y();
+                nextRect.setTop(qMin(candidateTop, startSceneRect.bottom() - minimumPipeRectHeight(type)));
+            } else {
+                const qreal candidateBottom = useDeltaEndpointStretch
+                    ? (startSceneRect.bottom() + stretchDelta.y())
+                    : unrotated.y();
+                nextRect.setBottom(qMax(candidateBottom, startSceneRect.top() + minimumPipeRectHeight(type)));
+            }
+        }
+        if (!m_activePipeHandleInfo.adjustsWidth && !m_activePipeHandleInfo.adjustsHeight) {
+            const qreal factor =
+                pointDistance(m_pipeStartCenterScene, dragScenePos) / qMax<qreal>(1.0, m_pipeStartDistance);
+            nextRect = scaleRectFromCenter(startSceneRect, factor);
+        }
+    }
+
+    TnDrawPipeProperties nextProperties =
+        propertiesForRectKeepingPivot(nextRect, pipePropertiesFromProps(baseProps));
+    if (isComplexPolylineLike(type)
+        && (handleKind == TnDrawPipeEditPointKind::Endpoint
+            || handleKind == TnDrawPipeEditPointKind::BranchEndpoint)) {
+        nextProperties = propertiesForComplexEndpointStretch(nextRect, pipePropertiesFromProps(baseProps));
+    }
+    if (isElbowType(type)) {
+        if (nextProperties.outer_width_override <= 0.0) {
+            nextProperties.outer_width_override = qMax(
+                resolvedOuterWidthForRole(startSceneRect, pipePropertiesFromProps(baseProps), TnDrawPipeGeometryRole::MainRun),
+                resolvedOuterWidthForRole(startSceneRect, pipePropertiesFromProps(baseProps), TnDrawPipeGeometryRole::BranchRun));
+        }
+        nextProperties.main_run_outer_width_override = 0.0;
+        nextProperties.branch_run_outer_width_override = 0.0;
+    } else if (type == TnDrawPipeMainType::Tee || type == TnDrawPipeMainType::Cross) {
+        if (nextProperties.main_run_outer_width_override <= 0.0) {
+            nextProperties.main_run_outer_width_override =
+                resolvedOuterWidthForRole(startSceneRect, pipePropertiesFromProps(baseProps), TnDrawPipeGeometryRole::MainRun);
+        }
+        if (nextProperties.branch_run_outer_width_override <= 0.0) {
+            nextProperties.branch_run_outer_width_override =
+                resolvedOuterWidthForRole(startSceneRect, pipePropertiesFromProps(baseProps), TnDrawPipeGeometryRole::BranchRun);
+        }
+    }
+    if ((type == TnDrawPipeMainType::Tee
+         || type == TnDrawPipeMainType::Cross
+         || type == TnDrawPipeMainType::MultiBendSpool
+         || type == TnDrawPipeMainType::UShapeTray)
+        && nextProperties.outer_width_override <= 0.0) {
+        nextProperties.outer_width_override =
+            resolvedOuterWidthForRole(startSceneRect, pipePropertiesFromProps(baseProps), TnDrawPipeGeometryRole::MainRun);
+    }
+
+    if (useDeltaEndpointStretch
+        && (type == TnDrawPipeMainType::Straight || type == TnDrawPipeMainType::StraightCoupling)
+        && (m_activePipeHandleKey == QStringLiteral("start")
+            || m_activePipeHandleKey == QStringLiteral("end"))) {
+        const QString oppositeEndpointKey = (m_activePipeHandleKey == QStringLiteral("start"))
+            ? QStringLiteral("end")
+            : QStringLiteral("start");
+        const QRectF startLocalRect(QPointF(0.0, 0.0), startSceneRect.size());
+        const QRectF nextLocalRect(QPointF(0.0, 0.0), nextRect.size());
+        const TnDrawPipeGeometryMetadata startGeometry =
+            tnDrawPipeResolvedGeometryMetadata(type, startLocalRect, pipePropertiesFromProps(baseProps));
+        const TnDrawPipeGeometryMetadata nextGeometry =
+            tnDrawPipeResolvedGeometryMetadata(type, nextLocalRect, nextProperties);
+        QPointF startOppositeAnchorLocal;
+        QPointF nextOppositeAnchorLocal;
+        if (endpointAnchorForKey(startGeometry, oppositeEndpointKey, &startOppositeAnchorLocal)
+            && endpointAnchorForKey(nextGeometry, oppositeEndpointKey, &nextOppositeAnchorLocal)) {
+            const QPointF fixedOppositeScene = m_pressItemPos + startOppositeAnchorLocal;
+            nextRect.moveTopLeft(fixedOppositeScene - nextOppositeAnchorLocal);
+        }
+    }
+
+    commitPipeState(nextRect, nextProperties);
+}
+
+QVariant PageWidgetItem::itemChange(GraphicsItemChange change, const QVariant &value)
+{
+    if (change == QGraphicsItem::ItemSelectedHasChanged && !value.toBool() && !m_resizing) {
+        unsetCursor();
+    }
+    return QGraphicsItem::itemChange(change, value);
+}
+
+void PageWidgetItem::hoverMoveEvent(QGraphicsSceneHoverEvent *event)
+{
+    if (hasEditablePipeSemanticHandles()) {
+        const PipeHandleInfo pipeHandle = pipeHandleAt(event->pos(), renderRect(), m_state.props);
+        if (!pipeHandle.key.isEmpty()) {
+            const QVariantMap normalized = normalizedPipeProps(m_state.props);
+            const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+            const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+            const TnDrawPipeGeometryMetadata geometry =
+                tnDrawPipeResolvedGeometryMetadata(type, renderRect(), properties);
+            Qt::CursorShape cursorShape = Qt::ArrowCursor;
+            if (pipeHandle.action == PipeHandleAction::Rotate) {
+                cursorShape = Qt::CrossCursor;
+            } else if (pipeHandle.action == PipeHandleAction::Scale) {
+                cursorShape = Qt::SizeFDiagCursor;
+            } else if (pipeHandle.action == PipeHandleAction::Resize) {
+                QPointF direction;
+                if (pipeHandle.adjustsThickness) {
+                    direction = tn_draw_pipe_render_internal::rotateUnitVector(
+                        pipeHandle.thicknessNormal,
+                        tn_draw_pipe_render_internal::effectiveRotationDegrees(properties));
+                } else {
+                    direction = pipeHandle.position - geometry.center;
+                }
+                cursorShape = resizeCursorShapeForVector(direction);
+            }
+            setCursor(QCursor(cursorShape));
+            event->accept();
+            return;
+        }
+    }
+    const ResizeHandle handle = resizeHandleAt(event->pos());
+    setCursor(QCursor(cursorForHandle(handle)));
+    QGraphicsItem::hoverMoveEvent(event);
+}
+
+void PageWidgetItem::hoverLeaveEvent(QGraphicsSceneHoverEvent *event)
+{
+    if (!m_resizing) {
+        unsetCursor();
+    }
+    QGraphicsItem::hoverLeaveEvent(event);
+}
+
+void PageWidgetItem::mousePressEvent(QGraphicsSceneMouseEvent *event)
+{
+    PageEditorWidget *selectionEditor = pageEditorForItem(this);
+    if (event->button() == Qt::LeftButton && isSelected() && selectionEditor != nullptr) {
+        selectionEditor->rememberSelectionReference(this);
+    }
+
+    if (event->button() == Qt::LeftButton) {
+        if (PageEditorWidget *editor = pageEditorForItem(this);
+            editor != nullptr && editor->handleGroupedItemSelectionPress(this, event->modifiers())) {
+            event->accept();
+            return;
+        }
+    }
+
+    if (m_state.locked && event->button() == Qt::LeftButton) {
+        QGraphicsItem::mousePressEvent(event);
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton) {
+        PipeHandleInfo pipeHandle;
+        ResizeHandle handle = ResizeHandle::None;
+        if (hasEditablePipeSemanticHandles()) {
+            pipeHandle = pipeHandleAt(event->pos(), renderRect(), m_state.props);
+            if (!pipeHandle.key.isEmpty() && pipeHandle.action != PipeHandleAction::Passive) {
+                handle = ResizeHandle::PipeSemantic;
+            }
+        }
+        if (handle == ResizeHandle::None) {
+            handle = resizeHandleAt(event->pos());
+        }
+        if (handle != ResizeHandle::None) {
+            m_activeHandle = handle;
+            if (handle == ResizeHandle::TranslationPoint) {
+                const QVector<QPointF> points = translationPathPoints();
+                for (int index = 1; index < points.size(); ++index) {
+                    if (QLineF(event->pos(), points.at(index)).length() <= kStandardHandleHitRadius / 2.0) {
+                        m_activeTranslationPointIndex = index;
+                        break;
+                    }
+                }
+            }
+            m_resizing = true;
+            m_pressScenePos = event->scenePos();
+            m_pressItemPos = pos();
+            m_pressSize = widgetSize();
+            m_pressState = m_state;
+            m_pressProps = m_state.props;
+            if (handle == ResizeHandle::ShapeSemantic) {
+                const QString groupKey = CommonPictureCatalog::groupForProps(m_state.props);
+                m_shapePressPoints = ShapeHandleEditor::pointsFromProps(groupKey, m_state.props);
+                m_activeShapeHandleIndex = shapeHandleIndexAt(event->pos());
+                if (m_activeShapeHandleIndex >= 0 && m_activeShapeHandleIndex < m_shapePressPoints.size()) {
+                    const QVector<QPointF> canvasPoints =
+                        ShapeHandleEditor::denormalizePoints(m_shapePressPoints, contentRect());
+                    m_shapeDragOffset = event->pos() - canvasPoints.at(m_activeShapeHandleIndex);
+                }
+                setCursor(QCursor(Qt::CrossCursor));
+            } else {
+                m_activeShapeHandleIndex = -1;
+                m_shapePressPoints.clear();
+                m_shapeDragOffset = QPointF();
+            }
+            m_activePipeHandleKey = handle == ResizeHandle::PipeSemantic
+                ? pipeHandle.key
+                : QString();
+            m_activePipeHandleInfo = handle == ResizeHandle::PipeSemantic
+                ? pipeHandle
+                : PipeHandleInfo();
+            if (handle == ResizeHandle::PipeSemantic) {
+                const QVariantMap normalized = normalizedPipeProps(m_state.props);
+                const TnDrawPipeMainType type = pipeMainTypeFromProps(normalized);
+                const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+                const TnDrawPipeGeometryMetadata geometry =
+                    tnDrawPipeResolvedGeometryMetadata(type, renderRect(), properties);
+                m_pipeStartCenterScene = geometry.center + pos();
+                m_pipePressMouseScene = event->scenePos();
+                m_pipeStartHandleScene = pos() + pipeHandle.position;
+                if (pipeHandle.action == PipeHandleAction::Rotate) {
+                    m_pipeRotationHintDegrees = normalizeDegrees(
+                        orientationDegrees(properties.rotation.orientation)
+                        + properties.rotation.angle_degrees);
+                    m_pipeRotationHintVisible = true;
+                    m_pipeRotationSnapped = false;
+                }
+            } else {
+                m_pipeStartCenterScene = QPointF();
+                m_pipePressMouseScene = QPointF();
+                m_pipeStartHandleScene = QPointF();
+                m_pipeRotationHintVisible = false;
+                m_pipeRotationSnapped = false;
+            }
+            m_pipeStartDistance = handle == ResizeHandle::PipeSemantic
+                ? qMax<qreal>(1.0, pointDistance(m_pipeStartCenterScene, m_pressScenePos))
+                : 1.0;
+            if (handle == ResizeHandle::PipeSemantic) {
+                Qt::CursorShape cursorShape = Qt::ArrowCursor;
+                if (pipeHandle.action == PipeHandleAction::Rotate) {
+                    cursorShape = Qt::CrossCursor;
+                } else if (pipeHandle.action == PipeHandleAction::Scale) {
+                    cursorShape = Qt::SizeFDiagCursor;
+                } else if (pipeHandle.action == PipeHandleAction::Resize) {
+                    const QVariantMap normalized = normalizedPipeProps(m_state.props);
+                    const TnDrawPipeProperties properties = pipePropertiesFromProps(normalized);
+                    QPointF direction;
+                    if (pipeHandle.adjustsThickness) {
+                        direction = tn_draw_pipe_render_internal::rotateUnitVector(
+                            pipeHandle.thicknessNormal,
+                            tn_draw_pipe_render_internal::effectiveRotationDegrees(properties));
+                    } else {
+                        direction = pipeHandle.position - pipeGeometryBounds().center();
+                    }
+                    cursorShape = resizeCursorShapeForVector(direction);
+                }
+                setCursor(QCursor(cursorShape));
+            } else {
+                setCursor(QCursor(cursorForHandle(handle)));
+            }
+            event->accept();
+            return;
+        }
+
+        if (isPipeSymbolItem() && !isSelected()) {
+            if (event->modifiers() == Qt::NoModifier && scene() != nullptr) {
+                scene()->clearSelection();
+            }
+            m_pipeDeferredSelectionActive = true;
+            m_pipeDeferredSelectionPressScene = event->scenePos();
+            m_pressScenePos = event->scenePos();
+            m_pressItemPos = pos();
+            m_pressSize = widgetSize();
+            m_pressState = m_state;
+            m_pressProps = m_state.props;
+            event->accept();
+            return;
+        }
+    }
+
+    if (event->button() == Qt::LeftButton
+        && event->modifiers() == Qt::NoModifier
+        && !isPipeSymbolItem()
+        && !isSelected()
+        && scene() != nullptr) {
+        if (PageEditorWidget *editor = pageEditorForItem(this)) {
+            editor->selectWidgetGroup(this, true);
+        } else {
+            scene()->clearSelection();
+            setSelected(true);
+        }
+    }
+
+    if (event->button() == Qt::LeftButton) {
+        if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+            editor->beginTrackedSelectionMove();
+        }
+    }
+
+    QGraphicsItem::mousePressEvent(event);
+    if (event->button() == Qt::LeftButton && isSelected() && selectionEditor != nullptr) {
+        selectionEditor->rememberSelectionReference(this);
+    }
+}
+
+void PageWidgetItem::mouseMoveEvent(QGraphicsSceneMouseEvent *event)
+{
+    if (m_resizing) {
+        if (m_activeHandle == ResizeHandle::TranslationPoint) {
+            applyTranslationPathHandleDrag(event->scenePos());
+            event->accept();
+            return;
+        }
+        if (usesPathInteraction()
+            && (m_activeHandle == ResizeHandle::StartPoint || m_activeHandle == ResizeHandle::EndPoint)) {
+            const QVariantMap geometry = m_pressProps.value(QStringLiteral("geometry")).toMap();
+            const auto mapScenePoint = [this, &geometry](const QString &xKey, const QString &yKey, const QPointF &fallback) {
+                const qreal nx = geometry.value(xKey, fallback.x()).toDouble();
+                const qreal ny = geometry.value(yKey, fallback.y()).toDouble();
+                return QPointF(m_pressItemPos.x() + qBound(0.0, nx, 1.0) * m_pressSize.width(),
+                               m_pressItemPos.y() + qBound(0.0, ny, 1.0) * m_pressSize.height());
+            };
+            QPointF startPoint = mapScenePoint(QStringLiteral("startX"), QStringLiteral("startY"), QPointF(0.0, 0.0));
+            QPointF endPoint = mapScenePoint(QStringLiteral("endX"), QStringLiteral("endY"), QPointF(1.0, 1.0));
+            const QPointF movingPoint = event->scenePos();
+            if (m_activeHandle == ResizeHandle::StartPoint) {
+                startPoint = movingPoint;
+            } else {
+                endPoint = movingPoint;
+            }
+
+            QRectF bounds(startPoint, endPoint);
+            bounds = bounds.normalized();
+            if (bounds.width() < 2.0) {
+                bounds.setWidth(2.0);
+            }
+            if (bounds.height() < 2.0) {
+                bounds.setHeight(2.0);
+            }
+
+            WidgetRenderState nextState = m_state;
+            QVariantMap nextGeometry = nextState.props.value(QStringLiteral("geometry")).toMap();
+            const qreal width = qMax<qreal>(1.0, bounds.width());
+            const qreal height = qMax<qreal>(1.0, bounds.height());
+            nextGeometry.insert(QStringLiteral("startX"), qBound(0.0, (startPoint.x() - bounds.left()) / width, 1.0));
+            nextGeometry.insert(QStringLiteral("startY"), qBound(0.0, (startPoint.y() - bounds.top()) / height, 1.0));
+            nextGeometry.insert(QStringLiteral("endX"), qBound(0.0, (endPoint.x() - bounds.left()) / width, 1.0));
+            nextGeometry.insert(QStringLiteral("endY"), qBound(0.0, (endPoint.y() - bounds.top()) / height, 1.0));
+            nextState.props.insert(QStringLiteral("geometry"), nextGeometry);
+            nextState.size = bounds.size();
+            setPos(bounds.topLeft());
+            setRenderState(nextState);
+            event->accept();
+            return;
+        }
+        if (m_activeHandle == ResizeHandle::PipeSemantic) {
+            applyPipeHandleDrag(event->scenePos());
+            event->accept();
+            return;
+        }
+        if (m_activeHandle == ResizeHandle::ShapeSemantic) {
+            applyShapeHandleDrag(event->scenePos());
+            event->accept();
+            return;
+        }
+
+        const QPointF delta = event->scenePos() - m_pressScenePos;
+        QPointF nextPos = m_pressItemPos;
+        QSizeF nextSize = m_pressSize;
+        const QSizeF minSize = minimumSize();
+
+        if (m_activeHandle == ResizeHandle::TopLeft || m_activeHandle == ResizeHandle::Left || m_activeHandle == ResizeHandle::BottomLeft) {
+            const qreal desiredWidth = m_pressSize.width() - delta.x();
+            const qreal width = qMax(minSize.width(), desiredWidth);
+            nextPos.setX(m_pressItemPos.x() + (m_pressSize.width() - width));
+            nextSize.setWidth(width);
+        }
+        if (m_activeHandle == ResizeHandle::TopRight || m_activeHandle == ResizeHandle::Right || m_activeHandle == ResizeHandle::BottomRight) {
+            nextSize.setWidth(qMax(minSize.width(), m_pressSize.width() + delta.x()));
+        }
+        if (m_activeHandle == ResizeHandle::TopLeft || m_activeHandle == ResizeHandle::Top || m_activeHandle == ResizeHandle::TopRight) {
+            const qreal desiredHeight = m_pressSize.height() - delta.y();
+            const qreal height = qMax(minSize.height(), desiredHeight);
+            nextPos.setY(m_pressItemPos.y() + (m_pressSize.height() - height));
+            nextSize.setHeight(height);
+        }
+        if (m_activeHandle == ResizeHandle::BottomLeft || m_activeHandle == ResizeHandle::Bottom || m_activeHandle == ResizeHandle::BottomRight) {
+            nextSize.setHeight(qMax(minSize.height(), m_pressSize.height() + delta.y()));
+        }
+
+        if (isCenteredFulldrawCircle(m_pressProps)) {
+            const QPointF center = m_pressItemPos
+                + QPointF(m_pressSize.width() * 0.5, m_pressSize.height() * 0.5);
+            const QPointF mouseOffset = event->scenePos() - center;
+            qreal diameter = 0.0;
+            if (m_activeHandle == ResizeHandle::Left || m_activeHandle == ResizeHandle::Right) {
+                diameter = std::abs(mouseOffset.x()) * 2.0;
+            } else if (m_activeHandle == ResizeHandle::Top || m_activeHandle == ResizeHandle::Bottom) {
+                diameter = std::abs(mouseOffset.y()) * 2.0;
+            } else {
+                diameter = qMax(std::abs(mouseOffset.x()), std::abs(mouseOffset.y())) * 2.0;
+            }
+            diameter = qMax(qMax(minSize.width(), minSize.height()), diameter);
+            nextSize = QSizeF(diameter, diameter);
+            nextPos = center - QPointF(diameter * 0.5, diameter * 0.5);
+        }
+
+        setPos(nextPos);
+        setWidgetSize(nextSize);
+        event->accept();
+        return;
+    }
+
+    if (m_pipeDeferredSelectionActive) {
+        if (pointDistance(m_pipeDeferredSelectionPressScene, event->scenePos())
+            > kPipeDeferredSelectionDragThreshold) {
+            m_pipeDeferredSelectionActive = false;
+            if (!isSelected()) {
+                if (PageEditorWidget *editor = pageEditorForItem(this)) {
+                    editor->selectWidgetGroup(this, false);
+                } else {
+                    setSelected(true);
+                }
+            }
+            if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+                editor->beginTrackedSelectionMove();
+            }
+            QGraphicsItem::mouseMoveEvent(event);
+            if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+                editor->applySmartAlignmentToTrackedSelection();
+            }
+            return;
+        }
+        event->accept();
+        return;
+    }
+
+    QGraphicsItem::mouseMoveEvent(event);
+    if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+        editor->applySmartAlignmentToTrackedSelection();
+    }
+}
+
+void PageWidgetItem::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
+{
+    if (m_resizing && event->button() == Qt::LeftButton) {
+        if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+            if (m_activeHandle == ResizeHandle::TranslationPoint) {
+                editor->pushStateCommandForItems({this}, {m_pressState}, {m_state},
+                                                 trs("Edit Translate Path"));
+            } else {
+                const bool pipeThicknessResize =
+                    m_activeHandle == ResizeHandle::PipeSemantic
+                    && m_activePipeHandleInfo.adjustsThickness;
+                editor->commitResizeCommand(
+                    this,
+                    m_pressItemPos,
+                    m_pressSize,
+                    m_pressState,
+                    pipeThicknessResize,
+                    static_cast<int>(m_activePipeHandleInfo.thicknessRole),
+                    m_activePipeHandleKey);
+            }
+        }
+        m_resizing = false;
+        m_activeHandle = ResizeHandle::None;
+        m_activeTranslationPointIndex = -1;
+        m_activePipeHandleKey.clear();
+        m_activePipeHandleInfo = PipeHandleInfo();
+        m_pipeStartCenterScene = QPointF();
+        m_pipePressMouseScene = QPointF();
+        m_pipeStartHandleScene = QPointF();
+        m_pipeStartDistance = 1.0;
+        m_pipeRotationHintVisible = false;
+        m_pipeRotationSnapped = false;
+        m_activeShapeHandleIndex = -1;
+        m_shapePressPoints.clear();
+        update();
+        unsetCursor();
+        event->accept();
+        return;
+    }
+
+    if (m_pipeDeferredSelectionActive && event->button() == Qt::LeftButton) {
+        m_pipeDeferredSelectionActive = false;
+        if (pointDistance(m_pipeDeferredSelectionPressScene, event->scenePos())
+            <= kPipeDeferredSelectionDragThreshold) {
+            if (event->modifiers() == Qt::NoModifier && scene() != nullptr) {
+                scene()->clearSelection();
+            }
+            if (PageEditorWidget *editor = pageEditorForItem(this)) {
+                editor->selectWidgetGroup(this, false);
+            } else {
+                setSelected(true);
+            }
+        }
+        event->accept();
+        return;
+    }
+
+    QGraphicsItem::mouseReleaseEvent(event);
+    if (event->button() == Qt::LeftButton) {
+        if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+            editor->commitTrackedSelectionMove();
+        }
+    }
+}
+
+void PageWidgetItem::mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton && isSelected() && !m_state.locked
+        && hasEditableTranslationPath()) {
+        const WidgetRenderState beforeState = m_state;
+        if (insertTranslationPathPoint(event->pos())) {
+            if (PageEditorWidget *editor = pageEditorForItem(this); editor != nullptr) {
+                editor->pushStateCommandForItems({this}, {beforeState}, {m_state},
+                                                 trs("Add Translate Path Point"));
+            }
+            event->accept();
+            return;
+        }
+    }
+    QGraphicsItem::mouseDoubleClickEvent(event);
+}
+
+void PageWidgetItem::invalidateEditablePipeSymbolPropsCache() const
+{
+}

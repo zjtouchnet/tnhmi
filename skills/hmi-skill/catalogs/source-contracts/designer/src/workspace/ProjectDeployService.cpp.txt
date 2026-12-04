@@ -1,0 +1,591 @@
+#include "workspace/ProjectDeployService.h"
+
+#include "common/LinuxRemoteService.h"
+#include "common/SshClient.h"
+
+#include <QCryptographicHash>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+
+namespace {
+
+const char kDeployUser[] = "root";
+const char kDeployPassword[] = "touchnet";
+const char kRuntimeServiceName[] = "tn_app";
+const int kServiceStatusQueryDelayMs = 1000;
+const int kProjectUploadMaxAttempts = 3;
+
+QString buildUploadProgressLine(qint64 bytesTransferred, qint64 totalBytes)
+{
+    const qint64 percent = totalBytes > 0 ? ((bytesTransferred * 100) / totalBytes) : 0;
+    return QStringLiteral("Uploading project file ... %1% (%2 / %3)")
+        .arg(percent)
+        .arg(bytesTransferred)
+        .arg(totalBytes);
+}
+
+bool isAuthenticationError(const QString &errorText)
+{
+    const QString normalized = errorText.trimmed().toLower();
+    return normalized.contains(QStringLiteral("access denied"))
+        || normalized.contains(QStringLiteral("permission denied"))
+        || normalized.contains(QStringLiteral("authentication failed"))
+        || normalized.contains(QStringLiteral("auth fail"))
+        || normalized.contains(QStringLiteral("wrong password"))
+        || normalized.contains(QStringLiteral("password"));
+}
+
+QString normalizeDeployError(const QString &errorText)
+{
+    return isAuthenticationError(errorText)
+        ? QString::fromUtf8(QByteArray::fromHex("E5AF86E7A081E99499"))
+        : errorText.trimmed();
+}
+
+SshConnectionConfig buildDefaultSshConfig(const ProjectDeployRequest &request)
+{
+    SshConnectionConfig config;
+    config.host = request.targetIp.trimmed();
+    config.port = 22;
+    config.user = QString::fromLatin1(kDeployUser);
+    config.password = QString::fromLatin1(kDeployPassword);
+    config.authType = SshAuthType::Password;
+    config.connectTimeoutMs = 5000;
+    return config;
+}
+
+QString remoteProjectUploadPath()
+{
+    return ProjectDeployService::remoteProjectFilePath() + QStringLiteral(".uploading");
+}
+
+QString remoteProjectBackupPath()
+{
+    return ProjectDeployService::remoteProjectFilePath() + QStringLiteral(".previous");
+}
+
+QString remoteProjectWalPath(const QString &projectPath)
+{
+    return projectPath + QStringLiteral("-wal");
+}
+
+QString remoteProjectShmPath(const QString &projectPath)
+{
+    return projectPath + QStringLiteral("-shm");
+}
+
+QString removeRemoteProjectSidecarsCommand(const QString &projectPath)
+{
+    return QStringLiteral("rm -f %1 %2 2>&1")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectWalPath(projectPath)),
+             LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectShmPath(projectPath)));
+}
+
+QString removeRemoteProjectFileAndSidecarsCommand(const QString &projectPath)
+{
+    return QStringLiteral("rm -f %1 %2 %3 2>&1")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(projectPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectWalPath(projectPath)),
+             LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectShmPath(projectPath)));
+}
+
+QString verifyRemoteProjectSidecarsAbsentCommand(const QString &projectPath)
+{
+    return QStringLiteral("test ! -e %1 && test ! -e %2")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectWalPath(projectPath)),
+             LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectShmPath(projectPath)));
+}
+
+QString backupRemoteProjectCommand(const QString &projectPath,
+                                   const QString &backupPath)
+{
+    const QString projectWalPath = remoteProjectWalPath(projectPath);
+    const QString projectShmPath = remoteProjectShmPath(projectPath);
+    const QString backupWalPath = remoteProjectWalPath(backupPath);
+    const QString backupShmPath = remoteProjectShmPath(backupPath);
+    return QStringLiteral(
+               "rm -f %1 %2 %3 || exit 1; "
+               "if [ -e %4 ]; then mv -f %4 %1 || exit 1; fi; "
+               "if [ -e %5 ]; then mv -f %5 %2 || exit 1; fi; "
+               "if [ -e %6 ]; then mv -f %6 %3 || exit 1; fi")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(backupPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupWalPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupShmPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(projectPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(projectWalPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(projectShmPath));
+}
+
+QString restoreRemoteProjectCommand(const QString &projectPath,
+                                    const QString &backupPath)
+{
+    const QString projectWalPath = remoteProjectWalPath(projectPath);
+    const QString projectShmPath = remoteProjectShmPath(projectPath);
+    const QString backupWalPath = remoteProjectWalPath(backupPath);
+    const QString backupShmPath = remoteProjectShmPath(backupPath);
+    return QStringLiteral(
+               "rm -f %1 %2 %3 || exit 1; "
+               "if [ -e %4 ]; then mv -f %4 %1 || exit 1; fi; "
+               "if [ -e %5 ]; then mv -f %5 %2 || exit 1; fi; "
+               "if [ -e %6 ]; then mv -f %6 %3 || exit 1; fi")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(projectPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(projectWalPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(projectShmPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupWalPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupShmPath));
+}
+
+QString restoreRemoteProjectIfBackedUpCommand(const QString &projectPath,
+                                              const QString &backupPath)
+{
+    const QString backupWalPath = remoteProjectWalPath(backupPath);
+    const QString backupShmPath = remoteProjectShmPath(backupPath);
+    return QStringLiteral(
+               "if [ -e %1 ] || [ -e %2 ] || [ -e %3 ]; then %4; fi")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(backupPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupWalPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(backupShmPath),
+             restoreRemoteProjectCommand(projectPath, backupPath));
+}
+
+QString removeRemoteProjectBackupCommand(const QString &backupPath)
+{
+    return QStringLiteral("rm -f %1 %2 %3 2>&1")
+        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(backupPath),
+             LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectWalPath(backupPath)),
+             LinuxRemoteDeployHelpers::quoteShellArgument(
+                 remoteProjectShmPath(backupPath)));
+}
+
+bool calculateLocalSha256(const QString &localPath, QString *hashText, QString *errorMessage)
+{
+    if (hashText != nullptr) {
+        hashText->clear();
+    }
+
+    QFile file(localPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to open local project for hashing: %1")
+                                .arg(file.errorString());
+        }
+        return false;
+    }
+
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (!file.atEnd()) {
+        const QByteArray chunk = file.read(1024 * 1024);
+        if (chunk.isEmpty() && !file.atEnd()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = QStringLiteral("Failed to read local project for hashing: %1")
+                                    .arg(file.errorString());
+            }
+            return false;
+        }
+        hash.addData(chunk);
+    }
+
+    if (hashText != nullptr) {
+        *hashText = QString::fromLatin1(hash.result().toHex());
+    }
+    return true;
+}
+
+bool verifyUploadedFile(SshClient &client,
+                        const QString &localPath,
+                        const QString &remotePath,
+                        const ProjectDeployService::LogCallback &logCallback,
+                        QString *errorMessage)
+{
+    logCallback(QStringLiteral("Verifying uploaded project size and SHA-256 ..."));
+    const QFileInfo localInfo(localPath);
+    const qint64 localSize = localInfo.size();
+
+    const SshExecResult verifyResult = client.exec(LinuxRemoteDeployHelpers::buildRemoteFileSizeCommand(remotePath));
+    const QString verifyOutput = verifyResult.stdOut + QStringLiteral("\n") + verifyResult.stdErr;
+    qint64 remoteSize = -1;
+    if (!LinuxRemoteDeployHelpers::parseRemoteFileSizeText(verifyOutput, &remoteSize)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to query remote file size.");
+        }
+        return false;
+    }
+    if (remoteSize != localSize) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Uploaded file size mismatch: local=%1 remote=%2")
+                                .arg(localSize)
+                                .arg(remoteSize);
+        }
+        return false;
+    }
+
+    QString localHash;
+    if (!calculateLocalSha256(localPath, &localHash, errorMessage)) {
+        return false;
+    }
+
+    const SshExecResult hashResult = client.exec(
+        QStringLiteral("sha256sum %1 2>&1")
+            .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remotePath)));
+    const QString hashOutput = hashResult.stdOut + QStringLiteral("\n") + hashResult.stdErr;
+    const QRegularExpression hashPattern(QStringLiteral("(^|\\n)\\s*([0-9a-fA-F]{64})\\s+"));
+    const QRegularExpressionMatch hashMatch = hashPattern.match(hashOutput);
+    if (!hashMatch.hasMatch()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Failed to query remote project SHA-256.");
+        }
+        return false;
+    }
+
+    const QString remoteHash = hashMatch.captured(2).toLower();
+    if (remoteHash != localHash.toLower()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Uploaded file SHA-256 mismatch: local=%1 remote=%2")
+                                .arg(localHash, remoteHash);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool remoteDeployProject(const ProjectDeployRequest &request,
+                         const ProjectDeployService::LogCallback &logCallback,
+                         QString *errorMessage)
+{
+    const QFileInfo localInfo(request.localProjectFilePath);
+    if (!localInfo.exists() || !localInfo.isFile()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Project file not found: %1").arg(request.localProjectFilePath);
+        }
+        return false;
+    }
+
+    const SshConnectionConfig config = buildDefaultSshConfig(request);
+    logCallback(QStringLiteral("Connecting to %1 ...").arg(config.host));
+
+    SshClient client;
+    if (!client.connectToHost(config, errorMessage)) {
+        return false;
+    }
+
+    LinuxRemoteService remoteService;
+    QString serviceError;
+    auto restoreRuntimeAfterFailure = [&]() {
+        client.disconnectFromHost();
+        QString restoreError;
+        const LinuxRemoteServiceControlStatusResult restoreResult =
+            remoteService.startServiceAndQueryStatus(config,
+                                                     QString::fromLatin1(kRuntimeServiceName),
+                                                     kServiceStatusQueryDelayMs,
+                                                     &restoreError);
+        if (!restoreResult.controlResult.success && errorMessage != nullptr) {
+            const QString detail = !restoreError.trimmed().isEmpty()
+                ? restoreError.trimmed()
+                : restoreResult.controlResult.errorMessage.trimmed();
+            if (!detail.isEmpty()) {
+                *errorMessage = errorMessage->trimmed().isEmpty()
+                    ? QStringLiteral("Failed to restore tn_app service: %1").arg(detail)
+                    : errorMessage->trimmed()
+                          + QStringLiteral("; failed to restore tn_app service: ") + detail;
+            }
+        }
+    };
+    logCallback(QStringLiteral("Stopping tn_app service ..."));
+    const LinuxRemoteServiceControlStatusResult stopResult =
+        remoteService.stopServiceAndQueryStatus(config,
+                                                QString::fromLatin1(kRuntimeServiceName),
+                                                kServiceStatusQueryDelayMs,
+                                                &serviceError);
+    if (!stopResult.controlResult.statusText.trimmed().isEmpty()) {
+        logCallback(stopResult.controlResult.statusText.trimmed());
+    }
+    if (stopResult.statusQueried && !stopResult.serviceStatus.statusText.trimmed().isEmpty()) {
+        logCallback(stopResult.serviceStatus.statusText.trimmed());
+    }
+    if (!stopResult.controlResult.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !serviceError.trimmed().isEmpty() ? serviceError.trimmed()
+                                                              : stopResult.controlResult.errorMessage.trimmed();
+        }
+        restoreRuntimeAfterFailure();
+        return false;
+    }
+    if (stopResult.statusQueried && stopResult.serviceStatus.running) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("tn_app service is still running after stop; refusing to replace its SQLite project database.");
+        }
+        restoreRuntimeAfterFailure();
+        return false;
+    }
+
+    logCallback(QStringLiteral("Creating remote directory %1 ...").arg(ProjectDeployService::remoteProjectDirectoryPath()));
+    const SshExecResult mkdirResult =
+        client.exec(QStringLiteral("mkdir -p %1").arg(ProjectDeployService::remoteProjectDirectoryPath()));
+    if (!mkdirResult.success || mkdirResult.exitCode != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !mkdirResult.errorMessage.trimmed().isEmpty()
+                ? mkdirResult.errorMessage.trimmed()
+                : (!mkdirResult.stdErr.trimmed().isEmpty() ? mkdirResult.stdErr.trimmed()
+                                                           : QStringLiteral("Failed to create remote directory."));
+        }
+        restoreRuntimeAfterFailure();
+        return false;
+    }
+
+    const QString remotePath = ProjectDeployService::remoteProjectFilePath();
+    const QString remoteUploadPath = remoteProjectUploadPath();
+    const QString remoteBackupPath = remoteProjectBackupPath();
+    bool projectPublished = false;
+    QString lastDeployError;
+    for (int attempt = 1; attempt <= kProjectUploadMaxAttempts; ++attempt) {
+        // Only the main SQLite database is uploaded.  Any sidecars from a
+        // previous interrupted attempt must be removed before reusing the
+        // temporary path.
+        client.exec(removeRemoteProjectFileAndSidecarsCommand(remoteUploadPath));
+
+        logCallback(QStringLiteral("Uploading project file to a temporary path (attempt %1/%2) ...")
+                        .arg(attempt)
+                        .arg(kProjectUploadMaxAttempts));
+        qint64 lastReportedPercent = -1;
+        const SshTransferResult uploadResult =
+            client.uploadFile(request.localProjectFilePath,
+                              remoteUploadPath,
+                              [&logCallback, &lastReportedPercent](qint64 bytesTransferred, qint64 totalBytes) {
+                                  if (totalBytes <= 0) {
+                                      return;
+                                  }
+                                  const qint64 percent = (bytesTransferred * 100) / totalBytes;
+                                  if (percent == lastReportedPercent && bytesTransferred != totalBytes) {
+                                      return;
+                                  }
+                                  lastReportedPercent = percent;
+                                  logCallback(buildUploadProgressLine(bytesTransferred, totalBytes));
+                              });
+        if (!uploadResult.success) {
+            lastDeployError = uploadResult.errorMessage.trimmed();
+        } else {
+            logCallback(QStringLiteral("Upload completed."));
+            QString verificationError;
+            if (!verifyUploadedFile(client,
+                                    request.localProjectFilePath,
+                                    remoteUploadPath,
+                                    logCallback,
+                                    &verificationError)) {
+                lastDeployError = verificationError;
+            } else {
+                logCallback(QStringLiteral("Publishing project file atomically ..."));
+                const SshExecResult backupResult = client.exec(
+                    backupRemoteProjectCommand(remotePath, remoteBackupPath));
+                if (!backupResult.success || backupResult.exitCode != 0) {
+                    lastDeployError = !backupResult.errorMessage.trimmed().isEmpty()
+                        ? backupResult.errorMessage.trimmed()
+                        : (!backupResult.stdErr.trimmed().isEmpty()
+                               ? backupResult.stdErr.trimmed()
+                               : QStringLiteral("Failed to back up current project file."));
+                    // The backup command can fail after moving one of the
+                    // old files. Restore only when a backup path actually
+                    // exists; otherwise leave the untouched target alone.
+                    client.exec(restoreRemoteProjectIfBackedUpCommand(
+                        remotePath, remoteBackupPath));
+                    client.exec(removeRemoteProjectFileAndSidecarsCommand(remoteUploadPath));
+                    continue;
+                }
+
+                const SshExecResult publishResult = client.exec(
+                    QStringLiteral("mv -f %1 %2 2>&1")
+                        .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteUploadPath),
+                             LinuxRemoteDeployHelpers::quoteShellArgument(remotePath)));
+                if (!publishResult.success || publishResult.exitCode != 0) {
+                    lastDeployError = !publishResult.errorMessage.trimmed().isEmpty()
+                        ? publishResult.errorMessage.trimmed()
+                        : (!publishResult.stdErr.trimmed().isEmpty()
+                               ? publishResult.stdErr.trimmed()
+                               : QStringLiteral("Failed to publish project file."));
+                    const SshExecResult restoreResult = client.exec(
+                        restoreRemoteProjectCommand(remotePath, remoteBackupPath));
+                    if ((!restoreResult.success || restoreResult.exitCode != 0)
+                        && !restoreResult.errorMessage.trimmed().isEmpty()) {
+                        lastDeployError += QStringLiteral("; failed to restore previous project: ")
+                            + restoreResult.errorMessage.trimmed();
+                    }
+                } else {
+                    // A new main database must never be opened together with
+                    // sidecars left by the previous project.  Remove and
+                    // verify them before hashing the published database.
+                    logCallback(QStringLiteral("Cleaning remote SQLite WAL/SHM sidecars ..."));
+                    const SshExecResult sidecarCleanupResult = client.exec(
+                        removeRemoteProjectSidecarsCommand(remotePath));
+                    const SshExecResult sidecarVerifyResult = client.exec(
+                        verifyRemoteProjectSidecarsAbsentCommand(remotePath));
+                    if (!sidecarCleanupResult.success
+                        || sidecarCleanupResult.exitCode != 0
+                        || !sidecarVerifyResult.success
+                        || sidecarVerifyResult.exitCode != 0) {
+                        lastDeployError = !sidecarCleanupResult.errorMessage.trimmed().isEmpty()
+                            ? sidecarCleanupResult.errorMessage.trimmed()
+                            : (!sidecarCleanupResult.stdErr.trimmed().isEmpty()
+                                   ? sidecarCleanupResult.stdErr.trimmed()
+                                   : QStringLiteral("Remote SQLite WAL/SHM sidecar files could not be removed."));
+                        const SshExecResult restoreResult = client.exec(
+                            restoreRemoteProjectCommand(remotePath, remoteBackupPath));
+                        if ((!restoreResult.success || restoreResult.exitCode != 0)
+                            && !restoreResult.errorMessage.trimmed().isEmpty()) {
+                            lastDeployError += QStringLiteral("; failed to restore previous project: ")
+                                + restoreResult.errorMessage.trimmed();
+                        }
+                    } else if (verifyUploadedFile(client,
+                                                  request.localProjectFilePath,
+                                                  remotePath,
+                                                  logCallback,
+                                                  &verificationError)) {
+                        projectPublished = true;
+                        logCallback(QStringLiteral("Remote project verified; SQLite WAL/SHM sidecars are absent."));
+                        const SshExecResult backupCleanupResult = client.exec(
+                            removeRemoteProjectBackupCommand(remoteBackupPath));
+                        if (!backupCleanupResult.success || backupCleanupResult.exitCode != 0) {
+                            logCallback(QStringLiteral("Warning: previous project backup could not be removed; active project sidecars are already clean."));
+                        }
+                        break;
+                    }
+                    else {
+                        lastDeployError = verificationError;
+                        // A failed post-rename verification must not leave
+                        // the existing project replaced by a bad file.
+                        const SshExecResult restoreResult = client.exec(
+                            restoreRemoteProjectCommand(remotePath, remoteBackupPath));
+                        if ((!restoreResult.success || restoreResult.exitCode != 0)
+                            && !restoreResult.errorMessage.trimmed().isEmpty()) {
+                            lastDeployError += QStringLiteral("; failed to restore previous project: ")
+                                + restoreResult.errorMessage.trimmed();
+                        }
+                    }
+                }
+            }
+        }
+
+        client.exec(removeRemoteProjectFileAndSidecarsCommand(remoteUploadPath));
+        if (attempt < kProjectUploadMaxAttempts) {
+            logCallback(QStringLiteral("Project upload verification failed; retrying ..."));
+        }
+    }
+
+    if (!projectPublished) {
+        client.exec(removeRemoteProjectFileAndSidecarsCommand(remoteUploadPath));
+        if (errorMessage != nullptr) {
+            *errorMessage = lastDeployError.isEmpty()
+                ? QStringLiteral("Project upload verification failed after %1 attempts.")
+                      .arg(kProjectUploadMaxAttempts)
+                : lastDeployError;
+        }
+        restoreRuntimeAfterFailure();
+        return false;
+    }
+
+    client.disconnectFromHost();
+
+    logCallback(QStringLiteral("Starting tn_app service ..."));
+    const LinuxRemoteServiceControlStatusResult startResult =
+        remoteService.startServiceAndQueryStatus(config,
+                                                QString::fromLatin1(kRuntimeServiceName),
+                                                kServiceStatusQueryDelayMs,
+                                                &serviceError);
+    if (!startResult.controlResult.statusText.trimmed().isEmpty()) {
+        logCallback(startResult.controlResult.statusText.trimmed());
+    }
+    if (startResult.statusQueried && !startResult.serviceStatus.statusText.trimmed().isEmpty()) {
+        logCallback(startResult.serviceStatus.statusText.trimmed());
+    }
+    if (!startResult.controlResult.success) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !serviceError.trimmed().isEmpty() ? serviceError.trimmed()
+                                                              : startResult.controlResult.errorMessage.trimmed();
+        }
+        return false;
+    }
+    if (!startResult.statusQueried || !startResult.serviceStatus.success || !startResult.serviceStatus.running) {
+        if (errorMessage != nullptr) {
+            *errorMessage = !startResult.serviceStatus.statusText.trimmed().isEmpty()
+                ? startResult.serviceStatus.statusText.trimmed()
+                : QStringLiteral("tn_app service is not running after deploy.");
+        }
+        return false;
+    }
+
+    logCallback(QStringLiteral("Service tn_app is running."));
+    return true;
+}
+
+} // namespace
+
+void ProjectDeployService::setBuildProjectFn(BuildProjectFn buildProjectFn)
+{
+    m_buildProjectFn = buildProjectFn;
+}
+
+void ProjectDeployService::setRemoteDeployFn(RemoteDeployFn remoteDeployFn)
+{
+    m_remoteDeployFn = remoteDeployFn;
+}
+
+bool ProjectDeployService::deployProject(const ProjectDeployRequest &request,
+                                         QStringList *logLines,
+                                         QString *errorMessage) const
+{
+    auto appendLog = [logLines](const QString &message) {
+        if (logLines != nullptr) {
+            logLines->append(message);
+        }
+    };
+
+    if (request.targetIp.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Target IP is empty.");
+        }
+        return false;
+    }
+    if (request.localProjectFilePath.trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Project file path is empty.");
+        }
+        return false;
+    }
+    if (!m_buildProjectFn) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Build callback is not configured.");
+        }
+        return false;
+    }
+
+    if (!m_buildProjectFn(errorMessage, appendLog)) {
+        return false;
+    }
+
+    ProjectDeployRequest normalizedRequest = request;
+    normalizedRequest.password = QString::fromLatin1(kDeployPassword);
+
+    const RemoteDeployFn remoteDeployFn = m_remoteDeployFn ? m_remoteDeployFn : remoteDeployProject;
+    const bool success = remoteDeployFn(normalizedRequest, appendLog, errorMessage);
+    if (!success && errorMessage != nullptr) {
+        *errorMessage = normalizeDeployError(*errorMessage);
+    }
+    return success;
+}
+
+QString ProjectDeployService::remoteProjectDirectoryPath()
+{
+    return QStringLiteral("/home/tn/ini");
+}
+
+QString ProjectDeployService::remoteProjectFilePath()
+{
+    return remoteProjectDirectoryPath() + QStringLiteral("/tn_app.xdp");
+}

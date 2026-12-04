@@ -1,0 +1,237 @@
+#include "document/SourceEventDocument.h"
+
+#include "document/CanonicalJson.h"
+#include "document/SourceProjectTransaction.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QSet>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) {
+        *errorMessage = message;
+    }
+    return false;
+}
+}
+
+QJsonArray SourceEventDocument::defaultCustomEventTypes()
+{
+    QJsonArray result;
+    for (int runtimeId = 16; runtimeId <= 50; ++runtimeId) {
+        const int number = runtimeId - 15;
+        result.append(QJsonObject{
+            {QStringLiteral("eventTypeId"), QString::number(runtimeId)},
+            {QStringLiteral("runtimeId"), runtimeId},
+            {QStringLiteral("nameCn"), QStringLiteral("\u7528\u6237\u81ea\u5b9a\u4e49%1").arg(number)},
+            {QStringLiteral("nameEn"), QStringLiteral("User Defined %1").arg(number)},
+        });
+    }
+    return result;
+}
+
+bool SourceEventDocument::load(const QString &filePath, QString *errorMessage)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage, file.errorString());
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("Invalid event JSON: %1").arg(parseError.errorString()));
+    }
+    const QJsonObject projectRoot = document.object();
+    if (!projectRoot.value(QStringLiteral("events")).isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("The TNP project does not contain an events object."));
+    }
+    m_filePath = QFileInfo(filePath).absoluteFilePath();
+    m_root = projectRoot.value(QStringLiteral("events")).toObject();
+    return validate(errorMessage);
+}
+
+bool SourceEventDocument::save(const QString &projectDirectory,
+                               QString *errorMessage) const
+{
+    if (!validate(errorMessage)) {
+        return false;
+    }
+    const QString rootDirectory = QDir(projectDirectory).absolutePath();
+    QFile file(m_filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage, file.errorString());
+    }
+    QJsonParseError parseError;
+    const QJsonDocument currentDocument =
+        QJsonDocument::fromJson(file.readAll(), &parseError);
+    file.close();
+    if (parseError.error != QJsonParseError::NoError
+        || !currentDocument.isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("Invalid TNP project: %1")
+                        .arg(parseError.errorString()));
+    }
+    QJsonObject projectRoot = currentDocument.object();
+    projectRoot.insert(QStringLiteral("events"), m_root);
+    return SourceProjectTransaction::commit(
+        rootDirectory,
+        {{QDir(rootDirectory).relativeFilePath(m_filePath),
+          CanonicalJson::serialize(projectRoot)}},
+        {},
+        errorMessage);
+}
+
+bool SourceEventDocument::validate(QString *errorMessage) const
+{
+    if (m_root.value(QStringLiteral("schemaVersion")).toInt() != 1) {
+        return fail(errorMessage, QStringLiteral("Unsupported event schemaVersion."));
+    }
+    if (!m_root.value(QStringLiteral("customEventTypes")).isArray()
+        || !m_root.value(QStringLiteral("customSubEventTypes")).isArray()
+        || !m_root.value(QStringLiteral("events")).isArray()
+        || !m_root.value(QStringLiteral("settings")).isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("Event source arrays or settings object are missing."));
+    }
+
+    QSet<QString> eventTypeIds;
+    QSet<int> runtimeTypeIds;
+    for (const QJsonValue &value :
+         m_root.value(QStringLiteral("customEventTypes")).toArray()) {
+        const QJsonObject type = value.toObject();
+        const QString typeId =
+            type.value(QStringLiteral("eventTypeId")).toVariant().toString().trimmed();
+        if (!value.isObject()
+            || typeId.isEmpty()
+            || eventTypeIds.contains(typeId.toCaseFolded())) {
+            return fail(errorMessage,
+                        QStringLiteral("Custom event type ID is missing or duplicated: %1")
+                            .arg(typeId));
+        }
+        eventTypeIds.insert(typeId.toCaseFolded());
+        if (type.contains(QStringLiteral("runtimeId"))) {
+            const int runtimeId = type.value(QStringLiteral("runtimeId")).toInt(-1);
+            if (runtimeId < 16 || runtimeId > 50
+                || runtimeTypeIds.contains(runtimeId)) {
+                return fail(errorMessage,
+                            QStringLiteral("Custom runtime event type ID must be unique in 16-50."));
+            }
+            runtimeTypeIds.insert(runtimeId);
+        }
+    }
+
+    QSet<QString> subEventTypeIds;
+    for (const QJsonValue &value :
+         m_root.value(QStringLiteral("customSubEventTypes")).toArray()) {
+        const QJsonObject type = value.toObject();
+        const QString typeId =
+            type.value(QStringLiteral("subEventTypeId")).toString().trimmed();
+        const QString parentTypeId =
+            type.value(QStringLiteral("eventTypeId")).toVariant().toString().trimmed();
+        if (!value.isObject()
+            || typeId.isEmpty()
+            || parentTypeId.isEmpty()
+            || subEventTypeIds.contains(typeId.toCaseFolded())) {
+            return fail(errorMessage,
+                        QStringLiteral("Custom sub-event type is invalid or duplicated: %1")
+                            .arg(typeId));
+        }
+        subEventTypeIds.insert(typeId.toCaseFolded());
+        const int severity = type.value(QStringLiteral("severity")).toInt(0);
+        if (severity < 0 || severity > 5) {
+            return fail(errorMessage,
+                        QStringLiteral("Sub-event severity must be in 0-5: %1").arg(typeId));
+        }
+    }
+
+    QSet<QString> ids;
+    for (const QJsonValue &value : m_root.value(QStringLiteral("events")).toArray()) {
+        if (!value.isObject()) {
+            return fail(errorMessage, QStringLiteral("Event entry must be an object."));
+        }
+        const QJsonObject event = value.toObject();
+        const QString id = event.value(QStringLiteral("eventId")).toString().trimmed();
+        if (id.isEmpty() || ids.contains(id.toCaseFolded())) {
+            return fail(errorMessage,
+                        id.isEmpty() ? QStringLiteral("Event ID is required.")
+                                     : QStringLiteral("Duplicate event ID: %1").arg(id));
+        }
+        ids.insert(id.toCaseFolded());
+        if (event.value(QStringLiteral("name")).toString().trimmed().isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("Event name is required: %1").arg(id));
+        }
+        if (event.value(QStringLiteral("eventTypeId")).toVariant().toString().trimmed().isEmpty()
+            || event.value(QStringLiteral("subEventTypeId")).toString().trimmed().isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("Event type and sub-event type are required: %1").arg(id));
+        }
+        const QJsonObject source = event.value(QStringLiteral("source")).toObject();
+        if (source.value(QStringLiteral("deviceId")).toString().trimmed().isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("Event source device is required: %1").arg(id));
+        }
+        const QString sourceKind =
+            source.value(QStringLiteral("sourceKind")).toString();
+        if (sourceKind == QStringLiteral("point")) {
+            if (source.value(QStringLiteral("pointId")).toString().trimmed().isEmpty()) {
+                return fail(errorMessage,
+                            QStringLiteral("Event point source is required: %1").arg(id));
+            }
+        } else if (sourceKind == QStringLiteral("directAddress")) {
+            if (source.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+                || source.value(QStringLiteral("address")).toString().trimmed().isEmpty()
+                || source.value(QStringLiteral("dataType")).toString().trimmed().isEmpty()
+                || source.value(QStringLiteral("length")).toInt() < 1) {
+                return fail(errorMessage,
+                            QStringLiteral("Event direct address source is incomplete: %1")
+                                .arg(id));
+            }
+        } else {
+            return fail(errorMessage,
+                        QStringLiteral("Unsupported event source kind: %1").arg(sourceKind));
+        }
+        if (!event.value(QStringLiteral("trigger")).isObject()
+            || event.value(QStringLiteral("trigger")).toObject()
+                   .value(QStringLiteral("operator")).toString().trimmed().isEmpty()) {
+            return fail(errorMessage,
+                        QStringLiteral("Event trigger operator is required: %1").arg(id));
+        }
+        const QJsonObject notification =
+            event.value(QStringLiteral("notification")).toObject();
+        if (notification.value(QStringLiteral("enabled")).toBool()
+            && (notification.value(QStringLiteral("deviceId")).toString().trimmed().isEmpty()
+                || notification.value(QStringLiteral("segment")).toString().trimmed().isEmpty()
+                || notification.value(QStringLiteral("address")).toString().trimmed().isEmpty()
+                || notification.value(QStringLiteral("dataType")).toString().trimmed().isEmpty()
+                || notification.value(QStringLiteral("length")).toInt() < 1)) {
+            return fail(errorMessage,
+                        QStringLiteral("Enabled event notification is incomplete: %1").arg(id));
+        }
+    }
+    return true;
+}
+
+QString SourceEventDocument::filePath() const
+{
+    return m_filePath;
+}
+
+QJsonObject SourceEventDocument::root() const
+{
+    return m_root;
+}
+
+void SourceEventDocument::setRoot(const QJsonObject &root)
+{
+    m_root = root;
+}

@@ -1,0 +1,370 @@
+#include "workspace/DeviceDetailWidget.h"
+
+#include "common/TableViewUtils.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "device/DevicePluginCatalogService.h"
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DeviceDefinition.h"
+#include "document/DeviceMember.h"
+#include "document/DeviceMemberSync.h"
+#include "document/DevicePoint.h"
+#include "document/ProjectDocument.h"
+#include "document/VariableRepository.h"
+#include "workspace/EditDeviceDialog.h"
+#include "workspace/ControlDcValueSelectDialog.h"
+#include "workspace/DeviceVariableEditorDialog.h"
+
+#include <QAbstractItemView>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QSizePolicy>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QVBoxLayout>
+
+namespace {
+
+QTableWidget *createReadOnlyDeviceTable(QWidget *parent, const QStringList &headers)
+{
+    auto *table = new QTableWidget(parent);
+    table->setColumnCount(headers.size());
+    table->setHorizontalHeaderLabels(headers);
+    table->verticalHeader()->setVisible(false);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setAlternatingRowColors(false);
+    table->setContextMenuPolicy(Qt::NoContextMenu);
+    TableViewUtils::enableInteractiveColumnResize(table);
+    return table;
+}
+
+void applyCompactActionButtonStyle(QPushButton *button)
+{
+    if (button == nullptr) {
+        return;
+    }
+    button->setFixedHeight(UiScale::px(30, button));
+    button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+}
+
+QString effectiveDeviceTitle(const DeviceDefinition *device)
+{
+    if (device == nullptr) {
+        return trs("Device Details");
+    }
+
+    const QString displayName = device->displayName().trimmed();
+    if (!displayName.isEmpty()) {
+        return displayName;
+    }
+    const QString deviceCode = device->deviceCode().trimmed();
+    if (!deviceCode.isEmpty()) {
+        return deviceCode;
+    }
+    return device->deviceId().trimmed();
+}
+
+} // namespace
+
+DeviceDetailWidget::DeviceDetailWidget(ProjectDocument *projectDocument,
+                                       const QString &deviceId,
+                                       QWidget *parent)
+    : QWidget(parent)
+    , m_projectDocument(projectDocument)
+    , m_deviceId(deviceId.trimmed())
+{
+    buildUi();
+    if (m_projectDocument != nullptr) {
+        connect(m_projectDocument, &ProjectDocument::projectReloaded, this, &DeviceDetailWidget::refreshView);
+    }
+    refreshView();
+}
+
+QString DeviceDetailWidget::deviceId() const
+{
+    return m_deviceId;
+}
+
+QString DeviceDetailWidget::deviceTitle() const
+{
+    return effectiveDeviceTitle(currentDevice());
+}
+
+void DeviceDetailWidget::refreshView()
+{
+    DeviceDefinition *device = currentDevice();
+    if (m_editParametersButton != nullptr)
+        m_editParametersButton->setEnabled(device != nullptr
+                                           && device->deviceId() != QStringLiteral("0"));
+    bindDeviceSignals(device);
+    refreshPoints(device);
+    emit titleChanged(deviceTitle());
+}
+
+void DeviceDetailWidget::buildUi()
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this), UiScale::px(8, this), UiScale::px(8, this));
+    layout->setSpacing(UiScale::px(8, this));
+
+    auto *actionLayout = new QHBoxLayout();
+    actionLayout->setSpacing(UiScale::px(6, this));
+    m_editParametersButton = new QPushButton(trs("Modify Parameters"), this);
+    m_managePointsButton = new QPushButton(trs("Manage Points..."), this);
+    m_autoGenerateMembersButton = new QPushButton(trs("Auto Generate Members"), this);
+    applyCompactActionButtonStyle(m_editParametersButton);
+    applyCompactActionButtonStyle(m_managePointsButton);
+    applyCompactActionButtonStyle(m_autoGenerateMembersButton);
+    actionLayout->addWidget(m_editParametersButton);
+    actionLayout->addWidget(m_managePointsButton);
+    actionLayout->addWidget(m_autoGenerateMembersButton);
+    actionLayout->addStretch(1);
+    layout->addLayout(actionLayout);
+
+    m_devicePointTable = createReadOnlyDeviceTable(this,
+                                                   QStringList{
+                                                       trs("Point Name"),
+                                                       trs("Address"),
+                                                       trs("Data Type"),
+                                                       trs("Access Mode"),
+                                                       trs("Members"),
+                                                       trs("Member Status")
+                                                   });
+    layout->addWidget(m_devicePointTable, 1);
+
+    connect(m_editParametersButton, &QPushButton::clicked, this, [this]() {
+        DeviceDefinition *device = currentDevice();
+        if (device == nullptr) {
+            return;
+        }
+
+        DevicePluginCatalogService catalogService;
+        DevicePluginCatalogEntry entry;
+        QString errorMessage;
+        if (!catalogService.loadEntryForDevice(*device, &entry, &errorMessage)) {
+            QMessageBox::warning(this,
+                                 trs("Device Profile Missing"),
+                                 errorMessage.isEmpty()
+                                     ? trs("The selected device plugin metadata was not found in the dc directory.")
+                                     : errorMessage);
+            return;
+        }
+
+        EditDeviceDialog dialog(entry, *device, this);
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        dialog.applyToDevice(device);
+        if (m_projectDocument != nullptr && m_projectDocument->acquisitionDocument() != nullptr) {
+            m_projectDocument->acquisitionDocument()->setDirty(true);
+        }
+        syncDeviceVariables();
+        refreshView();
+        emit deviceUpdated(m_deviceId);
+        emit projectPersistRequested();
+    });
+    connect(m_managePointsButton, &QPushButton::clicked, this, [this]() {
+        DeviceDefinition *device = currentDevice();
+        if (device == nullptr) {
+            return;
+        }
+
+        QVector<DeviceInterfaceSegment> segments;
+        if (device->deviceId() == QStringLiteral("0")) {
+            segments = controlDcValueSegments(m_projectDocument, QStringLiteral("0"));
+        } else {
+            DevicePluginCatalogService catalogService;
+            QString errorMessage;
+            segments = catalogService.loadSegmentsForDevice(*device, &errorMessage);
+        }
+        DeviceVariableEditorDialog dialog(device, segments, this);
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        if (m_projectDocument != nullptr && m_projectDocument->acquisitionDocument() != nullptr) {
+            m_projectDocument->acquisitionDocument()->setDirty(true);
+        }
+        syncDeviceVariables();
+        refreshView();
+        emit deviceUpdated(m_deviceId);
+        emit projectPersistRequested();
+    });
+    connect(m_autoGenerateMembersButton, &QPushButton::clicked, this, [this]() {
+        DeviceDefinition *device = currentDevice();
+        if (device == nullptr) {
+            return;
+        }
+
+        DeviceMemberSync::syncFromPoints(device);
+        if (m_projectDocument != nullptr && m_projectDocument->acquisitionDocument() != nullptr) {
+            m_projectDocument->acquisitionDocument()->setDirty(true);
+        }
+        syncDeviceVariables();
+        refreshView();
+        emit deviceUpdated(m_deviceId);
+        emit projectPersistRequested();
+    });
+}
+
+void DeviceDetailWidget::bindDeviceSignals(DeviceDefinition *device)
+{
+    if (m_boundDevice == device) {
+        return;
+    }
+
+    if (m_boundDevice != nullptr) {
+        disconnect(m_boundDevice, nullptr, this, nullptr);
+    }
+
+    m_boundDevice = device;
+    if (m_boundDevice == nullptr) {
+        return;
+    }
+
+    connect(m_boundDevice, &DeviceDefinition::changed, this, &DeviceDetailWidget::refreshView, Qt::UniqueConnection);
+    connect(m_boundDevice, &QObject::destroyed, this, [this]() {
+        m_boundDevice = nullptr;
+        refreshView();
+    });
+}
+
+DeviceDefinition *DeviceDetailWidget::currentDevice() const
+{
+    if (m_projectDocument == nullptr || m_projectDocument->acquisitionDocument() == nullptr || m_deviceId.isEmpty()) {
+        return nullptr;
+    }
+    return m_projectDocument->acquisitionDocument()->findDevice(m_deviceId);
+}
+
+void DeviceDetailWidget::refreshPoints(DeviceDefinition *device)
+{
+    const bool hasDevice = device != nullptr;
+    if (m_editParametersButton != nullptr) {
+        m_editParametersButton->setEnabled(hasDevice);
+    }
+    if (m_managePointsButton != nullptr) {
+        m_managePointsButton->setEnabled(hasDevice);
+    }
+    if (m_autoGenerateMembersButton != nullptr) {
+        m_autoGenerateMembersButton->setEnabled(hasDevice);
+    }
+
+    if (m_devicePointTable == nullptr) {
+        return;
+    }
+
+    const QSignalBlocker blocker(m_devicePointTable);
+    m_devicePointTable->setRowCount(0);
+    if (device == nullptr) {
+        return;
+    }
+
+    QHash<QString, QVector<DeviceMember *>> membersByPointId;
+    QVector<DeviceMember *> unboundMembers;
+    for (DeviceMember *member : device->members()) {
+        if (member == nullptr) {
+            continue;
+        }
+        const QString pointId = member->pointId().trimmed();
+        if (pointId.isEmpty()) {
+            unboundMembers.push_back(member);
+        } else {
+            membersByPointId[pointId].push_back(member);
+        }
+    }
+
+    auto joinMemberNames = [](const QVector<DeviceMember *> &members) {
+        QStringList names;
+        for (DeviceMember *member : members) {
+            if (member == nullptr) {
+                continue;
+            }
+            const QString displayName = member->displayName().trimmed().isEmpty()
+                ? member->memberName().trimmed()
+                : member->displayName().trimmed();
+            if (!displayName.isEmpty()) {
+                names.push_back(displayName);
+            }
+        }
+        return names.join(QStringLiteral(", "));
+    };
+
+    auto joinMemberStatuses = [](const QVector<DeviceMember *> &members) {
+        QSet<QString> statuses;
+        for (DeviceMember *member : members) {
+            if (member == nullptr) {
+                continue;
+            }
+            const QString status = member->status().trimmed();
+            if (!status.isEmpty()) {
+                statuses.insert(status);
+            }
+        }
+        QStringList result = statuses.values();
+        result.sort();
+        return result.join(QStringLiteral(", "));
+    };
+
+    const QVector<DevicePoint *> points = device->points();
+    for (DevicePoint *point : points) {
+        if (point == nullptr) {
+            continue;
+        }
+        const QVector<DeviceMember *> linkedMembers = membersByPointId.value(point->pointId().trimmed());
+        const int row = m_devicePointTable->rowCount();
+        m_devicePointTable->insertRow(row);
+        m_devicePointTable->setItem(row, 0, new QTableWidgetItem(point->pointName()));
+        m_devicePointTable->setItem(row, 1, new QTableWidgetItem(point->addressText()));
+        m_devicePointTable->setItem(row, 2, new QTableWidgetItem(point->dataType()));
+        m_devicePointTable->setItem(row, 3, new QTableWidgetItem(point->accessMode()));
+        m_devicePointTable->setItem(row, 4, new QTableWidgetItem(joinMemberNames(linkedMembers)));
+        m_devicePointTable->setItem(row, 5, new QTableWidgetItem(joinMemberStatuses(linkedMembers)));
+    }
+
+    for (DeviceMember *member : unboundMembers) {
+        const int row = m_devicePointTable->rowCount();
+        m_devicePointTable->insertRow(row);
+        m_devicePointTable->setItem(row, 0, new QTableWidgetItem(trs("(Member Only)")));
+        m_devicePointTable->setItem(row, 1, new QTableWidgetItem(QStringLiteral("-")));
+        m_devicePointTable->setItem(row, 2, new QTableWidgetItem(member->dataType()));
+        m_devicePointTable->setItem(row, 3, new QTableWidgetItem(QStringLiteral("-")));
+        const QString memberName = member->displayName().trimmed().isEmpty()
+            ? member->memberName().trimmed()
+            : member->displayName().trimmed();
+        m_devicePointTable->setItem(row, 4, new QTableWidgetItem(memberName));
+        m_devicePointTable->setItem(row, 5, new QTableWidgetItem(member->status()));
+    }
+    TableViewUtils::sizeColumnsForInteractiveResize(
+        m_devicePointTable,
+        {
+            UiScale::px(140, m_devicePointTable),
+            UiScale::px(140, m_devicePointTable),
+            UiScale::px(100, m_devicePointTable),
+            UiScale::px(100, m_devicePointTable),
+            UiScale::px(180, m_devicePointTable),
+            UiScale::px(140, m_devicePointTable),
+        });
+}
+
+void DeviceDetailWidget::syncDeviceVariables()
+{
+    if (m_projectDocument == nullptr || m_projectDocument->variableRepository() == nullptr) {
+        return;
+    }
+
+    DeviceDefinition *device = currentDevice();
+    if (device != nullptr) {
+        DeviceMemberSync::syncFromPoints(device);
+    }
+    m_projectDocument->variableRepository()->syncDeviceVariables(m_projectDocument->acquisitionDocument());
+    m_projectDocument->rebuildAddressCatalog();
+}

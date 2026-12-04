@@ -1,0 +1,2979 @@
+#include "workspace/SiteSettingsDialog.h"
+#include "common/ProjectPassword.h"
+#include "workspace/UserScriptRepository.h"
+#include "document/CommonFunctionModels.h"
+
+#include "common/CommonPictureCatalog.h"
+#include "common/TranslationManager.h"
+#include "common/UiScaleHelper.h"
+#include "document/AcquisitionDocument.h"
+#include "document/AcquisitionLocation.h"
+#include "document/DeviceDefinition.h"
+#include "document/ProjectDocument.h"
+#include "document/SimulationConfigStorage.h"
+#include "workspace/HmiPictureSelectDialog.h"
+#include "workspace/ModbusMappingDialog.h"
+#include "workspace/MqttReportFormatDialog.h"
+#include "workspace/WorkspacePanel.h"
+#include "resource/HmiPictureRepository.h"
+
+#include "eutils_arm_v3.h"
+#include "eutils_http.h"
+#include "eutils_rabbit_mq.h"
+
+#include <QComboBox>
+#include <QCheckBox>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDialogButtonBox>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QIntValidator>
+#include <QJsonDocument>
+#include <QGridLayout>
+#include <QHostInfo>
+#include <utility>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPointer>
+#include <QProcess>
+#include <QPixmap>
+#include <QPrinterInfo>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSet>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QStyle>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QTreeWidget>
+#include <QThread>
+#include <QTimer>
+#include <QTemporaryDir>
+#include <QUdpSocket>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QtMath>
+#include <algorithm>
+#include <functional>
+#include <memory>
+
+namespace {
+
+QString dialogTitle()
+{
+    return trs("Project Settings");
+}
+
+QString saveCommonPictureSiteImage(const QVariantMap &selection,
+                                   const QString &settingName,
+                                   QString *errorMessage)
+{
+    if (!CommonPictureCatalog::isCommonPictureLibrary(selection)) {
+        return HmiPictureSelectDialog::primaryImageSource(selection);
+    }
+
+    const bool background = settingName == QStringLiteral("sys_logo");
+    const QSize outputSize = background ? QSize(1920, 1080) : QSize(256, 256);
+    const QVariantMap state = CommonPictureCatalog::resolveState(selection);
+    const QPixmap pixmap = CommonPictureCatalog::renderPreviewPixmap(
+        CommonPictureCatalog::categoryForState(selection, state),
+        CommonPictureCatalog::groupForState(selection, state),
+        CommonPictureCatalog::resolvedStateOptions(selection, state),
+        outputSize,
+        1.0);
+    if (pixmap.isNull()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Unable to render the selected Common Pic image.");
+        }
+        return QString();
+    }
+
+    const QByteArray selectionJson = QJsonDocument::fromVariant(selection)
+                                         .toJson(QJsonDocument::Compact);
+    const QString digest = QString::fromLatin1(
+        QCryptographicHash::hash(selectionJson, QCryptographicHash::Sha256)
+            .toHex().left(16));
+    const QString stableFileName = QStringLiteral("common_%1_%2.png")
+                                       .arg(background ? QStringLiteral("system_background")
+                                                       : QStringLiteral("system_icon"),
+                                            digest);
+
+    HmiPictureRepository repository;
+    QString dirId;
+    int rowIndex = -1;
+    if (repository.locatePicture(stableFileName, &dirId, &rowIndex, nullptr)) {
+        return stableFileName;
+    }
+
+    QString repositoryError;
+    dirId = repository.ensureFolder(QStringLiteral("system_appearance"), &repositoryError);
+    if (dirId.isEmpty()) {
+        if (errorMessage != nullptr) *errorMessage = repositoryError;
+        return QString();
+    }
+
+    QTemporaryDir temporaryDir;
+    if (!temporaryDir.isValid()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Unable to create a temporary folder for the image.");
+        }
+        return QString();
+    }
+    const QString temporaryFile = temporaryDir.filePath(stableFileName);
+    if (!pixmap.save(temporaryFile, "PNG")) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Unable to save the generated image.");
+        }
+        return QString();
+    }
+
+    HmiPictureImportRequest request;
+    request.resourceKey = QStringLiteral("common-site-%1:%2").arg(settingName, digest);
+    request.sourceFilePath = temporaryFile;
+    request.dirId = dirId;
+    request.stableFileName = stableFileName;
+    request.info = QStringLiteral("Common Pic site appearance");
+    request.reuseExisting = true;
+    QVector<HmiPictureImportResult> results;
+    if (!repository.importPicturesAtomically({request}, &results, &repositoryError)
+        || results.size() != 1) {
+        if (errorMessage != nullptr) *errorMessage = repositoryError;
+        return QString();
+    }
+    return results.first().fileName;
+}
+
+QString nestedEditorObjectName(const QString &setName)
+{
+    return setName + QStringLiteral("__value");
+}
+
+QString formLayoutKey(const QString &groupName, const QString &sectionName = QString())
+{
+    return groupName + QChar(0x1f) + sectionName;
+}
+
+void populatePagePrinterQueues(QComboBox *comboBox)
+{
+    if (comboBox == nullptr) {
+        return;
+    }
+    comboBox->setEditable(true);
+    comboBox->setInsertPolicy(QComboBox::NoInsert);
+    const QString defaultPrinterName = QPrinterInfo::defaultPrinterName().trimmed();
+    const QString defaultLabel = defaultPrinterName.isEmpty()
+        ? trs("System Default Printer")
+        : trs("System Default Printer") + QStringLiteral(" (") + defaultPrinterName
+            + QLatin1Char(')');
+    comboBox->addItem(defaultLabel, QString());
+    const QList<QPrinterInfo> printers = QPrinterInfo::availablePrinters();
+    for (const QPrinterInfo &printer : printers) {
+        const QString printerName = printer.printerName().trimmed();
+        if (printerName.isEmpty()) {
+            continue;
+        }
+        const QString makeAndModel = printer.makeAndModel().trimmed();
+        const QString displayName =
+            makeAndModel.isEmpty() || makeAndModel.compare(printerName, Qt::CaseInsensitive) == 0
+            ? printerName
+            : printerName + QStringLiteral(" - ") + makeAndModel;
+        comboBox->addItem(displayName, printerName);
+        comboBox->setItemData(comboBox->count() - 1, displayName, Qt::ToolTipRole);
+    }
+}
+
+bool isPagePrinterDependentSetting(const QString &setName)
+{
+    return setName.startsWith(QStringLiteral("page_printer_"))
+        && setName != QStringLiteral("page_printer_enabled");
+}
+
+bool isBarcodePrinterDependentSetting(const QString &setName)
+{
+    return setName.startsWith(QStringLiteral("barcode_printer_"))
+        && setName != QStringLiteral("barcode_printer_enabled");
+}
+
+QString systemSectionForSetting(const QString &setName)
+{
+    if (setName == QStringLiteral("sys_logo") || setName == QStringLiteral("sys_logo_icon")) {
+        return QStringLiteral("Appearance");
+    }
+    if (setName == QStringLiteral("sys_alarm_backlight_enabled")
+        || setName == QStringLiteral("sys_backlight_timeout_enabled")
+        || setName == QStringLiteral("sys_screensaver_enabled")
+        || setName == QStringLiteral("sys_screensaver_timeout_minutes")
+        || setName == QStringLiteral("sys_screensaver_window")) {
+        return QStringLiteral("Screen Protection");
+    }
+    if (setName == QStringLiteral("hmi_communication_delay_seconds")
+        || setName == QStringLiteral("sys_startup_macro_enabled")
+        || setName == QStringLiteral("sys_startup_macro_command")) {
+        return QStringLiteral("Runtime");
+    }
+    if (setName == QStringLiteral("sys_auto_logout_enabled")
+        || setName == QStringLiteral("sys_auto_logout_timeout_minutes")
+        || setName == QStringLiteral("sys_hide_mouse_cursor")
+        || setName == QStringLiteral("sys_cursor_size")
+        || setName == QStringLiteral("sys_hide_settings_toolbar")
+        || setName == QStringLiteral("sys_show_comm_failure_broken_link")) {
+        return QStringLiteral("User Interface");
+    }
+    return QStringLiteral("General");
+}
+
+QStringList systemSectionOrder()
+{
+    return {QStringLiteral("General"), QStringLiteral("Appearance"),
+            QStringLiteral("Screen Protection"), QStringLiteral("Runtime"),
+            QStringLiteral("User Interface")};
+}
+
+bool isLongSystemSetting(const QString &setName)
+{
+    return setName == QStringLiteral("sys_logo")
+        || setName == QStringLiteral("sys_logo_icon")
+        || setName == QStringLiteral("sys_screensaver_window")
+        || setName == QStringLiteral("sys_startup_macro_command");
+}
+
+bool validHttpStatusCodeList(const QString &text)
+{
+    const QStringList entries = text.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    if (entries.isEmpty()) {
+        return false;
+    }
+    for (const QString &entryValue : entries) {
+        const QString entry = entryValue.trimmed();
+        const QRegularExpressionMatch rangeMatch =
+            QRegularExpression(QStringLiteral(R"(^(\d{3})(?:-(\d{3}))?$)")).match(entry);
+        if (!rangeMatch.hasMatch()) {
+            return false;
+        }
+        const int first = rangeMatch.captured(1).toInt();
+        const int last = rangeMatch.captured(2).isEmpty()
+            ? first : rangeMatch.captured(2).toInt();
+        if (first < 100 || first > 599 || last < first || last > 599) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+SiteSettingsDialog::SiteSettingsDialog(ProjectDocument *projectDocument, QWidget *parent)
+    : SiteSettingsDialog(projectDocument, ContentMode::ProjectSettings, parent)
+{
+}
+
+SiteSettingsDialog::SiteSettingsDialog(ProjectDocument *projectDocument,
+                                       ContentMode contentMode,
+                                       QWidget *parent,
+                                       const QString &userScriptDatabasePath)
+    : QDialog(parent)
+    , m_projectDocument(projectDocument)
+    , m_contentMode(contentMode)
+    , m_repository(projectDocument != nullptr
+                       ? (projectDocument->sourceProjectDataPath().isEmpty()
+                              ? projectDocument->projectFilePath()
+                              : projectDocument->sourceProjectDataPath())
+                       : QString())
+    , m_userScriptRepository(userScriptDatabasePath)
+{
+    buildUi();
+    QString errorMessage;
+    const bool loaded = m_contentMode == ContentMode::AcquisitionSimulation
+        ? loadSimulationRows(&errorMessage) : loadSettings();
+    if (!loaded) {
+        if (m_contentMode == ContentMode::AcquisitionSimulation && !errorMessage.isEmpty()) {
+            QMessageBox::warning(this, windowTitle(), errorMessage);
+        }
+        setEditorsEnabled(false);
+        if (m_buttonBox != nullptr) {
+            if (QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok)) {
+                okButton->setEnabled(false);
+            }
+            if (QPushButton *applyButton = m_buttonBox->button(QDialogButtonBox::Apply)) {
+                applyButton->setEnabled(false);
+            }
+        }
+    }
+}
+
+void SiteSettingsDialog::accept()
+{
+    const bool saved = m_contentMode == ContentMode::AcquisitionSimulation
+        ? saveSimulationSettings() : saveSettings();
+    if (!saved) {
+        return;
+    }
+    QDialog::accept();
+}
+
+void SiteSettingsDialog::buildUi()
+{
+    if (m_contentMode == ContentMode::AcquisitionSimulation) {
+        setWindowTitle(trs("Acquisition Simulation"));
+        resize(UiScale::size(1050, 650, this));
+
+        auto *mainLayout = new QVBoxLayout(this);
+        mainLayout->setContentsMargins(UiScale::px(8, this), UiScale::px(8, this),
+                                       UiScale::px(8, this), UiScale::px(8, this));
+        mainLayout->setSpacing(UiScale::px(8, this));
+        m_tabWidget = new QTabWidget(this);
+        mainLayout->addWidget(m_tabWidget, 1);
+        buildSimulationPage();
+        m_tabWidget->tabBar()->hide();
+
+        m_buttonBox = new QDialogButtonBox(
+            QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply, this);
+        if (QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok))
+            okButton->setText(trs("OK"));
+        if (QPushButton *cancelButton = m_buttonBox->button(QDialogButtonBox::Cancel))
+            cancelButton->setText(trs("Cancel"));
+        if (QPushButton *applyButton = m_buttonBox->button(QDialogButtonBox::Apply))
+            applyButton->setText(trs("Apply"));
+        mainLayout->addWidget(m_buttonBox);
+        connect(m_buttonBox, &QDialogButtonBox::accepted, this, &SiteSettingsDialog::accept);
+        connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        connect(m_buttonBox->button(QDialogButtonBox::Apply), &QPushButton::clicked,
+                this, &SiteSettingsDialog::saveSimulationSettings);
+        return;
+    }
+
+    setWindowTitle(dialogTitle());
+    resize(UiScale::size(700, 640, this));
+
+    auto *mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(UiScale::px(8, this),
+                                   UiScale::px(8, this),
+                                   UiScale::px(8, this),
+                                   UiScale::px(8, this));
+    mainLayout->setSpacing(UiScale::px(8, this));
+
+    m_tabWidget = new QTabWidget(this);
+    mainLayout->addWidget(m_tabWidget, 1);
+
+    QMap<QString, QFormLayout *> formLayouts;
+    QMap<QString, QGridLayout *> gridLayouts;
+    const QStringList groupOrder = {
+        siteSettingGroupSiteBasics(),
+        siteSettingGroupHmiProperties(),
+        siteSettingGroupDataManagement(),
+        siteSettingGroupExternalInterfaces(),
+        siteSettingGroupDataReporting(),
+        siteSettingGroupAuth()
+    };
+
+    for (const QString &groupName : groupOrder) {
+        auto *page = new QWidget(m_tabWidget);
+        auto *layout = new QVBoxLayout(page);
+        layout->setContentsMargins(UiScale::px(8, page),
+                                   UiScale::px(8, page),
+                                   UiScale::px(8, page),
+                                   UiScale::px(8, page));
+        layout->setSpacing(UiScale::px(6, page));
+
+        QFormLayout *formLayout = nullptr;
+        if (groupName == siteSettingGroupDataManagement()) {
+            auto *groupBox = new QGroupBox(trs("Data Storage"), page);
+            formLayout = new QFormLayout(groupBox);
+            layout->addWidget(groupBox);
+        } else if (groupName == siteSettingGroupSiteBasics()) {
+            for (const QString &sectionName : systemSectionOrder()) {
+                auto *groupBox = new QGroupBox(trs(sectionName), page);
+                auto *gridLayout = new QGridLayout(groupBox);
+                gridLayout->setContentsMargins(UiScale::px(8, page), UiScale::px(6, page),
+                                               UiScale::px(8, page), UiScale::px(8, page));
+                gridLayout->setHorizontalSpacing(UiScale::px(6, page));
+                gridLayout->setVerticalSpacing(UiScale::px(4, page));
+                gridLayouts.insert(formLayoutKey(groupName, sectionName), gridLayout);
+                layout->addWidget(groupBox);
+            }
+        } else if (groupName == siteSettingGroupHmiProperties()) {
+            const QStringList sectionOrder = {
+                siteSettingSectionHmiDevice(),
+                siteSettingSectionTimeSync(),
+                siteSettingSectionModbusServer(),
+                siteSettingSectionVirtualSerial()
+            };
+            for (const QString &sectionName : sectionOrder) {
+                auto *groupBox = new QGroupBox(trs(sectionName), page);
+                if (sectionName == siteSettingSectionPagePrinter()
+                    || sectionName == siteSettingSectionBarcodePrinter()
+                    || sectionName == siteSettingSectionHmiDevice()
+                    || sectionName == siteSettingSectionTimeSync()
+                    || sectionName == siteSettingSectionModbusServer()) {
+                    auto *gridLayout = new QGridLayout(groupBox);
+                    gridLayout->setContentsMargins(UiScale::px(8, page), UiScale::px(6, page),
+                                                   UiScale::px(8, page), UiScale::px(8, page));
+                    gridLayout->setHorizontalSpacing(UiScale::px(6, page));
+                    gridLayout->setVerticalSpacing(UiScale::px(4, page));
+                    gridLayouts.insert(formLayoutKey(groupName, sectionName), gridLayout);
+                    layout->addWidget(groupBox);
+                    continue;
+                }
+                auto *sectionLayout = new QFormLayout(groupBox);
+                sectionLayout->setContentsMargins(UiScale::px(8, page), UiScale::px(6, page),
+                                                  UiScale::px(8, page), UiScale::px(8, page));
+                sectionLayout->setHorizontalSpacing(UiScale::px(6, page));
+                sectionLayout->setVerticalSpacing(UiScale::px(4, page));
+                sectionLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                sectionLayout->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+                sectionLayout->setRowWrapPolicy(QFormLayout::DontWrapRows);
+                sectionLayout->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+                layout->addWidget(groupBox);
+                formLayouts.insert(formLayoutKey(groupName, sectionName), sectionLayout);
+            }
+        } else if (groupName == siteSettingGroupDataReporting()) {
+            const QStringList sectionOrder = {
+                siteSettingSectionMqttReporting(),
+                siteSettingSectionHttpReporting(),
+                siteSettingSectionRabbitMqReporting(),
+                siteSettingSectionRedisReporting()
+            };
+            for (const QString &sectionName : sectionOrder) {
+                auto *groupBox = new QGroupBox(trs(sectionName), page);
+                auto *gridLayout = new QGridLayout(groupBox);
+                gridLayout->setContentsMargins(UiScale::px(8, page), UiScale::px(6, page),
+                                               UiScale::px(8, page), UiScale::px(8, page));
+                gridLayout->setHorizontalSpacing(UiScale::px(6, page));
+                gridLayout->setVerticalSpacing(UiScale::px(4, page));
+                gridLayouts.insert(formLayoutKey(groupName, sectionName), gridLayout);
+                layout->addWidget(groupBox);
+            }
+        } else if (groupName == siteSettingGroupExternalInterfaces()) {
+            const QStringList sectionOrder = {
+                siteSettingSectionHttpInterface(),
+                siteSettingSectionRemoteDatabase()
+            };
+            for (const QString &sectionName : sectionOrder) {
+                auto *groupBox = new QGroupBox(trs(sectionName), page);
+                if (sectionName == siteSettingSectionHttpInterface()) {
+                    auto *gridLayout = new QGridLayout(groupBox);
+                    gridLayout->setContentsMargins(
+                        UiScale::px(8, page), UiScale::px(6, page),
+                        UiScale::px(8, page), UiScale::px(8, page));
+                    gridLayout->setHorizontalSpacing(UiScale::px(6, page));
+                    gridLayout->setVerticalSpacing(UiScale::px(4, page));
+                    gridLayouts.insert(
+                        formLayoutKey(groupName, sectionName), gridLayout);
+                    layout->addWidget(groupBox);
+                    continue;
+                }
+                auto *sectionLayout = new QFormLayout(groupBox);
+                sectionLayout->setContentsMargins(UiScale::px(8, page), UiScale::px(6, page),
+                                                  UiScale::px(8, page), UiScale::px(8, page));
+                sectionLayout->setHorizontalSpacing(UiScale::px(6, page));
+                sectionLayout->setVerticalSpacing(UiScale::px(4, page));
+                sectionLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                sectionLayout->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+                sectionLayout->setRowWrapPolicy(QFormLayout::DontWrapRows);
+                sectionLayout->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+                layout->addWidget(groupBox);
+                formLayouts.insert(formLayoutKey(groupName, sectionName), sectionLayout);
+            }
+        } else {
+            formLayout = new QFormLayout();
+            layout->addLayout(formLayout);
+        }
+        const int formMargin = groupName == siteSettingGroupDataManagement()
+            ? UiScale::px(8, page)
+            : 0;
+        if (formLayout != nullptr) {
+            formLayout->setContentsMargins(formMargin, formMargin, formMargin, formMargin);
+            formLayout->setHorizontalSpacing(UiScale::px(6, page));
+            formLayout->setVerticalSpacing(UiScale::px(4, page));
+            formLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            formLayout->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+            formLayout->setRowWrapPolicy(QFormLayout::DontWrapRows);
+            formLayout->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+        }
+        if (groupName == siteSettingGroupSiteBasics()) {
+            m_projectPasswordGroup = new QGroupBox(trs("Project Password"), page);
+            m_projectPasswordGroup->setObjectName(QStringLiteral("projectPasswordGroup"));
+            auto *passwordLayout = new QGridLayout(m_projectPasswordGroup);
+            passwordLayout->setContentsMargins(UiScale::px(8, page), UiScale::px(6, page),
+                                               UiScale::px(8, page), UiScale::px(8, page));
+            passwordLayout->setHorizontalSpacing(UiScale::px(6, page));
+            passwordLayout->setVerticalSpacing(UiScale::px(4, page));
+            m_projectPasswordEnabled = new QCheckBox(trs("Enable Project Password"), m_projectPasswordGroup);
+            m_projectPasswordEnabled->setObjectName(QStringLiteral("projectPasswordEnabled"));
+            passwordLayout->addWidget(m_projectPasswordEnabled, 0, 0, 1, 4);
+            m_projectPassword = new QLineEdit(m_projectPasswordGroup);
+            m_projectPasswordConfirmation = new QLineEdit(m_projectPasswordGroup);
+            m_projectPassword->setObjectName(QStringLiteral("projectPasswordEdit"));
+            m_projectPasswordConfirmation->setObjectName(QStringLiteral("projectPasswordConfirmation"));
+            for (QLineEdit *editor : {m_projectPassword, m_projectPasswordConfirmation}) {
+                editor->setEchoMode(QLineEdit::Password);
+                editor->setMaxLength(ProjectPassword::maximumLength);
+                editor->setFixedWidth(UiScale::px(150, page));
+                editor->setEnabled(false);
+            }
+            passwordLayout->addWidget(new QLabel(trs("Password"), m_projectPasswordGroup), 1, 0, Qt::AlignRight);
+            passwordLayout->addWidget(m_projectPassword, 1, 1);
+            passwordLayout->addWidget(new QLabel(trs("Confirm Password"), m_projectPasswordGroup), 1, 2, Qt::AlignRight);
+            passwordLayout->addWidget(m_projectPasswordConfirmation, 1, 3);
+            passwordLayout->setColumnStretch(4, 1);
+            QWidget::setTabOrder(m_projectPasswordEnabled, m_projectPassword);
+            QWidget::setTabOrder(m_projectPassword, m_projectPasswordConfirmation);
+            connect(m_projectPasswordEnabled, &QCheckBox::toggled, this, [this](bool enabled) {
+                m_projectPassword->setEnabled(enabled);
+                m_projectPasswordConfirmation->setEnabled(enabled);
+            });
+            layout->addWidget(m_projectPasswordGroup);
+        }
+        layout->addStretch(1);
+
+        if (formLayout != nullptr) {
+            formLayouts.insert(formLayoutKey(groupName), formLayout);
+        }
+        if (groupName == siteSettingGroupSiteBasics()) {
+            auto *scroll = new QScrollArea(m_tabWidget);
+            scroll->setObjectName(QStringLiteral("projectSystemSettingsScroll"));
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setWidgetResizable(true);
+            scroll->setWidget(page);
+            m_tabWidget->addTab(scroll, trs(groupName));
+        } else {
+            m_tabWidget->addTab(page, trs(groupName));
+        }
+    }
+
+    m_deviceManagementPanel = new WorkspacePanel(m_tabWidget);
+    m_deviceManagementPanel->setDevicesOnlyMode(true);
+    m_deviceManagementPanel->setProjectDocument(m_projectDocument);
+    connect(m_deviceManagementPanel, &WorkspacePanel::projectPersistRequested,
+            this, &SiteSettingsDialog::projectPersistRequested);
+    connect(m_deviceManagementPanel, &WorkspacePanel::discoveredDevicesAdded,
+            this, &SiteSettingsDialog::discoveredDevicesAdded);
+    m_tabWidget->addTab(m_deviceManagementPanel, trs("Device Management"));
+
+    const QVector<SiteSettingDefinition> &definitions = siteSettingDefinitions();
+    QVector<const SiteSettingDefinition *> orderedDefinitions;
+    orderedDefinitions.reserve(definitions.size());
+
+    // Keep the data-storage switch at the top: its state controls the remaining fields.
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName == QStringLiteral("data_storage_enabled")) {
+            orderedDefinitions.append(&definition);
+        }
+    }
+    for (const SiteSettingDefinition &definition : definitions) {
+        if (definition.setName != QStringLiteral("data_storage_enabled")) {
+            orderedDefinitions.append(&definition);
+        }
+    }
+
+    for (const SiteSettingDefinition *definitionPtr : std::as_const(orderedDefinitions)) {
+        const SiteSettingDefinition &definition = *definitionPtr;
+        if (definition.setName == ProjectPassword::settingKey()) continue;
+        const QString sectionName = definition.groupName == siteSettingGroupSiteBasics()
+            ? systemSectionForSetting(definition.setName)
+            : definition.sectionName;
+        const QString layoutKey = formLayoutKey(definition.groupName, sectionName);
+        QGridLayout *gridLayout = gridLayouts.value(layoutKey, nullptr);
+        if (gridLayout != nullptr) {
+            QWidget *editor = createEditor(definition);
+            m_editors.insert(definition.setName, editor);
+            if (definition.setName == QStringLiteral("mqtt_report_format_json")) {
+                editor->hide();
+                continue;
+            }
+
+            const bool reportingGrid =
+                definition.groupName == siteSettingGroupDataReporting();
+            const auto reportingFieldIndex = [](const QString &setName) {
+                static const QStringList mqttFields = {
+                    QStringLiteral("mqtt_report_host"), QStringLiteral("mqtt_report_port"),
+                    QStringLiteral("mqtt_report_client_id"), QStringLiteral("mqtt_report_username"),
+                    QStringLiteral("mqtt_report_password"), QStringLiteral("mqtt_report_ssl_enabled"),
+                    QStringLiteral("mqtt_report_topic"), QStringLiteral("mqtt_report_qos")
+                };
+                static const QStringList httpFields = {
+                    QStringLiteral("http_report_host"),
+                    QStringLiteral("http_report_port"), QStringLiteral("http_report_token"),
+                    QStringLiteral("http_report_path"), QStringLiteral("http_report_method"),
+                    QStringLiteral("http_report_timeout_ms")
+                };
+                static const QStringList rabbitMqFields = {
+                    QStringLiteral("rabbitmq_report_host"),
+                    QStringLiteral("rabbitmq_report_port"), QStringLiteral("rabbitmq_report_vhost"),
+                    QStringLiteral("rabbitmq_report_username"), QStringLiteral("rabbitmq_report_password"),
+                    QStringLiteral("rabbitmq_report_ssl_enabled"), QStringLiteral("rabbitmq_report_queue"),
+                    QStringLiteral("rabbitmq_report_exchange"), QStringLiteral("rabbitmq_report_routing_key")
+                };
+                static const QStringList redisFields = {
+                    QStringLiteral("redis_report_host"), QStringLiteral("redis_report_port"),
+                    QStringLiteral("redis_report_database"), QStringLiteral("redis_report_username"),
+                    QStringLiteral("redis_report_password")
+                };
+                if (setName.startsWith(QStringLiteral("mqtt_report_"))) {
+                    return mqttFields.indexOf(setName);
+                }
+                if (setName.startsWith(QStringLiteral("http_report_"))) {
+                    return httpFields.indexOf(setName);
+                }
+                if (setName.startsWith(QStringLiteral("rabbitmq_report_"))) {
+                    return rabbitMqFields.indexOf(setName);
+                }
+                return redisFields.indexOf(setName);
+            };
+
+            if (reportingGrid && definition.editorKind == SiteSettingEditorKind::CheckBox) {
+                if (definition.setName.endsWith(QStringLiteral("_report_enabled"))) {
+                    gridLayout->addWidget(editor, 0, 0, 1, 8,
+                                          Qt::AlignLeft | Qt::AlignVCenter);
+                } else {
+                    const int fieldIndex = reportingFieldIndex(definition.setName);
+                    const int row = fieldIndex / 3 + 1;
+                    const int column = (fieldIndex % 3) * 2;
+                    gridLayout->addWidget(editor, row, column, 1, 2,
+                                          Qt::AlignLeft | Qt::AlignVCenter);
+                }
+                continue;
+            }
+
+            if (definition.setName == QStringLiteral("external_http_enabled")) {
+                gridLayout->addWidget(editor, 0, 0, 1, 6,
+                                      Qt::AlignLeft | Qt::AlignVCenter);
+                continue;
+            }
+
+            auto *label = new QLabel(trs(definition.label), editor);
+            label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            m_editorLabels.insert(definition.setName, label);
+
+            const bool printerGrid = sectionName == siteSettingSectionPagePrinter()
+                || sectionName == siteSettingSectionBarcodePrinter();
+            const bool systemGrid = definition.groupName == siteSettingGroupSiteBasics();
+            int row = 0;
+            int labelColumn = 0;
+            int editorColumn = 1;
+            int editorColumnSpan = 1;
+            if (reportingGrid) {
+                const int fieldIndex = reportingFieldIndex(definition.setName);
+                row = fieldIndex / 3 + 1;
+                labelColumn = (fieldIndex % 3) * 2;
+                editorColumn = labelColumn + 1;
+                if (definition.setName.endsWith(QStringLiteral("_host"))
+                    || definition.setName.endsWith(QStringLiteral("_topic"))
+                    || definition.setName.endsWith(QStringLiteral("_exchange"))
+                    || definition.setName.endsWith(QStringLiteral("_routing_key"))) {
+                    editor->setMinimumWidth(UiScale::px(140, editor));
+                    editor->setMaximumWidth(UiScale::px(190, editor));
+                }
+            } else if (systemGrid) {
+                if (definition.setName == QStringLiteral("project_version")) {
+                    row = 0;
+                    labelColumn = 4;
+                    editorColumn = 5;
+                } else if (definition.setName == QStringLiteral("dc_loc_id")) {
+                    row = 0;
+                } else if (definition.setName == QStringLiteral("sys_name")) {
+                    row = 0;
+                    labelColumn = 2;
+                    editorColumn = 3;
+                } else if (definition.setName == QStringLiteral("sys_runtime_home_mode")) {
+                    row = 1;
+                } else if (definition.setName == QStringLiteral("current_lang")) {
+                    row = 1;
+                    labelColumn = 2;
+                    editorColumn = 3;
+                } else if (definition.setName == QStringLiteral("sys_log_level")) {
+                    row = 1;
+                    labelColumn = 4;
+                    editorColumn = 5;
+                } else if (definition.setName == QStringLiteral("sys_logo")) {
+                    row = 0;
+                    editorColumnSpan = 5;
+                } else if (definition.setName == QStringLiteral("sys_logo_icon")) {
+                    row = 1;
+                    editorColumnSpan = 5;
+                } else if (definition.setName == QStringLiteral("sys_alarm_backlight_enabled")) {
+                    row = 0;
+                } else if (definition.setName == QStringLiteral("sys_backlight_timeout_enabled")) {
+                    row = 0;
+                    labelColumn = 2;
+                    editorColumn = 3;
+                } else if (definition.setName == QStringLiteral("sys_screensaver_enabled")) {
+                    row = 1;
+                } else if (definition.setName == QStringLiteral("sys_screensaver_timeout_minutes")) {
+                    row = 1;
+                    labelColumn = 2;
+                    editorColumn = 3;
+                } else if (definition.setName == QStringLiteral("sys_screensaver_window")) {
+                    row = 2;
+                    editorColumnSpan = 5;
+                } else if (definition.setName == QStringLiteral("hmi_communication_delay_seconds")) {
+                    row = 0;
+                } else if (definition.setName == QStringLiteral("sys_startup_macro_enabled")) {
+                    row = 1;
+                } else if (definition.setName == QStringLiteral("sys_startup_macro_command")) {
+                    row = 2;
+                    editorColumnSpan = 5;
+                } else if (definition.setName == QStringLiteral("sys_auto_logout_enabled")) {
+                    row = 0;
+                } else if (definition.setName == QStringLiteral("sys_auto_logout_timeout_minutes")) {
+                    row = 0;
+                    labelColumn = 2;
+                    editorColumn = 3;
+                } else if (definition.setName == QStringLiteral("sys_hide_mouse_cursor")) {
+                    row = 0;
+                    labelColumn = 4;
+                    editorColumn = 5;
+                } else if (definition.setName == QStringLiteral("sys_cursor_size")) {
+                    row = 1;
+                } else if (definition.setName == QStringLiteral("sys_hide_settings_toolbar")) {
+                    row = 1;
+                    labelColumn = 2;
+                    editorColumn = 3;
+                } else if (definition.setName == QStringLiteral("sys_show_comm_failure_broken_link")) {
+                    row = 2;
+                }
+            } else if (definition.setName == QStringLiteral("hmi_model")) {
+                editor->setMinimumWidth(UiScale::px(260, editor));
+                row = 0;
+                editorColumnSpan = 3;
+            } else if (definition.setName == QStringLiteral("hmi_orientation")) {
+                row = 0;
+                labelColumn = 4;
+                editorColumn = 5;
+            } else if (definition.setName == QStringLiteral("hmi_station_id")) {
+                row = 1;
+            } else if (definition.setName == QStringLiteral("ntp_enabled")) {
+                row = 0;
+            } else if (definition.setName == QStringLiteral("ntp_server_address")) {
+                row = 0;
+                labelColumn = 2;
+                editorColumn = 3;
+                editorColumnSpan = 3;
+                editor->setMinimumWidth(UiScale::px(260, editor));
+                editor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            } else if (definition.setName == QStringLiteral("ntp_interval_sec")) {
+                row = 1;
+            } else if (definition.setName == QStringLiteral("timezone_name")) {
+                row = 1;
+                labelColumn = 2;
+                editorColumn = 3;
+                editorColumnSpan = 3;
+                editor->setMinimumWidth(UiScale::px(260, editor));
+                editor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            } else if (definition.setName == QStringLiteral("modbus_server_enabled")) {
+                row = 0;
+            } else if (definition.setName == QStringLiteral("hmi_modbus_tcp_port")) {
+                row = 1;
+            } else if (definition.setName == QStringLiteral("modbus_server_station_id")) {
+                row = 1;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("modbus_gateway_enabled")) {
+                row = 2;
+            } else if (definition.setName == QStringLiteral("modbus_server_max_connections")) {
+                row = 2;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("enable_ice")) {
+                row = 3;
+            } else if (definition.setName == QStringLiteral("cent_server")) {
+                row = 4;
+            } else if (definition.setName == QStringLiteral("cent_port")) {
+                row = 4;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("page_printer_enabled")) {
+                row = 0;
+            } else if (definition.setName == QStringLiteral("page_printer_queue")) {
+                editor->setMinimumWidth(UiScale::px(360, editor));
+                editor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                row = 0;
+                labelColumn = 2;
+                editorColumn = 3;
+                editorColumnSpan = 3;
+            } else if (definition.setName == QStringLiteral("page_printer_paper")) {
+                row = 1;
+            } else if (definition.setName == QStringLiteral("page_printer_custom_width_mm")) {
+                row = 2;
+            } else if (definition.setName == QStringLiteral("page_printer_custom_height_mm")) {
+                row = 2;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("page_printer_orientation")) {
+                row = 1;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("page_printer_margin_mm")) {
+                row = 1;
+                labelColumn = 4;
+                editorColumn = 5;
+            } else if (definition.setName == QStringLiteral("barcode_printer_enabled")) {
+                row = 0;
+            } else if (definition.setName == QStringLiteral("barcode_printer_manufacturer")) {
+                row = 0;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("barcode_printer_model")) {
+                editor->setMinimumWidth(UiScale::px(300, editor));
+                row = 1;
+                editorColumnSpan = 5;
+            } else if (definition.setName == QStringLiteral("barcode_printer_language")) {
+                row = 2;
+            } else if (definition.setName == QStringLiteral("barcode_printer_transport")) {
+                row = 2;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("barcode_printer_endpoint")) {
+                editor->setMinimumWidth(UiScale::px(300, editor));
+                editor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                row = 3;
+                editorColumnSpan = 5;
+            } else if (definition.setName == QStringLiteral("barcode_printer_port")) {
+                row = 4;
+            } else if (definition.setName == QStringLiteral("barcode_printer_baud_rate")) {
+                row = 4;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("barcode_printer_dpi")) {
+                row = 4;
+                labelColumn = 4;
+                editorColumn = 5;
+            } else if (definition.setName == QStringLiteral("barcode_printer_width_mm")) {
+                row = 5;
+            } else if (definition.setName == QStringLiteral("barcode_printer_height_mm")) {
+                row = 5;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("barcode_printer_parity")) {
+                row = 6;
+            } else if (definition.setName == QStringLiteral("barcode_printer_data_bits")) {
+                row = 6;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("barcode_printer_stop_bits")) {
+                row = 6;
+                labelColumn = 4;
+                editorColumn = 5;
+            } else if (definition.setName == QStringLiteral("external_http_enabled")) {
+                row = 0;
+            } else if (definition.setName == QStringLiteral("external_http_base_url")) {
+                row = 1;
+                editor->setMinimumWidth(UiScale::px(260, editor));
+                editor->setMaximumWidth(UiScale::px(360, editor));
+            } else if (definition.setName == QStringLiteral("external_http_port")) {
+                row = 1;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("external_http_default_path")) {
+                row = 2;
+            } else if (definition.setName == QStringLiteral("external_http_content_type")) {
+                row = 2;
+                labelColumn = 2;
+                editorColumn = 3;
+                editorColumnSpan = 3;
+                editor->setMinimumWidth(UiScale::px(260, editor));
+            } else if (definition.setName == QStringLiteral("external_http_success_codes")) {
+                row = 3;
+            } else if (definition.setName == QStringLiteral("external_http_timeout_ms")) {
+                row = 3;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("external_http_auth_mode")) {
+                row = 4;
+            } else if (definition.setName == QStringLiteral("external_http_username")
+                       || definition.setName == QStringLiteral("external_http_token")
+                       || definition.setName == QStringLiteral("external_http_api_key_name")) {
+                row = 4;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("external_http_password")
+                       || definition.setName == QStringLiteral("external_http_api_key_value")) {
+                row = 4;
+                labelColumn = 4;
+                editorColumn = 5;
+            } else if (definition.setName == QStringLiteral("external_http_login_path")) {
+                row = 5;
+            } else if (definition.setName == QStringLiteral("external_http_session_token_path")) {
+                row = 5;
+                labelColumn = 2;
+                editorColumn = 3;
+            } else if (definition.setName == QStringLiteral("external_http_session_header")) {
+                row = 5;
+                labelColumn = 4;
+                editorColumn = 5;
+            } else if (definition.setName == QStringLiteral("external_http_session_prefix")) {
+                row = 6;
+            } else if (definition.setName == QStringLiteral("external_http_session_duration_minutes")) {
+                row = 6;
+                labelColumn = 2;
+                editorColumn = 3;
+            }
+            if (systemGrid && isLongSystemSetting(definition.setName)) {
+                editor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                gridLayout->setColumnStretch(editorColumn, 1);
+            } else if (!(printerGrid
+                         && (definition.setName == QStringLiteral("barcode_printer_model")
+                             || definition.setName == QStringLiteral("barcode_printer_endpoint")
+                             || definition.setName == QStringLiteral("page_printer_queue")))
+                       && definition.setName != QStringLiteral("hmi_model")
+                       && definition.setName != QStringLiteral("external_http_base_url")
+                       && definition.setName != QStringLiteral("external_http_content_type")) {
+                editor->setMaximumWidth(UiScale::px(150, editor));
+            }
+            gridLayout->addWidget(label, row, labelColumn);
+            gridLayout->addWidget(editor, row, editorColumn, 1, editorColumnSpan);
+            continue;
+        }
+        QFormLayout *formLayout = formLayouts.value(
+            layoutKey, nullptr);
+        if (formLayout == nullptr) {
+            continue;
+        }
+        if (definition.setName == QStringLiteral("remote_db_collection_report_enabled")) {
+            continue;
+        }
+        if (definition.setName == QStringLiteral("remote_db_api_key")) {
+            continue;
+        }
+        QWidget *editor = createEditor(definition);
+        m_editors.insert(definition.setName, editor);
+        m_editorForms.insert(definition.setName, formLayout);
+        if (definition.setName == QStringLiteral("remote_db_enabled")) {
+            auto *enableHost = new QWidget(this);
+            auto *enableLayout = new QHBoxLayout(enableHost);
+            enableLayout->setContentsMargins(0, 0, 0, 0);
+            enableLayout->setSpacing(UiScale::px(18, enableHost));
+            enableLayout->addWidget(editor);
+
+            auto *collectionReportEnabled =
+                new QCheckBox(trs("Enable Acquisition Reporting"), enableHost);
+            collectionReportEnabled->setObjectName(
+                QStringLiteral("remote_db_collection_report_enabled"));
+            enableLayout->addWidget(collectionReportEnabled);
+            enableLayout->addStretch(1);
+            m_editors.insert(QStringLiteral("remote_db_collection_report_enabled"),
+                             collectionReportEnabled);
+            m_editorForms.insert(QStringLiteral("remote_db_collection_report_enabled"), formLayout);
+            formLayout->addRow(enableHost);
+            continue;
+        }
+        if (definition.setName == QStringLiteral("remote_db_server")) {
+            editor->setMinimumWidth(UiScale::px(220, editor));
+            editor->setMaximumWidth(UiScale::px(300, editor));
+
+            const auto apiKeyDefinition = std::find_if(
+                definitions.cbegin(), definitions.cend(),
+                [](const SiteSettingDefinition &candidate) {
+                    return candidate.setName == QStringLiteral("remote_db_api_key");
+                });
+            auto *serverHost = new QWidget(this);
+            auto *serverLayout = new QHBoxLayout(serverHost);
+            serverLayout->setContentsMargins(0, 0, 0, 0);
+            serverLayout->setSpacing(UiScale::px(6, serverHost));
+            serverLayout->addWidget(editor);
+            if (apiKeyDefinition != definitions.cend()) {
+                auto *apiKeyLabel = new QLabel(trs(apiKeyDefinition->label), serverHost);
+                QWidget *apiKeyEditor = createEditor(*apiKeyDefinition);
+                apiKeyEditor->setMinimumWidth(UiScale::px(300, apiKeyEditor));
+                apiKeyEditor->setMaximumWidth(UiScale::px(420, apiKeyEditor));
+                serverLayout->addWidget(apiKeyLabel);
+                serverLayout->addWidget(apiKeyEditor);
+                m_editors.insert(apiKeyDefinition->setName, apiKeyEditor);
+                m_editorForms.insert(apiKeyDefinition->setName, formLayout);
+                m_editorLabels.insert(apiKeyDefinition->setName, apiKeyLabel);
+            }
+            serverLayout->addStretch(1);
+            formLayout->addRow(trs(definition.label), serverHost);
+            m_editorLabels.insert(definition.setName, formLayout->labelForField(serverHost));
+            continue;
+        }
+        if (definition.setName == QStringLiteral("remote_db_port")) {
+            auto *portTestHost = new QWidget(this);
+            auto *portTestLayout = new QHBoxLayout(portTestHost);
+            portTestLayout->setContentsMargins(0, 0, 0, 0);
+            portTestLayout->setSpacing(UiScale::px(6, portTestHost));
+            portTestLayout->addWidget(editor);
+
+            m_testRemoteDatabaseButton = new QPushButton(trs("Test Connection"), portTestHost);
+            portTestLayout->addWidget(m_testRemoteDatabaseButton);
+            portTestLayout->addStretch(1);
+
+            formLayout->addRow(trs(definition.label), portTestHost);
+            m_editorLabels.insert(definition.setName, formLayout->labelForField(portTestHost));
+            connect(m_testRemoteDatabaseButton, &QPushButton::clicked,
+                    this, &SiteSettingsDialog::testRemoteDatabaseConnection);
+            continue;
+        }
+        formLayout->addRow(trs(definition.label), editor);
+    }
+
+    const QMap<QString, QString> reportingTestSections = {
+        {siteSettingSectionMqttReporting(), QStringLiteral("mqtt")},
+        {siteSettingSectionHttpReporting(), QStringLiteral("http")},
+        {siteSettingSectionRabbitMqReporting(), QStringLiteral("rabbitmq")},
+        {siteSettingSectionRedisReporting(), QStringLiteral("redis")}
+    };
+    for (auto it = reportingTestSections.cbegin(); it != reportingTestSections.cend(); ++it) {
+        QGridLayout *gridLayout = gridLayouts.value(
+            formLayoutKey(siteSettingGroupDataReporting(), it.key()), nullptr);
+        if (gridLayout == nullptr) {
+            continue;
+        }
+        auto *testButton = new QPushButton(trs("Test Connection"), gridLayout->parentWidget());
+        testButton->setAutoDefault(false);
+        testButton->setDefault(false);
+        gridLayout->addWidget(testButton, 1, 6, 1, 2, Qt::AlignRight | Qt::AlignVCenter);
+        m_dataReportingTestButtons.insert(it.value(), testButton);
+        connect(testButton, &QPushButton::clicked, this, [this, reportType = it.value()]() {
+            testDataReportingConnection(reportType);
+        });
+    }
+    if (QGridLayout *mqttLayout = gridLayouts.value(
+            formLayoutKey(siteSettingGroupDataReporting(),
+                          siteSettingSectionMqttReporting()),
+            nullptr)) {
+        m_mqttReportFormatButton =
+            new QPushButton(trs("Data Format"), mqttLayout->parentWidget());
+        m_mqttReportFormatButton->setAutoDefault(false);
+        m_mqttReportFormatButton->setDefault(false);
+        if (QPushButton *testButton =
+                m_dataReportingTestButtons.value(QStringLiteral("mqtt"), nullptr)) {
+            const int commonWidth =
+                qMax(testButton->sizeHint().width(),
+                     m_mqttReportFormatButton->sizeHint().width());
+            testButton->setMinimumWidth(commonWidth);
+            m_mqttReportFormatButton->setMinimumWidth(commonWidth);
+        }
+        mqttLayout->addWidget(m_mqttReportFormatButton, 2, 6, 1, 2,
+                              Qt::AlignRight | Qt::AlignVCenter);
+        connect(m_mqttReportFormatButton, &QPushButton::clicked,
+                this, &SiteSettingsDialog::editMqttReportFormat);
+    }
+
+    if (QGridLayout *ntpLayout = gridLayouts.value(
+            formLayoutKey(siteSettingGroupHmiProperties(), siteSettingSectionTimeSync()),
+            nullptr)) {
+        m_testNtpButton = new QPushButton(trs("Test NTP"), ntpLayout->parentWidget());
+        m_testNtpButton->setAutoDefault(false);
+        m_testNtpButton->setDefault(false);
+        ntpLayout->addWidget(m_testNtpButton, 0, 6, 1, 1,
+                             Qt::AlignLeft | Qt::AlignVCenter);
+        connect(m_testNtpButton, &QPushButton::clicked,
+                this, &SiteSettingsDialog::testNtpServer);
+    }
+
+    if (QGridLayout *modbusLayout = gridLayouts.value(
+            formLayoutKey(siteSettingGroupHmiProperties(), siteSettingSectionModbusServer()),
+            nullptr)) {
+        auto *mappingRow = new QWidget(this);
+        auto *mappingLayout = new QHBoxLayout(mappingRow);
+        mappingLayout->setContentsMargins(0, 0, 0, 0);
+        mappingLayout->setSpacing(UiScale::px(12, mappingRow));
+
+        m_modbusMappingsButton = new QPushButton(trs("Address Mapping Table..."), mappingRow);
+        m_modbusMappingsButton->setAutoDefault(false);
+        m_modbusMappingsButton->setDefault(false);
+        mappingLayout->addWidget(m_modbusMappingsButton, 0, Qt::AlignLeft | Qt::AlignVCenter);
+
+        auto *mappingHint = new QLabel(
+            trs("Disabled: the standard HMI mapping is retained (0x/1x to LB, 3x/4x to LW/RW). "
+                "Enabled: the standard mapping is cancelled; only rows in the mapping table route the selected station, area, and address range to the target device address."),
+            mappingRow);
+        mappingHint->setWordWrap(true);
+        mappingHint->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        mappingHint->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        mappingLayout->addWidget(mappingHint, 1);
+
+        modbusLayout->addWidget(mappingRow, 3, 1, 1, 3);
+        connect(m_modbusMappingsButton, &QPushButton::clicked,
+                this, &SiteSettingsDialog::editModbusMappings);
+    }
+
+    m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply, this);
+    if (QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok)) {
+        okButton->setText(trs("OK"));
+    }
+    if (QPushButton *cancelButton = m_buttonBox->button(QDialogButtonBox::Cancel)) {
+        cancelButton->setText(trs("Cancel"));
+    }
+    if (QPushButton *applyButton = m_buttonBox->button(QDialogButtonBox::Apply)) {
+        applyButton->setText(trs("Apply"));
+    }
+    if (QBoxLayout *buttonLayout = qobject_cast<QBoxLayout *>(m_buttonBox->layout())) {
+        QPushButton *applyButton = m_buttonBox->button(QDialogButtonBox::Apply);
+        QPushButton *okButton = m_buttonBox->button(QDialogButtonBox::Ok);
+        QPushButton *cancelButton = m_buttonBox->button(QDialogButtonBox::Cancel);
+        buttonLayout->removeWidget(applyButton);
+        buttonLayout->removeWidget(okButton);
+        buttonLayout->removeWidget(cancelButton);
+        buttonLayout->addWidget(applyButton);
+        buttonLayout->addWidget(okButton);
+        buttonLayout->addWidget(cancelButton);
+    }
+    mainLayout->addWidget(m_buttonBox);
+
+    connect(m_buttonBox, &QDialogButtonBox::accepted, this, &SiteSettingsDialog::accept);
+    connect(m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_buttonBox->button(QDialogButtonBox::Apply), &QPushButton::clicked, this, [this]() {
+        saveSettings();
+    });
+
+    if (QCheckBox *pagePrinterEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("page_printer_enabled")))) {
+        connect(pagePrinterEnabled, &QCheckBox::toggled,
+                this, [this](bool) { updatePrinterSettingsVisibility(); });
+    }
+    if (QCheckBox *barcodePrinterEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("barcode_printer_enabled")))) {
+        connect(barcodePrinterEnabled, &QCheckBox::toggled,
+                this, [this](bool) { updatePrinterSettingsVisibility(); });
+    }
+    if (QComboBox *barcodePrinterManufacturer =
+            qobject_cast<QComboBox *>(m_editors.value(QStringLiteral("barcode_printer_manufacturer")))) {
+        connect(barcodePrinterManufacturer, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) {
+            updatePrinterModelOptions(true);
+            updatePrinterSettingsVisibility();
+        });
+    }
+    if (QComboBox *pagePrinterPaper =
+            qobject_cast<QComboBox *>(m_editors.value(QStringLiteral("page_printer_paper")))) {
+        connect(pagePrinterPaper, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { updatePrinterSettingsVisibility(); });
+    }
+    if (QComboBox *barcodeTransport =
+            qobject_cast<QComboBox *>(m_editors.value(QStringLiteral("barcode_printer_transport")))) {
+        connect(barcodeTransport, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { updatePrinterSettingsVisibility(); });
+    }
+    if (QCheckBox *dataStorageEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("data_storage_enabled")))) {
+        connect(dataStorageEnabled, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateDataStorageEditorsEnabled);
+    }
+    if (QCheckBox *ntpEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("ntp_enabled")))) {
+        connect(ntpEnabled, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateNtpSettingsEnabled);
+    }
+    if (QCheckBox *modbusEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("modbus_server_enabled")))) {
+        connect(modbusEnabled, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateModbusSettingsEnabled);
+    }
+    if (QCheckBox *mappingEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("modbus_gateway_enabled")))) {
+        connect(mappingEnabled, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateModbusSettingsEnabled);
+    }
+    if (QCheckBox *httpEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("external_http_enabled")))) {
+        connect(httpEnabled, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateHttpSettingsEnabled);
+    }
+    if (QCheckBox *remoteDatabaseEnabled =
+            qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("remote_db_enabled")))) {
+        connect(remoteDatabaseEnabled, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateRemoteDatabaseSettingsEnabled);
+    }
+    if (QCheckBox *singleMachineMode =
+            qobject_cast<QCheckBox *>(m_editors.value(
+                QStringLiteral("remote_db_single_machine_mode")))) {
+        connect(singleMachineMode, &QCheckBox::toggled,
+                this, &SiteSettingsDialog::updateRemoteDatabaseSettingsEnabled);
+    }
+    for (const QString &setName : {QStringLiteral("mqtt_report_enabled"),
+                                   QStringLiteral("http_report_enabled"),
+                                   QStringLiteral("rabbitmq_report_enabled"),
+                                   QStringLiteral("redis_report_enabled")}) {
+        if (QCheckBox *reportingEnabled =
+                qobject_cast<QCheckBox *>(m_editors.value(setName))) {
+            connect(reportingEnabled, &QCheckBox::toggled,
+                    this, &SiteSettingsDialog::updateDataReportingSettingsEnabled);
+        }
+    }
+    if (QComboBox *authMode =
+            qobject_cast<QComboBox *>(m_editors.value(QStringLiteral("external_http_auth_mode")))) {
+        connect(authMode, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { updateHttpSettingsEnabled(); });
+    }
+    updateDataStorageEditorsEnabled();
+    updatePrinterSettingsVisibility();
+    updateNtpSettingsEnabled();
+    updateModbusSettingsEnabled();
+    updateHttpSettingsEnabled();
+    updateRemoteDatabaseSettingsEnabled();
+    updateDataReportingSettingsEnabled();
+}
+
+void SiteSettingsDialog::testRemoteDatabaseConnection()
+{
+    if (editorValue(QStringLiteral("remote_db_enabled")) != QStringLiteral("1")) {
+        QMessageBox::warning(this, trs("Remote Database"),
+                             trs("Enable TCE Protocol (Touchnet) first."));
+        return;
+    }
+    const QString server = editorValue(QStringLiteral("remote_db_server"));
+    bool validPort = false;
+    const int port = editorValue(QStringLiteral("remote_db_port")).toInt(&validPort);
+    if (server.isEmpty() || !validPort || port < 1 || port > 65535) {
+        QMessageBox::warning(this, trs("Remote Database"),
+                             trs("Enter a remote database server and port first."));
+        return;
+    }
+
+    if (m_testRemoteDatabaseButton != nullptr) {
+        m_testRemoteDatabaseButton->setEnabled(false);
+        m_testRemoteDatabaseButton->setText(trs("Testing..."));
+    }
+
+    const quint64 testSequence = ++m_remoteDatabaseTestSequence;
+    QPointer<SiteSettingsDialog> dialog(this);
+    QTimer::singleShot(3000, this, [dialog, testSequence]() {
+        if (dialog.isNull() || dialog->m_remoteDatabaseTestSequence != testSequence) return;
+        ++dialog->m_remoteDatabaseTestSequence;
+        if (dialog->m_testRemoteDatabaseButton != nullptr) {
+            dialog->m_testRemoteDatabaseButton->setText(trs("Test Connection"));
+        }
+        dialog->updateRemoteDatabaseSettingsEnabled();
+        QMessageBox::warning(dialog.data(), trs("Remote Database"), trs("Connection timed out."));
+    });
+    struct TestResult {
+        bool connected = false;
+        QString error;
+    };
+    const auto result = std::make_shared<TestResult>();
+    QThread *worker = QThread::create([server, port, result]() {
+        try {
+            CEICEDBUtil database;
+            const QByteArray host = server.toUtf8();
+            database.setServer(host.constData(), port);
+            database.setConnectTimeOut(3000);
+            database.setInvocationTimeout(3000);
+            const bool loggedIn = database.login();
+            if (!loggedIn) {
+                result->error = QStringLiteral("CEICEDBUtil login failed.");
+            } else {
+                std::string serverTime;
+                database.getTime(serverTime);
+                result->connected = !serverTime.empty();
+                if (!result->connected) {
+                    result->error = QStringLiteral("CEICEDBUtil getTime returned no value.");
+                }
+            }
+            if (loggedIn) database.logout();
+        } catch (const std::exception &exception) {
+            result->error = QString::fromLocal8Bit(exception.what());
+        } catch (...) {
+            result->error = QStringLiteral("CEICEDBUtil connection failed.");
+        }
+    });
+    connect(worker, &QThread::finished, this, [this, result, testSequence]() {
+        if (m_remoteDatabaseTestSequence != testSequence) return;
+        ++m_remoteDatabaseTestSequence;
+        if (m_testRemoteDatabaseButton != nullptr)
+            m_testRemoteDatabaseButton->setText(trs("Test Connection"));
+        updateRemoteDatabaseSettingsEnabled();
+        if (result->connected) {
+            QMessageBox::information(this, trs("Remote Database"), trs("Connection succeeded."));
+        } else {
+            QMessageBox::warning(this, trs("Remote Database"),
+                                 result->error.isEmpty() ? trs("Connection failed.") : result->error);
+        }
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void SiteSettingsDialog::testDataReportingConnection(const QString &reportType)
+{
+    const QString prefix = reportType + QStringLiteral("_report_");
+    if (editorValue(prefix + QStringLiteral("enabled")) != QStringLiteral("1")) {
+        QMessageBox::warning(this, trs("Data Reporting"), trs("Enable this reporting interface first."));
+        return;
+    }
+
+    const QString host = editorValue(prefix + QStringLiteral("host")).trimmed();
+    bool validPort = false;
+    const int port = editorValue(prefix + QStringLiteral("port")).toInt(&validPort);
+    if (host.isEmpty() || !validPort || port < 1 || port > 65535) {
+        QMessageBox::warning(this, trs("Data Reporting"),
+                             trs("Enter a server address and port first."));
+        return;
+    }
+
+    QPushButton *testButton = m_dataReportingTestButtons.value(reportType, nullptr);
+    if (testButton != nullptr) {
+        testButton->setEnabled(false);
+        testButton->setText(trs("Testing..."));
+    }
+
+    const SiteSettingsValueMap settings = collectSettings();
+    const quint64 testSequence = m_dataReportingTestSequences.value(reportType) + 1;
+    m_dataReportingTestSequences.insert(reportType, testSequence);
+    QPointer<SiteSettingsDialog> dialog(this);
+    QTimer::singleShot(3000, this, [dialog, reportType, testSequence]() {
+        if (dialog.isNull()
+            || dialog->m_dataReportingTestSequences.value(reportType) != testSequence) return;
+        dialog->m_dataReportingTestSequences.insert(reportType, testSequence + 1);
+        if (QPushButton *testButton =
+                dialog->m_dataReportingTestButtons.value(reportType, nullptr)) {
+            testButton->setText(trs("Test Connection"));
+        }
+        dialog->updateDataReportingSettingsEnabled();
+        QMessageBox::warning(dialog.data(), trs("Data Reporting"), trs("Connection timed out."));
+    });
+    struct TestResult {
+        bool connected = false;
+        QString error;
+    };
+    const auto result = std::make_shared<TestResult>();
+    QThread *worker = QThread::create([reportType, host, port, settings, result]() {
+        try {
+            const auto value = [&settings](const QString &setName) {
+                return settings.value(setName).trimmed();
+            };
+            const QByteArray hostUtf8 = host.toUtf8();
+            if (reportType == QStringLiteral("mqtt")) {
+                if (value(QStringLiteral("mqtt_report_ssl_enabled")) == QStringLiteral("1")) {
+                    result->error = trs("MQTT SSL is not available in the current BaseLib v4 build.");
+                } else {
+                    QProcess process;
+                    process.setProgram(QCoreApplication::applicationDirPath()
+                                       + QStringLiteral("/tn_mqtt_connection_test.exe"));
+                    process.setArguments({host, QString::number(port),
+                                          value(QStringLiteral("mqtt_report_client_id")),
+                                          value(QStringLiteral("mqtt_report_username")),
+                                          value(QStringLiteral("mqtt_report_password"))});
+                    process.setProcessChannelMode(QProcess::MergedChannels);
+#ifdef Q_OS_WIN
+                    process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *arguments) {
+                        arguments->flags |= CREATE_NO_WINDOW;
+                    });
+#endif
+                    process.start();
+                    if (!process.waitForStarted(3000)) {
+                        result->error = trs("Unable to start the MQTT test process.");
+                    } else if (!process.waitForFinished(3000)) {
+                        process.kill();
+                        process.waitForFinished(1000);
+                        result->error = trs("Connection timed out.");
+                    } else {
+                        result->connected = process.exitStatus() == QProcess::NormalExit
+                            && process.exitCode() == 0;
+                        if (!result->connected) {
+                            result->error = QString::fromLocal8Bit(process.readAll()).trimmed();
+                            if (result->error.isEmpty()) result->error = trs("Connection failed.");
+                        }
+                    }
+                }
+            } else if (reportType == QStringLiteral("http")) {
+                CTNHttpUtilBase httpClient;
+                httpClient.setBaseUrl(QStringLiteral("http://%1:%2").arg(host).arg(port).toUtf8().constData());
+                const int timeoutMs = value(QStringLiteral("http_report_timeout_ms")).toInt();
+                httpClient.setTimeout(timeoutMs > 0 ? timeoutMs : 3000);
+                const QString token = value(QStringLiteral("http_report_token"));
+                if (!token.isEmpty()) {
+                    httpClient.setBearerToken(token.toUtf8().constData());
+                }
+                httpClient.setHeader("Content-Type", "application/json");
+                TNHttpResponse response;
+                result->connected = httpClient.request(value(QStringLiteral("http_report_method")).toUtf8().constData(),
+                                               value(QStringLiteral("http_report_path")).toUtf8().constData(),
+                                               "{}", response) && response.ok();
+                if (!result->connected) {
+                    result->error = response.error.empty()
+                        ? QStringLiteral("HTTP status %1.").arg(response.statusCode)
+                        : QString::fromLocal8Bit(response.error.c_str());
+                }
+            } else if (reportType == QStringLiteral("rabbitmq")) {
+                if (value(QStringLiteral("rabbitmq_report_vhost")) != QStringLiteral("/")) {
+                    result->error = trs("BaseLib v4 RabbitMQ does not support a custom virtual host.");
+                } else {
+                    CTNRabbitMQUtilBase rabbitClient;
+                    rabbitClient.setServer(hostUtf8.constData(), port,
+                                           value(QStringLiteral("rabbitmq_report_username")).toUtf8().constData(),
+                                           value(QStringLiteral("rabbitmq_report_password")).toUtf8().constData());
+                    rabbitClient.enableSSL(value(QStringLiteral("rabbitmq_report_ssl_enabled")) == QStringLiteral("1"));
+                    result->connected = rabbitClient.login();
+                    if (!result->connected) {
+                        result->error = QString::fromLocal8Bit(rabbitClient.error().c_str());
+                    }
+                    rabbitClient.logout();
+                }
+            } else if (reportType == QStringLiteral("redis")) {
+                CTNRedisClientBase redisClient;
+                const QString username = value(QStringLiteral("redis_report_username"));
+                const QString password = value(QStringLiteral("redis_report_password"));
+                redisClient.setServer(hostUtf8.constData(), port,
+                                      username.isEmpty() ? password.toUtf8().constData() : "");
+                result->connected = redisClient.login();
+                if (result->connected && !username.isEmpty()) {
+                    result->connected = redisClient.execCommon(
+                        QStringLiteral("AUTH \"%1\" \"%2\"").arg(username, password).toUtf8().constData());
+                }
+                if (result->connected) {
+                    result->connected = redisClient.select(value(QStringLiteral("redis_report_database")).toInt());
+                }
+                if (!result->connected) {
+                    result->error = QString::fromLocal8Bit(redisClient.error().c_str());
+                }
+                redisClient.logout();
+            }
+        } catch (const std::exception &exception) {
+            result->error = QString::fromLocal8Bit(exception.what());
+        } catch (...) {
+            result->error = trs("Connection failed.");
+        }
+    });
+    connect(worker, &QThread::finished, this, [this, result, reportType, testSequence]() {
+        if (m_dataReportingTestSequences.value(reportType) != testSequence) return;
+        m_dataReportingTestSequences.insert(reportType, testSequence + 1);
+        if (QPushButton *testButton = m_dataReportingTestButtons.value(reportType, nullptr))
+            testButton->setText(trs("Test Connection"));
+        updateDataReportingSettingsEnabled();
+        if (result->connected) {
+            QMessageBox::information(this, trs("Data Reporting"), trs("Connection succeeded."));
+        } else {
+            QMessageBox::warning(this, trs("Data Reporting"),
+                                 result->error.isEmpty() ? trs("Connection failed.") : result->error);
+        }
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void SiteSettingsDialog::chooseStartupFunction(QLineEdit *editor)
+{
+    if (editor == nullptr) return;
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("startupFunctionSelectDialog"));
+    dialog.setAttribute(Qt::WA_DontShowOnScreen, testAttribute(Qt::WA_DontShowOnScreen));
+    dialog.setWindowTitle(trs("Startup Function"));
+    dialog.resize(UiScale::dialogSize(560, 460, &dialog));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *tree = new QTreeWidget(&dialog);
+    tree->setObjectName(QStringLiteral("startupFunctionTree"));
+    tree->setHeaderHidden(true);
+    tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    tree->setIconSize(UiScale::size(16, 16, tree));
+    layout->addWidget(tree, 1);
+    const QIcon folderIcon = tree->style()->standardIcon(QStyle::SP_DirIcon);
+    QIcon functionIcon(HmiPictureRepository::loadPixmapByFileName(
+        QStringLiteral(":/app/icons/ribbon/ctx_old_script.svg"), tree->iconSize(), nullptr,
+        tree->devicePixelRatioF()));
+    if (functionIcon.isNull()) functionIcon = tree->style()->standardIcon(QStyle::SP_FileIcon);
+    QMap<QString, QTreeWidgetItem *> groups;
+    for (auto it = m_startupFunctionScripts.cbegin(); it != m_startupFunctionScripts.cend(); ++it) {
+        const QJsonObject script = it.value();
+        const QString typeName = script.value(QStringLiteral("typeName")).toString().trimmed();
+        const QString category = typeName.isEmpty() ? trs("General") : typeName;
+        QTreeWidgetItem *group = groups.value(category, nullptr);
+        if (group == nullptr) {
+            group = new QTreeWidgetItem(tree, QStringList{category});
+            group->setFlags(Qt::ItemIsEnabled);
+            group->setIcon(0, folderIcon);
+            groups.insert(category, group);
+        }
+        auto *function = new QTreeWidgetItem(group, QStringList{it.key()});
+        function->setData(0, Qt::UserRole, it.key());
+        function->setIcon(0, functionIcon);
+        function->setToolTip(0, script.value(QStringLiteral("name")).toString()
+            + QLatin1Char('\n') + script.value(QStringLiteral("description")).toString());
+        if (it.key() == editor->text().trimmed()) tree->setCurrentItem(function);
+    }
+    tree->expandAll();
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(trs("OK"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(trs("Cancel"));
+    const auto selectedFunction = [tree] {
+        auto *item = tree->currentItem();
+        return item == nullptr ? QString() : item->data(0, Qt::UserRole).toString();
+    };
+    buttons->button(QDialogButtonBox::Ok)->setEnabled(!selectedFunction().isEmpty());
+    connect(tree, &QTreeWidget::itemSelectionChanged, &dialog, [buttons, selectedFunction] {
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(!selectedFunction().isEmpty());
+    });
+    connect(tree, &QTreeWidget::itemDoubleClicked, &dialog, [&dialog, selectedFunction](QTreeWidgetItem *, int) {
+        if (!selectedFunction().isEmpty()) dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() == QDialog::Accepted && !selectedFunction().isEmpty()) {
+        editor->setText(selectedFunction());
+        m_startupFunctionSelected = true;
+    }
+}
+
+QWidget *SiteSettingsDialog::createEditor(const SiteSettingDefinition &definition)
+{
+    if (definition.setName == QStringLiteral("sys_startup_macro_command")) {
+        auto *row = new QWidget(this);
+        row->setObjectName(definition.setName);
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(UiScale::px(6, row));
+        auto *editor = new QLineEdit(row);
+        editor->setObjectName(nestedEditorObjectName(definition.setName));
+        editor->setReadOnly(true);
+        editor->setPlaceholderText(trs("None"));
+        layout->addWidget(editor, 1);
+        auto *select = new QPushButton(trs("Select..."), row);
+        select->setObjectName(QStringLiteral("startupFunctionSelectButton"));
+        select->setAutoDefault(false);
+        layout->addWidget(select);
+        connect(select, &QPushButton::clicked, this, [this, editor] { chooseStartupFunction(editor); });
+        auto *clear = new QPushButton(trs("Clear"), row);
+        clear->setObjectName(QStringLiteral("startupFunctionClearButton"));
+        clear->setAutoDefault(false);
+        layout->addWidget(clear);
+        connect(clear, &QPushButton::clicked, this, [this, editor] {
+            editor->clear();
+            m_startupFunctionSelected = true;
+        });
+        QJsonArray types, scripts;
+        QString error;
+        if (!m_userScriptRepository.load(&types, &scripts, &error)) {
+            select->setToolTip(error);
+        }
+        // Existing project-only names remain available on another workstation;
+        // current global library entries take precedence when explicitly chosen.
+        QJsonArray available;
+        if (m_projectDocument) available=m_projectDocument->commonFunctions();
+        for (const auto &value : scripts) available.append(value);
+        for (const auto &value : available) {
+            const auto script = value.toObject();
+            for (const auto &name : script.value(QStringLiteral("functions")).toArray())
+                m_startupFunctionScripts.insert(name.toString(), script);
+        }
+        return row;
+    }
+    if (definition.editorKind == SiteSettingEditorKind::Combo) {
+        auto *comboBox = new QComboBox(this);
+        comboBox->setObjectName(definition.setName);
+        if (definition.setName == QStringLiteral("page_printer_queue")) {
+            populatePagePrinterQueues(comboBox);
+        } else {
+            for (const SiteSettingOption &option : definition.options) {
+                comboBox->addItem(trs(option.label), option.value);
+            }
+            if (definition.setName == QStringLiteral("external_http_content_type")) {
+                comboBox->setEditable(true);
+                comboBox->setInsertPolicy(QComboBox::NoInsert);
+            }
+        }
+        return comboBox;
+    }
+
+    if (definition.editorKind == SiteSettingEditorKind::CheckBox) {
+        const bool useSettingLabel = definition.setName.endsWith(QStringLiteral("_ssl_enabled"));
+        auto *checkBox = new QCheckBox(
+            useSettingLabel ? trs(definition.label) : trs("Enable"), this);
+        checkBox->setObjectName(definition.setName);
+        return checkBox;
+    }
+
+    if (definition.editorKind == SiteSettingEditorKind::Picture) {
+        auto *host = new QWidget(this);
+        host->setObjectName(definition.setName);
+        auto *layout = new QHBoxLayout(host);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(UiScale::px(6, host));
+
+        auto *lineEdit = new QLineEdit(host);
+        lineEdit->setObjectName(nestedEditorObjectName(definition.setName));
+        lineEdit->setReadOnly(true);
+        if (!definition.placeholderText.isEmpty()) {
+            lineEdit->setPlaceholderText(trs(definition.placeholderText));
+        }
+        layout->addWidget(lineEdit, 1);
+
+        auto *selectButton = new QPushButton(trs("Select"), host);
+        selectButton->setAutoDefault(false);
+        selectButton->setDefault(false);
+        layout->addWidget(selectButton);
+
+        auto *clearButton = new QPushButton(trs("Clear"), host);
+        clearButton->setAutoDefault(false);
+        clearButton->setDefault(false);
+        layout->addWidget(clearButton);
+
+        connect(selectButton, &QPushButton::clicked, this, [this, definition, lineEdit]() {
+            const QVariantMap initialSelection =
+                HmiPictureSelectDialog::buildSystemPictureSelection(lineEdit->text().trimmed());
+            const QVariantMap selectedPicture = HmiPictureSelectDialog::choosePicture(
+                this,
+                initialSelection,
+                HmiPictureSelectDialog::FileFilter::AnyImage,
+                HmiPictureSelectDialog::LibraryScope::SystemAndCommon,
+                definition.setName == QStringLiteral("sys_logo")
+                    ? QStringLiteral("normal.background") : QString());
+            if (selectedPicture.isEmpty()) {
+                return;
+            }
+
+            QString errorMessage;
+            const QString selectedImage = saveCommonPictureSiteImage(
+                selectedPicture, definition.setName, &errorMessage);
+            if (selectedImage.isEmpty()) {
+                QMessageBox::warning(this,
+                                     trs("Select Picture"),
+                                     errorMessage.isEmpty()
+                                         ? trs("Unable to use the selected image.")
+                                         : errorMessage);
+                return;
+            }
+            lineEdit->setText(selectedImage);
+        });
+        connect(clearButton, &QPushButton::clicked, lineEdit, &QLineEdit::clear);
+        return host;
+    }
+
+    if (definition.editorKind == SiteSettingEditorKind::Directory) {
+        auto *host = new QWidget(this);
+        host->setObjectName(definition.setName);
+        auto *layout = new QHBoxLayout(host);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(UiScale::px(6, host));
+
+        auto *lineEdit = new QLineEdit(host);
+        lineEdit->setObjectName(nestedEditorObjectName(definition.setName));
+        lineEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        if (!definition.placeholderText.isEmpty()) {
+            lineEdit->setPlaceholderText(trs(definition.placeholderText));
+        }
+        layout->addWidget(lineEdit, 1);
+
+        auto *browseButton = new QPushButton(trs("Browse..."), host);
+        browseButton->setAutoDefault(false);
+        browseButton->setDefault(false);
+        layout->addWidget(browseButton);
+        connect(browseButton, &QPushButton::clicked, this, [this, lineEdit]() {
+            QString initialDirectory = lineEdit->text().trimmed();
+            if (m_projectDocument != nullptr && !initialDirectory.isEmpty()
+                && QDir::isRelativePath(initialDirectory)) {
+                initialDirectory = QDir(QFileInfo(m_projectDocument->projectFilePath()).absolutePath())
+                                       .absoluteFilePath(initialDirectory);
+            }
+            const QString selectedDirectory = QFileDialog::getExistingDirectory(
+                this, trs("Save Directory"), initialDirectory);
+            if (!selectedDirectory.isEmpty()) {
+                lineEdit->setText(QDir::cleanPath(selectedDirectory));
+            }
+        });
+        return host;
+    }
+
+    if (definition.editorKind == SiteSettingEditorKind::Integer) {
+        if (!definition.placeholderText.isEmpty()) {
+            auto *host = new QWidget(this);
+            host->setObjectName(definition.setName);
+            auto *layout = new QHBoxLayout(host);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->setSpacing(UiScale::px(3, host));
+
+            auto *lineEdit = new QLineEdit(host);
+            lineEdit->setObjectName(nestedEditorObjectName(definition.setName));
+            lineEdit->setValidator(new QIntValidator(definition.minimumValue,
+                                                     definition.maximumValue,
+                                                     lineEdit));
+            lineEdit->setFixedWidth(UiScale::px(74, host));
+            layout->addWidget(lineEdit);
+            layout->addWidget(new QLabel(trs(definition.placeholderText), host));
+            layout->addStretch(1);
+            return host;
+        }
+        auto *lineEdit = new QLineEdit(this);
+        lineEdit->setObjectName(definition.setName);
+        lineEdit->setValidator(new QIntValidator(definition.minimumValue,
+                                                 definition.maximumValue,
+                                                 lineEdit));
+        lineEdit->setMaximumWidth(UiScale::px(74, this));
+        if (!definition.placeholderText.isEmpty()) {
+            lineEdit->setPlaceholderText(trs(definition.placeholderText));
+        }
+        return lineEdit;
+    }
+
+    auto *lineEdit = new QLineEdit(this);
+    lineEdit->setObjectName(definition.setName);
+    if (!definition.placeholderText.isEmpty()) {
+        lineEdit->setPlaceholderText(trs(definition.placeholderText));
+    }
+    if (definition.editorKind == SiteSettingEditorKind::Port) {
+        lineEdit->setValidator(new QIntValidator(1, 65535, lineEdit));
+    } else if (definition.editorKind == SiteSettingEditorKind::Password) {
+        lineEdit->setEchoMode(QLineEdit::Password);
+    } else if (definition.editorKind == SiteSettingEditorKind::Placeholder) {
+        lineEdit->setReadOnly(true);
+    }
+    return lineEdit;
+}
+
+QLineEdit *SiteSettingsDialog::nestedLineEdit(QWidget *editor, const QString &setName) const
+{
+    return editor == nullptr ? nullptr : editor->findChild<QLineEdit *>(nestedEditorObjectName(setName));
+}
+
+void SiteSettingsDialog::applySettings(const SiteSettingsValueMap &settings)
+{
+    m_loadedSettings = settings;
+    if (m_projectPasswordEnabled != nullptr) {
+        const bool protectedProject = !settings.value(ProjectPassword::settingKey()).isEmpty();
+        m_projectPasswordEnabled->setChecked(protectedProject);
+        m_projectPassword->clear();
+        m_projectPasswordConfirmation->clear();
+        const QString placeholder = protectedProject ? trs("Leave blank to keep password") : QString();
+        m_projectPassword->setPlaceholderText(placeholder);
+        m_projectPasswordConfirmation->setPlaceholderText(placeholder);
+    }
+    const QVector<SiteSettingDefinition> &definitions = siteSettingDefinitions();
+    for (const SiteSettingDefinition &definition : definitions) {
+        setEditorValue(definition.setName,
+                       canonicalSiteSettingValue(definition.setName,
+                                                 settings.value(definition.setName, definition.defaultValue)));
+    }
+    updateDataStorageEditorsEnabled();
+    updatePrinterSettingsVisibility();
+    updateNtpSettingsEnabled();
+    updateHttpSettingsEnabled();
+    updateRemoteDatabaseSettingsEnabled();
+    updateDataReportingSettingsEnabled();
+}
+
+SiteSettingsValueMap SiteSettingsDialog::collectSettings() const
+{
+    SiteSettingsValueMap settings;
+    const QVector<SiteSettingDefinition> &definitions = siteSettingDefinitions();
+    for (const SiteSettingDefinition &definition : definitions) {
+        const QString value = m_editors.contains(definition.setName)
+            ? editorValue(definition.setName)
+            : m_loadedSettings.value(definition.setName, definition.defaultValue);
+        settings.insert(definition.setName,
+                        canonicalSiteSettingValue(definition.setName, value));
+    }
+    return settings;
+}
+
+QString SiteSettingsDialog::editorValue(const QString &setName) const
+{
+    QWidget *editor = m_editors.value(setName, nullptr);
+    if (QComboBox *comboBox = qobject_cast<QComboBox *>(editor)) {
+        if (setName == QStringLiteral("page_printer_queue")
+            || setName == QStringLiteral("external_http_content_type")) {
+            const int currentIndex = comboBox->currentIndex();
+            return currentIndex >= 0
+                    && comboBox->currentText() == comboBox->itemText(currentIndex)
+                ? comboBox->itemData(currentIndex).toString().trimmed()
+                : comboBox->currentText().trimmed();
+        }
+        return comboBox->currentData().toString().trimmed();
+    }
+    if (QCheckBox *checkBox = qobject_cast<QCheckBox *>(editor)) {
+        return checkBox->isChecked() ? QStringLiteral("1") : QStringLiteral("0");
+    }
+    if (QLineEdit *lineEdit = qobject_cast<QLineEdit *>(editor)) {
+        return lineEdit->text().trimmed();
+    }
+    if (QLineEdit *lineEdit = nestedLineEdit(editor, setName)) {
+        return lineEdit->text().trimmed();
+    }
+    return QString();
+}
+
+void SiteSettingsDialog::setEditorValue(const QString &setName, const QString &value)
+{
+    QWidget *editor = m_editors.value(setName, nullptr);
+    const QString canonicalValue = canonicalSiteSettingValue(setName, value);
+    if (QComboBox *comboBox = qobject_cast<QComboBox *>(editor)) {
+        int index = comboBox->findData(canonicalValue);
+        if ((setName == QStringLiteral("page_printer_queue")
+             || setName == QStringLiteral("external_http_content_type"))
+            && index < 0) {
+            comboBox->setCurrentIndex(-1);
+            comboBox->setEditText(canonicalValue);
+        } else {
+            comboBox->setCurrentIndex(index >= 0 ? index : 0);
+        }
+        return;
+    }
+    if (QCheckBox *checkBox = qobject_cast<QCheckBox *>(editor)) {
+        checkBox->setChecked(canonicalValue == QStringLiteral("1")
+                             || canonicalValue.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0);
+        return;
+    }
+    if (QLineEdit *lineEdit = qobject_cast<QLineEdit *>(editor)) {
+        lineEdit->setText(canonicalValue);
+        return;
+    }
+    if (QLineEdit *lineEdit = nestedLineEdit(editor, setName)) {
+        lineEdit->setText(canonicalValue);
+    }
+}
+
+void SiteSettingsDialog::updatePrinterSettingsVisibility()
+{
+    updatePrinterModelOptions(false);
+    const bool pagePrinterEnabled =
+        editorValue(QStringLiteral("page_printer_enabled")) == QStringLiteral("1");
+    const bool barcodePrinterEnabled =
+        editorValue(QStringLiteral("barcode_printer_enabled")) == QStringLiteral("1");
+    const QString barcodeTransport =
+        editorValue(QStringLiteral("barcode_printer_transport")).trimmed();
+    const bool customPageSize =
+        editorValue(QStringLiteral("page_printer_paper")) == QStringLiteral("custom");
+    if (QLabel *endpointLabel = qobject_cast<QLabel *>(
+            m_editorLabels.value(QStringLiteral("barcode_printer_endpoint")))) {
+        const QString labelText =
+            barcodeTransport == QStringLiteral("tcp9100")
+            ? trs("Printer IP / Host")
+            : barcodeTransport == QStringLiteral("serial")
+                ? trs("Printer Serial Port")
+                : (barcodeTransport == QStringLiteral("windows_raw")
+                   || barcodeTransport == QStringLiteral("cups_raw")
+                   || barcodeTransport == QStringLiteral("cups_usb"))
+                    ? trs("Queue Name")
+                    : barcodeTransport == QStringLiteral("windows_usb")
+                        ? trs("USB Printer Queue")
+                    : barcodeTransport == QStringLiteral("usb_device")
+                        ? trs("Device Path")
+                        : trs("Output File");
+        endpointLabel->setText(labelText);
+    }
+    if (QLineEdit *endpointEditor = qobject_cast<QLineEdit *>(
+            m_editors.value(QStringLiteral("barcode_printer_endpoint")))) {
+        const QString placeholder =
+            barcodeTransport == QStringLiteral("tcp9100")
+            ? QStringLiteral("192.168.1.100")
+            : barcodeTransport == QStringLiteral("serial")
+                ? trs("COM3 or /dev/ttyUSB0")
+                : barcodeTransport == QStringLiteral("windows_raw")
+                    ? trs("Windows printer queue name")
+                    : barcodeTransport == QStringLiteral("windows_usb")
+                        ? trs("Windows USB printer queue name")
+                    : barcodeTransport == QStringLiteral("cups_raw")
+                        ? trs("CUPS printer queue name")
+                    : barcodeTransport == QStringLiteral("cups_usb")
+                        ? trs("CUPS USB printer queue name")
+                        : barcodeTransport == QStringLiteral("usb_device")
+                            ? QStringLiteral("/dev/usb/lp0")
+                            : trs("Label command output file");
+        endpointEditor->setPlaceholderText(placeholder);
+    }
+    for (auto it = m_editors.cbegin(); it != m_editors.cend(); ++it) {
+        bool visible = true;
+        if (isPagePrinterDependentSetting(it.key())) {
+            visible = pagePrinterEnabled;
+            if (it.key() == QStringLiteral("page_printer_custom_width_mm")
+                || it.key() == QStringLiteral("page_printer_custom_height_mm")) {
+                visible = visible && customPageSize;
+            }
+        } else if (isBarcodePrinterDependentSetting(it.key())) {
+            visible = barcodePrinterEnabled;
+            if (it.key() == QStringLiteral("barcode_printer_port")) {
+                visible = visible && barcodeTransport == QStringLiteral("tcp9100");
+            } else if (it.key() == QStringLiteral("barcode_printer_baud_rate")) {
+                visible = visible && barcodeTransport == QStringLiteral("serial");
+            } else if (it.key() == QStringLiteral("barcode_printer_parity")
+                       || it.key() == QStringLiteral("barcode_printer_data_bits")
+                       || it.key() == QStringLiteral("barcode_printer_stop_bits")) {
+                visible = visible && barcodeTransport == QStringLiteral("serial");
+            }
+        } else {
+            continue;
+        }
+        QWidget *editor = it.value();
+        editor->setVisible(visible);
+        if (QWidget *label = m_editorLabels.value(it.key(), nullptr)) {
+            label->setVisible(visible);
+        }
+        QFormLayout *formLayout = m_editorForms.value(it.key(), nullptr);
+        if (QWidget *label = formLayout == nullptr ? nullptr : formLayout->labelForField(editor)) {
+            label->setVisible(visible);
+        }
+    }
+}
+
+void SiteSettingsDialog::updatePrinterModelOptions(bool recommendBarcodeLanguage)
+{
+    const auto repopulate = [](QComboBox *combo,
+                               const QString &settingName,
+                               const QStringList &allowedValues) {
+        if (combo == nullptr || allowedValues.isEmpty())
+            return;
+        const QString currentValue = combo->currentData().toString();
+        QVector<SiteSettingOption> availableOptions;
+        for (const SiteSettingDefinition &definition : siteSettingDefinitions()) {
+            if (definition.setName == settingName) {
+                availableOptions = definition.options;
+                break;
+            }
+        }
+        const QSignalBlocker blocker(combo);
+        combo->clear();
+        for (const SiteSettingOption &option : std::as_const(availableOptions)) {
+            if (allowedValues.contains(option.value))
+                combo->addItem(trs(option.label), option.value);
+        }
+        const int selectedIndex = combo->findData(currentValue);
+        combo->setCurrentIndex(selectedIndex >= 0 ? selectedIndex : 0);
+    };
+
+    QComboBox *barcodeModel =
+        qobject_cast<QComboBox *>(m_editors.value(QStringLiteral("barcode_printer_model")));
+    repopulate(barcodeModel, QStringLiteral("barcode_printer_model"),
+               barcodePrinterModelValuesForManufacturer(
+                   editorValue(QStringLiteral("barcode_printer_manufacturer"))));
+
+    if (recommendBarcodeLanguage && barcodeModel != nullptr) {
+        const QString recommendedLanguage =
+            recommendedBarcodeLanguageForModel(barcodeModel->currentData().toString());
+        QComboBox *language = qobject_cast<QComboBox *>(
+            m_editors.value(QStringLiteral("barcode_printer_language")));
+        const int languageIndex =
+            language == nullptr ? -1 : language->findData(recommendedLanguage);
+        if (languageIndex >= 0)
+            language->setCurrentIndex(languageIndex);
+    }
+}
+
+void SiteSettingsDialog::updateDataStorageEditorsEnabled()
+{
+    const QCheckBox *enabledEditor =
+        qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("data_storage_enabled")));
+    const bool storageEnabled = enabledEditor == nullptr || enabledEditor->isChecked();
+    const QStringList dependentSettings = {
+        QStringLiteral("data_save_directory"),
+        QStringLiteral("data_retention_days"),
+        QStringLiteral("data_storage_commit_seconds"),
+        QStringLiteral("data_min_free_disk_percent")
+    };
+    for (const QString &setName : dependentSettings) {
+        if (QWidget *editor = m_editors.value(setName, nullptr)) {
+            editor->setEnabled(storageEnabled);
+        }
+        if (QWidget *label = m_editorLabels.value(setName, nullptr)) {
+            label->setEnabled(storageEnabled);
+        }
+    }
+}
+
+void SiteSettingsDialog::updateNtpSettingsEnabled()
+{
+    const QCheckBox *enabledEditor =
+        qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("ntp_enabled")));
+    const bool enabled = enabledEditor != nullptr && enabledEditor->isChecked();
+    const QStringList dependentSettings = {
+        QStringLiteral("ntp_server_address"),
+        QStringLiteral("ntp_interval_sec")
+    };
+    for (const QString &setName : dependentSettings) {
+        if (QWidget *editor = m_editors.value(setName, nullptr)) {
+            editor->setEnabled(enabled);
+        }
+        if (QWidget *label = m_editorLabels.value(setName, nullptr)) {
+            label->setEnabled(enabled);
+        }
+    }
+    if (m_testNtpButton != nullptr) {
+        m_testNtpButton->setEnabled(enabled);
+    }
+}
+
+void SiteSettingsDialog::testNtpServer()
+{
+    const QString server =
+        editorValue(QStringLiteral("ntp_server_address")).trimmed();
+    if (server.isEmpty()) {
+        QMessageBox::warning(this, trs("NTP Test"),
+                             trs("NTP Server is required."));
+        return;
+    }
+
+    m_testNtpButton->setEnabled(false);
+    m_testNtpButton->setText(trs("Testing..."));
+
+    auto *socket = new QUdpSocket(this);
+    auto *timeout = new QTimer(socket);
+    timeout->setSingleShot(true);
+    const qint64 startedAtMs = QDateTime::currentMSecsSinceEpoch();
+    const auto finish = [this, socket](bool succeeded, const QString &message) {
+        if (socket->property("ntpTestCompleted").toBool()) {
+            return;
+        }
+        socket->setProperty("ntpTestCompleted", true);
+        if (m_testNtpButton != nullptr) {
+            m_testNtpButton->setText(trs("Test NTP"));
+            updateNtpSettingsEnabled();
+        }
+        if (succeeded) {
+            QMessageBox::information(this, trs("NTP Test"), message);
+        } else {
+            QMessageBox::warning(this, trs("NTP Test"), message);
+        }
+        socket->deleteLater();
+    };
+
+    connect(timeout, &QTimer::timeout, this, [finish]() {
+        finish(false, trs("NTP server response timed out."));
+    });
+    connect(socket, &QUdpSocket::errorOccurred, this,
+            [socket, finish](QAbstractSocket::SocketError) {
+        finish(false, trs("NTP test failed: %1")
+                          .arg(socket->errorString()));
+    });
+    connect(socket, &QUdpSocket::readyRead, this,
+            [socket, startedAtMs, finish]() {
+        QByteArray response;
+        while (socket->hasPendingDatagrams()) {
+            response.resize(static_cast<int>(
+                qMax<qint64>(48, socket->pendingDatagramSize())));
+            const qint64 bytesRead = socket->readDatagram(response.data(), response.size());
+            if (bytesRead >= 0) response.resize(bytesRead);
+        }
+        if (response.size() < 48) {
+            finish(false, trs("NTP server returned an invalid response."));
+            return;
+        }
+        const int mode = static_cast<unsigned char>(response.at(0)) & 0x07;
+        const int stratum = static_cast<unsigned char>(response.at(1));
+        if ((mode != 4 && mode != 5) || stratum == 0) {
+            finish(false, trs("NTP server rejected the request."));
+            return;
+        }
+        const auto readUInt32 = [&response](int offset) {
+            quint32 value = 0;
+            for (int index = 0; index < 4; ++index) {
+                value = (value << 8)
+                    | static_cast<unsigned char>(response.at(offset + index));
+            }
+            return value;
+        };
+        const quint32 ntpSeconds = readUInt32(40);
+        const quint32 ntpFraction = readUInt32(44);
+        if (ntpSeconds == 0) {
+            finish(false, trs("NTP server returned an invalid time."));
+            return;
+        }
+        const qint64 serverTimeMs =
+            (static_cast<qint64>(ntpSeconds) - 2208988800LL) * 1000LL
+            + static_cast<qint64>(
+                (static_cast<quint64>(ntpFraction) * 1000ULL) >> 32);
+        const qint64 receivedAtMs = QDateTime::currentMSecsSinceEpoch();
+        finish(true,
+               trs("NTP server responded successfully.\n"
+                   "Response time: %1 ms\n"
+                   "Server time: %2\n"
+                   "Clock difference: %3 ms")
+                   .arg(receivedAtMs - startedAtMs)
+                   .arg(QDateTime::fromMSecsSinceEpoch(
+                            serverTimeMs, QTimeZone::utc())
+                            .toString(Qt::ISODateWithMs))
+                   .arg(serverTimeMs - receivedAtMs));
+    });
+
+    QByteArray request(48, '\0');
+    request[0] = static_cast<char>(0x1b);
+    timeout->start(5000);
+    QHostInfo::lookupHost(server, socket,
+                          [socket, request, finish](const QHostInfo &hostInfo) {
+        if (socket->property("ntpTestCompleted").toBool()) {
+            return;
+        }
+        if (hostInfo.error() != QHostInfo::NoError
+            || hostInfo.addresses().isEmpty()) {
+            finish(false, trs("Unable to resolve NTP server: %1")
+                              .arg(hostInfo.errorString()));
+            return;
+        }
+
+        QHostAddress address = hostInfo.addresses().constFirst();
+        for (const QHostAddress &candidate : hostInfo.addresses()) {
+            if (candidate.protocol() == QAbstractSocket::IPv4Protocol) {
+                address = candidate;
+                break;
+            }
+        }
+        if (socket->writeDatagram(request, address, 123) != request.size()) {
+            finish(false, trs("Unable to send the NTP test request: %1")
+                              .arg(socket->errorString()));
+        }
+    });
+}
+
+void SiteSettingsDialog::updateModbusSettingsEnabled()
+{
+    const QCheckBox *serverEditor =
+        qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("modbus_server_enabled")));
+    const QCheckBox *mappingEditor =
+        qobject_cast<QCheckBox *>(m_editors.value(QStringLiteral("modbus_gateway_enabled")));
+    const bool serverEnabled = serverEditor != nullptr && serverEditor->isChecked();
+    const bool mappingEnabled = mappingEditor != nullptr && mappingEditor->isChecked();
+    const QStringList serverSettings = {
+        QStringLiteral("hmi_modbus_tcp_port"),
+        QStringLiteral("modbus_server_station_id"),
+        QStringLiteral("modbus_gateway_enabled"),
+        QStringLiteral("modbus_server_max_connections")
+    };
+    for (const QString &setName : serverSettings) {
+        if (QWidget *editor = m_editors.value(setName, nullptr)) {
+            editor->setEnabled(serverEnabled);
+        }
+        if (QWidget *label = m_editorLabels.value(setName, nullptr)) {
+            label->setEnabled(serverEnabled);
+        }
+    }
+    if (m_modbusMappingsButton != nullptr) {
+        m_modbusMappingsButton->setEnabled(serverEnabled && mappingEnabled);
+    }
+}
+
+void SiteSettingsDialog::updateHttpSettingsEnabled()
+{
+    const bool enabled =
+        editorValue(QStringLiteral("external_http_enabled")) == QStringLiteral("1");
+    const QString authMode =
+        editorValue(QStringLiteral("external_http_auth_mode")).trimmed();
+    const QStringList allDependentSettings = {
+        QStringLiteral("external_http_base_url"),
+        QStringLiteral("external_http_port"),
+        QStringLiteral("external_http_default_path"),
+        QStringLiteral("external_http_content_type"),
+        QStringLiteral("external_http_success_codes"),
+        QStringLiteral("external_http_timeout_ms"),
+        QStringLiteral("external_http_auth_mode"),
+        QStringLiteral("external_http_username"),
+        QStringLiteral("external_http_password"),
+        QStringLiteral("external_http_token"),
+        QStringLiteral("external_http_api_key_name"),
+        QStringLiteral("external_http_api_key_value"),
+        QStringLiteral("external_http_login_path"),
+        QStringLiteral("external_http_session_token_path"),
+        QStringLiteral("external_http_session_header"),
+        QStringLiteral("external_http_session_prefix"),
+        QStringLiteral("external_http_session_duration_minutes")
+    };
+    const QSet<QString> visibleAuthSettings =
+        authMode == QStringLiteral("basic")
+        ? QSet<QString>{QStringLiteral("external_http_username"),
+                        QStringLiteral("external_http_password")}
+        : authMode == QStringLiteral("bearer")
+            ? QSet<QString>{QStringLiteral("external_http_token")}
+        : authMode == QStringLiteral("apiKey")
+            ? QSet<QString>{QStringLiteral("external_http_api_key_name"),
+                            QStringLiteral("external_http_api_key_value")}
+        : authMode == QStringLiteral("session")
+            ? QSet<QString>{QStringLiteral("external_http_username"),
+                            QStringLiteral("external_http_password"),
+                            QStringLiteral("external_http_login_path"),
+                            QStringLiteral("external_http_session_token_path"),
+                            QStringLiteral("external_http_session_header"),
+                            QStringLiteral("external_http_session_prefix"),
+                            QStringLiteral("external_http_session_duration_minutes")}
+            : QSet<QString>{};
+    for (const QString &setName : allDependentSettings) {
+        QWidget *editor = m_editors.value(setName, nullptr);
+        if (editor == nullptr) {
+            continue;
+        }
+        const bool authSpecific = setName == QStringLiteral("external_http_username")
+            || setName == QStringLiteral("external_http_password")
+            || setName == QStringLiteral("external_http_token")
+            || setName == QStringLiteral("external_http_api_key_name")
+            || setName == QStringLiteral("external_http_api_key_value")
+            || setName == QStringLiteral("external_http_login_path")
+            || setName == QStringLiteral("external_http_session_token_path")
+            || setName == QStringLiteral("external_http_session_header")
+            || setName == QStringLiteral("external_http_session_prefix")
+            || setName == QStringLiteral("external_http_session_duration_minutes");
+        const bool visible = !authSpecific || visibleAuthSettings.contains(setName);
+        editor->setVisible(visible);
+        editor->setEnabled(enabled);
+        if (QFormLayout *form = m_editorForms.value(setName, nullptr)) {
+            if (QWidget *label = form->labelForField(editor)) {
+                label->setVisible(visible);
+                label->setEnabled(enabled);
+            }
+        }
+        if (QWidget *label = m_editorLabels.value(setName, nullptr)) {
+            label->setVisible(visible);
+            label->setEnabled(enabled);
+        }
+    }
+}
+
+void SiteSettingsDialog::updateRemoteDatabaseSettingsEnabled()
+{
+    const bool enabled =
+        editorValue(QStringLiteral("remote_db_enabled")) == QStringLiteral("1");
+    const QStringList dependentSettings = {
+        QStringLiteral("remote_db_collection_report_enabled"),
+        QStringLiteral("remote_db_single_machine_mode"),
+        QStringLiteral("remote_db_server"),
+        QStringLiteral("remote_db_api_key"),
+        QStringLiteral("remote_db_port")
+    };
+    for (const QString &setName : dependentSettings) {
+        if (QWidget *editor = m_editors.value(setName, nullptr)) {
+            editor->setEnabled(enabled);
+            if (QFormLayout *form = m_editorForms.value(setName, nullptr)) {
+                if (QWidget *label = form->labelForField(editor)) {
+                    label->setEnabled(enabled);
+                }
+            }
+        }
+        if (QWidget *label = m_editorLabels.value(setName, nullptr)) {
+            label->setEnabled(enabled);
+        }
+    }
+    const bool apiKeyEnabled = enabled;
+    if (QWidget *apiKey = m_editors.value(
+            QStringLiteral("remote_db_api_key"), nullptr)) {
+        apiKey->setEnabled(apiKeyEnabled);
+    }
+    if (QWidget *apiKeyLabel = m_editorLabels.value(
+            QStringLiteral("remote_db_api_key"), nullptr)) {
+        apiKeyLabel->setEnabled(apiKeyEnabled);
+    }
+    if (m_testRemoteDatabaseButton != nullptr) {
+        m_testRemoteDatabaseButton->setEnabled(enabled);
+    }
+}
+
+void SiteSettingsDialog::updateDataReportingSettingsEnabled()
+{
+    const QStringList prefixes = {
+        QStringLiteral("mqtt_report_"),
+        QStringLiteral("http_report_"),
+        QStringLiteral("rabbitmq_report_"),
+        QStringLiteral("redis_report_")
+    };
+    for (const QString &prefix : prefixes) {
+        const QString enabledSetting = prefix + QStringLiteral("enabled");
+        const bool enabled = editorValue(enabledSetting) == QStringLiteral("1");
+        for (const SiteSettingDefinition &definition : siteSettingDefinitions()) {
+            if (!definition.setName.startsWith(prefix) || definition.setName == enabledSetting) {
+                continue;
+            }
+            if (QWidget *editor = m_editors.value(definition.setName, nullptr)) {
+                editor->setEnabled(enabled);
+            }
+            if (QWidget *label = m_editorLabels.value(definition.setName, nullptr)) {
+                label->setEnabled(enabled);
+            }
+        }
+        const QString reportType = prefix.left(prefix.indexOf(QStringLiteral("_report_")));
+        if (QPushButton *testButton = m_dataReportingTestButtons.value(reportType, nullptr)) {
+            testButton->setEnabled(enabled);
+        }
+    }
+    if (m_mqttReportFormatButton != nullptr) {
+        m_mqttReportFormatButton->setEnabled(
+            editorValue(QStringLiteral("mqtt_report_enabled")) == QStringLiteral("1"));
+    }
+}
+
+void SiteSettingsDialog::editMqttReportFormat()
+{
+    MqttReportFormatDialog dialog(this);
+    dialog.setConfiguration(
+        editorValue(QStringLiteral("mqtt_report_format_json")),
+        editorValue(QStringLiteral("mqtt_report_topic")));
+    if (dialog.exec() != QDialog::Accepted) return;
+    setEditorValue(QStringLiteral("mqtt_report_format_json"), dialog.configuration());
+    setEditorValue(QStringLiteral("mqtt_report_topic"), dialog.topicTemplate());
+}
+
+void SiteSettingsDialog::editModbusMappings()
+{
+    ModbusMappingDialog dialog(m_modbusMappings, m_projectDocument, this);
+    if (dialog.exec() == QDialog::Accepted) {
+        m_modbusMappings = dialog.mappings();
+    }
+}
+
+void SiteSettingsDialog::setEditorsEnabled(bool enabled)
+{
+    if (m_projectPasswordGroup != nullptr) m_projectPasswordGroup->setEnabled(enabled);
+    for (auto it = m_editors.constBegin(); it != m_editors.constEnd(); ++it) {
+        if (QLineEdit *lineEdit = qobject_cast<QLineEdit *>(it.value())) {
+            if (lineEdit->isReadOnly()) {
+                continue;
+            }
+        }
+        it.value()->setEnabled(enabled);
+    }
+}
+
+void SiteSettingsDialog::buildSimulationPage()
+{
+    auto *page = new QWidget(m_tabWidget);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(UiScale::px(8, page), UiScale::px(8, page),
+                               UiScale::px(8, page), UiScale::px(8, page));
+    layout->setSpacing(UiScale::px(6, page));
+
+    auto *splitter = new QSplitter(Qt::Horizontal, page);
+    splitter->setChildrenCollapsible(false);
+
+    m_simulationDeviceTree = new QTreeWidget(splitter);
+    m_simulationDeviceTree->setHeaderLabel(trs("Device"));
+    m_simulationDeviceTree->setRootIsDecorated(false);
+    m_simulationDeviceTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_simulationDeviceTree->setMinimumWidth(UiScale::px(180, page));
+
+    m_simulationTable = new QTableWidget(splitter);
+    m_simulationTable->setColumnCount(9);
+    m_simulationTable->setHorizontalHeaderLabels({
+        trs("Device"), trs("Segment"), trs("Address"),
+        trs("Data Type"), trs("Change Mode"), trs("Initial Value"),
+        trs("Minimum"), trs("Maximum"), trs("Interval (ms)")});
+    m_simulationTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_simulationTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_simulationTable->setAlternatingRowColors(false);
+    m_simulationTable->verticalHeader()->setVisible(false);
+    m_simulationTable->horizontalHeader()->setStretchLastSection(false);
+    m_simulationTable->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    m_simulationTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    m_simulationTable->setColumnHidden(0, true);
+    splitter->addWidget(m_simulationDeviceTree);
+    splitter->addWidget(m_simulationTable);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    splitter->setSizes({UiScale::px(210, page), UiScale::px(760, page)});
+    layout->addWidget(splitter, 1);
+
+    connect(m_simulationDeviceTree, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem *current) {
+        filterSimulationRows(current == nullptr
+            ? QString() : current->data(0, Qt::UserRole).toString());
+    });
+    m_tabWidget->addTab(page, trs("Simulation Data"));
+}
+
+void SiteSettingsDialog::addSimulationRow(const QJsonObject &record)
+{
+    if (m_simulationTable == nullptr) return;
+    const int row = m_simulationTable->rowCount();
+    m_simulationTable->insertRow(row);
+    const QStringList values{
+        record.value(QStringLiteral("deviceId")).toString(QStringLiteral("0")),
+        record.value(QStringLiteral("segment")).toString(QStringLiteral("LW")),
+        record.value(QStringLiteral("address")).toString(),
+        record.value(QStringLiteral("dataType")).toString(QStringLiteral("INT16")),
+        record.value(QStringLiteral("mode")).toString(QStringLiteral("cycleBidirectional")),
+        record.value(QStringLiteral("defaultValue")).toVariant().toString(),
+        record.value(QStringLiteral("min")).toVariant().toString(),
+        record.value(QStringLiteral("max")).toVariant().toString(),
+        QString::number(record.value(QStringLiteral("freq")).toInt(1000))};
+    for (int column = 0; column < values.size(); ++column) {
+        if (column == 4) {
+            auto *combo = new QComboBox(m_simulationTable);
+            const QList<QPair<QString, QString>> modes{
+                {trs("Fixed Value"), QStringLiteral("static")},
+                {record.value(QStringLiteral("simType")).toString() == QStringLiteral("float")
+                     ? trs("Random Float") : trs("Random Integer"),
+                 record.value(QStringLiteral("simType")).toString() == QStringLiteral("float")
+                     ? QStringLiteral("randomFloat") : QStringLiteral("randomInteger")},
+                {trs("Bidirectional Cycle"), QStringLiteral("cycleBidirectional")},
+                {trs("Increase to Maximum"), QStringLiteral("autoIncrease")},
+                {trs("Decrease to Minimum"), QStringLiteral("autoDecrease")},
+                {trs("Custom Range Cycle"), QStringLiteral("cycleCustom")},
+                {trs("Periodic Increase"), QStringLiteral("periodicIncrease")},
+                {trs("Periodic Decrease"), QStringLiteral("periodicDecrease")}};
+            for (const auto &mode : modes) combo->addItem(mode.first, mode.second);
+            const int index = combo->findData(values.at(column));
+            combo->setCurrentIndex(index < 0 ? 0 : index);
+            m_simulationTable->setCellWidget(row, column, combo);
+        } else {
+            auto *item = new QTableWidgetItem(values.at(column));
+            if (column <= 3) {
+                item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+            }
+            m_simulationTable->setItem(row, column, item);
+        }
+    }
+}
+
+void SiteSettingsDialog::filterSimulationRows(const QString &deviceId)
+{
+    if (m_simulationTable == nullptr) return;
+    for (int row = 0; row < m_simulationTable->rowCount(); ++row) {
+        const QTableWidgetItem *deviceItem = m_simulationTable->item(row, 0);
+        const QString rowDeviceId = deviceItem == nullptr ? QString() : deviceItem->text();
+        m_simulationTable->setRowHidden(
+            row, deviceId.isEmpty() || rowDeviceId.compare(deviceId, Qt::CaseInsensitive) != 0);
+    }
+}
+
+bool SiteSettingsDialog::loadSimulationRows(QString *errorMessage)
+{
+    if (m_simulationTable == nullptr || m_projectDocument == nullptr) return true;
+    const QString projectPath = m_projectDocument->sourceProjectDataPath().isEmpty()
+        ? m_projectDocument->projectFilePath()
+        : m_projectDocument->sourceProjectDataPath();
+    QJsonArray configuredRecords = m_projectDocument->collectInfoSimulations();
+    if (QFileInfo::exists(SimulationConfigStorage::filePath(projectPath))
+        && !SimulationConfigStorage::load(projectPath, &configuredRecords, errorMessage)) {
+        return false;
+    }
+    const auto recordKey = [](const QString &deviceId, const QString &segment,
+                              const QString &address) {
+        return deviceId.trimmed().toUpper() + QLatin1Char('|')
+            + segment.trimmed().toUpper() + QLatin1Char('|')
+            + address.trimmed().toUpper();
+    };
+    QMap<QString, QJsonObject> configuredByAddress;
+    for (const QJsonValue &value : configuredRecords) {
+        if (!value.isObject()) continue;
+        const QJsonObject object = value.toObject();
+        configuredByAddress.insert(recordKey(
+            object.value(QStringLiteral("deviceId")).toString(QStringLiteral("0")),
+            object.value(QStringLiteral("segment")).toString(),
+            object.value(QStringLiteral("address")).toString()), object);
+    }
+
+    struct DeviceEntry { QString id; QString label; };
+    QList<DeviceEntry> devices{{QStringLiteral("0"), trs("Local HMI")}};
+    QSet<QString> knownDeviceIds{QStringLiteral("0")};
+    AcquisitionDocument *acquisition = m_projectDocument->acquisitionDocument();
+    if (acquisition != nullptr) {
+        for (AcquisitionLocation *location : acquisition->locations()) {
+            if (location == nullptr) continue;
+            for (DeviceDefinition *device : location->devices()) {
+                if (device == nullptr || device->deviceId().trimmed().isEmpty()) continue;
+                const QString id = device->deviceId().trimmed();
+                if (knownDeviceIds.contains(id.toUpper())) continue;
+                knownDeviceIds.insert(id.toUpper());
+                QString label = device->displayName().trimmed();
+                if (label.isEmpty()) label = id;
+                if (label.compare(id, Qt::CaseInsensitive) != 0) {
+                    label += QStringLiteral(" (") + id + QLatin1Char(')');
+                }
+                devices.push_back({id, label});
+            }
+        }
+    }
+
+    m_projectDocument->rebuildAddressUsageIndex();
+    QJsonArray records;
+    QMap<QString, int> addressCounts;
+    QSet<QString> seen;
+    for (const DeviceEntry &device : devices) {
+        for (const AddressUsageRecord &usage :
+             m_projectDocument->addressCatalogRecordsForDevice(device.id)) {
+            const QString address = usage.address.trimmed().toUpper();
+            const QString segment = usage.segment.trimmed().toUpper();
+            const QString key = recordKey(device.id, segment, address);
+            if (address.isEmpty() || seen.contains(key)) continue;
+            seen.insert(key);
+            const QString type = usage.dataType.trimmed().isEmpty()
+                ? QStringLiteral("INT16") : usage.dataType.trimmed().toUpper();
+            const bool booleanType = type == QStringLiteral("BOOL")
+                || segment.contains(QStringLiteral("BIT"), Qt::CaseInsensitive)
+                || segment == QStringLiteral("LB");
+            QJsonObject record = configuredByAddress.value(key);
+            record.insert(QStringLiteral("deviceId"), device.id);
+            record.insert(QStringLiteral("segment"), segment);
+            record.insert(QStringLiteral("address"), address);
+            record.insert(QStringLiteral("dataType"), type);
+            if (!record.contains(QStringLiteral("simType"))) {
+                const bool floatingType = type.contains(QStringLiteral("FLOAT"))
+                    || type.contains(QStringLiteral("DOUBLE"))
+                    || type.contains(QStringLiteral("REAL"));
+                record.insert(QStringLiteral("simType"), floatingType
+                    ? QStringLiteral("float") : QStringLiteral("integer"));
+            }
+            if (!record.contains(QStringLiteral("defaultValue")))
+                record.insert(QStringLiteral("defaultValue"), QStringLiteral("0"));
+            if (!record.contains(QStringLiteral("min")))
+                record.insert(QStringLiteral("min"), QStringLiteral("0"));
+            if (!record.contains(QStringLiteral("max")))
+                record.insert(QStringLiteral("max"), booleanType ? QStringLiteral("1") : QStringLiteral("100"));
+            if (!record.contains(QStringLiteral("freq"))) record.insert(QStringLiteral("freq"), 1000);
+            if (!record.contains(QStringLiteral("mode")))
+                record.insert(QStringLiteral("mode"), QStringLiteral("static"));
+            records.append(record);
+            addressCounts[device.id] += 1;
+        }
+    }
+
+    m_simulationDeviceTree->clear();
+    for (const DeviceEntry &device : devices) {
+        auto *item = new QTreeWidgetItem(m_simulationDeviceTree);
+        item->setText(0, device.label + QStringLiteral(" (")
+                         + QString::number(addressCounts.value(device.id)) + QLatin1Char(')'));
+        item->setData(0, Qt::UserRole, device.id);
+    }
+    m_simulationTable->setRowCount(0);
+    for (const QJsonValue &value : records) {
+        if (value.isObject()) addSimulationRow(value.toObject());
+    }
+    if (m_simulationDeviceTree->topLevelItemCount() > 0) {
+        m_simulationDeviceTree->setCurrentItem(m_simulationDeviceTree->topLevelItem(0));
+    }
+    return true;
+}
+
+bool SiteSettingsDialog::saveSimulationRows(QString *errorMessage)
+{
+    if (m_simulationTable == nullptr || m_projectDocument == nullptr) return true;
+    QJsonArray records;
+    for (int row = 0; row < m_simulationTable->rowCount(); ++row) {
+        const auto text = [this, row](int column) {
+            if (QComboBox *combo = qobject_cast<QComboBox *>(
+                    m_simulationTable->cellWidget(row, column))) {
+                return combo->currentData().toString().trimmed();
+            }
+            QTableWidgetItem *item = m_simulationTable->item(row, column);
+            return item == nullptr ? QString() : item->text().trimmed();
+        };
+        const QString address = text(2);
+        if (address.isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Simulation row %1 requires an address.").arg(row + 1);
+            }
+            return false;
+        }
+        bool intervalOk = false;
+        const int interval = text(8).toInt(&intervalOk);
+        if (!intervalOk || interval <= 0) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Simulation row %1 requires an interval greater than 0.").arg(row + 1);
+            }
+            return false;
+        }
+        const QString dataType = text(3).toUpper();
+        const QString simType = dataType.contains(QStringLiteral("FLOAT"))
+            || dataType.contains(QStringLiteral("DOUBLE"))
+            ? QStringLiteral("float")
+            : dataType.contains(QStringLiteral("STRING"))
+                ? QStringLiteral("string") : QStringLiteral("integer");
+        records.append(QJsonObject{
+            {QStringLiteral("deviceId"), text(0).isEmpty() ? QStringLiteral("0") : text(0)},
+            {QStringLiteral("segment"), text(1).toUpper()},
+            {QStringLiteral("address"), address.toUpper()},
+            {QStringLiteral("dataType"), dataType},
+            {QStringLiteral("simType"), simType},
+            {QStringLiteral("defaultValue"), text(5)},
+            {QStringLiteral("min"), text(6)},
+            {QStringLiteral("max"), text(7)},
+            {QStringLiteral("floatSize"), 2},
+            {QStringLiteral("charSize"), 32},
+            {QStringLiteral("freq"), interval},
+            {QStringLiteral("mode"), text(4).isEmpty()
+                ? QStringLiteral("static") : text(4)}
+        });
+    }
+    const QString projectPath = m_projectDocument->sourceProjectDataPath().isEmpty()
+        ? m_projectDocument->projectFilePath()
+        : m_projectDocument->sourceProjectDataPath();
+    if (!SimulationConfigStorage::save(projectPath, records, errorMessage)) return false;
+    m_projectDocument->setCollectInfoSimulations(records);
+    return true;
+}
+
+bool SiteSettingsDialog::saveSimulationSettings()
+{
+    QString errorMessage;
+    if (!saveSimulationRows(&errorMessage)) {
+        QMessageBox::warning(this, windowTitle(), errorMessage);
+        return false;
+    }
+    emit projectPersistRequested();
+    return true;
+}
+
+bool SiteSettingsDialog::loadSettings()
+{
+    SiteSettingsValueMap settings;
+    QString errorMessage;
+    if (!m_repository.load(&settings, &errorMessage)) {
+        QMessageBox::warning(this, dialogTitle(), errorMessage);
+        return false;
+    }
+    applySettings(settings);
+    if (!m_repository.loadModbusMappings(&m_modbusMappings, &errorMessage)) {
+        QMessageBox::warning(this, dialogTitle(), errorMessage);
+        return false;
+    }
+    return true;
+}
+
+bool SiteSettingsDialog::saveSettings()
+{
+    SiteSettingsValueMap settings = collectSettings();
+
+    QString validationError;
+    if (!validateSettings(settings, &validationError)
+        || !collectProjectPassword(&settings, &validationError)) {
+        QMessageBox::warning(this, dialogTitle(), validationError);
+        return false;
+    }
+
+    QString errorMessage;
+    auto references=m_projectDocument?m_projectDocument->commonFunctions():QJsonArray();
+    const QString startupFunction=settings.value(QStringLiteral("sys_startup_macro_command"));
+    bool referenced=false;
+    for (const auto &value : references)
+        if (value.toObject().value(QStringLiteral("functions")).toArray().contains(startupFunction)) referenced=true;
+    if ((!referenced || m_startupFunctionSelected) && m_startupFunctionScripts.contains(startupFunction)) {
+        const auto script=m_startupFunctionScripts.value(startupFunction);
+        int existing=-1;
+        for (int i=0;i<references.size();++i) {
+            const auto other=references.at(i).toObject();
+            const QString sourceId=script.value(QStringLiteral("sourceId")).toString();
+            if ((!sourceId.isEmpty() && other.value(QStringLiteral("sourceId")).toString()==sourceId)
+                || other.value(QStringLiteral("moduleCode")).toString().compare(script.value(QStringLiteral("moduleCode")).toString(),Qt::CaseInsensitive)==0) {
+                existing=i; break;
+            }
+        }
+        if (existing>=0) {
+            const auto previous=references.at(existing).toObject();
+            if (previous.value(QStringLiteral("luaSource"))!=script.value(QStringLiteral("luaSource"))
+                || previous.value(QStringLiteral("functions"))!=script.value(QStringLiteral("functions"))
+                || previous.value(QStringLiteral("moduleCode"))!=script.value(QStringLiteral("moduleCode"))) {
+                if (QMessageBox::question(this,trs("Function Library"),trs("Replace the current project reference?"),
+                    QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return false;
+                references.replace(existing,script);
+            }
+        } else references.append(script);
+    }
+    if (!CommonFunctionModels::validate(references,&errorMessage)) {
+        QMessageBox::warning(this,dialogTitle(),errorMessage); return false;
+    }
+    if (!m_repository.save(settings, m_modbusMappings, &errorMessage)) {
+        QMessageBox::warning(this, dialogTitle(), errorMessage);
+        return false;
+    }
+    m_loadedSettings = settings;
+    if (m_projectPassword != nullptr) {
+        m_projectPassword->clear();
+        m_projectPasswordConfirmation->clear();
+        const QString placeholder = settings.value(ProjectPassword::settingKey()).isEmpty()
+            ? QString() : trs("Leave blank to keep password");
+        m_projectPassword->setPlaceholderText(placeholder);
+        m_projectPasswordConfirmation->setPlaceholderText(placeholder);
+    }
+    if (m_projectDocument) m_projectDocument->setCommonFunctions(references);
+    m_startupFunctionSelected=false;
+    emit projectPersistRequested();
+    return true;
+}
+
+bool SiteSettingsDialog::collectProjectPassword(SiteSettingsValueMap *settings, QString *errorMessage) const
+{
+    if (m_projectPasswordEnabled == nullptr) return true;
+    if (!m_projectPasswordEnabled->isChecked()) {
+        settings->insert(ProjectPassword::settingKey(), QString());
+        return true;
+    }
+    const QString password = m_projectPassword->text();
+    const QString confirmation = m_projectPasswordConfirmation->text();
+    if (password.isEmpty() && confirmation.isEmpty()
+        && ProjectPassword::parse(m_loadedSettings.value(ProjectPassword::settingKey()), nullptr, nullptr)) return true;
+    if (password.isEmpty()) {
+        *errorMessage = trs("Enter a project password.");
+        return false;
+    }
+    if (password != confirmation) {
+        *errorMessage = trs("The two passwords do not match.");
+        return false;
+    }
+    const QString record = ProjectPassword::create(password);
+    if (record.isEmpty()) {
+        *errorMessage = trs("Unable to set the project password.");
+        return false;
+    }
+    settings->insert(ProjectPassword::settingKey(), record);
+    return true;
+}
+
+bool SiteSettingsDialog::validateSettings(const SiteSettingsValueMap &settings, QString *errorMessage) const
+{
+    const QString projectVersion = settings.value(QStringLiteral("project_version")).trimmed();
+    if (projectVersion.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("%1 is required.").arg(trs("Project Version"));
+        }
+        return false;
+    }
+
+    const QString siteId = settings.value(QStringLiteral("dc_loc_id")).trimmed();
+    if (siteId.isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("%1 is required.").arg(trs("Site ID"));
+        }
+        return false;
+    }
+
+    const QString currentLanguage = settings.value(QStringLiteral("current_lang"));
+    if (!isSupportedProjectLanguage(currentLanguage)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Current Language must be one of the configured project languages.");
+        }
+        return false;
+    }
+
+    const QString authMode =
+        canonicalSiteSettingValue(QStringLiteral("auth_mode"), settings.value(QStringLiteral("auth_mode")));
+    if (authMode != siteSettingAuthModeCard() && authMode != siteSettingAuthModePassword()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Auth Mode must be card login or user login.");
+        }
+        return false;
+    }
+
+    const QString centerPort = settings.value(QStringLiteral("cent_port")).trimmed();
+    if (!centerPort.isEmpty()) {
+        bool ok = false;
+        const int port = centerPort.toInt(&ok);
+        if (!ok || port < 1 || port > 65535) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Center Port must be between 1 and 65535.");
+            }
+            return false;
+        }
+    }
+
+    const bool dataStorageEnabled = settings.value(QStringLiteral("data_storage_enabled")) == QStringLiteral("1");
+    if (dataStorageEnabled) {
+        const QString saveDirectory = settings.value(QStringLiteral("data_save_directory")).trimmed();
+        if (saveDirectory.isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Save Directory is required.");
+            }
+            return false;
+        }
+        const QFileInfo saveDirectoryInfo(saveDirectory);
+        if (saveDirectoryInfo.exists() && !saveDirectoryInfo.isDir()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Save Directory must be a directory.");
+            }
+            return false;
+        }
+    }
+
+    const auto validateIntegerSetting = [&settings, errorMessage](const QString &setName,
+                                                                   int minimum,
+                                                                   int maximum,
+                                                                   const QString &label) {
+        bool ok = false;
+        const int value = settings.value(setName).trimmed().toInt(&ok);
+        if (ok && value >= minimum && value <= maximum) {
+            return true;
+        }
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("%1 must be between %2 and %3.").arg(label).arg(minimum).arg(maximum);
+        }
+        return false;
+    };
+    if ((dataStorageEnabled
+         && (!validateIntegerSetting(QStringLiteral("data_retention_days"), 1, 3650,
+                                     trs("Retention Days"))
+             || !validateIntegerSetting(QStringLiteral("data_storage_commit_seconds"), 1, 60,
+                                        trs("Commit Interval"))
+             || !validateIntegerSetting(QStringLiteral("data_min_free_disk_percent"), 1, 75,
+                                        trs("Minimum Free Disk"))))
+        || !validateIntegerSetting(QStringLiteral("hmi_station_id"), 0, 254,
+                                   trs("HMI Station"))
+        || !validateIntegerSetting(QStringLiteral("ntp_interval_sec"), 3600, 86400,
+                                   trs("Sync Interval"))
+        || !validateIntegerSetting(QStringLiteral("hmi_modbus_tcp_port"), 1, 65535,
+                                   trs("MODBUS Server Port"))
+        || !validateIntegerSetting(QStringLiteral("modbus_server_station_id"), 1, 247,
+                                   trs("Station Number"))
+        || !validateIntegerSetting(QStringLiteral("modbus_server_max_connections"), 1, 64,
+                                   trs("Maximum Connections"))
+        || !validateIntegerSetting(QStringLiteral("hmi_communication_delay_seconds"), 1, 120,
+                                   trs("Communication Delay"))
+        || !validateIntegerSetting(QStringLiteral("sys_screensaver_timeout_minutes"), 1, 1440,
+                                   trs("Screen Saver Timeout"))
+        || !validateIntegerSetting(QStringLiteral("sys_auto_logout_timeout_minutes"), 1, 254,
+                                   trs("Auto Logout Timeout"))
+        || !validateIntegerSetting(QStringLiteral("virtual_serial_tcp_port"), 2000, 2100,
+                                   trs("Port"))) {
+        return false;
+    }
+
+    if (settings.value(QStringLiteral("ntp_enabled")) == QStringLiteral("1")
+        && settings.value(QStringLiteral("ntp_server_address")).trimmed().isEmpty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("NTP Server is required.");
+        }
+        return false;
+    }
+    const QString configuredTimeZone =
+        settings.value(QStringLiteral("timezone_name")).trimmed();
+    if (!QTimeZone(configuredTimeZone.toUtf8()).isValid()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = trs("Select a valid time zone.");
+        }
+        return false;
+    }
+
+    if (settings.value(QStringLiteral("page_printer_enabled")) == QStringLiteral("1")) {
+        if (!validateIntegerSetting(QStringLiteral("page_printer_margin_mm"), 0, 50,
+                                    trs("Margin"))) {
+            return false;
+        }
+        if (settings.value(QStringLiteral("page_printer_paper")) == QStringLiteral("custom")
+            && (!validateIntegerSetting(QStringLiteral("page_printer_custom_width_mm"),
+                                        10, 2000, trs("Custom Width"))
+                || !validateIntegerSetting(QStringLiteral("page_printer_custom_height_mm"),
+                                           10, 2000, trs("Custom Height")))) {
+            return false;
+        }
+    }
+    if (settings.value(QStringLiteral("barcode_printer_enabled")) == QStringLiteral("1")
+        && (settings.value(QStringLiteral("barcode_printer_endpoint")).trimmed().isEmpty()
+            || !validateIntegerSetting(QStringLiteral("barcode_printer_width_mm"), 1, 300,
+                                       trs("Label Width"))
+            || !validateIntegerSetting(QStringLiteral("barcode_printer_height_mm"), 1, 1000,
+                                       trs("Label Height"))
+            || (settings.value(QStringLiteral("barcode_printer_transport"))
+                    == QStringLiteral("tcp9100")
+                && !validateIntegerSetting(QStringLiteral("barcode_printer_port"), 1, 65535,
+                                           trs("TCP Port"))))) {
+        if (errorMessage != nullptr && errorMessage->isEmpty()) {
+            *errorMessage = trs("Barcode printer endpoint is required.");
+        }
+        return false;
+    }
+    if (settings.value(QStringLiteral("barcode_printer_enabled")) == QStringLiteral("1")) {
+        const qint64 dpi = settings.value(QStringLiteral("barcode_printer_dpi")).toLongLong();
+        const qint64 widthMm =
+            settings.value(QStringLiteral("barcode_printer_width_mm")).toLongLong();
+        const qint64 heightMm =
+            settings.value(QStringLiteral("barcode_printer_height_mm")).toLongLong();
+        const qint64 widthDots = qRound64(qreal(widthMm) * qreal(dpi) / 25.4);
+        const qint64 heightDots = qRound64(qreal(heightMm) * qreal(dpi) / 25.4);
+        if (widthDots * heightDots > 64LL * 1024LL * 1024LL) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("The configured label size and resolution are too large.");
+            }
+            return false;
+        }
+    }
+
+    if (settings.value(QStringLiteral("remote_db_enabled")) == QStringLiteral("1")) {
+        if (settings.value(QStringLiteral("remote_db_server")).trimmed().isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Remote Database Server is required.");
+            }
+            return false;
+        }
+        if (settings.value(QStringLiteral("remote_db_collection_report_enabled"))
+                == QStringLiteral("1")
+            && settings.value(QStringLiteral("remote_db_single_machine_mode"))
+                != QStringLiteral("1")
+            && settings.value(QStringLiteral("remote_db_api_key")).trimmed().isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs(
+                    "Remote Database API_KEY is required when acquisition reporting is enabled.");
+            }
+            return false;
+        }
+        if (!validateIntegerSetting(QStringLiteral("remote_db_port"), 1, 65535,
+                                    trs("Remote Database Port"))) {
+            return false;
+        }
+    }
+
+    if (settings.value(QStringLiteral("external_http_enabled")) == QStringLiteral("1")) {
+        const QUrl serverUrl(settings.value(QStringLiteral("external_http_base_url")).trimmed());
+        if (!serverUrl.isValid()
+            || (serverUrl.scheme().compare(QStringLiteral("http"), Qt::CaseInsensitive) != 0
+                && serverUrl.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0)
+            || serverUrl.host().trimmed().isEmpty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Server URL must be a valid HTTP or HTTPS URL.");
+            }
+            return false;
+        }
+        if (!validateIntegerSetting(QStringLiteral("external_http_port"), 1, 65535,
+                                    trs("Port"))
+            || !validateIntegerSetting(QStringLiteral("external_http_timeout_ms"), 100, 600000,
+                                       trs("Timeout"))) {
+            return false;
+        }
+        const QString defaultPath =
+            settings.value(QStringLiteral("external_http_default_path")).trimmed();
+        if (defaultPath.isEmpty() || !defaultPath.startsWith(QLatin1Char('/'))) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Default Path must start with /.");
+            }
+            return false;
+        }
+        if (!validHttpStatusCodeList(
+                settings.value(QStringLiteral("external_http_success_codes")).trimmed())) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("HTTP Success Codes must contain status codes or ranges such as 200-299.");
+            }
+            return false;
+        }
+        const QString httpAuthMode =
+            settings.value(QStringLiteral("external_http_auth_mode")).trimmed();
+        const QStringList authModes = {
+            QStringLiteral("none"), QStringLiteral("basic"), QStringLiteral("bearer"),
+            QStringLiteral("apiKey"), QStringLiteral("session")
+        };
+        if (!authModes.contains(httpAuthMode)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("Select a valid HTTP authentication method.");
+            }
+            return false;
+        }
+        const auto requireSetting = [&settings, errorMessage](const QString &setName,
+                                                               const QString &label) {
+            if (!settings.value(setName).trimmed().isEmpty()) {
+                return true;
+            }
+            if (errorMessage != nullptr) {
+                *errorMessage = trs("%1 is required.").arg(label);
+            }
+            return false;
+        };
+        if ((httpAuthMode == QStringLiteral("basic")
+             && (!requireSetting(QStringLiteral("external_http_username"), trs("User Name"))
+                 || !requireSetting(QStringLiteral("external_http_password"), trs("Password"))))
+            || (httpAuthMode == QStringLiteral("bearer")
+                && !requireSetting(QStringLiteral("external_http_token"), trs("Token")))
+            || (httpAuthMode == QStringLiteral("apiKey")
+                && (!requireSetting(QStringLiteral("external_http_api_key_name"), trs("API Key Header"))
+                    || !requireSetting(QStringLiteral("external_http_api_key_value"), trs("API Key"))))) {
+            return false;
+        }
+        if (httpAuthMode == QStringLiteral("session")) {
+            const QString loginPath =
+                settings.value(QStringLiteral("external_http_login_path")).trimmed();
+            if (!requireSetting(QStringLiteral("external_http_username"), trs("User Name"))
+                || !requireSetting(QStringLiteral("external_http_password"), trs("Password"))
+                || loginPath.isEmpty() || !loginPath.startsWith(QLatin1Char('/'))
+                || !requireSetting(QStringLiteral("external_http_session_token_path"), trs("Token Field"))
+                || !requireSetting(QStringLiteral("external_http_session_header"), trs("Session Header"))
+                || !validateIntegerSetting(
+                    QStringLiteral("external_http_session_duration_minutes"), 1, 10080,
+                    trs("Session Duration"))) {
+                if (errorMessage != nullptr && errorMessage->isEmpty()) {
+                    *errorMessage = trs("Login Path must start with /.");
+                }
+                return false;
+            }
+        }
+    }
+
+    return true;
+}

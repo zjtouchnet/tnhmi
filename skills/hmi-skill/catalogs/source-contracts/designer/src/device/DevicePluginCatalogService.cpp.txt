@@ -1,0 +1,1485 @@
+#include "device/DevicePluginCatalogService.h"
+#include "device/S7DbAddressUtils.h"
+
+#include "document/BindingAccessMode.h"
+
+#include <QCryptographicHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+#include "../../../dc_serv/dc_tn_v2/tndas_interface.h"
+#include "common/TranslationManager.h"
+#include "document/DeviceDefinition.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFileInfoList>
+#include <QSaveFile>
+#include <QtNetwork/QHostAddress>
+#include <QDebug>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QRegularExpression>
+#include <QSet>
+
+#include <algorithm>
+
+namespace {
+
+struct CachedPluginCatalog
+{
+    QString directoryPath;
+    QStringList fingerprints;
+    QVector<DevicePluginCatalogEntry> entries;
+};
+
+struct CachedPluginMetadata
+{
+    QString fileName;
+    QString driverName;
+    QString metaJson;
+};
+
+constexpr char kPersistentCatalogSchema[] = "tn-hmi-device-plugin-cache-v1";
+
+CachedPluginCatalog &catalogCache()
+{
+    static CachedPluginCatalog cache;
+    return cache;
+}
+
+QString &pluginDirectoryOverride()
+{
+    static QString path;
+    return path;
+}
+
+QMutex &catalogCacheMutex()
+{
+    // The catalog is used by project-reload, address refresh and background
+    // tool paths. Its QVector payload must never be copied while another path
+    // is refreshing the static cache.
+    static QMutex mutex;
+    return mutex;
+}
+
+quint64 &catalogCacheRevisionValue()
+{
+    static quint64 revision = 1;
+    return revision;
+}
+
+QString defaultPluginDirectory()
+{
+    if (!pluginDirectoryOverride().isEmpty()) return pluginDirectoryOverride();
+    return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("dc"));
+}
+
+QString persistentCatalogCachePath()
+{
+    return QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("ini/device_plugin_catalog_v1.json"));
+}
+
+constexpr char kAddressGrammarVersion[] = "dc-address-grammar-v2";
+
+struct ParsedAddressRange
+{
+    QString kind;
+    QString separator;
+    QString prefix;
+    QString s7Area;
+    int radix = 10;
+    QVector<qulonglong> start;
+    QVector<qulonglong> end;
+    bool machineValidated = false;
+    QString reason;
+};
+
+bool parseCandidateAddress(const QString &text, const ParsedAddressRange &range,
+                           QVector<qulonglong> *components);
+
+bool containsHexDigit(const QString &text)
+{
+    return text.contains(QRegularExpression(QStringLiteral("[A-Fa-f]")));
+}
+
+bool parseNumberToken(const QString &text, int radix, qulonglong *value)
+{
+    if (value == nullptr) return false;
+    QString token = text.trimmed();
+    int effectiveRadix = radix;
+    if (token.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)) {
+        token.remove(0, 2);
+        effectiveRadix = 16;
+    }
+    if (token.isEmpty()) return false;
+    bool ok = false;
+    *value = token.toULongLong(&ok, effectiveRadix);
+    return ok;
+}
+
+bool parseNumberTuple(const QString &text, const QString &separator, int radix,
+                      QVector<qulonglong> *components)
+{
+    if (components == nullptr) return false;
+    components->clear();
+    const QStringList tokens = separator.isEmpty()
+        ? QStringList{text.trimmed()}
+        : text.trimmed().split(separator, Qt::KeepEmptyParts);
+    if (tokens.isEmpty()) return false;
+    for (const QString &token : tokens) {
+        qulonglong value = 0;
+        if (!parseNumberToken(token, radix, &value)) {
+            components->clear();
+            return false;
+        }
+        components->push_back(value);
+    }
+    return true;
+}
+
+int compareTuple(const QVector<qulonglong> &left,
+                 const QVector<qulonglong> &right)
+{
+    const int count = qMin(left.size(), right.size());
+    for (int index = 0; index < count; ++index) {
+        if (left.at(index) < right.at(index)) return -1;
+        if (left.at(index) > right.at(index)) return 1;
+    }
+    if (left.size() < right.size()) return -1;
+    if (left.size() > right.size()) return 1;
+    return 0;
+}
+
+bool addressWithinRange(const QVector<qulonglong> &address,
+                        const ParsedAddressRange &range)
+{
+    if (address.size() != range.start.size()
+        || address.size() != range.end.size()) return false;
+    if (range.kind != QStringLiteral("s7_db_range")
+        && range.kind != QStringLiteral("s7_db_tuple_range")) {
+        return compareTuple(address, range.start) >= 0
+            && compareTuple(address, range.end) <= 0;
+    }
+    // S7 DB bounds describe independent DB-number, byte-offset and optional
+    // bit coordinates.  Lexicographic comparison would incorrectly accept
+    // DB1.DBW99999 merely because DB1 is below the maximum DB number.
+    for (int index = 0; index < address.size(); ++index) {
+        if (address.at(index) < range.start.at(index)
+            || address.at(index) > range.end.at(index)) return false;
+    }
+    return true;
+}
+
+bool parseS7DbAddress(const QString &text, QString *area,
+                      QVector<qulonglong> *components)
+{
+    static const QRegularExpression expression(QStringLiteral(
+        R"(^DB(\d+)\.DB([XBWDLS])(\d+)(?:\.(\d+))?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = expression.match(text.trimmed());
+    if (!match.hasMatch() || components == nullptr) return false;
+    bool dbOk = false;
+    bool offsetOk = false;
+    const qulonglong db = match.captured(1).toULongLong(&dbOk);
+    const qulonglong offset = match.captured(3).toULongLong(&offsetOk);
+    if (!dbOk || !offsetOk) return false;
+    components->clear();
+    components->push_back(db);
+    components->push_back(offset);
+    if (!match.captured(4).isEmpty()) {
+        bool bitOk = false;
+        const qulonglong bit = match.captured(4).toULongLong(&bitOk);
+        if (!bitOk) return false;
+        components->push_back(bit);
+    }
+    if (area != nullptr) *area = match.captured(2).toUpper();
+    return true;
+}
+
+ParsedAddressRange inferAddressRange(const DevicePluginSegmentDefinition &segment)
+{
+    ParsedAddressRange range;
+    const QString startText = segment.startAddress.trimmed();
+    const QString endText = segment.endAddress.trimmed();
+    if (startText.isEmpty() || endText.isEmpty()) {
+        range.kind = QStringLiteral("freeform");
+        range.reason = QStringLiteral("The plugin publishes no machine-verifiable address bounds.");
+        return range;
+    }
+
+    QString startArea;
+    QString endArea;
+    if (parseS7DbAddress(startText, &startArea, &range.start)
+        && parseS7DbAddress(endText, &endArea, &range.end)) {
+        range.kind = QStringLiteral("s7_db_range");
+        range.s7Area = startArea;
+        if (startArea != endArea || range.start.size() != range.end.size()
+            || compareTuple(range.start, range.end) > 0) {
+            range.reason = QStringLiteral("The published S7 DB bounds use incompatible shapes or reversed limits.");
+            return range;
+        }
+        bool dotOk = false;
+        const int dotRange = segment.dotRange.trimmed().toInt(&dotOk);
+        if (range.start.size() == 3
+            && (!dotOk || dotRange < 1
+                || range.end.constLast() >= static_cast<qulonglong>(dotRange))) {
+            range.reason = QStringLiteral("The published S7 DB bit bound is inconsistent with dotRange.");
+            return range;
+        }
+        range.machineValidated = true;
+        return range;
+    }
+
+    QString separator;
+    if (startText.contains(QLatin1Char(':')) || endText.contains(QLatin1Char(':')))
+        separator = QStringLiteral(":");
+    else if (startText.contains(QLatin1Char('.')) || endText.contains(QLatin1Char('.')))
+        separator = QStringLiteral(".");
+
+    const QRegularExpression prefixed(QStringLiteral(R"(^([A-Za-z_]+)([0-9][0-9A-Fa-f]*)$)"));
+    const QRegularExpressionMatch startPrefix = prefixed.match(startText);
+    const QRegularExpressionMatch endPrefix = prefixed.match(endText);
+    QString numericStart = startText;
+    QString numericEnd = endText;
+    if (separator.isEmpty() && startPrefix.hasMatch() && endPrefix.hasMatch()) {
+        if (startPrefix.captured(1).compare(endPrefix.captured(1), Qt::CaseInsensitive) != 0) {
+            range.kind = QStringLiteral("symbolic_or_prefixed");
+            range.reason = QStringLiteral("The published range changes symbolic prefix and has no explicit grammar.");
+            return range;
+        }
+        range.prefix = startPrefix.captured(1).toUpper();
+        numericStart = startPrefix.captured(2);
+        numericEnd = endPrefix.captured(2);
+        range.kind = QStringLiteral("prefixed_numeric_range");
+    } else {
+        range.kind = separator.isEmpty()
+            ? QStringLiteral("numeric_range") : QStringLiteral("numeric_tuple_range");
+    }
+
+    range.radix = containsHexDigit(numericStart) || containsHexDigit(numericEnd)
+        || numericStart.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)
+        || numericEnd.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)
+        ? 16 : 10;
+    range.separator = separator;
+    if (!parseNumberTuple(numericStart, separator, range.radix, &range.start)
+        || !parseNumberTuple(numericEnd, separator, range.radix, &range.end)) {
+        range.kind = QStringLiteral("unpublished_grammar");
+        range.reason = QStringLiteral("The published bounds are symbolic or placeholders and have no explicit grammar.");
+        return range;
+    }
+    if (range.start.size() != range.end.size()
+        || compareTuple(range.start, range.end) > 0) {
+        range.reason = QStringLiteral("The published address bounds use incompatible shapes or reversed limits.");
+        return range;
+    }
+    bool dotOk = false;
+    const int dotRange = segment.dotRange.trimmed().toInt(&dotOk);
+    if (dotOk && dotRange > 0 && range.start.size() > 1
+        && range.end.constLast() >= static_cast<qulonglong>(dotRange)) {
+        range.reason = QStringLiteral("The published final component exceeds dotRange; explicit plugin grammar is required.");
+        return range;
+    }
+    range.machineValidated = true;
+    return range;
+}
+
+bool parseExplicitNumericTupleRange(const DevicePluginSegmentDefinition &segment,
+                                    ParsedAddressRange *range)
+{
+    if (range == nullptr || segment.addressGrammarKind != QStringLiteral("numeric_tuple"))
+        return false;
+    bool radixOk = false;
+    const int radix = segment.addressGrammarOptions.value(QStringLiteral("radix"),
+                                                           QStringLiteral("10")).toInt(&radixOk);
+    const QString separator = segment.addressGrammarOptions.value(QStringLiteral("separator"));
+    const QStringList minTokens = segment.addressGrammarOptions
+        .value(QStringLiteral("componentMins")).split(QLatin1Char('|'), Qt::KeepEmptyParts);
+    const QStringList maxTokens = segment.addressGrammarOptions
+        .value(QStringLiteral("componentMaxs")).split(QLatin1Char('|'), Qt::KeepEmptyParts);
+    if (!radixOk || (radix != 8 && radix != 10 && radix != 16) || minTokens.isEmpty()
+        || minTokens.size() != maxTokens.size()) return false;
+    ParsedAddressRange parsed;
+    parsed.kind = QStringLiteral("numeric_tuple");
+    parsed.separator = separator;
+    parsed.prefix = segment.addressGrammarOptions.value(QStringLiteral("prefix"));
+    parsed.radix = radix;
+    for (int index = 0; index < minTokens.size(); ++index) {
+        qulonglong minimum = 0;
+        qulonglong maximum = 0;
+        if (!parseNumberToken(minTokens.at(index), radix, &minimum)
+            || !parseNumberToken(maxTokens.at(index), radix, &maximum)
+            || minimum > maximum) return false;
+        parsed.start.push_back(minimum);
+        parsed.end.push_back(maximum);
+    }
+    parsed.machineValidated = true;
+    *range = parsed;
+    return true;
+}
+
+bool explicitGrammarAllowsArray(const DevicePluginSegmentDefinition &segment)
+{
+    const QString value = segment.addressGrammarOptions
+        .value(QStringLiteral("allowArray"), QStringLiteral("false")).trimmed().toLower();
+    return value == QStringLiteral("true") || value == QStringLiteral("1");
+}
+
+bool validateExplicitAddress(const QString &address,
+                             const DevicePluginSegmentDefinition &segment,
+                             const QJsonObject &parameters,
+                             QString *diagnostic)
+{
+    bool minimumOk = false;
+    const int minimumLength = segment.addressGrammarOptions
+        .value(QStringLiteral("minLength"), QStringLiteral("0")).toInt(&minimumOk);
+    bool maximumOk = false;
+    const int maximumLength = segment.addressGrammarOptions
+        .value(QStringLiteral("maxLength"), QStringLiteral("128")).toInt(&maximumOk);
+    if (!minimumOk || !maximumOk || minimumLength < 0 || maximumLength < minimumLength
+        || address.size() < minimumLength || address.size() > maximumLength) {
+        if (diagnostic != nullptr)
+            *diagnostic = QStringLiteral("address length is outside explicit bounds %1..%2 for segment '%3'.")
+                .arg(minimumLength).arg(maximumLength).arg(segment.name);
+        return false;
+    }
+    const QString kind = segment.addressGrammarKind;
+    if (kind == QStringLiteral("regex")) {
+        const QRegularExpression expression(segment.addressGrammarExpression);
+        const QRegularExpressionMatch match = expression.match(address);
+        if (expression.isValid() && match.hasMatch()
+            && match.capturedStart() == 0 && match.capturedLength() == address.size()) return true;
+    } else if (kind == QStringLiteral("enum")) {
+        const QStringList values = segment.addressGrammarExpression.split(QLatin1Char('|'),
+                                                                          Qt::SkipEmptyParts);
+        if (values.contains(address, Qt::CaseInsensitive)) return true;
+    } else if (kind == QStringLiteral("numeric_tuple")) {
+        ParsedAddressRange range;
+        if (parseExplicitNumericTupleRange(segment, &range)) {
+            QVector<qulonglong> components;
+            if (parseCandidateAddress(address, range, &components)
+                && components.size() == range.start.size()
+                && compareTuple(components, range.start) >= 0
+                && compareTuple(components, range.end) <= 0) return true;
+        }
+    } else if (kind == QStringLiteral("numeric_by_parameter")) {
+        const QString parameterName = segment.addressGrammarOptions
+            .value(QStringLiteral("parameter"));
+        if (!parameters.contains(parameterName)) {
+            if (diagnostic != nullptr)
+                *diagnostic = QStringLiteral("explicit address grammar requires final plugin parameter '%1'.")
+                    .arg(parameterName);
+            return false;
+        }
+        const QString caseId = parameters.value(parameterName).toVariant().toString().trimmed();
+        const QString base = QStringLiteral("case.%1.").arg(caseId);
+        bool radixOk = false;
+        const int radix = segment.addressGrammarOptions.value(base + QStringLiteral("radix"))
+                              .toInt(&radixOk);
+        qulonglong minimum = 0;
+        qulonglong maximum = 0;
+        const QString minimumText = segment.addressGrammarOptions.value(base + QStringLiteral("min"));
+        const QString maximumText = segment.addressGrammarOptions.value(base + QStringLiteral("max"));
+        const QString prefix = segment.addressGrammarOptions.value(base + QStringLiteral("prefix"));
+        QString candidate = address;
+        if (!prefix.isEmpty()) {
+            if (!candidate.startsWith(prefix, Qt::CaseInsensitive)) radixOk = false;
+            else candidate.remove(0, prefix.size());
+        }
+        if (radixOk && parseNumberToken(minimumText, radix, &minimum)
+            && parseNumberToken(maximumText, radix, &maximum)) {
+            qulonglong value = 0;
+            if (parseNumberToken(candidate, radix, &value)
+                && value >= minimum && value <= maximum) return true;
+        }
+    }
+    if (diagnostic != nullptr)
+        *diagnostic = QStringLiteral("address '%1' does not match explicit %2 grammar for segment '%3'.")
+            .arg(address, kind, segment.name);
+    return false;
+}
+
+QJsonArray tupleJson(const QVector<qulonglong> &values)
+{
+    QJsonArray result;
+    for (qulonglong value : values) result.append(QString::number(value));
+    return result;
+}
+
+bool parseCandidateAddress(const QString &text, const ParsedAddressRange &range,
+                           QVector<qulonglong> *components)
+{
+    if (range.kind == QStringLiteral("s7_db_range")) {
+        QString area;
+        if (!parseS7DbAddress(text, &area, components)) return false;
+        return area == range.s7Area;
+    }
+    QString candidate = text.trimmed();
+    if (!range.prefix.isEmpty()) {
+        if (!candidate.startsWith(range.prefix, Qt::CaseInsensitive)) return false;
+        candidate.remove(0, range.prefix.size());
+    }
+    return parseNumberTuple(candidate, range.separator, range.radix, components);
+}
+
+QStringList pluginFingerprints(const QFileInfoList &files)
+{
+    QStringList fingerprints;
+    for (const QFileInfo &fileInfo : files) {
+        fingerprints.push_back(QStringLiteral("%1|%2|%3")
+                                   .arg(fileInfo.fileName(),
+                                        QString::number(fileInfo.size()),
+                                        QString::number(fileInfo.lastModified().toMSecsSinceEpoch())));
+    }
+    return fingerprints;
+}
+
+QString normalizedLookupKey(const QString &text)
+{
+    return text.trimmed().toLower();
+}
+
+QString driverBaseName(const QString &driverFile)
+{
+    return QFileInfo(driverFile.trimmed()).completeBaseName().trimmed().toLower();
+}
+
+bool isIgnoredProductPlugin(const QFileInfo &fileInfo, const QString &driverName = QString())
+{
+    const QString binaryName = fileInfo.completeBaseName().trimmed().toLower();
+    const QString driver = driverName.trimmed().toLower();
+    return binaryName == QStringLiteral("dummy_cpp_plugin")
+        || binaryName == QStringLiteral("dummy_cpp")
+        || driver == QStringLiteral("dummy_cpp");
+}
+
+QString resolveDeviceModelName(const DeviceDefinition &device)
+{
+    return device.extProperties().value(QStringLiteral("model")).toString().trimmed();
+}
+
+bool useChineseMetadataText()
+{
+    return TranslationManager::instance().currentLanguage().compare(QStringLiteral("cn"), Qt::CaseInsensitive) == 0;
+}
+
+QString localizedMetaText(const QString &code, const QString &displayText)
+{
+    const QString trimmedCode = code.trimmed();
+    const QString trimmedDisplayText = displayText.trimmed();
+    if (useChineseMetadataText() && !trimmedDisplayText.isEmpty()) {
+        return trimmedDisplayText;
+    }
+    return trimmedCode.isEmpty() ? trimmedDisplayText : trimmedCode;
+}
+
+QString protocolDisplayText(const QString &protocol)
+{
+    return trs(pluginProtocolDisplayText(protocol));
+}
+
+QString protocolListDisplayText(const QStringList &protocols)
+{
+    QStringList labels;
+    for (const QString &protocol : protocols) {
+        const QString label = protocolDisplayText(protocol);
+        if (!label.isEmpty() && !labels.contains(label)) {
+            labels.push_back(label);
+        }
+    }
+    return labels.join(QStringLiteral("/"));
+}
+
+QString resolveDeviceProtocol(const DeviceDefinition &device)
+{
+    const QString stored = device.extProperties().value(QStringLiteral("protocol")).toString().trimmed();
+    if (!stored.isEmpty()) {
+        return normalizePluginProtocolToken(stored);
+    }
+    if (device.interfaceCode() == 3 || device.interfaceMode() == 2 || !device.ipAddress().trimmed().isEmpty()) {
+        return QStringLiteral("tcp");
+    }
+    return QStringLiteral("com");
+}
+
+QVariantMap mergedDefaultComm(const QMap<QString, QVariantMap> &valuesByProtocol)
+{
+    QVariantMap values;
+    for (auto it = valuesByProtocol.constBegin(); it != valuesByProtocol.constEnd(); ++it) {
+        for (auto valueIt = it.value().constBegin(); valueIt != it.value().constEnd(); ++valueIt) {
+            if (!values.contains(valueIt.key())) {
+                values.insert(valueIt.key(), valueIt.value());
+            }
+        }
+    }
+    return values;
+}
+
+QVector<DevicePluginCatalogEntry> expandCatalogEntry(const QFileInfo &fileInfo,
+                                                     const QString &driverName,
+                                                     const DevicePluginMetaDefinition &meta)
+{
+    QVector<DevicePluginCatalogEntry> entries;
+    for (const DevicePluginMetaModelDefinition &model : meta.models) {
+        DevicePluginCatalogEntry entry;
+        entry.pluginPath = fileInfo.absoluteFilePath();
+        entry.pluginVersion = meta.version;
+        entry.driverFile = fileInfo.fileName();
+        entry.driverName = driverName;
+        entry.companyCode = meta.companyCode;
+        entry.companyName = localizedMetaText(meta.companyCode, meta.companyName);
+        entry.implementationName = meta.implementationName.trimmed();
+        if (entry.companyName.isEmpty()) {
+            entry.companyName = QStringLiteral("Others");
+        }
+        entry.modelName = model.code;
+        entry.modelDisplayName = localizedMetaText(model.code, model.displayName);
+        if (entry.modelDisplayName.isEmpty()) {
+            entry.modelDisplayName = model.code;
+        }
+        entry.protocols = model.protocols;
+        entry.defaultCommByProtocol = meta.defaultCommByModelProtocol.value(model.code);
+        entry.segmentsByProtocol = meta.segmentsByModelProtocol.value(model.code);
+        entry.transferLimitsByProtocol = meta.transferLimitsByModelProtocol.value(model.code);
+        for (const QString &protocol : entry.protocols) {
+            const DevicePluginTransferLimits limits = entry.transferLimitsByProtocol.value(protocol);
+            entry.maxReadBytes = qMax(entry.maxReadBytes, limits.maxReadBytes);
+            entry.maxWriteBytes = qMax(entry.maxWriteBytes, limits.maxWriteBytes);
+        }
+        entry.defaultComm = mergedDefaultComm(entry.defaultCommByProtocol);
+        entry.parameters = meta.parameters;
+        for (DevicePluginParamDefinition &parameter : entry.parameters) {
+            parameter.displayName = localizedMetaText(parameter.name, parameter.displayName);
+            if (parameter.name.compare(QStringLiteral("model"), Qt::CaseInsensitive) == 0) {
+                parameter.defaultValue = model.code;
+                if (parameter.options.isEmpty()) {
+                    parameter.options.push_back(model.code);
+                }
+                break;
+            }
+        }
+        for (auto it = entry.segmentsByProtocol.constBegin(); it != entry.segmentsByProtocol.constEnd(); ++it) {
+            for (const DevicePluginSegmentDefinition &segment : it.value()) {
+                const bool exists = std::any_of(entry.segments.constBegin(),
+                                                entry.segments.constEnd(),
+                                                [&segment](const DevicePluginSegmentDefinition &existing) {
+                                                    return existing.name.compare(segment.name, Qt::CaseInsensitive) == 0
+                                                        && existing.valueType.compare(segment.valueType, Qt::CaseInsensitive) == 0
+                                                        && existing.startAddress == segment.startAddress
+                                                        && existing.endAddress == segment.endAddress;
+                                                });
+                if (!exists) {
+                    entry.segments.push_back(segment);
+                }
+            }
+        }
+        const QString protocolText = protocolListDisplayText(entry.protocols);
+        QString implementationText = protocolText;
+        if (!entry.implementationName.isEmpty()) {
+            implementationText = implementationText.isEmpty()
+                ? entry.implementationName
+                : QStringLiteral("%1+%2").arg(implementationText, entry.implementationName);
+        }
+        entry.displayName = implementationText.isEmpty()
+            ? entry.modelDisplayName
+            : QStringLiteral("%1 (%2)").arg(entry.modelDisplayName, implementationText);
+        entries.push_back(entry);
+    }
+
+    return entries;
+}
+
+bool loadPersistentCatalogCache(const QString &directoryPath,
+                                const QFileInfoList &files,
+                                const QStringList &fingerprints,
+                                QVector<DevicePluginCatalogEntry> *entries)
+{
+    if (entries == nullptr || !pluginDirectoryOverride().isEmpty()) return false;
+
+    QFile file(persistentCatalogCachePath());
+    if (!file.open(QIODevice::ReadOnly)) return false;
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) return false;
+
+    const QJsonObject root = document.object();
+    if (root.value(QStringLiteral("schemaVersion")).toString()
+            != QString::fromLatin1(kPersistentCatalogSchema)
+        || QDir::cleanPath(root.value(QStringLiteral("pluginDirectory")).toString())
+            .compare(QDir::cleanPath(directoryPath), Qt::CaseInsensitive) != 0
+        || root.value(QStringLiteral("applicationVersion")).toString()
+            != QCoreApplication::applicationVersion()) {
+        return false;
+    }
+
+    QStringList cachedFingerprints;
+    const QJsonArray fingerprintArray = root.value(QStringLiteral("fingerprints")).toArray();
+    cachedFingerprints.reserve(fingerprintArray.size());
+    for (const QJsonValue &value : fingerprintArray) {
+        if (!value.isString()) return false;
+        cachedFingerprints.push_back(value.toString());
+    }
+    if (cachedFingerprints != fingerprints) return false;
+
+    QMap<QString, QFileInfo> filesByName;
+    for (const QFileInfo &fileInfo : files) {
+        filesByName.insert(fileInfo.fileName().toLower(), fileInfo);
+    }
+
+    QVector<DevicePluginCatalogEntry> cachedEntries;
+    const QJsonArray pluginArray = root.value(QStringLiteral("plugins")).toArray();
+    for (const QJsonValue &value : pluginArray) {
+        if (!value.isObject()) return false;
+        const QJsonObject plugin = value.toObject();
+        const QString fileName = plugin.value(QStringLiteral("fileName")).toString().trimmed();
+        const QString driverName = plugin.value(QStringLiteral("driverName")).toString().trimmed();
+        const QString metaJson = plugin.value(QStringLiteral("meta")).toString();
+        const auto fileIt = filesByName.constFind(fileName.toLower());
+        if (fileName.isEmpty() || driverName.isEmpty() || metaJson.isEmpty()
+            || fileIt == filesByName.constEnd() || isIgnoredProductPlugin(fileIt.value(), driverName)) {
+            return false;
+        }
+
+        DevicePluginMetaDefinition meta;
+        if (!parsePluginMetaDefinition(metaJson, &meta)) return false;
+        const QVector<DevicePluginCatalogEntry> expandedEntries =
+            expandCatalogEntry(fileIt.value(), driverName, meta);
+        for (const DevicePluginCatalogEntry &entry : expandedEntries) {
+            cachedEntries.push_back(entry);
+        }
+    }
+
+    *entries = cachedEntries;
+    return true;
+}
+
+void savePersistentCatalogCache(const QString &directoryPath,
+                                const QStringList &fingerprints,
+                                const QVector<CachedPluginMetadata> &plugins)
+{
+    if (!pluginDirectoryOverride().isEmpty()) return;
+
+    QJsonArray fingerprintArray;
+    for (const QString &fingerprint : fingerprints) fingerprintArray.append(fingerprint);
+
+    QJsonArray pluginArray;
+    for (const CachedPluginMetadata &plugin : plugins) {
+        pluginArray.append(QJsonObject{
+            {QStringLiteral("fileName"), plugin.fileName},
+            {QStringLiteral("driverName"), plugin.driverName},
+            {QStringLiteral("meta"), plugin.metaJson}
+        });
+    }
+
+    QSaveFile file(persistentCatalogCachePath());
+    if (!file.open(QIODevice::WriteOnly)) {
+        qWarning().noquote() << "device plugin cache write skipped:" << file.errorString();
+        return;
+    }
+    const QJsonObject root{
+        {QStringLiteral("schemaVersion"), QString::fromLatin1(kPersistentCatalogSchema)},
+        {QStringLiteral("applicationVersion"), QCoreApplication::applicationVersion()},
+        {QStringLiteral("pluginDirectory"), QDir::cleanPath(directoryPath)},
+        {QStringLiteral("fingerprints"), fingerprintArray},
+        {QStringLiteral("plugins"), pluginArray}
+    };
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    if (!file.commit()) {
+        qWarning().noquote() << "device plugin cache commit failed:" << file.errorString();
+    }
+}
+
+const DevicePluginCatalogEntry *findCatalogEntry(const QVector<DevicePluginCatalogEntry> &entries,
+                                                 const QString &interfaceId,
+                                                 const QString &modelName)
+{
+    const QString normalizedInterfaceId = normalizedLookupKey(interfaceId);
+    const QString normalizedModelName = normalizedLookupKey(modelName);
+    const DevicePluginCatalogEntry *fallback = nullptr;
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        const bool interfaceMatched =
+            normalizedLookupKey(entry.driverName) == normalizedInterfaceId
+            || driverBaseName(entry.driverFile) == normalizedInterfaceId;
+        if (!interfaceMatched) {
+            continue;
+        }
+        if (fallback == nullptr) {
+            fallback = &entry;
+        }
+        if (normalizedModelName.isEmpty()
+            || normalizedLookupKey(entry.modelName) == normalizedModelName
+            || normalizedLookupKey(entry.modelDisplayName) == normalizedModelName) {
+            return &entry;
+        }
+    }
+    return fallback;
+}
+
+} // namespace
+
+QString DevicePluginCatalogService::catalogVersion(
+    const QVector<DevicePluginCatalogEntry> &entries)
+{
+    QJsonArray rows;
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        QJsonObject segmentsByProtocol;
+        for (auto it = entry.segmentsByProtocol.constBegin(); it != entry.segmentsByProtocol.constEnd(); ++it) {
+            QJsonArray segments;
+            for (const DevicePluginSegmentDefinition &segment : it.value())
+                segments.append(QJsonObject{{QStringLiteral("name"), segment.name},
+                                            {QStringLiteral("type"), segment.valueType},
+                                            {QStringLiteral("start"), segment.startAddress},
+                                            {QStringLiteral("end"), segment.endAddress},
+                                            {QStringLiteral("dotRange"), segment.dotRange},
+                                            {QStringLiteral("access"), segment.rwMode},
+                                            {QStringLiteral("addressGrammar"), addressGrammar(segment)}});
+            segmentsByProtocol.insert(it.key(), segments);
+        }
+        QJsonObject defaults;
+        for (auto it = entry.defaultCommByProtocol.constBegin(); it != entry.defaultCommByProtocol.constEnd(); ++it)
+            defaults.insert(it.key(), QJsonObject::fromVariantMap(it.value()));
+        QJsonArray parameters;
+        for (const DevicePluginParamDefinition &parameter : entry.parameters)
+            parameters.append(QJsonObject{{QStringLiteral("name"), parameter.name},
+                                          {QStringLiteral("default"), parameter.defaultValue},
+                                          {QStringLiteral("options"), QJsonArray::fromStringList(parameter.options)},
+                                          {QStringLiteral("description"), parameter.description}});
+        QJsonObject limits;
+        for (auto it = entry.transferLimitsByProtocol.constBegin(); it != entry.transferLimitsByProtocol.constEnd(); ++it)
+            limits.insert(it.key(), QJsonObject{{QStringLiteral("maxReadBytes"), it.value().maxReadBytes},
+                                                {QStringLiteral("maxWriteBytes"), it.value().maxWriteBytes}});
+        QJsonArray protocols;
+        for (const QString &protocol : entry.protocols) protocols.append(normalizePluginProtocolToken(protocol));
+        rows.append(QJsonObject{{QStringLiteral("driverFile"), entry.driverFile.toLower()},
+                                {QStringLiteral("pluginVersion"), entry.pluginVersion},
+                                {QStringLiteral("driver"), entry.driverName},
+                                {QStringLiteral("company"), entry.companyCode},
+                                {QStringLiteral("model"), entry.modelName},
+                                {QStringLiteral("implementation"), entry.implementationName},
+                                {QStringLiteral("protocols"), protocols},
+                                {QStringLiteral("defaults"), defaults},
+                                {QStringLiteral("parameters"), parameters},
+                                {QStringLiteral("transferLimits"), limits},
+                                {QStringLiteral("segments"), segmentsByProtocol}});
+    }
+    const QJsonObject catalogIdentity{
+        {QStringLiteral("addressGrammarVersion"), QString::fromLatin1(kAddressGrammarVersion)},
+        {QStringLiteral("entries"), rows}};
+    return QString::fromLatin1(QCryptographicHash::hash(
+        QJsonDocument(catalogIdentity).toJson(QJsonDocument::Compact),
+        QCryptographicHash::Sha256).toHex());
+}
+
+QString DevicePluginCatalogService::selectionId(const DevicePluginCatalogEntry &entry,
+                                                 const QString &protocol,
+                                                 const QString &version)
+{
+    const QByteArray identity = QStringLiteral("%1|%2|%3|%4|%5")
+        .arg(version, entry.driverFile.toLower(), entry.modelName.toLower(),
+             normalizePluginProtocolToken(protocol), entry.implementationName.toLower()).toUtf8();
+    return QStringLiteral("device_%1_%2")
+        .arg(version.left(16), QString::fromLatin1(
+                 QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex().left(24)));
+}
+
+const DevicePluginCatalogEntry *DevicePluginCatalogService::resolveSelection(
+    const QVector<DevicePluginCatalogEntry> &entries, const QString &requestedSelectionId,
+    QString *protocol, QString *version)
+{
+    const QString currentVersion = catalogVersion(entries);
+    if (version != nullptr) *version = currentVersion;
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        for (const QString &candidateProtocol : entry.protocols) {
+            if (selectionId(entry, candidateProtocol, currentVersion) == requestedSelectionId) {
+                if (protocol != nullptr) *protocol = normalizePluginProtocolToken(candidateProtocol);
+                return &entry;
+            }
+        }
+    }
+    return nullptr;
+}
+
+QStringList DevicePluginCatalogService::compatibleDataTypes(const QString &segmentValueType)
+{
+    const QString type = segmentValueType.trimmed().toLower();
+    if (type == QStringLiteral("bit")) return {QStringLiteral("BOOL"), QStringLiteral("BIT")};
+    if (type == QStringLiteral("byte")) return {
+        QStringLiteral("UINT8"), QStringLiteral("INT8"), QStringLiteral("BCD8")};
+    if (type == QStringLiteral("word")) return {
+        QStringLiteral("UINT16"), QStringLiteral("INT16"), QStringLiteral("BCD16"),
+        QStringLiteral("FLOAT16")};
+    if (type == QStringLiteral("dword")) return {
+        QStringLiteral("INT32"), QStringLiteral("UINT32"), QStringLiteral("FLOAT"),
+        QStringLiteral("FLOAT32"), QStringLiteral("REAL32"), QStringLiteral("BCD32")};
+    if (type == QStringLiteral("qword")) return {
+        QStringLiteral("INT64"), QStringLiteral("UINT64"), QStringLiteral("DOUBLE"),
+        QStringLiteral("REAL64")};
+    if (type == QStringLiteral("float")) return {QStringLiteral("FLOAT")};
+    if (type == QStringLiteral("double")) return {QStringLiteral("DOUBLE")};
+    if (type == QStringLiteral("string")) return {
+        QStringLiteral("STRING"), QStringLiteral("ASCII"), QStringLiteral("UNICODE")};
+    return {QStringLiteral("RAW")};
+}
+
+QJsonObject DevicePluginCatalogService::addressGrammar(
+    const DevicePluginSegmentDefinition &segment)
+{
+    if (!segment.addressGrammarKind.isEmpty()) {
+        QJsonObject options;
+        for (auto it = segment.addressGrammarOptions.constBegin();
+             it != segment.addressGrammarOptions.constEnd(); ++it)
+            options.insert(it.key(), it.value());
+        QJsonObject result{
+            {QStringLiteral("schemaVersion"), QString::fromLatin1(kAddressGrammarVersion)},
+            {QStringLiteral("source"), QStringLiteral("plugin_explicit")},
+            {QStringLiteral("kind"), segment.addressGrammarKind},
+            {QStringLiteral("machineValidated"), true},
+            {QStringLiteral("expression"), segment.addressGrammarExpression},
+            {QStringLiteral("options"), options},
+            {QStringLiteral("supportsArrayLength"), explicitGrammarAllowsArray(segment)},
+            {QStringLiteral("requiresExplicitPluginGrammar"), false}
+        };
+        ParsedAddressRange range;
+        if (parseExplicitNumericTupleRange(segment, &range)) {
+            result.insert(QStringLiteral("radix"), range.radix);
+            result.insert(QStringLiteral("separator"), range.separator);
+            result.insert(QStringLiteral("prefix"), range.prefix);
+            result.insert(QStringLiteral("componentCount"), range.start.size());
+            result.insert(QStringLiteral("startComponents"), tupleJson(range.start));
+            result.insert(QStringLiteral("endComponents"), tupleJson(range.end));
+        }
+        return result;
+    }
+    const ParsedAddressRange range = inferAddressRange(segment);
+    QJsonObject result{
+        {QStringLiteral("schemaVersion"), QString::fromLatin1(kAddressGrammarVersion)},
+        {QStringLiteral("source"), QStringLiteral("host_inferred")},
+        {QStringLiteral("kind"), range.kind},
+        {QStringLiteral("machineValidated"), range.machineValidated},
+        {QStringLiteral("startAddress"), segment.startAddress},
+        {QStringLiteral("endAddress"), segment.endAddress},
+        {QStringLiteral("radix"), range.radix},
+        {QStringLiteral("componentCount"), range.start.size()},
+        {QStringLiteral("startComponents"), tupleJson(range.start)},
+        {QStringLiteral("endComponents"), tupleJson(range.end)},
+        {QStringLiteral("supportsArrayLength"), range.machineValidated
+             && range.start.size() == 1},
+        {QStringLiteral("requiresExplicitPluginGrammar"), !range.machineValidated}
+    };
+    if (!range.separator.isEmpty()) result.insert(QStringLiteral("separator"), range.separator);
+    if (!range.prefix.isEmpty()) result.insert(QStringLiteral("prefix"), range.prefix);
+    if (!range.s7Area.isEmpty()) result.insert(QStringLiteral("s7Area"), range.s7Area);
+    if (!range.reason.isEmpty()) result.insert(QStringLiteral("diagnostic"), range.reason);
+    return result;
+}
+
+QJsonObject DevicePluginCatalogService::connectionSchema(
+    const DevicePluginCatalogEntry &entry, const QString &requestedProtocol)
+{
+    const QString protocol = normalizePluginProtocolToken(requestedProtocol);
+    const QVariantMap defaults = entry.defaultCommByProtocol.value(protocol);
+    QJsonObject properties;
+    QJsonObject normalizedDefaults;
+    QJsonArray required;
+    properties.insert(QStringLiteral("protocol"), QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("string")},
+        {QStringLiteral("const"), protocol}});
+    normalizedDefaults.insert(QStringLiteral("protocol"), protocol);
+    if (protocol == QStringLiteral("tcp")) {
+        properties.insert(QStringLiteral("ipAddress"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("string")},
+            {QStringLiteral("format"), QStringLiteral("ip-address")}});
+        properties.insert(QStringLiteral("host"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("string")},
+            {QStringLiteral("format"), QStringLiteral("ip-address")}});
+        properties.insert(QStringLiteral("port"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("integer")},
+            {QStringLiteral("minimum"), 1}, {QStringLiteral("maximum"), 65535}});
+        required = QJsonArray{QStringLiteral("ipAddress"), QStringLiteral("port")};
+        normalizedDefaults.insert(QStringLiteral("ipAddress"),
+            defaults.value(QStringLiteral("tcp_ip")).toString());
+        normalizedDefaults.insert(QStringLiteral("port"),
+            defaults.value(QStringLiteral("tcp_port")).toInt());
+    } else if (protocol == QStringLiteral("com")) {
+        properties.insert(QStringLiteral("port"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("integer")},
+            {QStringLiteral("minimum"), 1}});
+        properties.insert(QStringLiteral("baudRate"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("integer")},
+            {QStringLiteral("minimum"), 1}});
+        properties.insert(QStringLiteral("dataBits"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("integer")},
+            {QStringLiteral("minimum"), 5}, {QStringLiteral("maximum"), 8}});
+        properties.insert(QStringLiteral("stopBits"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("integer")},
+            {QStringLiteral("enum"), QJsonArray{1, 2}}});
+        properties.insert(QStringLiteral("parity"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("string")},
+            {QStringLiteral("enum"), QJsonArray{QStringLiteral("N"), QStringLiteral("E"),
+                                                 QStringLiteral("O"), QStringLiteral("M"),
+                                                 QStringLiteral("S")}}});
+        required = QJsonArray{QStringLiteral("port"), QStringLiteral("baudRate"),
+                              QStringLiteral("dataBits"), QStringLiteral("stopBits"),
+                              QStringLiteral("parity")};
+        normalizedDefaults.insert(QStringLiteral("port"),
+            defaults.value(QStringLiteral("com_port"), 1).toInt());
+        normalizedDefaults.insert(QStringLiteral("baudRate"),
+            defaults.value(QStringLiteral("baud_rate"), 9600).toInt());
+        normalizedDefaults.insert(QStringLiteral("dataBits"),
+            defaults.value(QStringLiteral("data_bits"), 8).toInt());
+        normalizedDefaults.insert(QStringLiteral("stopBits"),
+            defaults.value(QStringLiteral("stop_bits"), 1).toInt());
+        normalizedDefaults.insert(QStringLiteral("parity"),
+            defaults.value(QStringLiteral("parity"), QStringLiteral("N")).toString().toUpper());
+    }
+    properties.insert(QStringLiteral("stationNumber"), QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("integer")},
+        {QStringLiteral("minimum"), 0}});
+    if (defaults.contains(QStringLiteral("station_number")))
+        normalizedDefaults.insert(QStringLiteral("stationNumber"),
+            defaults.value(QStringLiteral("station_number")).toInt());
+    return QJsonObject{
+        {QStringLiteral("schemaVersion"), QStringLiteral("dc-connection-schema-v1")},
+        {QStringLiteral("interfaceKind"), protocol.toUpper()},
+        {QStringLiteral("type"), QStringLiteral("object")},
+        {QStringLiteral("additionalProperties"), false},
+        {QStringLiteral("required"), required},
+        {QStringLiteral("properties"), properties},
+        {QStringLiteral("defaults"), normalizedDefaults},
+        {QStringLiteral("rawPluginDefaults"), QJsonObject::fromVariantMap(defaults)}};
+}
+
+QJsonObject DevicePluginCatalogService::addressGrammarDiagnostics(
+    const QVector<DevicePluginCatalogEntry> &entries, int exampleLimit)
+{
+    int segmentCount = 0;
+    int machineValidatedCount = 0;
+    int explicitGrammarCount = 0;
+    QMap<QString, int> kindCounts;
+    QJsonArray unresolvedExamples;
+    QVector<QJsonObject> pluginCoverageRows;
+    const int boundedLimit = qBound(0, exampleLimit, 200);
+    for (const DevicePluginCatalogEntry &entry : entries) {
+        for (const QString &protocol : entry.protocols) {
+            int protocolSegmentCount = 0;
+            int protocolValidatedCount = 0;
+            int protocolExplicitCount = 0;
+            for (const DevicePluginSegmentDefinition &segment :
+                 entry.segmentsByProtocol.value(protocol)) {
+                ++segmentCount;
+                ++protocolSegmentCount;
+                const QJsonObject grammar = addressGrammar(segment);
+                const QString kind = grammar.value(QStringLiteral("kind")).toString();
+                kindCounts[kind] += 1;
+                if (grammar.value(QStringLiteral("machineValidated")).toBool()) {
+                    ++machineValidatedCount;
+                    ++protocolValidatedCount;
+                    if (grammar.value(QStringLiteral("source")).toString()
+                        == QStringLiteral("plugin_explicit")) {
+                        ++explicitGrammarCount;
+                        ++protocolExplicitCount;
+                    }
+                } else if (unresolvedExamples.size() < boundedLimit) {
+                    unresolvedExamples.append(QJsonObject{
+                        {QStringLiteral("driverFile"), entry.driverFile},
+                        {QStringLiteral("modelId"), entry.modelName},
+                        {QStringLiteral("interfaceKind"), protocol.toUpper()},
+                        {QStringLiteral("segment"), segment.name},
+                        {QStringLiteral("valueType"), segment.valueType},
+                        {QStringLiteral("startAddress"), segment.startAddress},
+                        {QStringLiteral("endAddress"), segment.endAddress},
+                        {QStringLiteral("diagnostic"),
+                         grammar.value(QStringLiteral("diagnostic"))}});
+                }
+            }
+            if (protocolSegmentCount > 0) {
+                pluginCoverageRows.push_back(QJsonObject{
+                    {QStringLiteral("driverFile"), entry.driverFile},
+                    {QStringLiteral("modelId"), entry.modelName},
+                    {QStringLiteral("interfaceKind"), protocol.toUpper()},
+                    {QStringLiteral("segmentCount"), protocolSegmentCount},
+                    {QStringLiteral("machineValidatedCount"), protocolValidatedCount},
+                    {QStringLiteral("explicitGrammarCount"), protocolExplicitCount},
+                    {QStringLiteral("requiresExplicitPluginGrammarCount"),
+                     protocolSegmentCount - protocolValidatedCount}});
+            }
+        }
+    }
+    std::sort(pluginCoverageRows.begin(), pluginCoverageRows.end(),
+              [](const QJsonObject &left, const QJsonObject &right) {
+        const int leftUnresolved = left.value(
+            QStringLiteral("requiresExplicitPluginGrammarCount")).toInt();
+        const int rightUnresolved = right.value(
+            QStringLiteral("requiresExplicitPluginGrammarCount")).toInt();
+        if (leftUnresolved != rightUnresolved) return leftUnresolved > rightUnresolved;
+        return left.value(QStringLiteral("driverFile")).toString()
+            < right.value(QStringLiteral("driverFile")).toString();
+    });
+    QJsonArray pluginCoverage;
+    for (const QJsonObject &row : pluginCoverageRows) pluginCoverage.append(row);
+    QJsonObject kinds;
+    for (auto it = kindCounts.constBegin(); it != kindCounts.constEnd(); ++it)
+        kinds.insert(it.key(), it.value());
+    return QJsonObject{
+        {QStringLiteral("schemaVersion"), QStringLiteral("dc-address-grammar-diagnostics-v1")},
+        {QStringLiteral("addressGrammarVersion"), QString::fromLatin1(kAddressGrammarVersion)},
+        {QStringLiteral("segmentCount"), segmentCount},
+        {QStringLiteral("machineValidatedCount"), machineValidatedCount},
+        {QStringLiteral("explicitGrammarCount"), explicitGrammarCount},
+        {QStringLiteral("hostInferredGrammarCount"),
+         machineValidatedCount - explicitGrammarCount},
+        {QStringLiteral("requiresExplicitPluginGrammarCount"),
+         segmentCount - machineValidatedCount},
+        {QStringLiteral("kindCounts"), kinds},
+        {QStringLiteral("unresolvedExamples"), unresolvedExamples},
+        {QStringLiteral("pluginCoverage"), pluginCoverage},
+        {QStringLiteral("examplesTruncated"),
+         segmentCount - machineValidatedCount > unresolvedExamples.size()}};
+}
+
+bool DevicePluginCatalogService::validateConnectionCapability(
+    const DevicePluginCatalogEntry &entry, const QString &requestedProtocol,
+    const QJsonObject &connection, const QJsonObject &parameters,
+    QString *errorMessage)
+{
+    const auto fail = [errorMessage](const QString &message) {
+        if (errorMessage != nullptr) *errorMessage = message;
+        return false;
+    };
+    const QString protocol = normalizePluginProtocolToken(requestedProtocol);
+    if (!entry.protocols.contains(protocol, Qt::CaseInsensitive))
+        return fail(QStringLiteral("transport '%1' is not published by the selected plugin model.")
+                        .arg(protocol));
+    const QVariantMap defaults = entry.defaultCommByProtocol.value(protocol);
+    const QSet<QString> tcpKeys{
+        QStringLiteral("protocol"), QStringLiteral("ipAddress"), QStringLiteral("host"),
+        QStringLiteral("port"), QStringLiteral("stationNumber")};
+    const QSet<QString> comKeys{
+        QStringLiteral("protocol"), QStringLiteral("port"), QStringLiteral("baudRate"),
+        QStringLiteral("dataBits"), QStringLiteral("stopBits"), QStringLiteral("parity"),
+        QStringLiteral("stationNumber")};
+    const QSet<QString> allowedConnectionKeys = protocol == QStringLiteral("tcp")
+        ? tcpKeys : comKeys;
+    for (auto it = connection.constBegin(); it != connection.constEnd(); ++it) {
+        if (!allowedConnectionKeys.contains(it.key()))
+            return fail(QStringLiteral("connection field '%1' is not valid for the selected %2 interface.")
+                            .arg(it.key(), protocol.toUpper()));
+    }
+    const QString suppliedProtocol = normalizePluginProtocolToken(
+        connection.value(QStringLiteral("protocol")).toString());
+    if (!suppliedProtocol.isEmpty() && suppliedProtocol != protocol)
+        return fail(QStringLiteral("connection.protocol does not match the selected plugin interface."));
+    if (connection.contains(QStringLiteral("stationNumber"))) {
+        bool stationOk = false;
+        const int stationNumber = connection.value(QStringLiteral("stationNumber"))
+                                      .toVariant().toInt(&stationOk);
+        if (!stationOk || stationNumber < 0)
+            return fail(QStringLiteral("connection.stationNumber must be a non-negative integer."));
+    }
+
+    if (protocol == QStringLiteral("tcp")) {
+        const QString host = connection.value(QStringLiteral("ipAddress")).toString(
+            connection.value(QStringLiteral("host")).toString(
+                defaults.value(QStringLiteral("tcp_ip")).toString())).trimmed();
+        QHostAddress parsed;
+        if (host.isEmpty() || !parsed.setAddress(host))
+            return fail(QStringLiteral("TCP connection requires an explicit valid IPv4 or IPv6 address."));
+        bool portOk = false;
+        const int port = connection.contains(QStringLiteral("port"))
+            ? connection.value(QStringLiteral("port")).toVariant().toInt(&portOk)
+            : defaults.value(QStringLiteral("tcp_port")).toInt(&portOk);
+        if (!portOk || port < 1 || port > 65535)
+            return fail(QStringLiteral("TCP port must be an integer from 1 to 65535."));
+    } else if (protocol == QStringLiteral("com")) {
+        bool portOk = false;
+        const int port = connection.contains(QStringLiteral("port"))
+            ? connection.value(QStringLiteral("port")).toVariant().toInt(&portOk)
+            : defaults.value(QStringLiteral("com_port")).toInt(&portOk);
+        if (!portOk || port < 1)
+            return fail(QStringLiteral("COM port must be a positive integer."));
+        bool baudOk = false;
+        const int baud = connection.contains(QStringLiteral("baudRate"))
+            ? connection.value(QStringLiteral("baudRate")).toVariant().toInt(&baudOk)
+            : defaults.value(QStringLiteral("baud_rate")).toInt(&baudOk);
+        if (!baudOk || baud < 1)
+            return fail(QStringLiteral("COM baudRate must be a positive integer."));
+        bool dataBitsOk = false;
+        const int dataBits = connection.contains(QStringLiteral("dataBits"))
+            ? connection.value(QStringLiteral("dataBits")).toVariant().toInt(&dataBitsOk)
+            : defaults.value(QStringLiteral("data_bits"), 8).toInt(&dataBitsOk);
+        if (!dataBitsOk || dataBits < 5 || dataBits > 8)
+            return fail(QStringLiteral("COM dataBits must be an integer from 5 to 8."));
+        bool stopBitsOk = false;
+        const int stopBits = connection.contains(QStringLiteral("stopBits"))
+            ? connection.value(QStringLiteral("stopBits")).toVariant().toInt(&stopBitsOk)
+            : defaults.value(QStringLiteral("stop_bits"), 1).toInt(&stopBitsOk);
+        if (!stopBitsOk || (stopBits != 1 && stopBits != 2))
+            return fail(QStringLiteral("COM stopBits must be 1 or 2."));
+        const QString parity = connection.value(QStringLiteral("parity")).toString(
+            defaults.value(QStringLiteral("parity"), QStringLiteral("N")).toString())
+                                   .trimmed().toUpper();
+        if (!QSet<QString>{QStringLiteral("N"), QStringLiteral("E"), QStringLiteral("O"),
+                           QStringLiteral("M"), QStringLiteral("S")}.contains(parity))
+            return fail(QStringLiteral("COM parity must be N, E, O, M, or S."));
+    } else {
+        return fail(QStringLiteral("Only deployed TCP or COM plugin interfaces are supported."));
+    }
+
+    QHash<QString, DevicePluginParamDefinition> definitions;
+    for (const DevicePluginParamDefinition &parameter : entry.parameters)
+        definitions.insert(parameter.name, parameter);
+    for (auto it = parameters.constBegin(); it != parameters.constEnd(); ++it) {
+        if (!definitions.contains(it.key()))
+            return fail(QStringLiteral("plugin parameter '%1' is not published by the selected model.")
+                            .arg(it.key()));
+        const DevicePluginParamDefinition definition = definitions.value(it.key());
+        const QString value = it.value().toVariant().toString().trimmed();
+        if (!definition.options.isEmpty()
+            && !definition.options.contains(value, Qt::CaseInsensitive))
+            return fail(QStringLiteral("plugin parameter '%1' value '%2' is outside its published options.")
+                            .arg(it.key(), value));
+        if (it.key() == QStringLiteral("connect_timeout")
+            || it.key() == QStringLiteral("timeout")) {
+            bool timeoutOk = false;
+            const int timeout = value.toInt(&timeoutOk);
+            if (!timeoutOk || timeout < 1)
+                return fail(QStringLiteral("plugin parameter '%1' must be a positive integer in milliseconds.")
+                                .arg(it.key()));
+        }
+    }
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+bool DevicePluginCatalogService::validatePointCapability(
+    const DevicePluginCatalogEntry &entry, const QString &requestedProtocol,
+    const QJsonObject &point, const QJsonObject &parameters, QString *errorMessage)
+{
+    const QString protocol = normalizePluginProtocolToken(requestedProtocol);
+    const QString segmentName = point.value(QStringLiteral("segment")).toString().trimmed();
+    const QVector<DevicePluginSegmentDefinition> segments = entry.segmentsByProtocol.value(protocol);
+    const auto fail = [errorMessage](const QString &message) {
+        if (errorMessage != nullptr) *errorMessage = message;
+        return false;
+    };
+    QVector<const DevicePluginSegmentDefinition *> namedSegments;
+    for (const DevicePluginSegmentDefinition &segment : segments) {
+        if (segment.name.compare(segmentName, Qt::CaseInsensitive) == 0)
+            namedSegments.push_back(&segment);
+    }
+    if (namedSegments.isEmpty())
+        return fail(QStringLiteral("address segment '%1' is not published for transport '%2'.")
+                        .arg(segmentName, protocol));
+
+    const QString dataType = point.value(QStringLiteral("dataType")).toString().trimmed().toUpper();
+    const QString access = point.value(QStringLiteral("accessMode")).toString();
+    const bool wantsRead = BindingAccessMode::allowsRead(access);
+    const bool wantsWrite = BindingAccessMode::allowsWrite(access);
+    if (!wantsRead && !wantsWrite)
+        return fail(QStringLiteral("accessMode must be read, write, or readWrite."));
+    const int length = point.value(QStringLiteral("length")).toInt(1);
+    if (length < 1) return fail(QStringLiteral("point length must be at least 1."));
+    const QString addressText = point.value(QStringLiteral("address")).toVariant().toString().trimmed();
+    QVector<const DevicePluginSegmentDefinition *> matchedSegments;
+    QStringList diagnostics;
+    for (const DevicePluginSegmentDefinition *segment : namedSegments) {
+        if (!compatibleDataTypes(segment->valueType).contains(dataType, Qt::CaseInsensitive)) {
+            diagnostics.push_back(QStringLiteral("type '%1' is incompatible with published value type '%2'")
+                                      .arg(dataType, segment->valueType));
+            continue;
+        }
+        const QString nativeAccess = segment->rwMode.trimmed().toLower();
+        if ((wantsRead && !nativeAccess.contains(QLatin1Char('r')))
+            || (wantsWrite && !nativeAccess.contains(QLatin1Char('w')))) {
+            diagnostics.push_back(QStringLiteral("access '%1' exceeds '%2'").arg(access, nativeAccess));
+            continue;
+        }
+        if (!segment->addressGrammarKind.isEmpty()) {
+            QString grammarError;
+            if (!validateExplicitAddress(addressText, *segment, parameters, &grammarError)) {
+                diagnostics.push_back(grammarError);
+                continue;
+            }
+            if (length > 1 && !explicitGrammarAllowsArray(*segment)) {
+                diagnostics.push_back(QStringLiteral("explicit grammar does not allow array length greater than one"));
+                continue;
+            }
+            matchedSegments.push_back(segment);
+            continue;
+        }
+        ParsedAddressRange range = inferAddressRange(*segment);
+        const QString pluginIdentity = QStringLiteral("%1 %2 %3 %4")
+            .arg(entry.driverName, entry.driverFile, entry.companyCode,
+                 entry.implementationName).toLower();
+        // The S7 plugin publishes DBString bounds as DBB byte offsets, while
+        // the user-facing string address is DBS.  Their coordinates are the
+        // same; only the address-area spelling differs.
+        const bool s7StringByteRange = range.kind == QStringLiteral("s7_db_range")
+            && range.s7Area == QStringLiteral("B")
+            && (pluginIdentity.contains(QStringLiteral("s7"))
+                || pluginIdentity.contains(QStringLiteral("siemens")))
+            && s7DbAuxAreaForSegment(segment->name) == QStringLiteral("S");
+        if (s7StringByteRange) range.s7Area = QStringLiteral("S");
+        const QString candidateSegmentName = segment->name.trimmed().toUpper();
+        if (range.kind == QStringLiteral("numeric_tuple_range")
+            && range.start.size() == 2
+            && (pluginIdentity.contains(QStringLiteral("s7"))
+                || pluginIdentity.contains(QStringLiteral("siemens")))
+            && (candidateSegmentName.startsWith(QStringLiteral("DB"))
+                || candidateSegmentName.startsWith(QStringLiteral("S5TIME")))) {
+            range.kind = QStringLiteral("s7_db_tuple_range");
+        }
+        if (!range.machineValidated) {
+            diagnostics.push_back(QStringLiteral("plugin meta() has no machine-verifiable grammar: %1")
+                                      .arg(range.reason));
+            continue;
+        }
+        const QString candidateAddress = range.kind == QStringLiteral("s7_db_tuple_range")
+            ? legacyS7DbAuxAddress(segment->name, addressText)
+            : s7StringByteRange ? canonicalS7DbAuxAddress(segment->name, addressText)
+                                : addressText;
+        QVector<qulonglong> address;
+        if (!parseCandidateAddress(candidateAddress, range, &address)
+            || address.size() != range.start.size()) {
+            diagnostics.push_back(QStringLiteral("address does not match %1 grammar").arg(range.kind));
+            continue;
+        }
+        if (!addressWithinRange(address, range)) {
+            diagnostics.push_back(QStringLiteral("address exceeds bounds %1..%2")
+                                      .arg(segment->startAddress, segment->endAddress));
+            continue;
+        }
+        if (length > 1) {
+            if ((range.kind == QStringLiteral("s7_db_range")
+                 || range.kind == QStringLiteral("s7_db_tuple_range"))
+                && address.size() >= 2) {
+                const QString valueType = segment->valueType.trimmed().toLower();
+                const qulonglong bytesPerElement = valueType == QStringLiteral("qword") ? 8
+                    : valueType == QStringLiteral("dword") ? 4
+                    : valueType == QStringLiteral("word") ? 2 : 1;
+                const qulonglong remaining = range.end.at(1) - address.at(1);
+                if (static_cast<qulonglong>(length - 1) > remaining / bytesPerElement) {
+                    diagnostics.push_back(QStringLiteral("array crosses bounds %1..%2")
+                                              .arg(segment->startAddress, segment->endAddress));
+                    continue;
+                }
+            } else if (address.size() != 1) {
+                diagnostics.push_back(QStringLiteral("composite address does not declare array semantics"));
+                continue;
+            } else if (static_cast<qulonglong>(length - 1)
+                       > range.end.first() - address.first()) {
+                diagnostics.push_back(QStringLiteral("array crosses bounds %1..%2")
+                                          .arg(segment->startAddress, segment->endAddress));
+                continue;
+            }
+        }
+        matchedSegments.push_back(segment);
+    }
+    if (matchedSegments.isEmpty())
+        return fail(QStringLiteral("point does not match any exact '%1' segment contract: %2")
+                        .arg(segmentName, diagnostics.join(QStringLiteral("; "))));
+    if (matchedSegments.size() > 1)
+        return fail(QStringLiteral("point matches more than one '%1' segment contract; plugin metadata must publish disjoint type/address ranges.")
+                        .arg(segmentName));
+    if (errorMessage != nullptr) errorMessage->clear();
+    return true;
+}
+
+bool DevicePluginCatalogService::validatePointCapability(
+    const DevicePluginCatalogEntry &entry, const QString &requestedProtocol,
+    const QJsonObject &point, QString *errorMessage)
+{
+    return validatePointCapability(entry, requestedProtocol, point, QJsonObject{}, errorMessage);
+}
+
+void DevicePluginCatalogService::setPluginDirectoryOverrideForTesting(
+    const QString &directoryPath)
+{
+    const QMutexLocker locker(&catalogCacheMutex());
+    pluginDirectoryOverride() = directoryPath.trimmed().isEmpty()
+        ? QString() : QDir(directoryPath).absolutePath();
+    catalogCache() = CachedPluginCatalog{};
+    ++catalogCacheRevisionValue();
+}
+
+quint64 DevicePluginCatalogService::cacheRevision()
+{
+    const QMutexLocker locker(&catalogCacheMutex());
+    return catalogCacheRevisionValue();
+}
+
+void DevicePluginCatalogService::prewarmCatalog() const
+{
+    QString ignoredError;
+    loadCatalog(&ignoredError, false);
+}
+
+QVector<DevicePluginCatalogEntry> DevicePluginCatalogService::loadCatalog(QString *errorMessage,
+                                                                          bool forceRefresh) const
+{
+    const QMutexLocker locker(&catalogCacheMutex());
+    const QString directoryPath = defaultPluginDirectory();
+    QDir directory(directoryPath);
+    if (!directory.exists()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QStringLiteral("Device plugin directory not found: %1").arg(directoryPath);
+        }
+        return {};
+    }
+
+    const QFileInfoList files = directory.entryInfoList(QStringList{QStringLiteral("*.dll")},
+                                                        QDir::Files | QDir::Readable,
+                                                        QDir::Name | QDir::IgnoreCase);
+    const QStringList fingerprints = pluginFingerprints(files);
+    CachedPluginCatalog &cache = catalogCache();
+    if (!forceRefresh
+        && cache.directoryPath == directoryPath
+        && cache.fingerprints == fingerprints) {
+        return cache.entries;
+    }
+
+    QVector<DevicePluginCatalogEntry> persistentEntries;
+    if (!forceRefresh
+        && loadPersistentCatalogCache(directoryPath, files, fingerprints,
+                                      &persistentEntries)) {
+        cache.directoryPath = directoryPath;
+        cache.fingerprints = fingerprints;
+        cache.entries = persistentEntries;
+        ++catalogCacheRevisionValue();
+        return cache.entries;
+    }
+
+    QVector<DevicePluginCatalogEntry> entries;
+    QVector<CachedPluginMetadata> cachedMetadata;
+    QStringList loadErrors;
+    for (const QFileInfo &fileInfo : files) {
+        // The dummy plugin is an interface-development fixture. Its open/read
+        // methods always succeed, so exposing it as a product device creates
+        // false discovery matches and invalid a-e address segments.
+        if (isIgnoredProductPlugin(fileInfo)) {
+            continue;
+        }
+        // This legacy duplicate exports the old interface ABI. It must not
+        // be queried by the current catalog loader because metadata calls
+        // can dereference an incompatible vtable in Release builds.
+        if (fileInfo.fileName().compare(QStringLiteral("siemens_s7_release.dll"), Qt::CaseInsensitive) == 0) {
+            qWarning().noquote() << "plugin skipped (legacy ABI)" << fileInfo.fileName();
+            continue;
+        }
+        CDCPluginClient client;
+        const int loadResult = client.load(fileInfo.absoluteFilePath().toLocal8Bit().constData());
+        if (loadResult != TNDAS_OK || !client.isLoaded()) {
+            loadErrors.push_back(QStringLiteral("%1: %2")
+                                     .arg(fileInfo.fileName(),
+                                          QString::fromLocal8Bit(client.getLastErrorText())));
+            continue;
+        }
+
+        const int interfaceVersion = client.version();
+        if (interfaceVersion != TNDAS_INTERFACE_VERSION) {
+            continue;
+        }
+
+        QString driverName = QString::fromLocal8Bit(client.driverName()).trimmed();
+        if (driverName.isEmpty()) {
+            driverName = fileInfo.completeBaseName();
+        }
+        if (isIgnoredProductPlugin(fileInfo, driverName)) {
+            continue;
+        }
+
+        const QString metaJson = QString::fromUtf8(client.meta());
+        DevicePluginMetaDefinition meta;
+        if (!parsePluginMetaDefinition(metaJson, &meta)) {
+            loadErrors.push_back(QStringLiteral("%1: invalid plugin meta").arg(fileInfo.fileName()));
+            continue;
+        }
+        cachedMetadata.push_back(CachedPluginMetadata{
+            fileInfo.fileName(), driverName, metaJson
+        });
+        const QVector<DevicePluginCatalogEntry> expandedEntries =
+            expandCatalogEntry(fileInfo, driverName, meta);
+        for (const DevicePluginCatalogEntry &entry : expandedEntries) {
+            entries.push_back(entry);
+        }
+    }
+
+    cache.directoryPath = directoryPath;
+    cache.fingerprints = fingerprints;
+    cache.entries = entries;
+    ++catalogCacheRevisionValue();
+    savePersistentCatalogCache(directoryPath, fingerprints, cachedMetadata);
+
+    if (entries.isEmpty() && errorMessage != nullptr) {
+        *errorMessage = loadErrors.isEmpty()
+            ? QStringLiteral("No readable device plugins were found in %1").arg(directoryPath)
+            : loadErrors.join(QStringLiteral("\n"));
+    }
+
+    return entries;
+}
+
+bool DevicePluginCatalogService::loadEntryForDevice(const DeviceDefinition &device,
+                                                     DevicePluginCatalogEntry *entry,
+                                                     QString *errorMessage) const
+{
+    const QVector<DevicePluginCatalogEntry> entries = loadCatalog(errorMessage, false);
+    const QString modelName = resolveDeviceModelName(device);
+    const DevicePluginCatalogEntry *matchedEntry = findCatalogEntry(entries, device.interfaceId(), modelName);
+    if (matchedEntry == nullptr) {
+        matchedEntry = findCatalogEntry(entries, device.driverCode(), modelName);
+    }
+    if (matchedEntry == nullptr) {
+        matchedEntry = findCatalogEntry(entries, device.driverName(), modelName);
+    }
+    if (matchedEntry == nullptr) {
+        matchedEntry = findCatalogEntry(entries, driverBaseName(device.driverFile()), modelName);
+    }
+    if (matchedEntry == nullptr) {
+        if (errorMessage != nullptr && errorMessage->trimmed().isEmpty()) {
+            *errorMessage = QStringLiteral("Device plugin metadata not found for interface: %1")
+                                .arg(device.interfaceId());
+        }
+        return false;
+    }
+    if (entry != nullptr) {
+        *entry = *matchedEntry;
+    }
+    return true;
+}
+
+QVector<DeviceInterfaceSegment> DevicePluginCatalogService::loadSegmentsForDevice(const DeviceDefinition &device,
+                                                                                  QString *errorMessage) const
+{
+    DevicePluginCatalogEntry entry;
+    if (!loadEntryForDevice(device, &entry, errorMessage)) {
+        return {};
+    }
+    const QString protocol = resolveDeviceProtocol(device);
+    QVector<DevicePluginSegmentDefinition> definitions = entry.segmentsByProtocol.value(protocol);
+    if (definitions.isEmpty()) {
+        definitions = entry.segments;
+    }
+    return toDeviceInterfaceSegments(definitions, entry.driverName);
+}
+
+QVector<DeviceInterfaceSegment> DevicePluginCatalogService::loadSegmentsForInterface(const QString &interfaceId,
+                                                                                    const QString &modelName,
+                                                                                    QString *errorMessage) const
+{
+    const QVector<DevicePluginCatalogEntry> entries = loadCatalog(errorMessage, false);
+    const DevicePluginCatalogEntry *entry = findCatalogEntry(entries, interfaceId, modelName);
+    if (entry == nullptr) {
+        if (errorMessage != nullptr && errorMessage->trimmed().isEmpty()) {
+            *errorMessage = QStringLiteral("Device plugin metadata not found for interface: %1").arg(interfaceId);
+        }
+        return {};
+    }
+    return toDeviceInterfaceSegments(entry->segments, entry->driverName);
+}

@@ -1,0 +1,94 @@
+# 动作参数与业务操作
+
+这些是设计器与运行端共享的动作契约。新业务优先由 Lua 调用支持的原生动作；依赖原生事件上下文、结果映射及专用触发流程时，用下面的类型化配置。现有挂接和条件按[按钮与脚本工作流](script-and-button-workflow.md)处理。
+
+所有动作的 ID、参数类型、枚举、条件必填项来自 [interaction_actions_v2.json](../../catalogs/config/interaction_actions_v2.json)。先按 `actions[].id` 取该条，再生成其 `parameters`。例如目录键 `write.algorithm` 是 JSON 中带点的**完整键名**，不是 `write: {algorithm:...}`。
+
+点号键的边界要区分：`"write.algorithm":{"type":"toggle","config":{}}`里的`type`是该对象的成员；`"write.algorithm.type":"toggle"`是另一个独立键，当前写控件不读取它，不能把它当兼容别名或对象路径。已有set_bit的批量修改用`{"changes":[{"id":"bit_control","props":{"write.algorithm":{"type":"toggle"}}}]}`，递归保留原config；保存后再次检查真实对象内type，而不只检查目录式扁平路径或工具成功。不要新增无效扁平键，已有未知字段仍按保留规则处理。控件写算法`setOn/toggle`与Interaction V2动作的`setOne/toggle01`是不同命名空间，按各自契约选择，不互相替换。
+
+参数值的真实类型、对象/数组字段、静态限制、动态上下文和示例另见[参数值合同](../../catalogs/config/interaction_parameter_values_v2.json)：先取 `types[parameters[].type]`，再看 `actionKeyRules["<actionId>.<key>"]` 的例外和上下文要求。该目录由原生能力描述导出；37类的状态仍分complete/partial/unsupported，不把缺口改成任意JSON。内部模型也可从本轮 `interactionV2.parameterValueContracts` 一次取得这份合同，状态以当前原生版本为准。
+
+需要精确查询多个动作而不是浏览 Lua API 时，使用 `python scripts/catalog.py actions show-many <actionId...> --output <技能目录外的新JSON文件>`。结果只包含请求动作的完整定义、被引用的参数类型合同/authoring 状态、对应 `actionKeyRules`、原生运行效果条目和本页相关语义路由；它不读取工程。`--output` 只允许新建文件，不覆盖已有结果。
+
+`--output` 的父目录必须已存在。若目录由本轮 `authoring_context.py` 创建，先等该命令完成，再执行依赖它的查询；不能将这两个有目录依赖的命令并行。无需保存查询文件时省略 `--output`，直接读取标准输出。命令返回的 `success:false` 或非零退出码仍是失败，不能仅以工具部件状态 `completed` 判为成功。
+
+类型名不是 JSON 包装键。例如 `controlTarget` 是实际控件 ID **字符串**，不是 `{widgetId:...}` 对象；`controlPropertyName` 是已注册属性 ID 字符串。相同参数名在不同动作中可以有不同结构：`control.update.target` 是控件 ID，`variable.write.target` 才是设备地址对象。不要根据名字互相套用。
+
+## 修改控件属性的完整步骤
+
+先从当前页读出实际目标控件 ID，并核对属性对该控件类型可用。以下步骤只适用于实际存在且支持 `text` 属性的控件；替换占位 ID，不使用 displayName 或旧批次 tempRef：
+
+```json
+{
+  "id": "set_status_text",
+  "actionType": "control.update",
+  "parameters": {
+    "target": "<actual-label-widgetId>",
+    "property": "text",
+    "value": {"sourceType": "constant", "constant": {"value": "RUNNING"}}
+  },
+  "execution": {"onError": "stopEvent", "retryCount": 0, "retryDelayMs": 0}
+}
+```
+
+`value` 是原生属性值配置对象，此例使用完整 valueSource；不要直接填裸字符串，也不要把对象编码成 JSON 字符串。事件格式及触发器见 [交互](interactions.md)；内部 MCP 的完整写入例子见 [类型化差量](../mcp/typed-changes.md#控件事件配置)。这两个真实资源的后缀是 `.md`，不要猜同名 `.json`。离线动作目录中的 `authoringStatus:complete` 仅指已实现的原生 authoring 校验，不能当作运行端/硬件验收结果。
+
+设备写值步骤示例；地址须换成工程中存在、可写的实际地址：
+
+```json
+{
+  "id": "set_run",
+  "actionType": "variable.write",
+  "parameters": {
+    "target": {"deviceId":"PLC1","segment":"4x","address":"10","type":"UINT16","length":1},
+    "write.algorithm": {"type":"writeConstant","config":{
+      "writeValue":{"sourceType":"constant","constant":{"value":1}}
+    }}
+  },
+  "execution":{"onError":"stopEvent","retryCount":0,"retryDelayMs":0}
+}
+```
+
+`setZero/setOne/toggle01` 不需要把写常量再放到 `config`；其他写算法如加减、长按点动、周期增减的边界/时间字段不同，查目录与包内对应写操作源契约。`target` 是写入目的地址，不能是表达式或常量。源的实际支持以本轮原生 valueSource 契约为准。`eventOutput` 虽出现在兼容 schema 中，当前原生编辑器不 author，不能据此生成它；事件的 `inputs/outputs/resultMapping` 是另一份契约，不等于 valueSource.eventOutput。
+
+上述 deviceAddress 不限于外部 PLC：本地设备 `"0"` 的 `RECIPE` 段可写当前配方字段，仍使用相同 target 结构。精确地址、编辑镜像与保存记录的区别见 [当前配方字段的读写地址与保存](recipes.md#当前字段的读写地址与保存)，不要改成 `{recipeId,fieldName}` 或虚构 LW 地址。
+
+动作选择：
+
+| 请求 | 动作和关键字段 |
+|---|---|
+| 页面切换/返回 | `page.navigate(target,navigationMode,arguments)` / `page.back` |
+| 打开页面或系统窗 | `window.open(targetKind,target,openMode,placement,sizeMode,...)`，系统窗 ID 查 `systemInterfaces` |
+| 关闭并返回结果 | `window.close(targetKind,target,results)`；打开侧 `waitForClose/resultMapping` |
+| 更改控件 | `control.update(target,property,value)`、`control.batchUpdate(updates,stopOnError)`、`control.setFont` |
+| 用户确认/提示/等待 | `ui.confirm`、`ui.message`、`ui.loading`；每项参数按目录 |
+| 等待设备条件 | `variable.wait(monitor,comparison,expected/minimum/maximum,stableTimeMs,timeoutMs,infiniteWait,communicationFailure)` |
+| 配方 CRUD/传输 | `recipe.manage(recipeId,command,selectionMode,selection)`，详见 [配方](recipes.md) |
+| 自定义 Lua/公共函数 | `script.execute(code)`；发布的 cutil 函数使用 `function.call(functionId,inputs,outputs)`，完整签名见 [公共函数](functions.md) |
+| 控件数据操作 | `grid.operate/tree.operate/selection.operate/grid.addRow`，各控件目标必须存在 |
+| CSV 导出 | `chart.export_csv(target,destinationPath)`；`records.export_csv(destinationPath,headers,rows)`，见下方记录形状 |
+| HTTP/远端数据库 | `remote.http.call`、`remote.database.*`，详见 [外部接口](external-services.md) |
+| 其他系统操作 | `system.action(config)` / `command.execute`，不自行发明系统命令 ID |
+
+`ui.confirm` 是一个真实步骤；放在设备写入前并配置失败停止，才能使取消阻止后续操作。文字中的“请确认”不会产生此行为。对现有工程做样式修改时保留这些步骤。
+
+`parameters` 内嵌字典/数组保留 JSON 类型；不要将 `valueSource`、`resultMapping`、`arguments`、表格数据整体编码为 JSON 字符串，除非该字段目录明确要求 string/json 文本。
+
+## 记录 CSV 的真实结构
+
+`records.export_csv` 的 `headers` 是字符串数组；`rows` 是对象数组，每个对象的 `values` 是与列数一致的 valueSource 数组。`recordExportHeaders/recordExportRows` 是设计器参数编辑器类型，不是写入工程的新字段或 JSON 字符串。只读静态演示可以用常量来源；真实报警/历史字段必须先查其已发布 source ID，不凭列名猜系统变量。
+
+```json
+{
+  "destinationPath": {"sourceType":"constant","constant":{"value":"records.csv"}},
+  "headers": ["Name", "Amount"],
+  "rows": [{"values":[
+    {"sourceType":"constant","constant":{"value":"A,\"01\""}},
+    {"sourceType":"constant","constant":{"value":21}}
+  ]}]
+}
+```
+
+示例路径不是自动执行授权；运行前换成用户允许的目的路径，现有文件可能被覆盖。输出是带 BOM 的 UTF-8 CSV，各字段加双引号，字段内双引号加倍转义。用 CSV 解析后的单元格核对数值，不把带引号的合法输出当作数据错误。列数不匹配、空行列表或缺少值来源不能通过设计器保存。修改既有配置保留未请求的参数、行对象和值来源附加字段。
+
+源码依据：设计器 `assets/config/interaction_actions_v2.json`、`src/workspace/WriteOperationEditorWidget.cpp::value`；运行端 `../tn_ai_app/src/runtime/runtime_action_executor.cpp` 的动作分派和写算法执行。该源文件读取 `params.value("write.algorithm").toMap()`，证明点号键按字面存储。

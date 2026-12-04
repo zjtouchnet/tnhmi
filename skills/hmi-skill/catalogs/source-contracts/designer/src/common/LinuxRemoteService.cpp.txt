@@ -1,0 +1,2473 @@
+#include "common/LinuxRemoteService.h"
+
+#include "common/LinuxHostProbe.h"
+#include "common/LinuxPresetCatalog.h"
+
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QTemporaryFile>
+#include <QTextStream>
+#include <QThread>
+
+namespace {
+
+void assignError(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) {
+        *errorMessage = message;
+    }
+}
+
+QString normalizedSingleLine(const QString &text)
+{
+    return text.trimmed();
+}
+
+QStringList nonEmptyLines(const QString &text)
+{
+    QStringList lines;
+    const QStringList rawLines = text.split(QChar::fromLatin1('\n'));
+    for (const QString &rawLine : rawLines) {
+        const QString line = rawLine.trimmed();
+        if (!line.isEmpty()) {
+            lines.append(line);
+        }
+    }
+    return lines;
+}
+
+bool parseNumericValue(const QString &text, qint64 *value)
+{
+    if (value == nullptr) {
+        return false;
+    }
+    bool ok = false;
+    const qint64 parsed = text.trimmed().toLongLong(&ok);
+    if (!ok) {
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
+
+QString memInfoValue(const QString &memInfoText, const QString &fieldName)
+{
+    const QStringList lines = memInfoText.split(QChar::fromLatin1('\n'));
+    for (const QString &line : lines) {
+        const QString trimmedLine = line.trimmed();
+        if (!trimmedLine.startsWith(fieldName)) {
+            continue;
+        }
+
+        const QStringList parts = trimmedLine.split(QRegularExpression(QStringLiteral("\\s+")),
+                                                    Qt::SkipEmptyParts);
+        if (parts.size() >= 2) {
+            return parts.at(1);
+        }
+    }
+    return QString();
+}
+
+bool execText(SshClient &client,
+              const QString &command,
+              QString *text,
+              QString *errorMessage)
+{
+    const SshExecResult result = client.exec(command);
+    if (!result.success) {
+        assignError(errorMessage,
+                    !result.errorMessage.isEmpty() ? result.errorMessage
+                                                   : QStringLiteral("Remote command failed."));
+        return false;
+    }
+
+    if (text != nullptr) {
+        *text = result.stdOut;
+    }
+    return true;
+}
+
+QString execOptionalText(SshClient &client, const QString &command)
+{
+    const SshExecResult result = client.exec(command);
+    return result.success ? result.stdOut : QString();
+}
+
+bool execOptionalBool(SshClient &client, const QString &command)
+{
+    return execOptionalText(client, command).trimmed() == QStringLiteral("1");
+}
+
+QString serviceManagerUnsupportedText()
+{
+    return QStringLiteral("Unsupported service manager");
+}
+
+QString serviceManagerUnsupportedErrorText()
+{
+    return QStringLiteral("Unsupported service manager.");
+}
+
+QString unifiedServiceLogsUnsupportedText()
+{
+    return QStringLiteral("Unified service logs are not supported for this service manager");
+}
+
+QString serviceControlSuccessSummary(LinuxRemoteServiceManagerType managerType,
+                                     const QString &actionName)
+{
+    if (managerType == LinuxRemoteServiceManagerType::Systemd) {
+        return QStringLiteral("systemctl %1 succeeded").arg(actionName);
+    }
+    if (managerType == LinuxRemoteServiceManagerType::BusyBoxInit
+        || managerType == LinuxRemoteServiceManagerType::SysVInit) {
+        return QStringLiteral("init script %1 succeeded").arg(actionName);
+    }
+    return QStringLiteral("service control succeeded");
+}
+
+QString remotePathJoin(const QString &basePath, const QString &name)
+{
+    const QString trimmedBasePath = basePath.trimmed();
+    const QString trimmedName = name.trimmed();
+    if (trimmedBasePath.isEmpty()) {
+        return trimmedName;
+    }
+    if (trimmedName.isEmpty()) {
+        return trimmedBasePath;
+    }
+
+    QString normalizedBasePath = trimmedBasePath;
+    while (normalizedBasePath.endsWith(QLatin1Char('/'))) {
+        normalizedBasePath.chop(1);
+    }
+
+    QString normalizedName = trimmedName;
+    while (normalizedName.startsWith(QLatin1Char('/'))) {
+        normalizedName.remove(0, 1);
+    }
+    return QStringLiteral("%1/%2").arg(normalizedBasePath, normalizedName);
+}
+
+bool hasRemoteCommand(SshClient &client, const QString &commandName)
+{
+    return execOptionalText(client,
+                            QStringLiteral("command -v %1 >/dev/null 2>&1 && echo 1 || echo 0")
+                                .arg(commandName))
+               .trimmed()
+        == QStringLiteral("1");
+}
+
+bool hasBusyBoxUnzipSupport(SshClient &client)
+{
+    return execOptionalText(client,
+                            LinuxRemoteDeployHelpers::buildBusyBoxUnzipProbeCommand())
+               .trimmed()
+        == QStringLiteral("1");
+}
+
+bool execRequiredCommand(SshClient &client,
+                         const QString &command,
+                         const QString &fallbackSummary,
+                         QString *summaryText,
+                         QString *errorMessage);
+
+bool remoteDirectoryExists(SshClient &client, const QString &remoteDirPath)
+{
+    return execOptionalText(client,
+                            QStringLiteral("if [ -d %1 ]; then echo 1; else echo 0; fi")
+                                .arg(LinuxRemoteDeployHelpers::quoteShellArgument(remoteDirPath)))
+               .trimmed()
+        == QStringLiteral("1");
+}
+
+void attemptDeployRollback(SshClient &client, LinuxRemoteDeployPackageResult *result)
+{
+    if (result == nullptr || !result->backupCreated || result->backupDirPath.trimmed().isEmpty()
+        || result->targetDir.trimmed().isEmpty()) {
+        return;
+    }
+
+    result->rollbackAttempted = true;
+    QString rollbackSummary;
+    QString rollbackError;
+    if (execRequiredCommand(client,
+                            LinuxRemoteDeployHelpers::buildRestoreCommand(result->backupDirPath,
+                                                                          result->targetDir),
+                            QStringLiteral("backup restored"),
+                            &rollbackSummary,
+                            &rollbackError)) {
+        result->rolledBack = true;
+        result->statusText = LinuxRemoteDeployHelpers::buildRollbackStageSummary(
+            QStringLiteral("restore"),
+            rollbackSummary);
+        return;
+    }
+
+    result->statusText = LinuxRemoteDeployHelpers::buildRollbackStageSummary(QStringLiteral("restore"),
+                                                                             rollbackError);
+}
+
+QString execResultSummary(const SshExecResult &result, const QString &fallbackSummary)
+{
+    return LinuxRemoteServiceControlHelpers::normalizeServiceControlSummary(result.stdOut,
+                                                                           result.stdErr,
+                                                                           fallbackSummary);
+}
+
+bool execRequiredCommand(SshClient &client,
+                         const QString &command,
+                         const QString &fallbackSummary,
+                         QString *summaryText,
+                         QString *errorMessage)
+{
+    const SshExecResult result = client.exec(command);
+    const QString summary = execResultSummary(result, fallbackSummary);
+    if (summaryText != nullptr) {
+        *summaryText = summary;
+    }
+    if (result.success) {
+        assignError(errorMessage, QString());
+        return true;
+    }
+
+    assignError(errorMessage, !result.errorMessage.isEmpty() ? result.errorMessage : summary);
+    return false;
+}
+
+bool writeTextToTemporaryFile(const QString &text, QTemporaryFile *temporaryFile, QString *errorMessage)
+{
+    if (temporaryFile == nullptr) {
+        assignError(errorMessage, QStringLiteral("Temporary file is not available."));
+        return false;
+    }
+    if (!temporaryFile->open()) {
+        assignError(errorMessage, temporaryFile->errorString());
+        return false;
+    }
+
+    QTextStream stream(temporaryFile);
+    stream << text;
+    stream.flush();
+    if (stream.status() != QTextStream::Ok) {
+        assignError(errorMessage, QStringLiteral("Failed to write temporary file."));
+        temporaryFile->close();
+        return false;
+    }
+    temporaryFile->flush();
+    temporaryFile->close();
+    assignError(errorMessage, QString());
+    return true;
+}
+
+QString validateDeployPackageRequest(const LinuxRemoteDeployPackageRequest &request)
+{
+    if (request.localZipFilePath.trimmed().isEmpty()) {
+        return QStringLiteral("Local zip file path is required.");
+    }
+    if (request.remoteTempDir.trimmed().isEmpty()) {
+        return QStringLiteral("Remote temp directory is required.");
+    }
+    if (request.targetDir.trimmed().isEmpty()) {
+        return QStringLiteral("Target directory is required.");
+    }
+    if (request.relativeExecutablePath.trimmed().isEmpty()) {
+        return QStringLiteral("Relative executable path is required.");
+    }
+    return QString();
+}
+
+QString validateGeneratedServiceRequest(const LinuxRemoteGeneratedServiceRequest &request)
+{
+    if (request.serviceName.trimmed().isEmpty()) {
+        return QStringLiteral("Service name is required.");
+    }
+    if (request.remoteTempDir.trimmed().isEmpty()) {
+        return QStringLiteral("Remote temp directory is required.");
+    }
+    if (request.targetExecutablePath.trimmed().isEmpty()) {
+        return QStringLiteral("Target executable path is required.");
+    }
+    if (request.workingDirectory.trimmed().isEmpty()) {
+        return QStringLiteral("Working directory is required.");
+    }
+    return QString();
+}
+
+void tryCleanupRemoteTempArtifacts(SshClient &client,
+                                   const LinuxRemoteDeployPackageResult &packageResult,
+                                   const LinuxRemoteServiceInstallResult &installResult)
+{
+    const QString cleanupCommand = LinuxRemoteDeployHelpers::buildCleanupPathsCommand(
+        QStringList{packageResult.remoteZipFilePath,
+                    packageResult.remoteExtractDir,
+                    installResult.remoteTempFilePath});
+    if (cleanupCommand.isEmpty()) {
+        return;
+    }
+    client.exec(cleanupCommand);
+}
+
+LinuxRemoteProbeSnapshot collectProbeSnapshot(SshClient &client, QString *errorMessage);
+LinuxRemoteServiceStatus queryServiceStatusWithTarget(SshClient &client,
+                                                      const QString &serviceName,
+                                                      const LinuxRemoteProbeSnapshot &target);
+void tryCleanupRemoteTempArtifacts(SshClient &client,
+                                   const LinuxRemoteDeployPackageResult &packageResult,
+                                   const LinuxRemoteServiceInstallResult &installResult);
+LinuxRemoteDeployValidationResult validateDeployInstallPrerequisitesWithTarget(
+    SshClient &client,
+    const LinuxRemoteDeployPackageRequest &packageRequest,
+    const LinuxRemoteGeneratedServiceRequest &serviceRequest,
+    const LinuxRemoteProbeSnapshot &target);
+LinuxRemoteDeployPackageResult uploadZipPackageToTempWithTarget(
+    SshClient &client,
+    const LinuxRemoteDeployPackageRequest &request,
+    const LinuxRemoteProbeSnapshot &target);
+LinuxRemoteDeployPackageResult deployZipPackageWithTarget(
+    SshClient &client,
+    const LinuxRemoteDeployPackageRequest &request,
+    const LinuxRemoteProbeSnapshot &target);
+LinuxRemoteDeployPackageResult deployUploadedZipPackageWithTarget(
+    SshClient &client,
+    LinuxRemoteDeployPackageResult result);
+LinuxRemoteServiceInstallResult uploadGeneratedServiceToTempWithTarget(
+    SshClient &client,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    const LinuxRemoteProbeSnapshot &target);
+LinuxRemoteServiceInstallResult installGeneratedServiceWithTarget(
+    SshClient &client,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    const LinuxRemoteProbeSnapshot &target);
+LinuxRemoteServiceInstallResult installUploadedGeneratedServiceWithTarget(
+    SshClient &client,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    LinuxRemoteServiceInstallResult result);
+
+LinuxRemoteServiceStatus querySystemdServiceStatus(SshClient &client,
+                                                   const QString &serviceName,
+                                                   const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteServiceStatus status;
+    status.success = true;
+    status.target = target;
+    status.serviceName = serviceName;
+    status.managerType = LinuxRemoteServiceManagerType::Systemd;
+
+    const QString statusText = execOptionalText(
+        client,
+        QStringLiteral("systemctl status %1 --no-pager --lines=0 2>&1").arg(serviceName));
+    const QString activeText = execOptionalText(
+        client,
+        QStringLiteral("systemctl is-active %1 2>&1").arg(serviceName));
+    const QString enabledText = execOptionalText(
+        client,
+        QStringLiteral("systemctl is-enabled %1 2>&1").arg(serviceName));
+
+    bool known = false;
+    LinuxRemoteStatusParsers::parseSystemdActiveState(activeText, &known, &status.running);
+    if (known) {
+        status.exists = true;
+    }
+
+    LinuxRemoteStatusParsers::parseSystemdEnabledState(enabledText,
+                                                       &status.enabledKnown,
+                                                       &status.enabled);
+    if (status.enabledKnown) {
+        status.exists = true;
+    }
+
+    const QString summary = LinuxRemoteStatusParsers::parseServiceStatusSummary(statusText);
+    if (!summary.isEmpty()) {
+        status.statusText = summary;
+        if (!summary.contains(QStringLiteral("could not be found"), Qt::CaseInsensitive)
+            && !summary.contains(QStringLiteral("not-found"), Qt::CaseInsensitive)
+            && !summary.contains(QStringLiteral("not loaded"), Qt::CaseInsensitive)) {
+            status.exists = true;
+        }
+    }
+
+    return status;
+}
+
+LinuxRemoteServiceStatus queryInitServiceStatus(SshClient &client,
+                                                const QString &serviceName,
+                                                const LinuxRemoteProbeSnapshot &target,
+                                                LinuxRemoteServiceManagerType managerType)
+{
+    LinuxRemoteServiceStatus status;
+    status.success = true;
+    status.target = target;
+    status.serviceName = serviceName;
+    status.managerType = managerType;
+
+    const bool tnOwnedService = serviceName == QStringLiteral("tn_app")
+        || serviceName == QStringLiteral("fogthing_agent");
+    const QString existsCommand = tnOwnedService
+        ? QStringLiteral("{ test -x /usr/tnlib/scripts/tn-services.sh || test -f /etc/init.d/%1; } && echo 1 || echo 0").arg(serviceName)
+        : QStringLiteral("test -f /etc/init.d/%1 && echo 1 || echo 0").arg(serviceName);
+    status.exists = execOptionalBool(client, existsCommand);
+
+    if (tnOwnedService && execOptionalBool(client,
+            QStringLiteral("test -x /usr/tnlib/scripts/tn-services.sh && echo 1 || echo 0"))) {
+        const QString component = serviceName == QStringLiteral("tn_app")
+            ? QStringLiteral("hmi") : QStringLiteral("agent");
+        const SshExecResult result = client.exec(
+            QStringLiteral("/usr/tnlib/scripts/tn-services.sh status-%1 2>&1").arg(component));
+        if (result.exitCode == 2) {
+            // Earlier one-key helpers did not have per-component status. Use
+            // their owned PID file, never another process with the same name.
+            const QString program = serviceName == QStringLiteral("tn_app")
+                ? QStringLiteral("/home/tn/tn_app") : QStringLiteral("/home/fog/fogthing_agent");
+            status.running = execOptionalBool(client, QStringLiteral(
+                "pid=$(cat /var/run/tn-hmi/%1.pid 2>/dev/null); "
+                "case \"$pid\" in ''|*[!0-9]*) echo 0;; *) "
+                "if kill -0 \"$pid\" 2>/dev/null && test \"$(readlink -f /proc/$pid/exe)\" = "
+                "\"$(readlink -f %2)\"; then echo 1; else echo 0; fi;; esac").arg(component, program));
+            status.statusText = status.running ? QStringLiteral("TN process running")
+                                              : QStringLiteral("TN process not running");
+        } else {
+            status.running = result.success && result.exitCode == 0;
+            status.statusText = (result.stdOut + result.stdErr).trimmed();
+        }
+        return status;
+    }
+
+    const QString pidofText = execOptionalText(
+        client,
+        QStringLiteral("pidof %1 2>/dev/null").arg(serviceName));
+    if (LinuxRemoteStatusParsers::parsePidofRunningState(pidofText)) {
+        status.running = true;
+    } else {
+        const QString psText = execOptionalText(client, QStringLiteral("ps 2>/dev/null"));
+        status.running = LinuxRemoteStatusParsers::parsePsRunningState(psText, serviceName);
+    }
+
+    status.enabledKnown = false;
+    status.enabled = false;
+    if (status.exists) {
+        status.statusText = status.running
+            ? QStringLiteral("init script exists, process running")
+            : QStringLiteral("init script exists, process not running");
+    } else {
+        status.statusText = QStringLiteral("init script missing");
+    }
+
+    return status;
+}
+
+LinuxRemoteServiceControlResult executeServiceControl(SshClient &client,
+                                                      const QString &serviceName,
+                                                      const QString &actionName,
+                                                      const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteServiceControlResult result;
+    result.success = false;
+    result.target = target;
+    result.serviceName = serviceName;
+    result.actionName = actionName;
+    result.managerType = target.profile.serviceManagerType;
+
+    const QString command = LinuxRemoteServiceControlHelpers::buildServiceControlCommand(
+        target.profile.serviceManagerType,
+        serviceName,
+        actionName);
+    if (command.isEmpty()) {
+        result.errorMessage = serviceManagerUnsupportedErrorText();
+        result.statusText = serviceManagerUnsupportedText();
+        result.managerType = LinuxRemoteServiceManagerType::Unknown;
+        return result;
+    }
+
+    const SshExecResult execResult = client.exec(command);
+    const QString fallbackSummary = serviceControlSuccessSummary(target.profile.serviceManagerType,
+                                                                actionName);
+    result.statusText = LinuxRemoteServiceControlHelpers::normalizeServiceControlSummary(
+        execResult.stdOut,
+        execResult.stdErr,
+        fallbackSummary);
+    if (execResult.success) {
+        result.success = true;
+        return result;
+    }
+
+    result.errorMessage = !execResult.errorMessage.isEmpty()
+        ? execResult.errorMessage
+        : result.statusText;
+    return result;
+}
+
+LinuxRemoteServiceControlResult executeServiceControlAction(const SshConnectionConfig &config,
+                                                            const QString &serviceName,
+                                                            const QString &actionName,
+                                                            QString *errorMessage)
+{
+    LinuxRemoteServiceControlResult result;
+    result.serviceName = serviceName.trimmed();
+    result.actionName = actionName;
+    if (result.serviceName.isEmpty()) {
+        result.errorMessage = QStringLiteral("Service name is required.");
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    result.target = collectProbeSnapshot(client, errorMessage);
+    if (!result.target.success) {
+        result.errorMessage = result.target.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result = executeServiceControl(client, result.serviceName, actionName, result.target);
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}
+
+LinuxRemoteServiceControlStatusResult executeServiceControlAndQueryStatusAction(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    const QString &actionName,
+    int statusQueryDelayMs,
+    QString *errorMessage)
+{
+    LinuxRemoteServiceControlStatusResult result;
+    if (serviceName.trimmed().isEmpty()) {
+        result.controlResult.serviceName = serviceName.trimmed();
+        result.controlResult.actionName = actionName;
+        result.controlResult.errorMessage = QStringLiteral("Service name is required.");
+        assignError(errorMessage, result.controlResult.errorMessage);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.controlResult.serviceName = serviceName.trimmed();
+        result.controlResult.actionName = actionName;
+        result.controlResult.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    QString probeError;
+    const LinuxRemoteProbeSnapshot target = collectProbeSnapshot(client, &probeError);
+    if (!target.success) {
+        result.controlResult.serviceName = serviceName.trimmed();
+        result.controlResult.actionName = actionName;
+        result.controlResult.errorMessage = target.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.controlResult.errorMessage);
+        return result;
+    }
+
+    result.controlResult = executeServiceControl(client, serviceName.trimmed(), actionName, target);
+    const QString delayCommand = LinuxRemoteServiceControlHelpers::buildStatusQueryDelayCommand(
+        statusQueryDelayMs);
+    if (!delayCommand.isEmpty()) {
+        const SshExecResult delayResult = client.exec(delayCommand);
+        Q_UNUSED(delayResult);
+    }
+    result.serviceStatus = queryServiceStatusWithTarget(client, serviceName.trimmed(), target);
+    result.statusQueried = true;
+    result.success = result.controlResult.success;
+    result.errorMessage = result.controlResult.errorMessage;
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}
+
+LinuxRemoteProbeSnapshot collectProbeSnapshot(SshClient &client, QString *errorMessage)
+{
+    LinuxRemoteProbeSnapshot snapshot;
+
+    if (!execText(client, LinuxHostProbe::compatibleProbeCommand(), &snapshot.probe.compatibleText, errorMessage)) {
+        assignError(errorMessage, QString());
+    }
+    snapshot.probe.modelText = execOptionalText(client, LinuxHostProbe::modelProbeCommand());
+    if (!execText(client, LinuxHostProbe::machineArchProbeCommand(), &snapshot.probe.machineArch, errorMessage)) {
+        snapshot.errorMessage = errorMessage != nullptr ? *errorMessage : QStringLiteral("Failed to probe machine architecture.");
+        return snapshot;
+    }
+    snapshot.probe.osReleaseText = execOptionalText(client, LinuxHostProbe::osReleaseProbeCommand());
+    snapshot.probe.initProcessName = execOptionalText(client, LinuxHostProbe::initProcessProbeCommand());
+    snapshot.probe.commandAvailability.insert(QStringLiteral("busybox"),
+                                              execOptionalBool(client, LinuxHostProbe::hasCommandProbeCommand(QStringLiteral("busybox"))));
+    snapshot.probe.commandAvailability.insert(QStringLiteral("systemctl"),
+                                              execOptionalBool(client, LinuxHostProbe::hasCommandProbeCommand(QStringLiteral("systemctl"))));
+    snapshot.probe.commandAvailability.insert(QStringLiteral("journalctl"),
+                                              execOptionalBool(client, LinuxHostProbe::hasCommandProbeCommand(QStringLiteral("journalctl"))));
+    snapshot.probe.commandAvailability.insert(QStringLiteral("dpkg"),
+                                              execOptionalBool(client, LinuxHostProbe::hasCommandProbeCommand(QStringLiteral("dpkg"))));
+
+    snapshot.profile = analyzeLinuxHostProbe(snapshot.probe);
+    snapshot.success = true;
+    snapshot.errorMessage.clear();
+    assignError(errorMessage, QString());
+    return snapshot;
+}
+
+LinuxRemoteServiceStatus queryServiceStatusWithTarget(SshClient &client,
+                                                      const QString &serviceName,
+                                                      const LinuxRemoteProbeSnapshot &target)
+{
+    switch (target.profile.serviceManagerType) {
+    case LinuxRemoteServiceManagerType::Systemd:
+        return querySystemdServiceStatus(client, serviceName, target);
+    case LinuxRemoteServiceManagerType::BusyBoxInit:
+    case LinuxRemoteServiceManagerType::SysVInit:
+        return queryInitServiceStatus(client,
+                                      serviceName,
+                                      target,
+                                      target.profile.serviceManagerType);
+    default: {
+        LinuxRemoteServiceStatus status;
+        status.success = true;
+        status.target = target;
+        status.serviceName = serviceName;
+        status.exists = false;
+        status.running = false;
+        status.enabled = false;
+        status.enabledKnown = false;
+        status.managerType = LinuxRemoteServiceManagerType::Unknown;
+        status.statusText = serviceManagerUnsupportedText();
+        return status;
+    }
+    }
+}
+
+} // namespace
+
+namespace LinuxRemoteStatusParsers {
+
+QString parseHostName(const QString &text)
+{
+    return normalizedSingleLine(text);
+}
+
+QString parseKernelVersion(const QString &text)
+{
+    return normalizedSingleLine(text);
+}
+
+QString parseCpuModelText(const QString &cpuInfoText)
+{
+    const QStringList lines = cpuInfoText.split(QChar::fromLatin1('\n'));
+    for (const QString &line : lines) {
+        const int colonIndex = line.indexOf(QLatin1Char(':'));
+        if (colonIndex < 0) {
+            continue;
+        }
+
+        const QString key = line.left(colonIndex).trimmed();
+        const QString value = line.mid(colonIndex + 1).trimmed();
+        if (key.compare(QStringLiteral("model name"), Qt::CaseInsensitive) == 0 && !value.isEmpty()) {
+            return value;
+        }
+    }
+
+    for (const QString &line : lines) {
+        const int colonIndex = line.indexOf(QLatin1Char(':'));
+        if (colonIndex < 0) {
+            continue;
+        }
+
+        const QString key = line.left(colonIndex).trimmed();
+        const QString value = line.mid(colonIndex + 1).trimmed();
+        if (key.compare(QStringLiteral("Hardware"), Qt::CaseInsensitive) == 0 && !value.isEmpty()) {
+            return value;
+        }
+    }
+
+    for (const QString &line : lines) {
+        const int colonIndex = line.indexOf(QLatin1Char(':'));
+        if (colonIndex < 0) {
+            continue;
+        }
+
+        const QString key = line.left(colonIndex).trimmed();
+        const QString value = line.mid(colonIndex + 1).trimmed();
+        if (key.compare(QStringLiteral("Processor"), Qt::CaseInsensitive) == 0 && !value.isEmpty()) {
+            return value;
+        }
+    }
+
+    return QString();
+}
+
+QString parseUptimeText(const QString &uptimeText)
+{
+    return normalizedSingleLine(uptimeText);
+}
+
+bool parseMemoryInfo(const QString &memInfoText, qint64 *totalKb, qint64 *availableKb)
+{
+    qint64 parsedTotal = -1;
+    if (!parseNumericValue(memInfoValue(memInfoText, QStringLiteral("MemTotal:")), &parsedTotal)) {
+        return false;
+    }
+
+    qint64 parsedAvailable = -1;
+    if (!parseNumericValue(memInfoValue(memInfoText, QStringLiteral("MemAvailable:")), &parsedAvailable)) {
+        qint64 memFree = 0;
+        qint64 buffers = 0;
+        qint64 cached = 0;
+        if (!parseNumericValue(memInfoValue(memInfoText, QStringLiteral("MemFree:")), &memFree)
+            || !parseNumericValue(memInfoValue(memInfoText, QStringLiteral("Buffers:")), &buffers)
+            || !parseNumericValue(memInfoValue(memInfoText, QStringLiteral("Cached:")), &cached)) {
+            return false;
+        }
+        parsedAvailable = memFree + buffers + cached;
+    }
+
+    if (totalKb != nullptr) {
+        *totalKb = parsedTotal;
+    }
+    if (availableKb != nullptr) {
+        *availableKb = parsedAvailable;
+    }
+    return true;
+}
+
+bool parseRootDiskInfo(const QString &dfText, qint64 *totalKb, qint64 *availableKb)
+{
+    const QStringList lines = nonEmptyLines(dfText);
+    if (lines.size() < 2) {
+        return false;
+    }
+
+    const QStringList parts = lines.at(1).split(QRegularExpression(QStringLiteral("\\s+")),
+                                                Qt::SkipEmptyParts);
+    if (parts.size() < 6) {
+        return false;
+    }
+
+    qint64 parsedTotal = -1;
+    qint64 parsedAvailable = -1;
+    if (!parseNumericValue(parts.at(1), &parsedTotal)
+        || !parseNumericValue(parts.at(3), &parsedAvailable)) {
+        return false;
+    }
+
+    if (totalKb != nullptr) {
+        *totalKb = parsedTotal;
+    }
+    if (availableKb != nullptr) {
+        *availableKb = parsedAvailable;
+    }
+    return true;
+}
+
+bool parseSystemdActiveState(const QString &text, bool *known, bool *running)
+{
+    if (known != nullptr) {
+        *known = false;
+    }
+    if (running != nullptr) {
+        *running = false;
+    }
+
+    const QString normalized = normalizedSingleLine(text).toLower();
+    if (normalized == QStringLiteral("active")) {
+        if (known != nullptr) {
+            *known = true;
+        }
+        if (running != nullptr) {
+            *running = true;
+        }
+        return true;
+    }
+    if (normalized == QStringLiteral("inactive")
+        || normalized == QStringLiteral("failed")
+        || normalized == QStringLiteral("activating")
+        || normalized == QStringLiteral("deactivating")
+        || normalized == QStringLiteral("reloading")) {
+        if (known != nullptr) {
+            *known = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parseSystemdEnabledState(const QString &text, bool *known, bool *enabled)
+{
+    if (known != nullptr) {
+        *known = false;
+    }
+    if (enabled != nullptr) {
+        *enabled = false;
+    }
+
+    const QString normalized = normalizedSingleLine(text).toLower();
+    if (normalized == QStringLiteral("enabled")) {
+        if (known != nullptr) {
+            *known = true;
+        }
+        if (enabled != nullptr) {
+            *enabled = true;
+        }
+        return true;
+    }
+    if (normalized == QStringLiteral("disabled")
+        || normalized == QStringLiteral("static")
+        || normalized == QStringLiteral("indirect")
+        || normalized == QStringLiteral("masked")) {
+        if (known != nullptr) {
+            *known = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parsePidofRunningState(const QString &text)
+{
+    return !normalizedSingleLine(text).isEmpty();
+}
+
+bool parsePsRunningState(const QString &psText, const QString &serviceName)
+{
+    const QString trimmedServiceName = serviceName.trimmed();
+    if (trimmedServiceName.isEmpty()) {
+        return false;
+    }
+
+    const QRegularExpression tokenRegex(
+        QStringLiteral("(^|[/\\s])%1($|\\s)").arg(QRegularExpression::escape(trimmedServiceName)));
+
+    const QStringList lines = psText.split(QChar::fromLatin1('\n'));
+    for (const QString &line : lines) {
+        if (tokenRegex.match(line).hasMatch()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString parseServiceStatusSummary(const QString &text)
+{
+    const QStringList lines = nonEmptyLines(text);
+    return lines.isEmpty() ? QString() : lines.first();
+}
+
+} // namespace LinuxRemoteStatusParsers
+
+namespace LinuxRemoteServiceControlHelpers {
+
+QString buildServiceControlCommand(LinuxRemoteServiceManagerType managerType,
+                                   const QString &serviceName,
+                                   const QString &actionName)
+{
+    const QString trimmedServiceName = serviceName.trimmed();
+    const QString trimmedActionName = actionName.trimmed();
+    if (trimmedServiceName.isEmpty() || trimmedActionName.isEmpty()) {
+        return QString();
+    }
+
+    if (managerType == LinuxRemoteServiceManagerType::Systemd) {
+        return QStringLiteral("systemctl %1 %2 2>&1")
+            .arg(trimmedActionName, trimmedServiceName);
+    }
+
+    if (managerType == LinuxRemoteServiceManagerType::BusyBoxInit
+        || managerType == LinuxRemoteServiceManagerType::SysVInit) {
+        if (trimmedServiceName == QStringLiteral("tn_app")
+            || trimmedServiceName == QStringLiteral("fogthing_agent")) {
+            const QString component = trimmedServiceName == QStringLiteral("tn_app")
+                ? QStringLiteral("hmi") : QStringLiteral("agent");
+            if (trimmedActionName != QStringLiteral("start") && trimmedActionName != QStringLiteral("stop")
+                && trimmedActionName != QStringLiteral("restart")) return QString();
+            const QString helper = QStringLiteral("/usr/tnlib/scripts/tn-services.sh ");
+            const QString operation = trimmedActionName == QStringLiteral("restart")
+                ? helper + QStringLiteral("stop-") + component + QStringLiteral(" && ")
+                    + helper + QStringLiteral("start-") + component
+                : helper + trimmedActionName + QLatin1Char('-') + component;
+            return QStringLiteral("if test -x /usr/tnlib/scripts/tn-services.sh; then %1; "
+                                  "else /etc/init.d/%2 %3; fi 2>&1")
+                .arg(operation, trimmedServiceName, trimmedActionName);
+        }
+        return QStringLiteral("/etc/init.d/%1 %2 2>&1")
+            .arg(trimmedServiceName, trimmedActionName);
+    }
+
+    return QString();
+}
+
+QString buildServiceStopIfExistsCommand(LinuxRemoteServiceManagerType managerType,
+                                        const QString &serviceName)
+{
+    const QString trimmedServiceName = serviceName.trimmed();
+    if (trimmedServiceName.isEmpty()) {
+        return QString();
+    }
+
+    if (managerType == LinuxRemoteServiceManagerType::Systemd) {
+        return QStringLiteral(
+                   "if systemctl cat %1 >/dev/null 2>&1; then systemctl stop %1 2>&1; else echo service-not-installed; fi")
+            .arg(trimmedServiceName);
+    }
+
+    if (managerType == LinuxRemoteServiceManagerType::BusyBoxInit
+        || managerType == LinuxRemoteServiceManagerType::SysVInit) {
+        if (trimmedServiceName == QStringLiteral("tn_app")
+            || trimmedServiceName == QStringLiteral("fogthing_agent")) {
+            const QString operation = buildServiceControlCommand(managerType, trimmedServiceName, QStringLiteral("stop"));
+            return QStringLiteral("if test -x /usr/tnlib/scripts/tn-services.sh || test -f /etc/init.d/%1; "
+                                  "then %2; else echo service-not-installed; fi")
+                .arg(trimmedServiceName, operation);
+        }
+        return QStringLiteral(
+                   "if [ -f /etc/init.d/%1 ]; then /etc/init.d/%1 stop 2>&1; else echo service-not-installed; fi")
+            .arg(trimmedServiceName);
+    }
+
+    return QString();
+}
+
+QString buildStatusQueryDelayCommand(int statusQueryDelayMs)
+{
+    if (statusQueryDelayMs <= 0) {
+        return QString();
+    }
+
+    const int delaySeconds = (statusQueryDelayMs + 999) / 1000;
+    return QStringLiteral("sleep %1").arg(delaySeconds);
+}
+
+QString normalizeServiceControlSummary(const QString &stdOut,
+                                       const QString &stdErr,
+                                       const QString &fallbackSummary)
+{
+    const QString normalizedStdErr = normalizedSingleLine(stdErr);
+    if (!normalizedStdErr.isEmpty()) {
+        return normalizedStdErr;
+    }
+
+    const QString normalizedStdOut = normalizedSingleLine(stdOut);
+    if (!normalizedStdOut.isEmpty()) {
+        return normalizedStdOut;
+    }
+
+    return normalizedSingleLine(fallbackSummary);
+}
+
+} // namespace LinuxRemoteServiceControlHelpers
+
+namespace LinuxRemoteServiceLogHelpers {
+
+QString buildServiceLogCommand(LinuxRemoteServiceManagerType managerType,
+                               const QString &serviceName,
+                               int tailLineCount,
+                               const QString &logFilePath)
+{
+    const QString trimmedServiceName = serviceName.trimmed();
+    if (trimmedServiceName.isEmpty()) {
+        return QString();
+    }
+
+    const int normalizedLineCount = tailLineCount > 0 ? tailLineCount : 200;
+    if (managerType == LinuxRemoteServiceManagerType::Systemd) {
+        return QStringLiteral("journalctl -u %1 -n %2 --no-pager 2>&1")
+            .arg(trimmedServiceName)
+            .arg(normalizedLineCount);
+    }
+
+    const QString trimmedLogFilePath = logFilePath.trimmed();
+    if ((managerType == LinuxRemoteServiceManagerType::BusyBoxInit
+         || managerType == LinuxRemoteServiceManagerType::SysVInit)
+        && !trimmedLogFilePath.isEmpty()) {
+        return QStringLiteral("tail -n %1 %2 2>&1")
+            .arg(normalizedLineCount)
+            .arg(trimmedLogFilePath);
+    }
+
+    return QString();
+}
+
+QString truncateLogTextToMaxBytes(const QString &logText, int maxByteCount, bool *truncated)
+{
+    if (truncated != nullptr) {
+        *truncated = false;
+    }
+    if (maxByteCount <= 0) {
+        return logText;
+    }
+
+    QString truncatedText;
+    truncatedText.reserve(logText.size());
+    int usedByteCount = 0;
+    for (int index = 0; index < logText.size();) {
+        int chunkLength = 1;
+        const QChar current = logText.at(index);
+        if (current.isHighSurrogate()
+            && index + 1 < logText.size()
+            && logText.at(index + 1).isLowSurrogate()) {
+            chunkLength = 2;
+        }
+
+        const QString chunk = logText.mid(index, chunkLength);
+        const int chunkByteCount = chunk.toUtf8().size();
+        if (usedByteCount + chunkByteCount > maxByteCount) {
+            if (truncated != nullptr) {
+                *truncated = true;
+            }
+            return truncatedText;
+        }
+
+        truncatedText += chunk;
+        usedByteCount += chunkByteCount;
+        index += chunkLength;
+    }
+
+    return logText;
+}
+
+} // namespace LinuxRemoteServiceLogHelpers
+
+namespace LinuxRemoteDeployHelpers {
+
+namespace {
+
+QString shellArgumentIfNeeded(const QString &text)
+{
+    static const QRegularExpression unsafePattern(QStringLiteral("[\\s'\"`$&;|<>*?()\\[\\]{}!]"));
+    return unsafePattern.match(text).hasMatch() ? quoteShellArgument(text) : text;
+}
+
+} // namespace
+
+QString buildTargetExecutablePath(const QString &targetDir, const QString &relativeExecutablePath)
+{
+    return remotePathJoin(targetDir, relativeExecutablePath);
+}
+
+QString buildRemoteZipFilePath(const QString &localZipFilePath, const QString &remoteTempDir)
+{
+    const QString trimmedLocalZipFilePath = localZipFilePath.trimmed();
+    const QString trimmedRemoteTempDir = remoteTempDir.trimmed();
+    if (trimmedLocalZipFilePath.isEmpty() || trimmedRemoteTempDir.isEmpty()) {
+        return QString();
+    }
+    const QFileInfo localZipFileInfo(trimmedLocalZipFilePath);
+    return remotePathJoin(trimmedRemoteTempDir, localZipFileInfo.fileName());
+}
+
+QString buildRemoteExtractDirPath(const QString &localZipFilePath, const QString &remoteTempDir)
+{
+    const QString trimmedLocalZipFilePath = localZipFilePath.trimmed();
+    const QString trimmedRemoteTempDir = remoteTempDir.trimmed();
+    if (trimmedLocalZipFilePath.isEmpty() || trimmedRemoteTempDir.isEmpty()) {
+        return QString();
+    }
+    const QFileInfo localZipFileInfo(trimmedLocalZipFilePath);
+    const QString zipBaseName = !localZipFileInfo.completeBaseName().isEmpty()
+        ? localZipFileInfo.completeBaseName()
+        : QStringLiteral("package");
+    return remotePathJoin(trimmedRemoteTempDir, QStringLiteral("%1_extract").arg(zipBaseName));
+}
+
+QString quoteShellArgument(const QString &text)
+{
+    const QString normalizedText = text;
+    QString escapedText;
+    escapedText.reserve(normalizedText.size() + 8);
+    for (const QChar ch : normalizedText) {
+        if (ch == QLatin1Char('\'')) {
+            escapedText += QStringLiteral("'\"'\"'");
+        } else {
+            escapedText += ch;
+        }
+    }
+    return QStringLiteral("'%1'").arg(escapedText);
+}
+
+QString buildBusyBoxUnzipProbeCommand()
+{
+    return QStringLiteral("busybox --list 2>/dev/null | grep -x unzip >/dev/null 2>&1 && echo 1 || echo 0");
+}
+
+QString buildDeployStageSummary(const QString &stageName, const QString &detailText)
+{
+    const QString trimmedStageName = stageName.trimmed();
+    const QString trimmedDetailText = detailText.trimmed();
+    if (trimmedStageName.isEmpty()) {
+        return trimmedDetailText;
+    }
+    return trimmedDetailText.isEmpty()
+        ? QStringLiteral("[%1]").arg(trimmedStageName)
+        : QStringLiteral("[%1] %2").arg(trimmedStageName, trimmedDetailText);
+}
+
+QString buildRollbackStageSummary(const QString &stageName, const QString &detailText)
+{
+    const QString trimmedStageName = stageName.trimmed();
+    const QString trimmedDetailText = detailText.trimmed();
+    if (trimmedStageName.isEmpty()) {
+        return trimmedDetailText;
+    }
+    return trimmedDetailText.isEmpty()
+        ? QStringLiteral("[rollback:%1]").arg(trimmedStageName)
+        : QStringLiteral("[rollback:%1] %2").arg(trimmedStageName, trimmedDetailText);
+}
+
+QString buildBackupDirPath(const QString &remoteTempDir, const QString &targetDir)
+{
+    QString normalizedTargetDir = targetDir.trimmed();
+    while (normalizedTargetDir.endsWith(QLatin1Char('/'))) {
+        normalizedTargetDir.chop(1);
+    }
+    const int slashIndex = normalizedTargetDir.lastIndexOf(QLatin1Char('/'));
+    const QString targetName = slashIndex >= 0 ? normalizedTargetDir.mid(slashIndex + 1) : normalizedTargetDir;
+    const QString backupBaseName = targetName.isEmpty() ? QStringLiteral("target") : targetName;
+    return remotePathJoin(remoteTempDir, QStringLiteral("%1_backup").arg(backupBaseName));
+}
+
+QString buildBackupCommand(const QString &targetDir, const QString &backupDirPath)
+{
+    const QString trimmedTargetDir = targetDir.trimmed();
+    const QString trimmedBackupDirPath = backupDirPath.trimmed();
+    if (trimmedTargetDir.isEmpty() || trimmedBackupDirPath.isEmpty()) {
+        return QString();
+    }
+    return QStringLiteral("rm -rf %2 && if [ -d %1 ]; then mkdir -p %2 && cp -r %1/. %2/; fi 2>&1")
+        .arg(shellArgumentIfNeeded(trimmedTargetDir), shellArgumentIfNeeded(trimmedBackupDirPath));
+}
+
+QString buildRestoreCommand(const QString &backupDirPath, const QString &targetDir)
+{
+    const QString trimmedBackupDirPath = backupDirPath.trimmed();
+    const QString trimmedTargetDir = targetDir.trimmed();
+    if (trimmedBackupDirPath.isEmpty() || trimmedTargetDir.isEmpty()) {
+        return QString();
+    }
+    return QStringLiteral("if [ -d %1 ]; then rm -rf %2 && mkdir -p %2 && cp -r %1/. %2/; fi 2>&1")
+        .arg(shellArgumentIfNeeded(trimmedBackupDirPath), shellArgumentIfNeeded(trimmedTargetDir));
+}
+
+QString buildUnzipCommand(bool hasUnzip,
+                          bool hasBusyBoxUnzip,
+                          const QString &remoteZipFilePath,
+                          const QString &remoteExtractDir)
+{
+    const QString trimmedZipPath = remoteZipFilePath.trimmed();
+    const QString trimmedExtractDir = remoteExtractDir.trimmed();
+    if (trimmedZipPath.isEmpty() || trimmedExtractDir.isEmpty()) {
+        return QString();
+    }
+    const QString quotedZipPath = shellArgumentIfNeeded(trimmedZipPath);
+    const QString quotedExtractDir = shellArgumentIfNeeded(trimmedExtractDir);
+    if (hasUnzip) {
+        return QStringLiteral("unzip -oq %1 -d %2 2>&1").arg(quotedZipPath, quotedExtractDir);
+    }
+    if (hasBusyBoxUnzip) {
+        return QStringLiteral("busybox unzip -o %1 -d %2 2>&1").arg(quotedZipPath, quotedExtractDir);
+    }
+    return QString();
+}
+
+QString buildDeployCopyCommand(const QString &remoteExtractDir, const QString &targetDir)
+{
+    const QString trimmedExtractDir = remoteExtractDir.trimmed();
+    const QString trimmedTargetDir = targetDir.trimmed();
+    if (trimmedExtractDir.isEmpty() || trimmedTargetDir.isEmpty()) {
+        return QString();
+    }
+    const QString quotedTargetDir = shellArgumentIfNeeded(trimmedTargetDir);
+    const QString quotedExtractDir = shellArgumentIfNeeded(trimmedExtractDir);
+    return QStringLiteral("mkdir -p %1 && cp -r %2/. %1/ 2>&1").arg(quotedTargetDir, quotedExtractDir);
+}
+
+QString buildChmodCommand(const QString &targetExecutablePath)
+{
+    const QString trimmedTargetExecutablePath = targetExecutablePath.trimmed();
+    if (trimmedTargetExecutablePath.isEmpty()) {
+        return QString();
+    }
+    return QStringLiteral("chmod 755 %1 2>&1").arg(shellArgumentIfNeeded(trimmedTargetExecutablePath));
+}
+
+QString buildCleanupPathsCommand(const QStringList &remotePaths)
+{
+    QStringList normalizedPaths;
+    for (const QString &path : remotePaths) {
+        const QString trimmedPath = path.trimmed();
+        if (trimmedPath.isEmpty() || normalizedPaths.contains(trimmedPath)) {
+            continue;
+        }
+        normalizedPaths.append(trimmedPath);
+    }
+    if (normalizedPaths.isEmpty()) {
+        return QString();
+    }
+
+    QStringList quotedPaths;
+    quotedPaths.reserve(normalizedPaths.size());
+    for (const QString &path : normalizedPaths) {
+        quotedPaths.append(shellArgumentIfNeeded(path));
+    }
+    return QStringLiteral("rm -rf %1 2>&1").arg(quotedPaths.join(QLatin1Char(' ')));
+}
+
+QString buildRemoteFileSizeCommand(const QString &filePath)
+{
+    const QString trimmedFilePath = filePath.trimmed();
+    if (trimmedFilePath.isEmpty()) {
+        return QString();
+    }
+
+    const QString quotedFilePath = shellArgumentIfNeeded(trimmedFilePath);
+    return QStringLiteral("stat -c %s %1 2>/dev/null || wc -c < %1 2>/dev/null").arg(quotedFilePath);
+}
+
+bool parseRemoteFileSizeText(const QString &text, qint64 *sizeBytes)
+{
+    if (sizeBytes == nullptr) {
+        return false;
+    }
+
+    const QStringList lines = text.split(QChar::fromLatin1('\n'));
+    for (int index = lines.size() - 1; index >= 0; --index) {
+        const QString line = lines.at(index).trimmed();
+        if (line.isEmpty()) {
+            continue;
+        }
+
+        bool ok = false;
+        const qint64 parsedSize = line.toLongLong(&ok);
+        if (!ok || parsedSize < 0) {
+            continue;
+        }
+
+        *sizeBytes = parsedSize;
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace LinuxRemoteDeployHelpers
+
+namespace LinuxRemoteDeployValidationHelpers {
+
+namespace {
+
+QString shellArgumentIfNeeded(const QString &text)
+{
+    static const QRegularExpression unsafePattern(QStringLiteral("[\\s'\"`$&;|<>*?()\\[\\]{}!]"));
+    return unsafePattern.match(text).hasMatch() ? LinuxRemoteDeployHelpers::quoteShellArgument(text)
+                                                : text;
+}
+
+} // namespace
+
+QString buildWritableDirectoryCheckCommand(const QString &directoryPath)
+{
+    const QString trimmedDirectoryPath = directoryPath.trimmed();
+    if (trimmedDirectoryPath.isEmpty()) {
+        return QString();
+    }
+    const QString quotedDirectoryPath = shellArgumentIfNeeded(trimmedDirectoryPath);
+    return QStringLiteral("mkdir -p %1 && [ -w %1 ] 2>/dev/null && echo 1 || echo 0")
+        .arg(quotedDirectoryPath);
+}
+
+QString buildRemoteFileExistsCommand(const QString &filePath)
+{
+    const QString trimmedFilePath = filePath.trimmed();
+    if (trimmedFilePath.isEmpty()) {
+        return QString();
+    }
+    return QStringLiteral("if [ -f %1 ]; then echo 1; else echo 0; fi")
+        .arg(shellArgumentIfNeeded(trimmedFilePath));
+}
+
+QString buildExecutableExistsCommand(const QString &filePath)
+{
+    return buildRemoteFileExistsCommand(filePath);
+}
+
+QString buildUnzipSupportSummary(bool hasUnzip, bool hasBusyBoxUnzip)
+{
+    if (hasUnzip) {
+        return QStringLiteral("unzip");
+    }
+    if (hasBusyBoxUnzip) {
+        return QStringLiteral("busybox unzip");
+    }
+    return QStringLiteral("unsupported");
+}
+
+bool isDeployInstallReady(const LinuxRemoteDeployValidationResult &result)
+{
+    return result.remoteTempDirWritable && result.targetDirWritable
+        && (result.hasUnzip || result.hasBusyBoxUnzip) && result.remoteZipFileExists
+        && result.remoteServiceFileExists;
+}
+
+} // namespace LinuxRemoteDeployValidationHelpers
+
+namespace LinuxRemoteServiceInstallHelpers {
+
+QString buildSystemdUnitText(const LinuxRemoteGeneratedServiceRequest &request)
+{
+    const QString description = !request.serviceDescription.trimmed().isEmpty()
+        ? request.serviceDescription.trimmed()
+        : request.serviceName.trimmed();
+    const QString argumentsText = request.arguments.join(QLatin1Char(' ')).trimmed();
+    const QString execStart = argumentsText.isEmpty()
+        ? request.targetExecutablePath.trimmed()
+        : QStringLiteral("%1 %2").arg(request.targetExecutablePath.trimmed(), argumentsText);
+    QString environmentText;
+    for (const QString &entry : request.environmentVariables) {
+        const QString trimmedEntry = entry.trimmed();
+        if (!trimmedEntry.isEmpty()) {
+            environmentText += QStringLiteral("Environment=%1\n").arg(trimmedEntry);
+        }
+    }
+
+    return QStringLiteral("[Unit]\n"
+                          "Description=%1\n"
+                          "After=network.target\n"
+                          "\n"
+                          "[Service]\n"
+                          "Type=simple\n"
+                          "WorkingDirectory=%2\n"
+                          "%4"
+                          "ExecStart=%3\n"
+                          "Restart=always\n"
+                          "\n"
+                          "[Install]\n"
+                          "WantedBy=multi-user.target\n")
+        .arg(description, request.workingDirectory.trimmed(), execStart, environmentText);
+}
+
+QString buildInitScriptText(const LinuxRemoteGeneratedServiceRequest &request)
+{
+    const QString argumentsText = request.arguments.join(QLatin1Char(' ')).trimmed();
+    const QString execStart = argumentsText.isEmpty()
+        ? request.targetExecutablePath.trimmed()
+        : QStringLiteral("%1 %2").arg(request.targetExecutablePath.trimmed(), argumentsText);
+
+    return QStringLiteral("#!/bin/sh\n"
+                          "NAME=%1\n"
+                          "WORKDIR=%2\n"
+                          "EXEC=\"%3\"\n"
+                          "PIDFILE=/var/run/${NAME}.pid\n"
+                          "\n"
+                          "start_service() {\n"
+                          "    cd \"$WORKDIR\" || exit 1\n"
+                          "    sh -c \"$EXEC >/dev/null 2>&1 & echo $! > \\\"$PIDFILE\\\"\"\n"
+                          "}\n"
+                          "\n"
+                          "stop_service() {\n"
+                          "    if [ -f \"$PIDFILE\" ]; then\n"
+                          "        kill \"$(cat \"$PIDFILE\")\" 2>/dev/null\n"
+                          "        rm -f \"$PIDFILE\"\n"
+                          "    else\n"
+                          "        pidof \"$NAME\" | xargs -r kill 2>/dev/null\n"
+                          "    fi\n"
+                          "}\n"
+                          "\n"
+                          "status_service() {\n"
+                          "    if pidof \"$NAME\" >/dev/null 2>&1; then\n"
+                          "        echo \"$NAME is running\"\n"
+                          "        return 0\n"
+                          "    fi\n"
+                          "    echo \"$NAME is not running\"\n"
+                          "    return 1\n"
+                          "}\n"
+                          "\n"
+                          "case \"$1\" in\n"
+                          "start)\n"
+                          "    start_service\n"
+                          "    ;;\n"
+                          "stop)\n"
+                          "    stop_service\n"
+                          "    ;;\n"
+                          "restart)\n"
+                          "    stop_service\n"
+                          "    start_service\n"
+                          "    ;;\n"
+                          "status)\n"
+                          "    status_service\n"
+                          "    ;;\n"
+                          "*)\n"
+                          "    echo \"Usage: $0 {start|stop|restart|status}\"\n"
+                          "    exit 1\n"
+                          "    ;;\n"
+                          "esac\n"
+                          "exit 0\n")
+        .arg(request.serviceName.trimmed(), request.workingDirectory.trimmed(), execStart);
+}
+
+QString buildInstallStageSummary(const QString &stageName, const QString &detailText)
+{
+    const QString trimmedStageName = stageName.trimmed();
+    const QString trimmedDetailText = detailText.trimmed();
+    if (trimmedStageName.isEmpty()) {
+        return trimmedDetailText;
+    }
+    return trimmedDetailText.isEmpty()
+        ? QStringLiteral("[%1]").arg(trimmedStageName)
+        : QStringLiteral("[%1] %2").arg(trimmedStageName, trimmedDetailText);
+}
+
+QString buildRemoteTempServiceFilePath(LinuxRemoteServiceManagerType managerType,
+                                       const QString &remoteTempDir,
+                                       const QString &serviceName)
+{
+    const QString trimmedRemoteTempDir = remoteTempDir.trimmed();
+    const QString trimmedServiceName = serviceName.trimmed();
+    if (trimmedRemoteTempDir.isEmpty() || trimmedServiceName.isEmpty()) {
+        return QString();
+    }
+    if (managerType == LinuxRemoteServiceManagerType::Systemd) {
+        return remotePathJoin(trimmedRemoteTempDir, QStringLiteral("%1.service").arg(trimmedServiceName));
+    }
+    if (managerType == LinuxRemoteServiceManagerType::BusyBoxInit
+        || managerType == LinuxRemoteServiceManagerType::SysVInit) {
+        return remotePathJoin(trimmedRemoteTempDir, QStringLiteral("%1.init").arg(trimmedServiceName));
+    }
+    return QString();
+}
+
+QStringList buildSystemdInstallCommands(const QString &serviceName,
+                                        const QString &tempServiceFilePath,
+                                        bool enableOnBoot,
+                                        bool startAfterInstall)
+{
+    const QString trimmedServiceName = serviceName.trimmed();
+    const QString trimmedTempServiceFilePath = tempServiceFilePath.trimmed();
+    if (trimmedServiceName.isEmpty() || trimmedTempServiceFilePath.isEmpty()) {
+        return QStringList();
+    }
+
+    QStringList commands;
+    commands.append(QStringLiteral("cp %1 /etc/systemd/system/%2.service 2>&1")
+                        .arg(LinuxRemoteDeployHelpers::shellArgumentIfNeeded(trimmedTempServiceFilePath),
+                             trimmedServiceName));
+    commands.append(QStringLiteral("systemctl daemon-reload 2>&1"));
+    if (enableOnBoot) {
+        commands.append(QStringLiteral("systemctl enable %1 2>&1").arg(trimmedServiceName));
+    }
+    if (startAfterInstall) {
+        commands.append(QStringLiteral("systemctl restart %1 2>&1").arg(trimmedServiceName));
+    }
+    return commands;
+}
+
+QStringList buildInitInstallCommands(const QString &serviceName,
+                                     const QString &tempScriptFilePath,
+                                     bool startAfterInstall)
+{
+    const QString trimmedServiceName = serviceName.trimmed();
+    const QString trimmedTempScriptFilePath = tempScriptFilePath.trimmed();
+    if (trimmedServiceName.isEmpty() || trimmedTempScriptFilePath.isEmpty()) {
+        return QStringList();
+    }
+
+    QStringList commands;
+    commands.append(QStringLiteral("cp %1 /etc/init.d/%2 2>&1")
+                        .arg(LinuxRemoteDeployHelpers::shellArgumentIfNeeded(trimmedTempScriptFilePath),
+                             trimmedServiceName));
+    commands.append(QStringLiteral("chmod 755 /etc/init.d/%1 2>&1").arg(trimmedServiceName));
+    if (startAfterInstall) {
+        commands.append(QStringLiteral("/etc/init.d/%1 start 2>&1").arg(trimmedServiceName));
+    }
+    return commands;
+}
+
+} // namespace LinuxRemoteServiceInstallHelpers
+
+namespace LinuxRemoteDeployInstallHelpers {
+
+LinuxRemoteGeneratedServiceRequest normalizeCombinedServiceRequest(
+    const LinuxRemoteDeployPackageRequest &packageRequest,
+    const LinuxRemoteGeneratedServiceRequest &serviceRequest)
+{
+    LinuxRemoteGeneratedServiceRequest normalizedRequest = serviceRequest;
+    if (normalizedRequest.remoteTempDir.trimmed().isEmpty()) {
+        normalizedRequest.remoteTempDir = packageRequest.remoteTempDir.trimmed();
+    }
+    if (normalizedRequest.targetExecutablePath.trimmed().isEmpty()) {
+        normalizedRequest.targetExecutablePath = LinuxRemoteDeployHelpers::buildTargetExecutablePath(
+            packageRequest.targetDir,
+            packageRequest.relativeExecutablePath);
+    }
+    if (normalizedRequest.workingDirectory.trimmed().isEmpty()) {
+        normalizedRequest.workingDirectory = packageRequest.targetDir.trimmed();
+    }
+    return normalizedRequest;
+}
+
+} // namespace LinuxRemoteDeployInstallHelpers
+
+bool buildGeneratedServiceInstallArtifacts(const LinuxRemoteGeneratedServiceRequest &request,
+                                           LinuxRemoteServiceInstallResult *result,
+                                           QString *generatedText,
+                                           QStringList *installCommands)
+{
+    if (result == nullptr || generatedText == nullptr || installCommands == nullptr) {
+        return false;
+    }
+
+    switch (result->managerType) {
+    case LinuxRemoteServiceManagerType::Systemd:
+        *generatedText = LinuxRemoteServiceInstallHelpers::buildSystemdUnitText(request);
+        result->remoteTempFilePath = LinuxRemoteServiceInstallHelpers::buildRemoteTempServiceFilePath(
+            result->managerType,
+            request.remoteTempDir,
+            result->serviceName);
+        result->serviceFilePath = QStringLiteral("/etc/systemd/system/%1.service").arg(result->serviceName);
+        *installCommands = LinuxRemoteServiceInstallHelpers::buildSystemdInstallCommands(
+            result->serviceName,
+            result->remoteTempFilePath,
+            request.enableOnBoot,
+            request.startAfterInstall);
+        return true;
+    case LinuxRemoteServiceManagerType::BusyBoxInit:
+    case LinuxRemoteServiceManagerType::SysVInit:
+        *generatedText = LinuxRemoteServiceInstallHelpers::buildInitScriptText(request);
+        result->remoteTempFilePath = LinuxRemoteServiceInstallHelpers::buildRemoteTempServiceFilePath(
+            result->managerType,
+            request.remoteTempDir,
+            result->serviceName);
+        result->serviceFilePath = QStringLiteral("/etc/init.d/%1").arg(result->serviceName);
+        *installCommands = LinuxRemoteServiceInstallHelpers::buildInitInstallCommands(
+            result->serviceName,
+            result->remoteTempFilePath,
+            request.startAfterInstall);
+        return true;
+    default:
+        result->errorMessage = serviceManagerUnsupportedErrorText();
+        result->statusText = serviceManagerUnsupportedText();
+        result->managerType = LinuxRemoteServiceManagerType::Unknown;
+        return false;
+    }
+}
+
+LinuxRemoteDeployPackageResult uploadZipPackageToTempWithTarget(
+    SshClient &client,
+    const LinuxRemoteDeployPackageRequest &request,
+    const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteDeployPackageResult result;
+    result.localZipFilePath = request.localZipFilePath.trimmed();
+    result.targetDir = request.targetDir.trimmed();
+    result.targetExecutablePath = LinuxRemoteDeployHelpers::buildTargetExecutablePath(
+        request.targetDir,
+        request.relativeExecutablePath);
+    result.target = target;
+
+    const QString trimmedRemoteTempDir = request.remoteTempDir.trimmed();
+    result.remoteZipFilePath = LinuxRemoteDeployHelpers::buildRemoteZipFilePath(result.localZipFilePath,
+                                                                                trimmedRemoteTempDir);
+    result.remoteExtractDir = LinuxRemoteDeployHelpers::buildRemoteExtractDirPath(result.localZipFilePath,
+                                                                                  trimmedRemoteTempDir);
+    result.backupDirPath = LinuxRemoteDeployHelpers::buildBackupDirPath(trimmedRemoteTempDir, result.targetDir);
+
+    QString commandSummary;
+    if (!execRequiredCommand(client,
+                             QStringLiteral("mkdir -p %1 2>&1").arg(trimmedRemoteTempDir),
+                             QStringLiteral("remote temp directory created"),
+                             &commandSummary,
+                             &result.errorMessage)) {
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("prepare"),
+                                                                              result.errorMessage);
+        return result;
+    }
+    result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("prepare"),
+                                                                          commandSummary);
+
+    const SshTransferResult uploadResult = client.uploadFile(result.localZipFilePath, result.remoteZipFilePath);
+    if (!uploadResult.success) {
+        result.errorMessage = uploadResult.errorMessage;
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("upload"),
+                                                                              result.errorMessage);
+        return result;
+    }
+    result.uploaded = true;
+    result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("upload"),
+                                                                          QStringLiteral("zip uploaded"));
+    return result;
+}
+
+LinuxRemoteDeployPackageResult deployUploadedZipPackageWithTarget(SshClient &client,
+                                                                  LinuxRemoteDeployPackageResult result)
+{
+    QString commandSummary;
+    if (!execRequiredCommand(client,
+                             QStringLiteral("rm -rf %1 && mkdir -p %1 2>&1").arg(result.remoteExtractDir),
+                             QStringLiteral("remote extract directory prepared"),
+                             &commandSummary,
+                             &result.errorMessage)) {
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("extract-prepare"),
+                                                                              result.errorMessage);
+        return result;
+    }
+    result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("extract-prepare"),
+                                                                          commandSummary);
+
+    if (remoteDirectoryExists(client, result.targetDir)) {
+        if (!execRequiredCommand(client,
+                                 LinuxRemoteDeployHelpers::buildBackupCommand(result.targetDir,
+                                                                             result.backupDirPath),
+                                 QStringLiteral("target directory backed up"),
+                                 &commandSummary,
+                                 &result.errorMessage)) {
+            result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("backup"),
+                                                                                  result.errorMessage);
+            return result;
+        }
+        result.backupCreated = true;
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("backup"),
+                                                                              commandSummary);
+    }
+
+    const QString unzipCommand = LinuxRemoteDeployHelpers::buildUnzipCommand(
+        hasRemoteCommand(client, QStringLiteral("unzip")),
+        hasBusyBoxUnzipSupport(client),
+        result.remoteZipFilePath,
+        result.remoteExtractDir);
+    if (unzipCommand.isEmpty()) {
+        result.errorMessage = QStringLiteral("No supported unzip command found.");
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("extract"),
+                                                                              result.errorMessage);
+        return result;
+    }
+    if (!execRequiredCommand(client,
+                             unzipCommand,
+                             QStringLiteral("zip package extracted"),
+                             &commandSummary,
+                             &result.errorMessage)) {
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("extract"),
+                                                                              result.errorMessage);
+        attemptDeployRollback(client, &result);
+        return result;
+    }
+    result.extracted = true;
+    result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("extract"),
+                                                                          commandSummary);
+
+    if (!execRequiredCommand(client,
+                             LinuxRemoteDeployHelpers::buildDeployCopyCommand(result.remoteExtractDir,
+                                                                              result.targetDir),
+                             QStringLiteral("package deployed"),
+                             &commandSummary,
+                             &result.errorMessage)) {
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("deploy"),
+                                                                              result.errorMessage);
+        attemptDeployRollback(client, &result);
+        return result;
+    }
+    result.deployed = true;
+    result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("deploy"),
+                                                                          commandSummary);
+
+    if (!execRequiredCommand(client,
+                             LinuxRemoteDeployHelpers::buildChmodCommand(result.targetExecutablePath),
+                             QStringLiteral("executable permission updated"),
+                             &commandSummary,
+                             &result.errorMessage)) {
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("chmod"),
+                                                                              result.errorMessage);
+        attemptDeployRollback(client, &result);
+        return result;
+    }
+    result.executableUpdated = true;
+    result.success = true;
+    result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("chmod"),
+                                                                          commandSummary);
+    return result;
+}
+
+LinuxRemoteDeployPackageResult deployZipPackageWithTarget(
+    SshClient &client,
+    const LinuxRemoteDeployPackageRequest &request,
+    const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteDeployPackageResult result = ::uploadZipPackageToTempWithTarget(client, request, target);
+    if (!result.errorMessage.isEmpty() || !result.uploaded) {
+        return result;
+    }
+    return ::deployUploadedZipPackageWithTarget(client, result);
+}
+
+LinuxRemoteServiceInstallResult uploadGeneratedServiceToTempWithTarget(
+    SshClient &client,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteServiceInstallResult result;
+    result.serviceName = request.serviceName.trimmed();
+    result.target = target;
+    result.managerType = target.profile.serviceManagerType;
+
+    QString generatedText;
+    QStringList installCommands;
+    if (!buildGeneratedServiceInstallArtifacts(request, &result, &generatedText, &installCommands)) {
+        return result;
+    }
+
+    QTemporaryFile temporaryFile;
+    QString tempFileError;
+    if (!writeTextToTemporaryFile(generatedText, &temporaryFile, &tempFileError)) {
+        result.errorMessage = tempFileError;
+        result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("generate"),
+            result.errorMessage);
+        return result;
+    }
+    result.localGeneratedFilePath = temporaryFile.fileName();
+    result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+        QStringLiteral("generate"),
+        QStringLiteral("service definition generated"));
+
+    const SshTransferResult uploadResult = client.uploadFile(result.localGeneratedFilePath,
+                                                             result.remoteTempFilePath);
+    if (!uploadResult.success) {
+        result.errorMessage = uploadResult.errorMessage;
+        result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("upload"),
+            result.errorMessage);
+        return result;
+    }
+    result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+        QStringLiteral("upload"),
+        QStringLiteral("service definition uploaded"));
+    return result;
+}
+
+LinuxRemoteServiceInstallResult installUploadedGeneratedServiceWithTarget(
+    SshClient &client,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    LinuxRemoteServiceInstallResult result)
+{
+    QString generatedText;
+    QStringList installCommands;
+    if (!buildGeneratedServiceInstallArtifacts(request, &result, &generatedText, &installCommands)) {
+        return result;
+    }
+
+    QString commandSummary;
+    for (int index = 0; index < installCommands.size(); ++index) {
+        QString stageName = QStringLiteral("install");
+        const QString &command = installCommands.at(index);
+        if (command.startsWith(QStringLiteral("systemctl enable "))) {
+            stageName = QStringLiteral("enable");
+        } else if (command.startsWith(QStringLiteral("systemctl restart "))
+                   || command.startsWith(QStringLiteral("/etc/init.d/"))) {
+            stageName = QStringLiteral("start");
+        } else if (command.startsWith(QStringLiteral("systemctl daemon-reload "))) {
+            stageName = QStringLiteral("reload");
+        } else if (command.startsWith(QStringLiteral("chmod 755 /etc/init.d/"))) {
+            stageName = QStringLiteral("chmod");
+        }
+        if (!execRequiredCommand(client,
+                                 command,
+                                 QStringLiteral("service install step completed"),
+                                 &commandSummary,
+                                 &result.errorMessage)) {
+            result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(stageName,
+                                                                                          result.errorMessage);
+            return result;
+        }
+        result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(stageName,
+                                                                                      commandSummary);
+
+        if (result.managerType == LinuxRemoteServiceManagerType::Systemd) {
+            if (index == 0) {
+                result.installed = true;
+            } else if (command.startsWith(QStringLiteral("systemctl enable "))) {
+                result.enabledAttempted = true;
+                result.enabledKnown = true;
+                result.enabled = true;
+            } else if (command.startsWith(QStringLiteral("systemctl restart "))) {
+                result.started = true;
+            }
+        } else {
+            if (index == 0) {
+                result.installed = true;
+            } else if (command.startsWith(QStringLiteral("/etc/init.d/"))) {
+                result.started = true;
+            }
+        }
+    }
+
+    result.success = true;
+    return result;
+}
+
+LinuxRemoteServiceInstallResult installGeneratedServiceWithTarget(
+    SshClient &client,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteServiceInstallResult result = ::uploadGeneratedServiceToTempWithTarget(client, request, target);
+    if (!result.errorMessage.isEmpty() || result.remoteTempFilePath.trimmed().isEmpty()) {
+        return result;
+    }
+    return ::installUploadedGeneratedServiceWithTarget(client, request, result);
+}
+
+LinuxRemoteDeployValidationResult validateDeployInstallPrerequisitesWithTarget(
+    SshClient &client,
+    const LinuxRemoteDeployPackageRequest &packageRequest,
+    const LinuxRemoteGeneratedServiceRequest &serviceRequest,
+    const LinuxRemoteProbeSnapshot &target)
+{
+    LinuxRemoteDeployValidationResult result;
+    result.localZipFilePath = packageRequest.localZipFilePath.trimmed();
+    result.targetExecutablePath = serviceRequest.targetExecutablePath.trimmed();
+    result.target = target;
+    result.managerType = target.profile.serviceManagerType;
+    result.remoteZipFilePath = LinuxRemoteDeployHelpers::buildRemoteZipFilePath(
+        result.localZipFilePath,
+        packageRequest.remoteTempDir);
+    result.remoteServiceFilePath = LinuxRemoteServiceInstallHelpers::buildRemoteTempServiceFilePath(
+        result.managerType,
+        serviceRequest.remoteTempDir,
+        serviceRequest.serviceName);
+    if (result.remoteServiceFilePath.isEmpty()) {
+        result.errorMessage = serviceManagerUnsupportedErrorText();
+        result.statusText = serviceManagerUnsupportedText();
+        return result;
+    }
+
+    result.remoteTempDirWritable = execOptionalBool(
+        client,
+        LinuxRemoteDeployValidationHelpers::buildWritableDirectoryCheckCommand(
+            packageRequest.remoteTempDir));
+    result.targetDirWritable = execOptionalBool(
+        client,
+        LinuxRemoteDeployValidationHelpers::buildWritableDirectoryCheckCommand(packageRequest.targetDir));
+    result.hasUnzip = hasRemoteCommand(client, QStringLiteral("unzip"));
+    result.hasBusyBoxUnzip = hasBusyBoxUnzipSupport(client);
+    result.unzipSupportSummary = LinuxRemoteDeployValidationHelpers::buildUnzipSupportSummary(
+        result.hasUnzip,
+        result.hasBusyBoxUnzip);
+    result.remoteZipFileExists = execOptionalBool(
+        client,
+        LinuxRemoteDeployValidationHelpers::buildRemoteFileExistsCommand(result.remoteZipFilePath));
+    result.remoteServiceFileExists = execOptionalBool(
+        client,
+        LinuxRemoteDeployValidationHelpers::buildRemoteFileExistsCommand(result.remoteServiceFilePath));
+    result.executablePathExists = execOptionalBool(
+        client,
+        LinuxRemoteDeployValidationHelpers::buildExecutableExistsCommand(
+            serviceRequest.targetExecutablePath));
+
+    QStringList issues;
+    if (!result.remoteTempDirWritable) {
+        issues.append(QStringLiteral("remote temp directory is not writable"));
+    }
+    if (!result.targetDirWritable) {
+        issues.append(QStringLiteral("target directory is not writable"));
+    }
+    if (!result.hasUnzip && !result.hasBusyBoxUnzip) {
+        issues.append(QStringLiteral("no supported unzip command found"));
+    }
+    if (!result.remoteZipFileExists) {
+        issues.append(QStringLiteral("remote zip package is not uploaded"));
+    }
+    if (!result.remoteServiceFileExists) {
+        issues.append(QStringLiteral("remote service definition is not uploaded"));
+    }
+
+    result.success = LinuxRemoteDeployValidationHelpers::isDeployInstallReady(result);
+    if (result.success) {
+        result.statusText = QStringLiteral("Deploy install prerequisites are ready.");
+        result.errorMessage.clear();
+    } else {
+        result.errorMessage = issues.join(QStringLiteral("; "));
+        result.statusText = result.errorMessage;
+    }
+    return result;
+}
+
+LinuxRemoteProbeSnapshot LinuxRemoteService::probeHost(const SshConnectionConfig &config,
+                                                       QString *errorMessage) const
+{
+    LinuxRemoteProbeSnapshot snapshot;
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        snapshot.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return snapshot;
+    }
+
+    snapshot = collectProbeSnapshot(client, errorMessage);
+    client.disconnectFromHost();
+    if (!snapshot.success) {
+        assignError(errorMessage, snapshot.errorMessage);
+    }
+    return snapshot;
+}
+
+LinuxRemoteHostStatus LinuxRemoteService::queryHostStatus(const SshConnectionConfig &config,
+                                                          QString *errorMessage) const
+{
+    LinuxRemoteHostStatus status;
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        status.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return status;
+    }
+
+    status.target = collectProbeSnapshot(client, errorMessage);
+    if (!status.target.success) {
+        status.errorMessage = status.target.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, status.errorMessage);
+        return status;
+    }
+
+    status.hostName = LinuxRemoteStatusParsers::parseHostName(execOptionalText(client, QStringLiteral("hostname")));
+    status.kernelVersion = LinuxRemoteStatusParsers::parseKernelVersion(execOptionalText(client, QStringLiteral("uname -r")));
+    status.currentTimeText = normalizedSingleLine(execOptionalText(client, QStringLiteral("date \"+%Y-%m-%d %H:%M:%S\"")));
+    status.uptimeText = LinuxRemoteStatusParsers::parseUptimeText(execOptionalText(client, QStringLiteral("uptime")));
+    status.cpuModelText = LinuxRemoteStatusParsers::parseCpuModelText(
+        execOptionalText(client, QStringLiteral("cat /proc/cpuinfo 2>/dev/null")));
+
+    const QString memInfoText = execOptionalText(client, QStringLiteral("cat /proc/meminfo 2>/dev/null"));
+    LinuxRemoteStatusParsers::parseMemoryInfo(memInfoText,
+                                              &status.memoryTotalKb,
+                                              &status.memoryAvailableKb);
+
+    const QString rootDiskText = execOptionalText(client, QStringLiteral("df -k / 2>/dev/null"));
+    LinuxRemoteStatusParsers::parseRootDiskInfo(rootDiskText,
+                                                &status.rootDiskTotalKb,
+                                                &status.rootDiskAvailableKb);
+
+    client.disconnectFromHost();
+    status.success = true;
+    status.errorMessage.clear();
+    assignError(errorMessage, QString());
+    return status;
+}
+
+LinuxRemoteServiceStatus LinuxRemoteService::queryServiceStatus(const SshConnectionConfig &config,
+                                                                const QString &serviceName,
+                                                                QString *errorMessage) const
+{
+    LinuxRemoteServiceStatus status;
+    status.serviceName = serviceName.trimmed();
+    if (status.serviceName.isEmpty()) {
+        status.errorMessage = QStringLiteral("Service name is required.");
+        assignError(errorMessage, status.errorMessage);
+        return status;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        status.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return status;
+    }
+
+    status.target = collectProbeSnapshot(client, errorMessage);
+    if (!status.target.success) {
+        status.errorMessage = status.target.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, status.errorMessage);
+        return status;
+    }
+
+    status = queryServiceStatusWithTarget(client, status.serviceName, status.target);
+
+    client.disconnectFromHost();
+    assignError(errorMessage, status.errorMessage);
+    return status;
+}
+
+LinuxRemoteServiceControlResult LinuxRemoteService::startService(const SshConnectionConfig &config,
+                                                                 const QString &serviceName,
+                                                                 QString *errorMessage) const
+{
+    return executeServiceControlAction(config, serviceName, QStringLiteral("start"), errorMessage);
+}
+
+LinuxRemoteServiceControlResult LinuxRemoteService::stopService(const SshConnectionConfig &config,
+                                                                const QString &serviceName,
+                                                                QString *errorMessage) const
+{
+    return executeServiceControlAction(config, serviceName, QStringLiteral("stop"), errorMessage);
+}
+
+LinuxRemoteServiceControlResult LinuxRemoteService::restartService(const SshConnectionConfig &config,
+                                                                   const QString &serviceName,
+                                                                   QString *errorMessage) const
+{
+    return executeServiceControlAction(config, serviceName, QStringLiteral("restart"), errorMessage);
+}
+
+LinuxRemoteServiceControlStatusResult LinuxRemoteService::startServiceAndQueryStatus(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    QString *errorMessage) const
+{
+    return executeServiceControlAndQueryStatusAction(config,
+                                                     serviceName,
+                                                     QStringLiteral("start"),
+                                                     0,
+                                                     errorMessage);
+}
+
+LinuxRemoteServiceControlStatusResult LinuxRemoteService::startServiceAndQueryStatus(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    int statusQueryDelayMs,
+    QString *errorMessage) const
+{
+    return executeServiceControlAndQueryStatusAction(config,
+                                                     serviceName,
+                                                     QStringLiteral("start"),
+                                                     statusQueryDelayMs,
+                                                     errorMessage);
+}
+
+LinuxRemoteServiceControlStatusResult LinuxRemoteService::stopServiceAndQueryStatus(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    QString *errorMessage) const
+{
+    return executeServiceControlAndQueryStatusAction(config,
+                                                     serviceName,
+                                                     QStringLiteral("stop"),
+                                                     0,
+                                                     errorMessage);
+}
+
+LinuxRemoteServiceControlStatusResult LinuxRemoteService::stopServiceAndQueryStatus(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    int statusQueryDelayMs,
+    QString *errorMessage) const
+{
+    return executeServiceControlAndQueryStatusAction(config,
+                                                     serviceName,
+                                                     QStringLiteral("stop"),
+                                                     statusQueryDelayMs,
+                                                     errorMessage);
+}
+
+LinuxRemoteServiceControlStatusResult LinuxRemoteService::restartServiceAndQueryStatus(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    QString *errorMessage) const
+{
+    return executeServiceControlAndQueryStatusAction(config,
+                                                     serviceName,
+                                                     QStringLiteral("restart"),
+                                                     0,
+                                                     errorMessage);
+}
+
+LinuxRemoteServiceControlStatusResult LinuxRemoteService::restartServiceAndQueryStatus(
+    const SshConnectionConfig &config,
+    const QString &serviceName,
+    int statusQueryDelayMs,
+    QString *errorMessage) const
+{
+    return executeServiceControlAndQueryStatusAction(config,
+                                                     serviceName,
+                                                     QStringLiteral("restart"),
+                                                     statusQueryDelayMs,
+                                                     errorMessage);
+}
+
+LinuxRemoteServiceLogsResult LinuxRemoteService::queryServiceLogs(const SshConnectionConfig &config,
+                                                                  const QString &serviceName,
+                                                                  int tailLineCount,
+                                                                  const QString &logFilePath,
+                                                                  QString *errorMessage) const
+{
+    return queryServiceLogs(config,
+                            serviceName,
+                            tailLineCount,
+                            logFilePath,
+                            0,
+                            errorMessage);
+}
+
+LinuxRemoteServiceLogsResult LinuxRemoteService::queryServiceLogs(const SshConnectionConfig &config,
+                                                                  const QString &serviceName,
+                                                                  int tailLineCount,
+                                                                  const QString &logFilePath,
+                                                                  int maxByteCount,
+                                                                  QString *errorMessage) const
+{
+    LinuxRemoteServiceLogsResult result;
+    result.serviceName = serviceName.trimmed();
+    if (result.serviceName.isEmpty()) {
+        result.errorMessage = QStringLiteral("Service name is required.");
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    QString probeError;
+    const LinuxRemoteProbeSnapshot target = collectProbeSnapshot(client, &probeError);
+    result.managerType = target.profile.serviceManagerType;
+    if (!target.success) {
+        result.errorMessage = target.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    const QString command = LinuxRemoteServiceLogHelpers::buildServiceLogCommand(
+        target.profile.serviceManagerType,
+        result.serviceName,
+        tailLineCount,
+        logFilePath);
+    if (command.isEmpty()) {
+        result.success = true;
+        result.supported = false;
+        result.statusText = unifiedServiceLogsUnsupportedText();
+        client.disconnectFromHost();
+        assignError(errorMessage, QString());
+        return result;
+    }
+
+    const SshExecResult execResult = client.exec(command);
+    result.supported = true;
+    result.statusText = LinuxRemoteServiceControlHelpers::normalizeServiceControlSummary(
+        execResult.stdOut,
+        execResult.stdErr,
+        QStringLiteral("journalctl query completed"));
+    const QString rawLogText = !execResult.stdOut.isEmpty() ? execResult.stdOut : execResult.stdErr;
+    result.logText = LinuxRemoteServiceLogHelpers::truncateLogTextToMaxBytes(rawLogText,
+                                                                             maxByteCount,
+                                                                             &result.truncated);
+    result.success = execResult.success;
+    if (!execResult.success) {
+        result.errorMessage = !execResult.errorMessage.isEmpty()
+            ? execResult.errorMessage
+            : result.statusText;
+    }
+
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}
+
+LinuxRemoteDeployPackageResult LinuxRemoteService::deployZipPackage(
+    const SshConnectionConfig &config,
+    const LinuxRemoteDeployPackageRequest &request,
+    QString *errorMessage) const
+{
+    LinuxRemoteDeployPackageResult result;
+    result.localZipFilePath = request.localZipFilePath.trimmed();
+    result.targetDir = request.targetDir.trimmed();
+    result.targetExecutablePath = LinuxRemoteDeployHelpers::buildTargetExecutablePath(
+        request.targetDir,
+        request.relativeExecutablePath);
+
+    const QString validationError = validateDeployPackageRequest(request);
+    if (!validationError.isEmpty()) {
+        result.errorMessage = validationError;
+        result.statusText = validationError;
+        assignError(errorMessage, validationError);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.errorMessage = connectError;
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("connect"),
+                                                                              connectError);
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    result.target = collectProbeSnapshot(client, errorMessage);
+    if (!result.target.success) {
+        result.errorMessage = result.target.errorMessage;
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("probe"),
+                                                                              result.errorMessage);
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+    result = ::deployZipPackageWithTarget(client, request, result.target);
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}
+
+LinuxRemoteServiceInstallResult LinuxRemoteService::installGeneratedService(
+    const SshConnectionConfig &config,
+    const LinuxRemoteGeneratedServiceRequest &request,
+    QString *errorMessage) const
+{
+    LinuxRemoteServiceInstallResult result;
+    result.serviceName = request.serviceName.trimmed();
+
+    const QString validationError = validateGeneratedServiceRequest(request);
+    if (!validationError.isEmpty()) {
+        result.errorMessage = validationError;
+        result.statusText = validationError;
+        assignError(errorMessage, validationError);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.errorMessage = connectError;
+        result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("connect"),
+            connectError);
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    result.target = collectProbeSnapshot(client, errorMessage);
+    result.managerType = result.target.profile.serviceManagerType;
+    if (!result.target.success) {
+        result.errorMessage = result.target.errorMessage;
+        result.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("probe"),
+            result.errorMessage);
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result = ::installGeneratedServiceWithTarget(client, request, result.target);
+    result.managerType = result.target.profile.serviceManagerType;
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}
+
+LinuxRemoteDeployValidationResult LinuxRemoteService::validateDeployInstallPrerequisites(
+    const SshConnectionConfig &config,
+    const LinuxRemoteDeployPackageRequest &packageRequest,
+    const LinuxRemoteGeneratedServiceRequest &serviceRequest,
+    QString *errorMessage) const
+{
+    LinuxRemoteDeployValidationResult result;
+    result.localZipFilePath = packageRequest.localZipFilePath.trimmed();
+    result.targetExecutablePath = LinuxRemoteDeployHelpers::buildTargetExecutablePath(
+        packageRequest.targetDir,
+        packageRequest.relativeExecutablePath);
+
+    const QString packageValidationError = validateDeployPackageRequest(packageRequest);
+    if (!packageValidationError.isEmpty()) {
+        result.errorMessage = packageValidationError;
+        result.statusText = packageValidationError;
+        assignError(errorMessage, packageValidationError);
+        return result;
+    }
+
+    const LinuxRemoteGeneratedServiceRequest normalizedServiceRequest =
+        LinuxRemoteDeployInstallHelpers::normalizeCombinedServiceRequest(packageRequest, serviceRequest);
+    const QString serviceValidationError = validateGeneratedServiceRequest(normalizedServiceRequest);
+    if (!serviceValidationError.isEmpty()) {
+        result.errorMessage = serviceValidationError;
+        result.statusText = serviceValidationError;
+        assignError(errorMessage, serviceValidationError);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.errorMessage = connectError;
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("connect"),
+                                                                              connectError);
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    result.target = collectProbeSnapshot(client, errorMessage);
+    result.managerType = result.target.profile.serviceManagerType;
+    if (!result.target.success) {
+        result.errorMessage = result.target.errorMessage;
+        result.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(QStringLiteral("probe"),
+                                                                              result.errorMessage);
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result = ::validateDeployInstallPrerequisitesWithTarget(client,
+                                                            packageRequest,
+                                                            normalizedServiceRequest,
+                                                            result.target);
+
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}
+
+LinuxRemoteDeployInstallResult LinuxRemoteService::deployZipAndInstallService(
+    const SshConnectionConfig &config,
+    const LinuxRemoteDeployPackageRequest &packageRequest,
+    const LinuxRemoteGeneratedServiceRequest &serviceRequest,
+    int statusQueryDelayMs,
+    QString *errorMessage) const
+{
+    LinuxRemoteDeployInstallResult result;
+    const QString packageValidationError = validateDeployPackageRequest(packageRequest);
+    if (!packageValidationError.isEmpty()) {
+        result.packageResult.localZipFilePath = packageRequest.localZipFilePath.trimmed();
+        result.packageResult.targetDir = packageRequest.targetDir.trimmed();
+        result.packageResult.targetExecutablePath = LinuxRemoteDeployHelpers::buildTargetExecutablePath(
+            packageRequest.targetDir,
+            packageRequest.relativeExecutablePath);
+        result.packageResult.errorMessage = packageValidationError;
+        result.packageResult.statusText = packageValidationError;
+        result.errorMessage = packageValidationError;
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    const LinuxRemoteGeneratedServiceRequest normalizedServiceRequest =
+        LinuxRemoteDeployInstallHelpers::normalizeCombinedServiceRequest(packageRequest, serviceRequest);
+    const QString serviceValidationError = validateGeneratedServiceRequest(normalizedServiceRequest);
+    if (!serviceValidationError.isEmpty()) {
+        result.installResult.serviceName = normalizedServiceRequest.serviceName.trimmed();
+        result.installResult.errorMessage = serviceValidationError;
+        result.installResult.statusText = serviceValidationError;
+        result.errorMessage = serviceValidationError;
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    SshClient client;
+    QString connectError;
+    if (!client.connectToHost(config, &connectError)) {
+        result.packageResult.errorMessage = connectError;
+        result.packageResult.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(
+            QStringLiteral("connect"),
+            connectError);
+        result.installResult.serviceName = normalizedServiceRequest.serviceName.trimmed();
+        result.installResult.errorMessage = connectError;
+        result.installResult.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("connect"),
+            connectError);
+        result.errorMessage = connectError;
+        assignError(errorMessage, connectError);
+        return result;
+    }
+
+    const LinuxRemoteProbeSnapshot target = collectProbeSnapshot(client, errorMessage);
+    if (!target.success) {
+        result.packageResult.errorMessage = target.errorMessage;
+        result.packageResult.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(
+            QStringLiteral("probe"),
+            target.errorMessage);
+        result.installResult.serviceName = normalizedServiceRequest.serviceName.trimmed();
+        result.installResult.errorMessage = target.errorMessage;
+        result.installResult.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("probe"),
+            target.errorMessage);
+        result.errorMessage = target.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result.packageResult = ::uploadZipPackageToTempWithTarget(client, packageRequest, target);
+    if (!result.packageResult.errorMessage.isEmpty() || !result.packageResult.uploaded) {
+        result.errorMessage = result.packageResult.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result.installResult = ::uploadGeneratedServiceToTempWithTarget(client, normalizedServiceRequest, target);
+    if (!result.installResult.errorMessage.isEmpty()
+        || result.installResult.remoteTempFilePath.trimmed().isEmpty()) {
+        result.errorMessage = result.installResult.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    const LinuxRemoteDeployValidationResult validationResult =
+        ::validateDeployInstallPrerequisitesWithTarget(client,
+                                                       packageRequest,
+                                                       normalizedServiceRequest,
+                                                       target);
+    if (!validationResult.success) {
+        result.packageResult.errorMessage = validationResult.errorMessage;
+        result.packageResult.statusText = LinuxRemoteDeployHelpers::buildDeployStageSummary(
+            QStringLiteral("validate"),
+            validationResult.statusText);
+        result.installResult.errorMessage = validationResult.errorMessage;
+        result.installResult.statusText = LinuxRemoteServiceInstallHelpers::buildInstallStageSummary(
+            QStringLiteral("validate"),
+            validationResult.statusText);
+        result.errorMessage = validationResult.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result.packageResult = ::deployUploadedZipPackageWithTarget(client, result.packageResult);
+    if (!result.packageResult.success) {
+        result.errorMessage = result.packageResult.errorMessage;
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    result.installResult = ::installUploadedGeneratedServiceWithTarget(client,
+                                                                       normalizedServiceRequest,
+                                                                       result.installResult);
+    if (!result.installResult.success) {
+        result.errorMessage = result.installResult.errorMessage;
+        attemptDeployRollback(client, &result.packageResult);
+        client.disconnectFromHost();
+        assignError(errorMessage, result.errorMessage);
+        return result;
+    }
+
+    if (!normalizedServiceRequest.serviceName.trimmed().isEmpty()) {
+        if (statusQueryDelayMs > 0) {
+            QThread::msleep(static_cast<unsigned long>(statusQueryDelayMs));
+        }
+        result.serviceStatus = queryServiceStatusWithTarget(client,
+                                                            normalizedServiceRequest.serviceName,
+                                                            target);
+        result.statusQueried = true;
+    }
+
+    tryCleanupRemoteTempArtifacts(client, result.packageResult, result.installResult);
+
+    result.success = result.packageResult.success && result.installResult.success;
+    if (result.statusQueried && !result.serviceStatus.success) {
+        result.errorMessage = result.serviceStatus.errorMessage;
+    }
+    client.disconnectFromHost();
+    assignError(errorMessage, result.errorMessage);
+    return result;
+}

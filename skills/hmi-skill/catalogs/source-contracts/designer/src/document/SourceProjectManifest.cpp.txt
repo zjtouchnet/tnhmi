@@ -1,0 +1,400 @@
+#include "document/SourceProjectManifest.h"
+
+#include "document/CanonicalJson.h"
+#include "document/SourceEventDocument.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QSaveFile>
+#include <QSet>
+
+#include <functional>
+
+namespace
+{
+bool fail(QString *errorMessage, const QString &message)
+{
+    if (errorMessage != nullptr) {
+        *errorMessage = message;
+    }
+    return false;
+}
+
+QString jsonString(const QJsonObject &object, const char *key)
+{
+    return object.value(QString::fromLatin1(key)).toString().trimmed();
+}
+
+bool isSafeRelativePath(const QString &path)
+{
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty() || QDir::isAbsolutePath(trimmed)) {
+        return false;
+    }
+
+    const QString normalized = QDir::fromNativeSeparators(QDir::cleanPath(trimmed));
+    return normalized != QStringLiteral("..")
+        && !normalized.startsWith(QStringLiteral("../"))
+        && normalized != QStringLiteral(".");
+}
+
+bool validatePath(const QString &label, const QString &path, QString *errorMessage)
+{
+    return isSafeRelativePath(path)
+        || fail(errorMessage,
+                QStringLiteral("%1 must be a relative path inside the project directory.").arg(label));
+}
+
+bool isSafePageId(const QString &pageId)
+{
+    const QString normalized = pageId.trimmed();
+    return !normalized.isEmpty()
+        && normalized != QStringLiteral(".")
+        && normalized != QStringLiteral("..")
+        && normalized == QFileInfo(normalized).fileName()
+        && !normalized.endsWith(QLatin1Char('.'))
+        && !normalized.endsWith(QLatin1Char(' '));
+}
+}
+
+SourceProjectManifest SourceProjectManifest::createDefault(const QString &projectId,
+                                                           const QString &name,
+                                                           const QString &displayName,
+                                                           const QString &hmiModel)
+{
+    SourceProjectManifest manifest;
+    manifest.projectId = projectId.trimmed();
+    manifest.name = name.trimmed();
+    manifest.displayName = displayName.trimmed().isEmpty() ? manifest.name : displayName.trimmed();
+    manifest.homePageId = QStringLiteral("home");
+    manifest.paths.buildOutput =
+        QStringLiteral("%1.xdp").arg(manifest.name.isEmpty() ? QStringLiteral("project") : manifest.name);
+    const QString normalizedHmiModel = hmiModel.trimmed().toUpper();
+    const QString effectiveHmiModel =
+        normalizedHmiModel == QStringLiteral("TS070")
+            || normalizedHmiModel == QStringLiteral("TS101")
+            || normalizedHmiModel == QStringLiteral("TS156")
+            || normalizedHmiModel == QStringLiteral("TS170")
+        ? normalizedHmiModel
+        : QStringLiteral("TS156");
+    manifest.settings.insert(
+        QStringLiteral("site"),
+        QJsonObject{
+            {QStringLiteral("hmi_model"), effectiveHmiModel},
+            {QStringLiteral("hmi_orientation"), QStringLiteral("landscape")},
+            {QStringLiteral("dc_loc_id"), QStringLiteral("1001")},
+        });
+    manifest.settings.insert(
+        QStringLiteral("operationRecord"),
+        QJsonObject{
+            {QStringLiteral("schemaVersion"), 1},
+            {QStringLiteral("enabled"), false},
+            {QStringLiteral("autoNewControls"), false},
+            {QStringLiteral("maxRecords"), 10000},
+            {QStringLiteral("retentionDays"), 90},
+            {QStringLiteral("fullPolicy"), QStringLiteral("deleteOldest")},
+            {QStringLiteral("externalTarget"), QStringLiteral("none")},
+            {QStringLiteral("targets"), QJsonArray()},
+        });
+    manifest.history.insert(QStringLiteral("groups"), QJsonArray());
+    manifest.events = QJsonObject{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("customEventTypes"), SourceEventDocument::defaultCustomEventTypes()},
+        {QStringLiteral("customSubEventTypes"), QJsonArray()},
+        {QStringLiteral("events"), QJsonArray()},
+        {QStringLiteral("settings"),
+         QJsonObject{{QStringLiteral("history"), QJsonObject()},
+                     {QStringLiteral("presentation"), QJsonObject()}}},
+    };
+    manifest.security = QJsonObject{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("users"), QJsonArray()},
+        {QStringLiteral("roles"), QJsonArray()},
+        {QStringLiteral("permissions"), QJsonArray()}};
+    return manifest;
+}
+
+bool SourceProjectManifest::load(const QString &filePath,
+                                 SourceProjectManifest *manifest,
+                                 QString *errorMessage)
+{
+    if (manifest == nullptr) {
+        return fail(errorMessage, QStringLiteral("Manifest output is null."));
+    }
+
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot open TNP manifest: %1").arg(file.errorString()));
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return fail(errorMessage,
+                    QStringLiteral("Invalid TNP JSON at offset %1: %2")
+                        .arg(parseError.offset)
+                        .arg(parseError.errorString()));
+    }
+
+    const QJsonObject root = document.object();
+    const QJsonObject pathsJson = root.value(QStringLiteral("paths")).toObject();
+    const QJsonObject buildJson = root.value(QStringLiteral("build")).toObject();
+    const QSet<QString> supportedPathKeys{
+        QStringLiteral("pages"),
+        QStringLiteral("devices"),
+        // Transitional projects created before project-local resources were
+        // removed may still carry this key. It is ignored on load and omitted
+        // on the next save.
+        QStringLiteral("resources"),
+        QStringLiteral("buildOutput"),
+    };
+    for (auto it = pathsJson.constBegin(); it != pathsJson.constEnd(); ++it) {
+        if (!supportedPathKeys.contains(it.key())) {
+            return fail(errorMessage,
+                        QStringLiteral("Unsupported project path entry: %1")
+                            .arg(it.key()));
+        }
+    }
+
+    SourceProjectManifest result;
+    result.schemaVersion = root.value(QStringLiteral("schemaVersion")).toInt(0);
+    result.projectId = jsonString(root, "projectId");
+    result.name = jsonString(root, "name");
+    result.displayName = jsonString(root, "displayName");
+    result.homePageId = jsonString(root, "homePageId");
+    result.paths.pages = jsonString(pathsJson, "pages");
+    result.paths.devices = jsonString(pathsJson, "devices");
+    result.paths.buildOutput = jsonString(pathsJson, "buildOutput");
+    result.buildTarget = jsonString(buildJson, "target");
+    result.minimumRuntimeSchema =
+        buildJson.value(QStringLiteral("minimumRuntimeSchema")).toInt(0);
+    result.settings = root.value(QStringLiteral("settings")).toObject();
+    result.history = root.value(QStringLiteral("history")).toObject();
+    result.events = root.value(QStringLiteral("events")).toObject();
+    result.recipes = root.value(QStringLiteral("recipes")).toArray();
+    result.security = root.value(QStringLiteral("security")).toObject();
+    if (result.security.isEmpty()) {
+        result.security = QJsonObject{{QStringLiteral("schemaVersion"), 1},
+                                      {QStringLiteral("users"), QJsonArray()},
+                                      {QStringLiteral("roles"), QJsonArray()},
+                                      {QStringLiteral("permissions"), QJsonArray()}};
+    }
+    if (!result.validate(filePath, errorMessage)) {
+        return false;
+    }
+
+    *manifest = result;
+    return true;
+}
+
+bool SourceProjectManifest::save(const QString &filePath, QString *errorMessage) const
+{
+    if (!validate(filePath, errorMessage)) {
+        return false;
+    }
+
+    const QFileInfo fileInfo(filePath);
+    if (!QDir().mkpath(fileInfo.absolutePath())) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot create project directory: %1").arg(fileInfo.absolutePath()));
+    }
+
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot write TNP manifest: %1").arg(file.errorString()));
+    }
+
+    const QByteArray bytes = CanonicalJson::serialize(toJson());
+    if (file.write(bytes) != bytes.size()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot write complete TNP manifest: %1").arg(file.errorString()));
+    }
+    if (!file.commit()) {
+        return fail(errorMessage,
+                    QStringLiteral("Cannot publish TNP manifest: %1").arg(file.errorString()));
+    }
+    return true;
+}
+
+bool SourceProjectManifest::validate(const QString &filePath, QString *errorMessage) const
+{
+    if (QFileInfo(filePath).suffix().compare(
+            QStringLiteral("tnp"), Qt::CaseInsensitive) != 0) {
+        return fail(errorMessage,
+                    QStringLiteral("Source project entry must use the .tnp extension."));
+    }
+    if (schemaVersion != CurrentSchemaVersion) {
+        return fail(errorMessage,
+                    QStringLiteral("Unsupported TNP schemaVersion: %1").arg(schemaVersion));
+    }
+    if (projectId.trimmed().isEmpty()) {
+        return fail(errorMessage, QStringLiteral("projectId is required."));
+    }
+    if (name.trimmed().isEmpty()) {
+        return fail(errorMessage, QStringLiteral("name is required."));
+    }
+    if (displayName.trimmed().isEmpty()) {
+        return fail(errorMessage, QStringLiteral("displayName is required."));
+    }
+    if (!isSafePageId(homePageId)) {
+        return fail(errorMessage,
+                    QStringLiteral("homePageId must be a valid page file name."));
+    }
+
+    const struct {
+        const char *label;
+        const QString *path;
+    } pathFields[] = {
+        {"paths.pages", &paths.pages},
+        {"paths.devices", &paths.devices},
+        {"paths.buildOutput", &paths.buildOutput},
+    };
+    for (const auto &field : pathFields) {
+        if (!validatePath(QString::fromLatin1(field.label), *field.path, errorMessage)) {
+            return false;
+        }
+    }
+
+    if (QFileInfo(paths.buildOutput).suffix().compare(QStringLiteral("xdp"), Qt::CaseInsensitive) != 0) {
+        return fail(errorMessage, QStringLiteral("paths.buildOutput must name an .xdp artifact."));
+    }
+    if (buildTarget.trimmed().isEmpty()) {
+        return fail(errorMessage, QStringLiteral("build.target is required."));
+    }
+    if (minimumRuntimeSchema <= 0) {
+        return fail(errorMessage, QStringLiteral("build.minimumRuntimeSchema must be positive."));
+    }
+    if (!history.value(QStringLiteral("groups")).isArray()
+        || events.value(QStringLiteral("schemaVersion")).toInt() != 1
+        || !events.value(QStringLiteral("events")).isArray()) {
+        return fail(errorMessage,
+            QStringLiteral("The TNP project must contain valid history and events sections."));
+    }
+    if (security.value(QStringLiteral("schemaVersion")).toInt() != 1
+        || !security.value(QStringLiteral("users")).isArray()
+        || !security.value(QStringLiteral("roles")).isArray()
+        || !security.value(QStringLiteral("permissions")).isArray()) {
+        return fail(errorMessage,
+                    QStringLiteral("The TNP project security section is invalid."));
+    }
+    static const QSet<QString> forbiddenSecurityKeys{
+        QStringLiteral("password"), QStringLiteral("passwd"),
+        QStringLiteral("passwordhash"), QStringLiteral("userpasswd"),
+        QStringLiteral("credential"), QStringLiteral("secret"),
+        QStringLiteral("token"), QStringLiteral("apikey"), QStringLiteral("cardno")};
+    const std::function<bool(const QJsonValue &)> containsCredential =
+        [&](const QJsonValue &value) -> bool {
+            if (value.isArray()) {
+                for (const QJsonValue &item : value.toArray())
+                    if (containsCredential(item)) return true;
+                return false;
+            }
+            if (!value.isObject()) return false;
+            const QJsonObject object = value.toObject();
+            for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+                if (forbiddenSecurityKeys.contains(it.key().toLower())
+                    || containsCredential(it.value())) return true;
+            }
+            return false;
+        };
+    if (containsCredential(security)) {
+        return fail(errorMessage,
+                    QStringLiteral("The TNP security section must not contain credentials."));
+    }
+    QHash<QString, int> roleLevels;
+    for (const QJsonValue &value : security.value(QStringLiteral("roles")).toArray()) {
+        const QJsonObject role = value.toObject();
+        const QString roleId = role.value(QStringLiteral("roleId")).toString().trimmed();
+        const int rightLevel = role.value(QStringLiteral("rightLevel")).toInt(-1);
+        if (roleId.isEmpty() || roleLevels.contains(roleId)
+            || !role.value(QStringLiteral("rightLevel")).isDouble()
+            || rightLevel < 0 || rightLevel > 9) {
+            return fail(errorMessage, QStringLiteral("The TNP security role mapping is invalid."));
+        }
+        roleLevels.insert(roleId, rightLevel);
+    }
+    QSet<QString> userNames;
+    for (const QJsonValue &value : security.value(QStringLiteral("users")).toArray()) {
+        const QJsonObject user = value.toObject();
+        const QString userName = user.value(QStringLiteral("userName")).toString().trimmed();
+        const int rightLevel = user.value(QStringLiteral("rightLevel")).toInt(-1);
+        if (userName.isEmpty() || userNames.contains(userName.toCaseFolded())
+            || !user.value(QStringLiteral("rightLevel")).isDouble()
+            || rightLevel < 0 || rightLevel > 9
+            || !user.value(QStringLiteral("locked")).toBool(false)
+            || !user.value(QStringLiteral("pendingActivation")).toBool(false)
+            || !user.value(QStringLiteral("deliveryRequired")).isBool()) {
+            return fail(errorMessage, QStringLiteral("The TNP pending user declaration is invalid."));
+        }
+        const QString roleId = user.value(QStringLiteral("roleId")).toString().trimmed();
+        if (!roleId.isEmpty()
+            && (!roleLevels.contains(roleId) || roleLevels.value(roleId) != rightLevel))
+            return fail(errorMessage, QStringLiteral("The TNP user references an unknown role."));
+        userNames.insert(userName.toCaseFolded());
+    }
+    QSet<QString> permissionIds;
+    for (const QJsonValue &value : security.value(QStringLiteral("permissions")).toArray()) {
+        const QJsonObject permission = value.toObject();
+        const QString permissionId = permission.value(QStringLiteral("permissionId")).toString().trimmed();
+        const QString targetKind = permission.value(QStringLiteral("targetKind")).toString();
+        const int rightLevel = permission.value(QStringLiteral("rightLevel")).toInt(-1);
+        const QString roleId = permission.value(QStringLiteral("roleId")).toString().trimmed();
+        if (permissionId.isEmpty() || permissionIds.contains(permissionId)
+            || (targetKind != QStringLiteral("page") && targetKind != QStringLiteral("control"))
+            || permission.value(QStringLiteral("pageId")).toString().trimmed().isEmpty()
+            || (targetKind == QStringLiteral("control")
+                && permission.value(QStringLiteral("controlId")).toString().trimmed().isEmpty())
+            || !permission.value(QStringLiteral("rightLevel")).isDouble()
+            || rightLevel < 0 || rightLevel > 9
+            || (!roleId.isEmpty()
+                && (!roleLevels.contains(roleId) || roleLevels.value(roleId) != rightLevel))) {
+            return fail(errorMessage, QStringLiteral("The TNP permission declaration is invalid."));
+        }
+        permissionIds.insert(permissionId);
+    }
+    return true;
+}
+
+QJsonObject SourceProjectManifest::toJson() const
+{
+    QJsonObject pathsJson;
+    pathsJson.insert(QStringLiteral("pages"), paths.pages);
+    pathsJson.insert(QStringLiteral("devices"), paths.devices);
+    pathsJson.insert(QStringLiteral("buildOutput"), paths.buildOutput);
+
+    QJsonObject buildJson;
+    buildJson.insert(QStringLiteral("target"), buildTarget);
+    buildJson.insert(QStringLiteral("minimumRuntimeSchema"), minimumRuntimeSchema);
+
+    QJsonObject root;
+    root.insert(QStringLiteral("schemaVersion"), schemaVersion);
+    root.insert(QStringLiteral("projectId"), projectId);
+    root.insert(QStringLiteral("name"), name);
+    root.insert(QStringLiteral("displayName"), displayName);
+    root.insert(QStringLiteral("homePageId"), homePageId);
+    root.insert(QStringLiteral("paths"), pathsJson);
+    root.insert(QStringLiteral("build"), buildJson);
+    root.insert(QStringLiteral("settings"), settings);
+    root.insert(QStringLiteral("history"), history);
+    root.insert(QStringLiteral("events"), events);
+    root.insert(QStringLiteral("recipes"), recipes);
+    root.insert(QStringLiteral("security"), security);
+    return root;
+}
+
+QString SourceProjectManifest::projectDirectory(const QString &filePath) const
+{
+    return QFileInfo(filePath).absoluteDir().absolutePath();
+}
+
+QString SourceProjectManifest::resolvePath(const QString &filePath,
+                                           const QString &relativePath) const
+{
+    return QDir::cleanPath(QDir(projectDirectory(filePath)).absoluteFilePath(relativePath));
+}
