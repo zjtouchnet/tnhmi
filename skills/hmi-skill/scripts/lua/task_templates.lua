@@ -9,6 +9,20 @@ local function identifier(s)
   return s
 end
 local function q(s) return string.format("%q",s) end
+local function finite(value)
+  return type(value)=="number" and value==value and value~=math.huge and value~=-math.huge
+end
+local function array_param(value,min,max,message)
+  if core.kind(value)~="array" or #value<min or #value>max then
+    core.fail("invalid_parameter",message)
+  end
+end
+local function literal_array(values)
+  local literal={}
+  for i,value in ipairs(values) do literal[i]=q(value) end
+  return "{"..table.concat(literal,",").."}"
+end
+
 local definitions={
   ["write-number"]={required=core.array({"buttonId","inputId","feedbackId","deviceId","segment","address","dataType","integer","language"}),
     purpose="Read a numeric input, validate, write once, read back; no automatic retries."},
@@ -18,16 +32,120 @@ local definitions={
     purpose="Read and format a number without converting missing data into zero."},
   ["cycle-picture-state"]={required=core.array({"buttonId","pictureId","feedbackId","values","language"}),
     purpose="Cycle exact existing picture state values with ui:get/ui:set, preserving the full image preset; no JSON object API or PLC write."},
+  ["refresh-picture-value"]={required=core.array({"functionName","pictureId","pointId"}),
+    optional=core.array({"buttonId","factor","offset","min","max"}),
+    purpose="Read one saved numeric point and refresh the value of a verified single SVG instance."},
+  ["refresh-picture-table"]={required=core.array({"functionName","pictureId","columns","rows"}),
+    optional=core.array({"buttonId"}),
+    purpose="Map table labels and independent saved numeric points to CSelectHelp and apply once to a verified SVG chart.",
+    rowForms=core.array({"{label,values:[constant numeric cells]}","{label,pointIds:[saved point IDs]}"}),
+    columnContract="First column label, followed by 1..13 numeric columns. Only for chart families that accept this layout."},
 }
+
+local function picture_value_source(p,fn)
+  for _,key in ipairs({"factor","offset","min","max"}) do
+    if p[key]~=nil and not finite(p[key]) then core.fail("invalid_parameter",key.." must be a finite number") end
+  end
+  if p.min and p.max and p.min>p.max then core.fail("invalid_parameter","min exceeds max") end
+  return string.format([=[function %s()
+  local raw = ui:readByID(%s)
+  local reason = ui:luaError()
+  if reason and reason ~= "" then return false, reason end
+  local value = tonumber(raw)
+  if value == nil then return false, "missing_picture_value" end
+  value = value * %s + %s
+  if value ~= value or value == math.huge or value == -math.huge%s%s then
+    return false, "invalid_picture_value"
+  end
+  if not ui:set(%s, tostring(value)) then return false, "picture_value_rejected" end
+  return true
+end
+]=],fn,q(p.pointId),tostring(p.factor or 1),tostring(p.offset or 0),
+    p.min and " or value < "..tostring(p.min) or "",
+    p.max and " or value > "..tostring(p.max) or "",q(p.pictureId))
+end
+
+local function picture_table_source(p,fn)
+  array_param(p.columns,2,14,"columns requires label plus 1..13 numeric columns")
+  array_param(p.rows,1,256,"rows requires 1..256 rows supported by the chosen chart")
+  if p.columns[1]~="label" then core.fail("invalid_parameter","This chart template requires label as its first column") end
+  local names={}
+  for _,col in ipairs(p.columns) do
+    if type(col)~="string" or not col:match("%S") or col:match("[,%c]") or col:match("^%s") or col:match("%s$") or names[col] then
+      core.fail("invalid_parameter","Column names must be unique, nonblank and free of commas, control characters and surrounding spaces")
+    end
+    names[col]=true
+  end
+  local specs={}
+  for i,row in ipairs(p.rows) do
+    if core.kind(row)~="object" or (row.values==nil)==(row.pointIds==nil) then
+      core.fail("invalid_parameter","Each row requires a label and exactly one of values or pointIds")
+    end
+    local label=string_param(row,"label")
+    for key in pairs(row) do
+      if key~="label" and key~="values" and key~="pointIds" then core.fail("invalid_parameter","Unknown row field: "..key) end
+    end
+    local source=row.values or row.pointIds
+    array_param(source,#p.columns-1,#p.columns-1,"Row width must match the numeric column count")
+    local cells={}
+    for col,cell in ipairs(source) do
+      if row.pointIds then
+        if type(cell)~="string" or not cell:match("%S") or cell:match("%c") then
+          core.fail("invalid_parameter","Point IDs must be saved nonempty strings")
+        end
+        cells[col]=cell
+      else
+        if not finite(cell) then core.fail("invalid_parameter","Constant cells must be finite JSON numbers") end
+        cells[col]=tostring(cell)
+      end
+    end
+    specs[i]="    {label="..q(label)..","..(row.pointIds and "points=" or "values=")..literal_array(cells).."}"
+  end
+  return string.format([=[function %s()
+  local rows = {
+%s
+  }
+  local help = CSelectHelp:new_local()
+  help:addFieldMult(%s)
+  local received = {}
+  for _, row in ipairs(rows) do
+    local cells = {row.label}
+    for col, spec in ipairs(row.points or row.values) do
+      local cell = spec
+      if row.points then
+        cell = received[spec]
+        if cell == nil then
+          local raw = ui:readByID(spec)
+          local reason = ui:luaError()
+          if reason and reason ~= "" then return false, reason end
+          local number = tonumber(raw)
+          if number == nil or number ~= number or number == math.huge or number == -math.huge then
+            return false, "missing_chart_value:" .. spec
+          end
+          cell = tostring(number)
+          received[spec] = cell
+        end
+      end
+      cells[col + 1] = cell
+    end
+    help:addStringLine%d(unpack(cells))
+  end
+  if not ui:setHelpValue(%s, help) then return false, ui:luaError() end
+  return true
+end
+]=],fn,table.concat(specs,",\n"),q(table.concat(p.columns,",")),#p.columns,q(p.pictureId))
+end
+
 return function(req)
   local name,p=req.name,req.params
   local def=definitions[name]
-  if not def then core.fail("unknown_template","Available: write-number, navigate-page, refresh-number, cycle-picture-state") end
+  if not def then core.fail("unknown_template","Available: write-number, navigate-page, refresh-number, cycle-picture-state, refresh-picture-value, refresh-picture-table") end
   if p==nil or p==core.null then return {ok=true,name=name,definition=def} end
+  if core.kind(p)~="object" then core.fail("invalid_parameter","Template parameters must be an object") end
   for _,key in ipairs(def.required) do
-    if key~="integer" and key~="values" then string_param(p,key) end
+    if key~="integer" and key~="values" and key~="columns" and key~="rows" then string_param(p,key) end
   end
-  local source,fn,hooks
+  local source,fn,hooks,callback,requiredApis
   local messages={}
   if p.language then
     if p.language:match("^zh") then
@@ -114,6 +232,21 @@ end
 end
 ]=],fn,table.concat(values,","),q(p.pictureId),q(p.feedbackId),message("stateUnknown"),q(p.pictureId),q(p.pictureId),
       q(p.feedbackId),message("stateFailed"),q(p.feedbackId),message("stateConfirmed"))
+  elseif name=="refresh-picture-value" or name=="refresh-picture-table" then
+    fn=identifier(p.functionName)
+    if name=="refresh-picture-value" then
+      source=picture_value_source(p,fn)
+      requiredApis=core.array({"CUILuaUtil.readByID","CUILuaUtil.luaError","CUILuaUtil.set"})
+    else
+      source=picture_table_source(p,fn)
+      requiredApis=core.array({"CUILuaUtil.readByID","CUILuaUtil.luaError","CUILuaUtil.setHelpValue",
+        "CSelectHelp.new_local","CSelectHelp.addFieldMult","CSelectHelp.addStringLine"..tostring(#p.columns)})
+    end
+    if p.buttonId~=nil then
+      callback=identifier("onClick"..string_param(p,"buttonId"))
+      if fn==callback then core.fail("invalid_callback","Refresh function must differ from the button callback") end
+      source=source..string.format("\nfunction %s()\n  return %s()\nend\n",callback,fn)
+    end
   else
     fn=identifier(p.functionName)
     local precision=p.precision or 2
@@ -137,6 +270,7 @@ end
   local compiled,why=loadstring(source,"@template-"..name)
   if not compiled then core.fail("template_syntax_invalid",tostring(why)) end
   return {ok=true,name=name,entryFunction=fn,lua=source,lifecycleCalls=hooks,
+    buttonCallback=callback,requiredNativeApis=requiredApis,
     integration="Use the paired page Lua. Inspect existing explicit events/handlers and merge, never overwrite or double-bind. Lifecycle calls are additions, not replacements.",
     validation="Source syntax only; UI, native APIs, I/O and persistence are not executed or certified by template generation."}
 end

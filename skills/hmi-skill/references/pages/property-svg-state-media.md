@@ -2,6 +2,8 @@
 
 本页只解释控件层，不替代图库资源目录、图片选项与物理资源部署说明。
 
+图片初值、单 SVG 值绑定、多状态反馈和图示数据的入口见[图片和图表数据绑定规范](picture-data-binding.md)。
+
 ## SVG 内联数据
 
 svg 的 `svg_cont` 是 SVG XML 文本，不是文件名、Base64 或 JavaScript。非空时图片运行器优先把它作为图像字节，使用 `svgColors` 做替色后走 SVG 渲染。`fillColor` 是整图染色相关控制，不等于修改任意 XML 节点属性；svgColors 的成员按真实替色结构生成，不能凭名称写任意 `{id,color}`。

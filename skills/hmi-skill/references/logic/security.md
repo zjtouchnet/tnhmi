@@ -1,4 +1,8 @@
-# 用户、角色与权限
+# 组态本地用户、角色与权限
+
+本地用户是当前 HMI 运行端的 SQLite 账号。由原生用户管理维护账号、改密和权限，通过 `system.user.management` 打开原生界面，通过 `session.login.silent` 做本地认证。用原生接口维护账户，不直接编写 SQL 修改账号表或复制凭据。
+
+TouchNet（ICE）中心 MES 用户属于独立的账号、角色和认证体系。给 HMI 做登录页、账号管理或控件权限时，默认使用本地用户。只在明确要求对接中心且工程已配置实际中心地址时，另按[中心 MES 接入条件](database-actions.md)处理。中心会话和本地 `session.user.*` 独立验收。
 
 设计器连接模式中，`hmi_project_data_query(section="security")` 是只读查询；当前 `project.set.section` 不包含 `security/users/roles`，不能照搬读取 section 去提交，也不能改用文件工具绕过边界。只做登录页面时复用已有运行期账号，不顺带添加账号/角色声明。下面的源码结构用于独立文件模式与理解已存在配置；账号管理能力仍以本轮实际工具为准。
 
@@ -35,4 +39,4 @@
 
 源 `users:[]` 也不能单独推出“运行端没有任何账号”或“当前会话无法达到某一级”：源声明、已部署账号、登录身份与鉴权设置是不同层。没有实际运行端证据时，把准入结果标为未验证；不要因此擅自创建账号、填凭据或降低页面/控件权限。
 
-源码依据：`src/document/SourceProjectManifest.cpp::validate`（security 校验）；`SourceProjectStorage.cpp::load/save`（用户载入锁定和保存待激活状态）；`ProjectStorage.cpp` 的页面 `rightLevel` 序列化；包内 [控件权限属性](../../catalogs/controls/common/security-common.json)。
+运行端本地账号依据 `tn_ai_app/src/database/project_db.cpp::CProjectDb::loadUsers` 和 `src/runtime/runtime_user_manage_dialog.cpp::reloadUsers`。设计器声明依据 `src/document/SourceProjectManifest.cpp::validate`、`SourceProjectStorage.cpp::load/save`、`ProjectStorage.cpp` 的页面 `rightLevel` 序列化和[控件权限属性](../../catalogs/controls/common/security-common.json)。

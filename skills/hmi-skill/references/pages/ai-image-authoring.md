@@ -1,6 +1,10 @@
 # AI 图片设计、用户图库和页面引用
 
-适用于设计器连接模式。新素材存入用户图库，再由普通 `picture` 控件引用。单张自绘 SVG 若要同时上页，直接使用 `hmi_picture_place` 的 `authoredSvg`。多张图、状态组及只入库的任务使用 `hmi_resource_import`。保留文字、数值、按钮和管道等原生控件的可编辑性。原有手工 SVG 控件仍可按要求编辑或明确复制。
+适用于设计器连接模式。新素材存入用户图库，再由普通 `picture` 控件引用。单张自绘静态 SVG 若要同时上页，使用 `hmi_picture_place` 的 `authoredSvg`。多张图、状态组及只入库的任务使用 `hmi_resource_import`。保留文字、数值、按钮和管道等原生控件的可编辑性。原有手工 SVG 控件仍可按要求编辑或明确复制。
+
+要设置图片 `value`、绑定点位或制作多列动态图时，先读[图片和图表数据绑定规范](picture-data-binding.md)。AI 上传路径会删除 SVG 的 `<metadata>`。动态 SVG 优先复用已登记图库模板，新动态源稿按保留声明的图库管理流程交接。多张静态图可经独立状态组实现按值选图。
+
+明确要求设计新的动态图时，按[动态 SVG 创作和交付](dynamic-svg-authoring.md)选择数据入口，沿用真实图种的绘制契约与脚本入口。
 
 ```json
 {"operationId":"pump-art-01","pageId":"home","geometry":{"x":150,"y":140,"width":240,"height":200},"apply":true,"authoredSvg":{"semanticName":"离心水泵","svgContent":"<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><circle cx='16' cy='16' r='12' fill='#0891b2'/></svg>"}}
@@ -15,7 +19,7 @@
 | 素材 | 入口与保真 |
 |---|---|
 | 已有系统图库、多态图 | 实时查询和完整preset；用户图库不参与AI用途搜索 |
-| 新SVG | `hmi_resource_import.pictures[].svgContent`；宿主验证、计算哈希并zstd保存 |
+| 新静态 SVG | `hmi_resource_import.pictures[].svgContent`。宿主验证、清理 Metadata、计算哈希并用 zstd 保存。 |
 | PNG/JPEG/BMP/WebP | 当前工程的批准附件/产物或安全相对文件；保留原编码，不额外套zstd，不统一转PNG |
 | GIF、支持的动态WebP | 保留编码帧、逐帧延时和文件循环次数；GIF时间帧不自动当作PLC状态 |
 | 多状态图 | 显式声明状态值、类型、默认态、回退态和图片对应关系，同事务成组写入；不根据颜色猜业务含义 |

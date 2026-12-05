@@ -4,6 +4,8 @@
 
 纯素材选型直接调用 `hmi_picture_query`，无需读取工程全文、Lua、文件目录或通用控件说明。涉及当前页面布局、绑定或代码修改时，先取得当前目标的可信工程上下文。工具已发布时直接使用工具；只有外部文件模式才读[静态工具与文件编辑说明](picture-search-file-mode.md)。
 
+需要图片设 `value`、仪表跟随点位、状态反馈或图表使用多列数据时，按[图片和图表数据绑定规范](picture-data-binding.md)核实图库预设及实际数据入口，再放置和绑定。
+
 新建监控工程或画面时，布局前先按设备、实体控制件和仪表取材。每个搜索词对应一个用途。设备相同的页面复用素材。未命中时换同一主体的另一个名称或用实际分类精确筛选，保留用户的颜色、档位等明确条件。仅图库任务中，仍无法匹配的用途作为缺项报告。查询只读当前系统库，返回原文件名和已登记状态。
 
 | 用户要找什么 | 可先查的目录词 | 可直接搜的主体或用途 |
@@ -57,7 +59,8 @@
 
 ## 应用完整预设
 
-- 按页批量创建时，把选中图片放进同一 `hmi_change_apply` 的 `picturePlacements`，页面、控件、绑定或 Lua 放在 `changes`。每项把完整 `placementSelection` 与 `{pageId,tempRef,geometry}` 合并。已导入图片可用 `importOperationId` 加原回执的 `resourceId`。允许同一选择在不同位置复用，各图片定义的 `tempRef` 唯一，最多 32 张且总变更不超过 200 项。通过 `changes` 里的 `binding.set` 引用图片的同一个 `tempRef`，可在同批保存已核对点位的读绑定。宿主在提交前解析完整 preset。
+- 按页批量创建时，把选中图片放进同一 `hmi_change_apply` 的 `picturePlacements`，页面、控件、绑定或 Lua 放在 `changes`。每项把完整 `placementSelection` 与 `{pageId,tempRef,geometry}` 合并。系统图库通过 `hmi_picture_query` 返回含 `shortFileName` 的选择。已导入资源通过 `hmi_resource_import` 或原操作的 `hmi_operation_get` 返回含 `importOperationId`、`resourceId` 的选择。多图导入共用一个 `importOperationId`，各项取自己对应的 `resourceId`。旧回执未提供选择时，取本次导入的 `operationId` 和资源行的 `fileId`，多态组取 `groupId`。`fileName` 和带 `@` 的 `widgetImageSource` 是资源名称及工程引用，不能作为系统图库的 `shortFileName`。遇到 `image_import_selection_required`，用原导入回执修正这些条目后继续原页面批次。
+- 每项的 `tempRef` 必须唯一，最多 32 张且总变更不超过 200 项。`changes` 中的 `binding.set` 可通过同一 `tempRef` 引用新图片并在同批保存读绑定。宿主在提交前解析完整预设。
 - 独立放置图库图片或原生按钮时，用 `hmi_picture_place` 并传 `apply:true`。原生按钮的 `placementSelection` 带 `widgetType:"button"`，批量放置时也原样保留。按钮运行时按释放和按压切换外观，业务动作单独配置。仅图片控件用 `stateValue` 选择初始画面。候选指向 `hmi_picture_details` 时，由该工具返回对应控件的完整预设。
 - 明确要求初始显示命中外观时，仅调整初始value，仍保留整组状态；数值/颜色不证明运行、停止、故障或PLC地址。
 - 替换资源保留控件ID、几何、绑定、动作和Lua。单图也可能合法带一项imageStates，按真实preset处理，不根据数量猜字段形状。

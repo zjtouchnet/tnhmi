@@ -1,13 +1,13 @@
 # TouchNet HMI 工程技能
 
-[下载 v242.1 完整技能 ZIP](https://github.com/zjtouchnet/tnhmi/releases/tag/v242.1)。v242.1 是完整发布版，内置技能版本仍为 242。发布包与设计器随附技能的完整文件清单一致，包括控件与设备目录、Lua API、工程模板、示例、开发脚本和校验工具。入口是 `hmi-skill/SKILL.md`。
+[下载 v246 完整技能 ZIP](https://github.com/zjtouchnet/tnhmi/releases/tag/v246)。v246 包含动态图的数据契约和 Lua 模板，也明确 TouchNet（ICE）中心 MES 的接入条件与本地 SQLite 用户的独立认证。发布包与设计器随附技能的完整文件清单一致，包括控件与设备目录、Lua API、工程模板、示例、开发脚本和校验工具。入口是 `hmi-skill/SKILL.md`。
 
 ## 导入 Agent
 
 在要开发的工程目录里运行。`npx skills` 需要 Node.js 22.20 或更高版本。
 
 ```bash
-npx skills add zjtouchnet/tnhmi@v242.1 --skill hmi-skill --copy
+npx skills add zjtouchnet/tnhmi@v246 --skill hmi-skill --copy
 ```
 
 按提示选择客户端，或加 `-a` 指定客户端。手工安装时，把解压后的完整 `hmi-skill` 目录复制到下表所示的位置，保持 `SKILL.md`、`scripts`、`catalogs` 和 `assets` 的相对路径。
@@ -38,6 +38,7 @@ npx skills add zjtouchnet/tnhmi@v242.1 --skill hmi-skill --copy
 
 - [Lua 按钮示例](skills/hmi-skill/assets/examples/validated-lua-click/project.tnp)
 - [本地压力监控示例](skills/hmi-skill/assets/examples/local-monitoring/project.tnp)
+- [动态图创作与数据结构](skills/hmi-skill/references/pages/dynamic-svg-authoring.md)
 - [任务索引](skills/hmi-skill/catalogs/task-index.json)
 - [设计器连接模式](skills/hmi-skill/references/project/designer-connected.md)
 

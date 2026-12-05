@@ -109,6 +109,73 @@ class LuaTaskTests(unittest.TestCase):
             result=self.cli("template","--name","cycle-picture-state","--params",p,code=2)
             self.assertEqual(result["error"]["code"],"invalid_parameter")
 
+    def test_picture_value_converts_zero_and_preserves_previous_value_on_bad_read(self):
+        params=self.root/"single.json"
+        save(params,dict(functionName="refresh_level",pictureId="tank",pointId="1002",
+                         buttonId="refresh",factor=0.01,min=0,max=1))
+        result=self.cli("template","--name","refresh-picture-value","--params",params)
+        self.assertEqual(result["buttonCallback"],"onClickrefresh")
+        test=self.root/"single.lua"
+        test.write_text(result["lua"] + """
+local sample, reason, shown = "25", "", nil
+ui = {}
+function ui:readByID(id) assert(id == "1002"); return sample end
+function ui:luaError() return reason end
+function ui:set(cid, value) assert(cid == "tank"); shown = tonumber(value); return true end
+assert(onClickrefresh() and shown == 0.25)
+sample = "0"
+assert(onClickrefresh() and shown == 0)
+sample, reason = "25", "offline"
+assert(not onClickrefresh() and shown == 0)
+sample, reason = "125", ""
+assert(not onClickrefresh() and shown == 0)
+""",encoding="utf-8")
+        subprocess.run([str(self.host),str(test)],check=True,capture_output=True,timeout=10)
+
+    def test_picture_table_keeps_series_distinct_and_sends_only_complete_batches(self):
+        params=self.root/"table.json"
+        values=dict(functionName="refresh_chart",pictureId="chart",
+                    columns=["label","实测","设定"],
+                    rows=[dict(label="初始",values=[2,4]),
+                          dict(label="当前",pointIds=["1002","1003"])])
+        save(params,values)
+        result=self.cli("template","--name","refresh-picture-table","--params",params)
+        self.assertIn("CUILuaUtil.setHelpValue",result["requiredNativeApis"])
+        test=self.root/"table.lua"
+        test.write_text(result["lua"] + """
+local samples = {["1002"]="3", ["1003"]="5"}
+local shown, calls = nil, 0
+CSelectHelp = {}
+function CSelectHelp:new_local()
+  local data = {rows={}}
+  function data:addFieldMult(columns) self.columns = columns end
+  function data:addStringLine3(a,b,c) self.rows[#self.rows+1] = {a,b,c} end
+  return data
+end
+ui = {}
+function ui:readByID(id) return samples[id] end
+function ui:luaError() return "" end
+function ui:setHelpValue(cid, data)
+  assert(cid == "chart")
+  assert(data.columns == "label,实测,设定")
+  calls = calls + 1
+  shown = data.rows
+  return true
+end
+assert(refresh_chart() and shown[1][2] == "2" and shown[1][3] == "4")
+assert(shown[2][2] == "3" and shown[2][3] == "5")
+samples["1002"] = "7"
+assert(refresh_chart() and shown[2][2] == "7" and shown[2][3] == "5")
+samples["1003"] = "8"
+assert(refresh_chart() and shown[2][2] == "7" and shown[2][3] == "8")
+samples["1002"] = ""
+assert(not refresh_chart() and calls == 3 and shown[2][2] == "7")
+""",encoding="utf-8")
+        subprocess.run([str(self.host),str(test)],check=True,capture_output=True,timeout=10)
+        save(params,dict(values,rows=[dict(label="当前",pointIds=["1002"])]))
+        invalid=self.cli("template","--name","refresh-picture-table","--params",params,code=2)
+        self.assertEqual(invalid["error"]["code"],"invalid_parameter")
+
     def test_stale_later_file_prevents_every_write(self):
         receipt=self.plan(); before=self.page.read_bytes(); self.lua.write_bytes(self.lua.read_bytes()+b"-- external edit\r\n")
         r=self.apply(receipt,code=2);self.assertEqual(r["error"]["code"],"stale_source");self.assertEqual(self.page.read_bytes(),before)

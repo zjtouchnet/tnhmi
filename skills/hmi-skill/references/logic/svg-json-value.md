@@ -1,5 +1,7 @@
 # SVG 图表与 SmartArt 的统一表格数据
 
+先按[图片和图表数据绑定规范](../pages/picture-data-binding.md)核实已登记 SVG 的可编辑能力，并选择 `value` 或 `json-value`。自绘动态图源稿应保留绘图声明，经图库管理流程检验入库字节。AI 上传会清理 `<metadata>`。
+
 在图片属性中打开图示数据窗口，直接编辑表格单元格。允许按图表规则增删数据行，双击系列表头可修改系列名。设计器保存和运行端 Lua 共用同一种数据结构。通过 SVG 的数据声明确定列的含义。修改同类图表时可以沿用同一段 Lua，只需换控件 ID 或表格内容。
 
 ```json
@@ -22,10 +24,13 @@ assert(ui:setHelpValue("pic1", data))
 
 两种调用均返回布尔值。图表的数值列也能读取 `CSelectHelp` 中的数字字符串。无效数据、找不到的控件和不支持更新的图片返回 `false`，并保留当前显示。运行时调用只更新当前图片实例。要保存工程默认数据，在设计器的图示数据窗口编辑并保存。
 
+需要 AI 从多个已登记点位填充分类/系列表时，可用 [`refresh-picture-table` 脚本模板](../project/lua-tasks.md#lua-任务模板生成代码不代替运行验收)。先查安装版的 Lua 发布能力。若运行器有方法但设计器保存拒绝该方法，按[动态 SVG 创作和交付](../pages/dynamic-svg-authoring.md#自绘-svg-要保留真正的绘制契约)记录实际缺口。
+
 | 图示 | 列 |
 | --- | --- |
 | 柱形、条形、折线、面积 | 第一列为分类标签，后续每一列为一个数字系列。列名用作系列名 |
-| 饼图、环形图、玫瑰图、漏斗、矩形树图、嵌套圆、液位 | 第一列为标签，第二列为数值 |
+| 饼图、环形图 | 固定列名 `label,value`，标签唯一非空，数值非负且总和大于零 |
+| 玫瑰图、漏斗、矩形树图、嵌套圆、液位 | 第一列为标签，第二列为数值，遵从实际模板的进一步校验 |
 | 词云 | 第一列 `text`，第二列 `weight`。最多 40 个不重复的词条，每个词条 1–16 字符，权重须大于零。字号随权重变化 |
 | 散点 | 必填 `x` 和 `y`，可选 `group` 和 `size` |
 | 仪表 | 一行，必填 `value`，可选 `min`、`max` 和 `unit` |
@@ -37,7 +42,7 @@ assert(ui:setHelpValue("pic1", data))
 | 桑基 | `source,sourceLabel,sourceLayer,target,targetLabel,targetLayer,weight`。同一节点的 ID、标签和层必须一致，流量为正，只连相邻层，中间层入出流量守恒 |
 | 同心进度、分层玫瑰 | 同心进度用 `label,value,max`，分层玫瑰用 `label,part1,part2,part3,max`。共同上限只需填一次，整列留空时按数据确定量程 |
 | 多指针、分段及评级仪表 | `role,label,value`。用 `min`、`max`、`value` 指定量程与读数。用 `needle` 表示附加读数，`threshold` 表示按顺序排列的分段阈值，`unit` 和 `top` 行只填标签 |
-| SmartArt | 必填 `id`，匹配 SVG 声明的节点 ID。可选 `text`、`state` 和 `subtitle`。只传要改的节点也可以 |
+| SmartArt | 必填 `id`，匹配 SVG 声明的节点 ID。可选 `text`、0–4 的整数 `state`，有副标题能力的节点可传 `subtitle`。允许只传要改的节点 |
 | 文本框 | `role,text`。每个 `text` 行是一行正文，带编号的图另有一个 `badge` 行。编号按文本保留前导零 |
 | 基础流程 | `text`，每行一个步骤。带判断的流程用 `role,text`，步骤的角色为 `step`，另填 `question`、`yes`、`no` 各一行 |
 | 时间轴、甘特 | 时间轴用 `text,date`，日期为显示文字。甘特用 `text,start,end`，整数日满足 `0 ≤ start < end ≤ 366`，含起始日 |

@@ -19,7 +19,7 @@ HTTP 站点字段在 `.tnp.settings.site`：`external_http_enabled/base_url/port
 
 `path` 自定义时必须 `/` 开头。HTTP 成功状态码与业务成功判定是两层：`businessSuccess` 可以检查响应字段；`resultMappings` 负责将响应写到控件/变量。`responseFormat` 支持 `auto/json/text/xml/html/binary`。参数行、映射行、advanced 字段不能根据普通浏览器 fetch 接口猜格式，应查包内 `catalogs/source-contracts/designer/src/workspace/HttpActionEditorWidget.cpp.txt` 中 `parameterRow/resultRow/value` 与运行端快照。
 
-远端数据库连接使用 site 的 `remote_db_enabled/server/port` 等实际定义键，动作分 `remote.database.visual_query/visual_update/visual_insert/visual_delete` 和 `remote.database.query/update/delete`。详见 [数据库动作](database-actions.md)。可视化查询/修改的 `config` 含表、字段、条件及输出映射等结构；SQL 动作有其独立编辑器协议，不与可视化结构混用。按包内对应 `GraphicalQueryActionEditorWidget.cpp.txt`、`GraphicalMutationActionEditorWidget.cpp.txt`、`RemoteDatabaseActionEditorWidget.cpp.txt` 的实际序列化函数组装。修改已有查询必须保留条件和参数，不因重新生成遗漏 where 约束。
+远端数据库连接使用 `.tnp.settings.site` 的 `remote_db_enabled`、`remote_db_server`、`remote_db_port`。工程启用 TouchNet（ICE）并设置实际中心端点后，才接入该中心的 MES 数据。详见[数据库动作](database-actions.md)。动作分 `remote.database.visual_query/visual_update/visual_insert/visual_delete` 和 `remote.database.query/update/delete`。可视化查询/修改的 `config` 含表、字段、条件及输出映射等结构；SQL 动作有其独立编辑器协议，不与可视化结构混用。按包内对应 `GraphicalQueryActionEditorWidget.cpp.txt`、`GraphicalMutationActionEditorWidget.cpp.txt`、`RemoteDatabaseActionEditorWidget.cpp.txt` 的实际序列化函数组装。修改已有查询必须保留条件和参数，不因重新生成遗漏 where 约束。
 
 也可在 Lua 中使用包内公布的 HTTP/数据库对象，但结果集、事务、对象创建方式遵循该 API，不把 JS fetch/Promise 或 Python requests 代码写进 Lua。数据库写入应有明确事务完成/错误处理；画面显示已更新不代表远端持久化成功。
 

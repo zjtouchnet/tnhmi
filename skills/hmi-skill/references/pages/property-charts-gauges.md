@@ -1,5 +1,7 @@
 # 图表和仪表：数据含义先于外观
 
+本页用于原生 BCG 图表和仪表。用公司图库图片制作动态表盘、SVG 多列图表或 SmartArt 时，先读[图片和图表数据绑定规范](picture-data-binding.md)。
+
 BCG 的 chart/gauge 不是同一套 props 通吃。先按 `requestedType` 选精确默认：例如 line-chart、bubble-chart、stock-chart、circular-gauge。canonical widgetType 可能相同，但 commandKey 决定图种和专用参数。不能只改显示名就转换图种。
 
 外部 DSH 文件模式优先使用 `page_builder` 的 `widgets[].type` 指定精确 requestedType，让工具补完整默认；保留生成的 `widgetType:"chart"`、`props["bcg.kind"]:"chart"` 和字面 `bcg.commandKey`。当前目录29个 chart 请求项中，28个是具体 BCG 图种，generic `chart` 是默认 Line 路径，不是第29个图种；不能把同为 canonical chart 的所有变体当成已验证一个。运行器不按 `chart.kind/chart.category/chart.type` 猜图种，未知非空 commandKey 会被 factory 拒绝，而非可靠地回退到折线。

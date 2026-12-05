@@ -17,6 +17,7 @@
 | 按函数查签名/语义/例子与验证来源 | [分层查询](lua-api-lookup.md) |
 | 报警、通知、声音、事件日志/呈现 | [报警](alarms.md) |
 | 点位历史采样/趋势数据 | [历史](history.md) |
+| Redis、实时点值、工艺历史与中心服务查询 | [Lua 数据查询](data-query-workflows.md) |
 | 配方字段、记录、传输和命令 | [配方](recipes.md) |
 | PID | [PID](pid.md) |
 | 用户/角色/页面和控件权限 | [权限](security.md) |

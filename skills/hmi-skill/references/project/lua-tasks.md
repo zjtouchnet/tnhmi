@@ -50,6 +50,16 @@ python scripts/hmi_tasks.py template --name write-number --params <参数.json>
 | `navigate-page` | buttonId/targetPageId/feedbackId/language；原生 replace 导航，返回接受不代表页面已抵达 |
 | `refresh-number` | functionName/labelId/deviceId/segment/address/dataType；可选 precision(0–9)/unit；失败显示 `--`，不把错误变成0 |
 | `cycle-picture-state` | buttonId/pictureId/feedbackId/values/language；values为完整preset的真实状态值字符串列表（2–32条），用现有ui:get/ui:set切换并读回，不改图片配置 |
+| `refresh-picture-value` | functionName/pictureId/pointId；可选 buttonId、factor、offset、min、max。读取单个已登记点并刷新已声明 `value` 的 SVG。 |
+| `refresh-picture-table` | functionName/pictureId/columns/rows；可选 buttonId。对于分类加数值系列的图库模板，生成 `CSelectHelp` 并调用 `ui:setHelpValue`。 |
+
+表格模板的 `columns` 按真实模板写 `label` 和 1–13 个数值列，每行提供 `label` 以及等宽的 `values` 或按列排列的 `pointIds`。例如：
+
+```json
+{"functionName":"refresh_pressure_chart","pictureId":"实际图表CID","columns":["label","实测","设定"],"rows":[{"label":"起始","values":[2,4]},{"label":"当前","pointIds":["实际实测点ID","实际设定点ID"]}]}
+```
+
+两个图片模板会返回所需的 `requiredNativeApis`，接入前按实际装机查询。传入 `buttonId` 时会生成准确的 `buttonCallback`。已有事件用入口函数合入原事件，按需选择初始化、按钮或业务定时器。使用表格模板时读取失败会返回错误并保留原图。其他表结构按[原生图种规则](../logic/svg-json-value.md)编写脚本。
 
 ID、地址和 dataType 均用真实字符串；`integer` 必须按点位类型显式给布尔值。
 `language` 取 `hmi_project_context.replyLanguage`，支持 zh/en 反馈；其它语言显式给已翻译的 `messages`：
