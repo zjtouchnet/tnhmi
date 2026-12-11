@@ -160,6 +160,8 @@ MCP 对 `chartBindings` 作完整数组原子替换：要保留的旧系列也�
 
 箱线图默认显示分类轴和数值轴。给每行的 `x` 填实际组名，轴标题用 `axis.x.name` 和 `axis.y.name`。需要隐藏轴或网格时，分别给 `xAxis` 和 `yAxis` 保存对应的 `visible` 或 `gridVisible` 布尔值。两轴均隐藏时，箱体仍按原数据绘制。
 
+启用缺口需要 `notchEnabled:true`，以及要绘制缺口的各组数据中一个正数 `notchHalfWidth`。这是从中位数 `y3` 向上下各延伸的半宽，使用数值轴单位。它可在箱线图的数据页编辑，也可随 `value` 行提交。值为 0 或省略时，该组仍显示普通箱体。`notchSizePercent` 控制缺口向箱体两侧缩进的比例。使用已知的区间半宽，五数概括不能单独推导出它。验收时用相同五数数据对比缺口开关及实际预览和运行画面。
+
 已保存的静态 `value` 行可以在任何动态写入前通过 `CLuaChartUtil:exportData()` 读回。更新这些图种时保留每行完整结构，使用 `setOption('value', JSON数组)` 后再回读。通用 `appendPoint` 只携带 X/Y，无法表达气泡大小、三元组成、K 线或箱线所需的其余列。
 
 核对行数时用 `CTNJsonValue:fromString` 解析导出数组，再用 `size("")` 读根数组长度。保留 JSON 字符串内的空格和原类别名称。若追加助手返回 `appended, beforeCount, afterCount`，用 `local callOk, appended, beforeCount, afterCount = pcall(appendRows, chartId)` 接收，先检查 `callOk` 和 `appended`，再显示实际回读的行数。失败后先回读四张图的状态，避免重放已执行的部分。

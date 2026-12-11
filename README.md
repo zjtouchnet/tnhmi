@@ -1,13 +1,13 @@
 # TouchNet HMI 工程技能
 
-[下载 v475 完整技能 ZIP](https://github.com/zjtouchnet/tnhmi/releases/tag/v475)。v475 包含设备与点位配置、图库搜索与动态图绑定、Lua 交互、工程保存和运行验收所需的完整公开技能。包内提供控件及设备目录、Lua API、工程模板、示例、开发脚本和校验工具。入口是 `hmi-skill/SKILL.md`。 本次补充开关写点后的 Lua 反馈规则，以及连续进度条和可见分段的实现方法。
+[下载 v476 完整技能 ZIP](https://github.com/zjtouchnet/tnhmi/releases/tag/v476)。v476 包含设备与点位配置、图库搜索与动态图绑定、Lua 交互、工程保存和运行验收所需的完整公开技能。包内提供控件及设备目录、Lua API、工程模板、示例、开发脚本和校验工具。入口是 `hmi-skill/SKILL.md`。 本次补充箱线图缺口的逐组数据结构、设置方式和运行验收步骤。
 
 ## 导入 Agent
 
 在要开发的工程目录里运行。`npx skills` 需要 Node.js 22.20 或更高版本。
 
 ```bash
-npx skills add zjtouchnet/tnhmi@v475 --skill hmi-skill --copy
+npx skills add zjtouchnet/tnhmi@v476 --skill hmi-skill --copy
 ```
 
 按提示选择客户端，或加 `-a` 指定客户端。手工安装时，把解压后的完整 `hmi-skill` 目录复制到下表所示的位置，保持 `SKILL.md`、`scripts`、`catalogs` 和 `assets` 的相对路径。
