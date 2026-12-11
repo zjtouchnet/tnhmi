@@ -42,6 +42,8 @@
 
 地址标识与对应绑定保持一致。`deviceId`, `segment`, `address`, `dataType`, `simType`, `defaultValue`, `min`, `max`, `mode` 是字符串；`length`, `bitStart`, `floatSize`, `charSize`, `freq` 是数字。defaultValue/min/max 即使是数字文本也应保存字符串，编译器调用 toString，直接写 JSON number 可能丢值。
 
+模拟外部整数寄存器时，可配置一条完整字记录，使用 `bitStart:-1`、`length:1` 和寄存器的整数类型。运行端从该值分解同设备、段、地址和类型的已绑定位域。单独配置了仿真值的位域继续使用自己的值。对共享整字的可写位域进行操作时，运行端只更新目标位，随后刷新整字及其余位域。仿真范围需覆盖预期的完整字，合并结果越界时保留原值。
+
 freq 是更新间隔毫秒，不是赫兹；UI 范围 1…86400000，运行器用作 intervalMs。floatSize 0…16；字符串 charSize 1…4096，defaultValue 长度不能超过 charSize。数值 min 不得大于 max，默认值须处于指定范围；BOOL 默认只能为 "0"/"1"。
 
 ## 仿真写入也受范围约束

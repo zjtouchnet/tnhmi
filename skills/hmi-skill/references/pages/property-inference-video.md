@@ -31,6 +31,10 @@
 
 需要真正的安全图片预览时，可显式选择 `sourceMode:"image"`、工程内有效图片路径及 `inferenceEnabled:false`，不用空源假装图片已显示。这是输入文件契约，不是把普通 picture 的 Common Pic 原短文件名改成 assets 路径的许可。图片生成脚本退出0、文件存在或工程check通过，都不证明PNG能解码；先验证真实格式，再看原生画面。优先复用合法输入资源，不要求模型手工拼二进制头。预览、状态文字和按钮应保留无重叠间距；错误提示“Unable to read inference image”不是成功预览。
 
+写入结果绑定之前，用 `hmi_capability_query` 查 `inference` 的 `resultBindings` 元素契约，从同页读回目标的真实 `widgetId` 和 `widgetType`，填在 `targetWidgetId` 和 `targetWidgetType`。标记检测数到文本标签时使用 `{field:"count",targetWidgetId:"实际标签ID",targetWidgetType:"label"}`。下拉框和列表框用 `field:"id"`。保存后读回数组。配置映射与获得真实推理输出是两项验收。
+
+图片模式下，已保存控件引用的可读工程内图片随 XDP 打包，运行器优先解码包内图片。用 `hmi_runtime_status` 读目标控件的 `inference`，用 `frameValid`、`frameWidth`、`frameHeight` 和 `frameCount` 核对实际输入帧，用 `enabled`、`running`、`completedCount` 和 `failure` 判断推理状态。Windows 离线预览样图时，预期有有效帧、无源错误，推理关闭且完成次数为 0。
+
 Windows 当前 `CTNLuaInfer:isSupported()` 返回 false，图片显示仍可正常工作；在按钮反馈中如实展示不支持，不能用 start/setWnd 返回true声称模型已执行。只有目标平台有实现、模型/运行库齐备且实际取得结果，才验收真实推理。Lua接口详见[媒体输出](../logic/lua-media-interfaces.md)。
 
 **安全与启动边界：** `showEvent()` 会调用 `startSource()`，即使 `inferenceEnabled=false`。因此只关掉推理开关不足以保证无媒体 I/O：配置为视频文件、RTSP 或 V4L2 时，运行器仍可能打开源；V4L2 空/default 源还会枚举摄像头设备。只做离线/设计器展示时使用 `inferenceEnabled:false`、`sourceMode:"image"`、`source:""`、`modelDir:""`、`resultBindings:[]`，不要切到 stream/file/v4l2。空图片源在实际运行器中显示缺源状态，不代表真实图片或推理通过。`modelDir` 一旦填写且启用推理，会读取模型目录并加载模型。
@@ -49,6 +53,10 @@ Windows 当前 `CTNLuaInfer:isSupported()` 返回 false，图片显示仍可正�
 | `showProgress` | 仅在 `sourceMode:"file"` 且工具栏显示时呈现进度/时间；其它模式不支持文件定位条。 |
 
 Interaction V2 使用 `video.operate` 对已存在的视频控件执行播放操作，字段以动作目录为准。仅保存操作步骤不是播放证据；测试动作时必须提供获准的本地媒体文件并在实际目标运行器验证，不要用真实摄像头或在线流代替静态页面测试。
+
+文件模式优先使用项目内的有效媒体文件，例如 `resources/media/machine-test.mp4`。设计器把已保存视频控件明确引用的项目内视频列入编译快照及 XDP，保留控件里的相对路径。使用该产物做隔离仿真时，可以直接测试播放、暂停、定位、继续、停止。动态 Lua 路径只有在匹配同一个已打包的视频时才自动取随包内容，任意外部文件仍需在目标机可用。验证时用 `getDuration()`、`getPosition()`、`isPlaying()` 和 `isPaused()` 观察实际播放状态，并检查画面确有解码帧。
+
+用 `hmi_runtime_status` 读取目标 video 控件的 `video` 对象。`positionMs`、`durationMs` 用毫秒，`playing`、`paused` 是实际运行状态。Windows Qt Multimedia 还提供 `frameValid`，有效帧的 `frame.width`、`frame.height`、`frame.startUs` 来自实际视频输出，时间戳用微秒。暂停后定位需等到新帧时间戳接近目标再验收。Windows 窗口抓图可能只包含播放器界面和进度条，硬件视频表面可为空；解码验收可基于连续两次有效帧和实际变化的时间戳。未发布帧字段的平台需用对应后端的观察证据。
 
 ## Windows/Linux 与验证边界
 

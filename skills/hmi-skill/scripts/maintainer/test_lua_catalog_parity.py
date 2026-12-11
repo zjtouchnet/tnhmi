@@ -12,6 +12,16 @@ API = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(API)
 
 class LuaCatalogParity(unittest.TestCase):
+    def test_picture_table_methods_are_published_on_ui(self):
+        signatures = {
+            "setJsonValue": "setJsonValue(cid: string, json: string)",
+            "setHelpValue": "setHelpValue(cid: string, values: CSelectHelp)",
+        }
+        for name, signature in signatures.items():
+            row = API.lookup("CUILuaUtil." + name, 0)["signatures"][0]
+            self.assertEqual(row["signature"], signature)
+            self.assertEqual(row["returnType"], "boolean")
+
     def test_type_lookup_routes_to_bounded_published_methods_without_changing_type(self):
         result = API.lookup("CLuaTreeUtil", 1)
         self.assertEqual(result["signatures"][0]["origin"], "published_type")

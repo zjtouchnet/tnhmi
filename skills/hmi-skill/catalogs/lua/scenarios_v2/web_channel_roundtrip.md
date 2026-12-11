@@ -8,7 +8,13 @@
 
 ## 设计器准备
 
-准备当前页 web1 浏览器和 txtValue 文本控件；网页需提供可信来源的 Qt qwebchannel.js，先连接信号再发送 __tn_ready，并在浏览器属性中启用 Require Ready Handshake、允许 query。
+准备当前页原生 `web` 控件和 `txtValue`。用 `hmi_capability_query` 查询 `web` 的字段，添加或编辑时按原生属性保存 `source` 和 `webBridge`，再按返回的 CID 绑定 Lua。网页需提供可信来源的 Qt `qwebchannel.js`，先连接 `emitSignalToWeb`，再发送 `__tn_ready`。
+
+```json
+{"webBridge":{"requireReady":true,"allowedKeys":["query"]}}
+```
+
+`allowedKeys` 是可传给 Lua 的业务消息键数组，握手消息由运行端处理。设置 `source` 后，该页面的同源地址已获准。如确有额外受信页面，`webBridge.allowedOrigins` 填协议、主机及端口构成的精确来源数组，例如 `["https://panel.example.com:8443"]`。保存后回读设置，从真正的网页发消息并核对接收结果。
 
 ## 完整脚本
 

@@ -8,7 +8,13 @@ A trusted page and page Lua need bidirectional messages over the existing Qt Web
 
 ## Designer Preparation
 
-Prepare the current page's web1 browser and txtValue control. Serve Qt qwebchannel.js from the trusted page source, connect the signal before sending __tn_ready, and enable Require Ready Handshake with query allowed in browser properties.
+Prepare a native `web` control and `txtValue` on the current page. Look up the `web` contract with `hmi_capability_query`. Save `source` and `webBridge` in the native properties, then bind Lua to the returned control ID. The web page must provide a trusted Qt `qwebchannel.js`, connect `emitSignalToWeb`, and then send `__tn_ready`.
+
+```json
+{"webBridge":{"requireReady":true,"allowedKeys":["query"]}}
+```
+
+`allowedKeys` lists incoming business messages. The runtime handles the handshake. The configured source origin is already trusted. Set `webBridge.allowedOrigins` only for additional exact trusted HTTP or HTTPS origins, including their ports when needed. Read back the saved settings and confirm receipt from the real page.
 
 ## Complete Script
 

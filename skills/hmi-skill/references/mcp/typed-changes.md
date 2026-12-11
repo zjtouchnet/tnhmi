@@ -2,11 +2,15 @@
 
 `hmi_change_prepare` 的 `changes` 每项必须是 `contracts.json` 及 `hmi_capability_query` 发布的 kind。额外字段会被拒绝。操作使用稳定 pageId/widgetId；新控件通过本批 tempRef 引用。服务根据原生控件 schema 生成默认值，不把整页或任意 JSON 作为“完整编辑能力”。
 
-需要某条变更的精确参数时直接查 `hmi_capability_query{"operation":"page.create"}`（替换为实际 kind），不必加载整个 prepare 的 `oneOf`。回执的 `operation.inputSchema` 与原生 prepare 的该分支相同，并给出 `schemaHash`、`invocationTool:"hmi_change_prepare"`、`parameterScope:"changes[] entry"`、`notStandaloneTool:true`；按必填、类型及禁止额外字段构造这一项。未知 kind 的 `not_published` 不是支持；旧版本未公开单项查询时，才从本次完整 prepare schema 取对应分支。`page.create` 不是独立工具，不能将单项参数直接当整批请求发送。
+用户只要求预演时，先用 `hmi_tool_scope` 选择 `batch`，再调用 `hmi_change_prepare` 获取实际校验回执。用户要求撤销已保存的界面变更时，当前 `ui` 作用域可直接调用 `hmi_change_undo`，参数使用原保存回执的 `operationId`。删除页面前核对现有导航，按用户授权在同一批修正或移除受影响的入口，等原生回执确认后再报告结果。
+
+需要某条变更的精确参数时直接查 `hmi_capability_query{"operation":"page.create"}`（替换为实际 kind）。回执的 `operation.inputSchema` 与原生 prepare 的对应分支相同，`schemaHash` 用于确认这份定义，`parameterScope:"changes[] entry"` 表示它只定义一条变更。按 `invocationTool` 选择提交工具。如果回执同时给出 `nextTool` 和 `nextRequest`，先依这组参数切换作用域，再实际调用 `invocationTool`。连接模式常规写入使用 `hmi_change_apply`，显式预演和原始 MCP 使用 `hmi_change_prepare`。遇到 `not_published` 时回查实际可用 kind。
 
 先区分操作参数与控件属性。新增空白页面使用顶层参数，例如 `{"kind":"page.create","pageId":"monitoring","displayName":"生产线监控","width":1920,"height":1080}`；`page.create` 没有 `properties`。复制已有页用 `sourcePageId`，尺寸可省略以继承源页；默认清空配对Lua并禁用页面生命周期，`copyScripts:true` 才复制原Lua字节和生命周期。复制保持控件／图片身份与未知字段，原页面不变；先用只创建新页的计划提交复制，再修改既有页。页面背景等用 `page.configure.properties`。示例页面 ID 按本轮目标替换。
 
 连接模式优先用 `hmi_change_apply` 一次执行同样的changes；高级 `hmi_change_prepare` 也可省略expectedWorkspaceRevision。集成取得最新版本，并在并发变化时重新准备新的不可变原生操作；不更改旧计划、不会重复未知结果写入。受保护工程变更由宿主对用户委托的精确计划授权，不再弹额外确认；模型不生成token。CLI原始MCP仍要求完整版本，不照搬连接模式省略写法。
+
+只放图库图片的一批使用 `hmi_change_apply` 的顶层 `picturePlacements`，同时传 `changes:[]`。每项放置带查询返回的完整 `placementSelection`、`pageId`、`tempRef` 和 `geometry`。同批绑定或其他控件操作再写入 `changes`。
 
 每条 change 只使用自身 `kind` 的字段：`widget.add` 可以有顶层 `displayName`，但 `widget.setProperties` 与 `widget.setGeometry` 不接受它。已有控件改友好名称另用 `widget.setMetadata.metadata.displayName`；只改图表标题时用原生 `properties["chart.title"]`，不顺带修改控件名称。计划说明放 `changeId`，不要为描述操作增加额外字段。
 
@@ -15,6 +19,8 @@
 修正失败计划的任何参数后使用新的 `operationId`；只有完全相同参数的网络重试复用旧 ID。不要在第一次拒绝后把变化后的计划重绑到旧 ID。
 
 ## 重复区域的原生复制
+
+成组重复时使用 `hmi_layout_repeat`。用户明确指定控件名称时填 `prototype[].displayName`，可见文案照对应控件的属性填写。不同用途且只放一次的控件用一次 `hmi_change_apply`，每个控件用自己的 `widget.add`。已有控件需要改名时，按页和真实 CID 提交 `widget.setMetadata` 的 `metadata.displayName`。
 
 `widget.duplicate` 把一组控件按相同偏移复制，保留相对布局、图片短名、多态组、原生属性及未知字段，不让模型重写每个控件的完整JSON。先查单项operation schema；源页与目标页可相同。每个copies项指定 `sourceWidgetId` 或本计划前面创建的 `sourceTempRef`，两者只选一个，另给新的tempRef。`count`默认1；大于1时，每个输出tempRef自动加 `_1` 到 `_<count>`，偏移也乘该序号。之后可在同一计划用这些tempRef更新不同的数值/文字。
 
@@ -32,27 +38,27 @@
 | --- | --- | --- |
 | `widget.add` | `pageId,tempRef,widgetType,geometry{x,y,width,height}`；可选顶层 `displayName` | 查询已注册 control schema；补原生默认 props，生成唯一 ASCII widgetId。本轮已知的初始几何、属性和用户明确要求的友好名称一次给齐，名称放操作顶层 `displayName`，不另开提交改名。名称、实际 ID 与显示文本是三种值；只要求显示文字不顺带改控件名称。圆形/椭圆的中心文字使用 `properties.shapeText`，不额外叠 label。`properties` 只允许 `propertyDefs/optionalPropertyDefs` 中的字段及准确类型。 |
 | `widget.setProperties` | `pageId,widgetId 或 tempRef,properties` | 对固定对象作字段差量。支持嵌套字段合并；不重建未请求字段。未知字段、错类型、数组元素契约缺失拒绝。 |
-| `widget.setMetadata` | `pageId,widgetId 或本批 tempRef,metadata` | 修改 widget 顶层 `displayName` 或布尔 `enabled/visible/readOnly/locked`；不写 props，不改稳定 ID、类型、分组、几何或绑定。其它键和错类型拒绝，未请求原字段保持。 |
+| `widget.setMetadata` | `pageId,widgetId 或本批 tempRef,metadata` | 修改 `displayName`、布尔 `enabled/visible/readOnly/locked`、组合编号 `group_id` 或原生设计图层 `designLayer`。图层值为 `background/main/other`，视觉堆叠顺序由 `widget.setGeometry.geometry.z` 单独设置。保存后用 `hmi_workspace_inspect` 同时读回 `designLayer` 和 `geometry.z`。 |
 | `widget.setGeometry` | `pageId,widgetId 或 tempRef,geometry` | 几何只能含有限数值 `x/y/z/width/height`；宽高必须为正且在发布的安全范围内。 |
 | `binding.set` | `pageId,widgetId 或 tempRef,direction,binding` | `direction=read/write`；核对控件能力。启用时显式填写 deviceId、segment、address、type（或 dataType 别名）及合法 length，不能省略 length 而沿用控件默认 1。停用可只传 `{enabled:false}`。写绑定也可在 `enabled:false` 时预留 deviceId、segment、address，不会启用写入；类型和长度可留到启用时再明确。显式指定的写目标为独立地址，不会沿用旧的“复用读地址”模式。只写 `.tui` 静态 binding，不执行 PLC 写入。 |
 | `widget.delete` | `pageId`、`widgetId` 或 `tempRef` | 删除需风险 `delete`，由 trusted host 明确批准。 |
-| `page.configure` | `pageId,properties` | 支持 PageDocument 发布字段：名称/尺寸/标题/背景/层级/启动图标/语言；安装版发布 `lifecycle` 时支持完整原子的普通 UTF-8 生命周期文本，详见[页面生命周期](../pages/lifecycle.md#内部-mcp-配置)。先查询安装版 schema，类型和值域逐项验证；不传 Base64，未知 page 字段拒绝。 |
+| `page.configure` | `pageId,properties` | 支持 PageDocument 发布的名称、尺寸、标题、背景、层级、启动图标和语言。`printReport` 按键更新报表配置，启用时自动采用纸张画布，详见[分页报表模板](../logic/network-and-deployment.md#分页报表模板)。`lifecycle` 接收完整原子的 UTF-8 文本，详见[页面生命周期](../pages/lifecycle.md#内部-mcp-配置)。先查安装版字段和值域。 |
 | `page.create` | `pageId,displayName,width,height` | 使用 native PageDocument 默认序列化；不能选择任意路径。 |
 | `page.delete` | `pageId` | 删除需风险 `delete`；首页必须在同批通过 `project.homePage.set` 改到仍存在的页面。 |
 | `script.patch` | `pageId` 与 `edits:[{oldText,newText}]` 或 `sourceText` | 小改动优先唯一文本锚点，由宿主确定原始哈希；提供哈希时仍作精确校验。完整替换既有脚本需要 `expectedSourceHash`，计划中新建空页可省。沿用原编码、语法、发布 API 和风险校验。 |
 | `project.set` | `section,path`，另含 `value` 或 `unset=true` | `section` 限于 `settings/history/events/recipes/pidLoops/displayName`。每段 path 和 value 对照发布的 TNP JSON Schema；无法解析的 `$ref`、未知属性和值类型拒绝。unset 是删除操作；PID 配置需 `external_write` 审批，不能当成普通自动应用。 |
 | `project.homePage.set` | `pageId` | 固定首页引用；必须指向提交后存在的页面。 |
-| `device.create` | `selectionId,expectedCatalogVersion,selectedMetaSha256,deviceCode,displayName,connection` | 外部TCP/COM设备静态配置；服务从精确本机驱动选择派生型号/协议并分配原生数字ID，不接受自造deviceId或文件路径。参数与连接字段以选中meta为准，不打开设备。 |
-| `device.update` | `deviceId,expectedDeviceSourceSha256,selectionId,expectedCatalogVersion,selectedMetaSha256`，以及需要修改的 `deviceCode/displayName/connection/parameters` | 只回放请求的原生叶字段；保留未请求字段、点位/成员以及未知false/0。设备身份、驱动/型号、enabled/featureFlags不能由此修改。部分连接更新仍要校验完整的有效TCP/COM连接。 |
+| `device.create` | `selectionId,expectedCatalogVersion,selectedMetaSha256,deviceCode,displayName,connection`，可选 `enabled` | 外部 TCP/COM 设备静态配置，服务分配原生数字 ID。`enabled` 默认为 `true`，明确要求停用时传 `false`。驱动、参数和连接字段以选中元数据为准。 |
+| `device.update` | `deviceId,expectedDeviceSourceSha256,selectionId,expectedCatalogVersion,selectedMetaSha256`，以及需要修改的 `deviceCode/displayName/connection/parameters/enabled` | 更新请求的原生字段并保留点位、成员及其他字段。启用状态使用布尔值 `enabled`，服务据此维护 `featureFlags`。部分连接更新仍要校验完整的有效 TCP/COM 连接。 |
 | `device.delete` | `deviceId,expectedDeviceSourceSha256` | 外部设备删除需宿主对精确准备计划批准；项目、页面、Lua或其他设备仍引用时零写拒绝，不级联删除绑定、点位或成员。 |
 | `device.point.create` | `deviceId,expectedDeviceSourceSha256,selectedMetaSha256,tempRef,name,segment,address,dataType,length`；外部设备还需`selectionId,expectedCatalogVersion,accessMode` | 新建本地HMI或已有外部TCP/COM设备点位，服务分配稳定数字pointId。本地使用地址级meta hash，外部使用目录级meta hash并逐点原生验证；一批一个设备。 |
 | `simulation.range.configure` | `pointId,simulationRange` | 按已保存的本地 PLC 点位配置本工程仿真量程。点位源文件不变。 |
-| `device.point.update` | 本地 HMI 用 `deviceId:"0",expectedDeviceSourceSha256`、`pointId` 或本批新建点的 `tempRef`，以及需修改的字段。外部通用 Modbus 用 `deviceId,pointId,address,expectedDeviceSourceSha256,selectionId,expectedCatalogVersion,selectedMetaSha256`。 | 本地修改段、地址、类型或长度需新目标的地址级 `selectedMetaSha256`。外部改址需目录级指纹，并在同一计划中纳入原生预检返回的全部 `binding.set`。保留外部点位 ID、段、类型、长度和权限。 |
-| `device.point.delete` | `deviceId:"0",expectedDeviceSourceSha256`、`pointId` 或本批点位 `tempRef` | 删除需要精确计划审批；已识别的成员/源引用会拒绝。删除前仍需检查 Lua 的显式 `readByID` 引用，不把 JSON 引用扫描当成完整脚本分析。 |
+| `device.point.update` | 已保存的本地或外部点位用 `deviceId,pointId,expectedDeviceSourceSha256` 和需修改的名称、描述、采集周期、上报或点位 Lua 字段。外部点位可传 `byteOrder`，例如 `"CDAB"`，或传 `"0"` 恢复驱动解码结果。本地还可用本批新建点的 `tempRef`。 | 本地修改段、地址、类型或长度需新目标的地址级 `selectedMetaSha256`。通用 Modbus 改址还需目标显示地址、目录级指纹和预检返回的全部 `binding.set`。外部点位的 ID、段、类型、长度和权限保留。 |
+| `device.point.delete` | `deviceId,pointId,expectedDeviceSourceSha256` 均从保存工程的 `device_points` 查询取得 | 支持本地 HMI 和已验证坐标的通用 Modbus TCP/RTU。删除前检查成员、显式点位 ID、活动地址绑定及 Lua 引用。外部点位须先单独保存解绑或迁移，再用最新设备文件哈希申请删除。外部删除批次只包含同一设备的点位删除。动态 Lua 点位 ID 需要独立核对。 |
 
 ## 本地 HMI 点位与混合批量操作
 
-连接模式新增已知地址和类型的本地标量点，直接用下文的 `hmi_local_plc_apply`。使用原生 MCP 或缺少某类字段规范时，才用 `hmi_capability_query` 查询所需操作。内置设备 ID 为 `"0"`。已有外部 TCP/COM 设备支持新增点位，流程见[元数据驱动创建](../devices/ai-configuration-authoring.md)。
+连接模式新增已知地址和类型的本地点位，直接用下文的 `hmi_local_plc_apply`。使用原生 MCP 或缺少某类字段规范时，才用 `hmi_capability_query` 查询所需操作。内置设备 ID 为 `"0"`。已有外部 TCP/COM 设备支持新增点位，流程见[元数据驱动创建](../devices/ai-configuration-authoring.md)。
 
 ## 外部设备：选择、源配置和后续修改
 
@@ -76,7 +82,13 @@
 {"operationId":"add-flow","points":[{"name":"流量","address":"LW31","dataType":"UINT16","simulationRange":{"min":"0","max":"2500","defaultValue":"620"}}]}
 ```
 
-需要字符串、原始数据、采集周期等高级字段时，使用 `hmi_change_apply` 提交原生 `device.point.create`，提供 `deviceId:"0"`、唯一 `tempRef`、`name`、`segment`、`address`、`dataType`、`length`。宿主批量解析原生哈希。`displayName` 和 `description` 是可选字段。只填 `displayName` 时也用它作为 `name`。
+`STRING` 或 `RAW` 点位通过 `length` 指定字节数。`LW`、`RW` 每个字占两个字节，地址分配时将字节数除以二并向上取整。下面的点位占 `LW60` 至 `LW65`，下一个独立点位可从 `LW66` 开始。回执包含点位 ID 和长度，绑定时按实际点位类型及长度提交。标量点位的 `length` 默认为 `1`，`simulationRange` 用于数值点位。
+
+```json
+{"operationId":"add-color-feedback","points":[{"name":"颜色反馈","address":"LW60","dataType":"STRING","length":12}]}
+```
+
+需要采集周期等高级字段时，使用 `hmi_change_apply` 提交原生 `device.point.create`，提供 `deviceId:"0"`、唯一 `tempRef`、`name`、`segment`、`address`、`dataType`、`length`。宿主批量解析原生哈希。`displayName` 和 `description` 是可选字段。只填 `displayName` 时也用它作为 `name`。
 
 本地 PLC 仿真点可在 `device.point.create` 内附带 `simulationRange`，随点表原子保存至同工程的 `simulation.json`。已有点位使用 `simulation.range.configure`，提供实际 `pointId` 及同一 `simulationRange`。数组可一次提交多个点位。量程只需要 `min`、`max`、`defaultValue` 十进制字符串，以及浮点可选 `floatSize`。实际地址、数据类型和长度由宿主取自点位。[配置规则与示例](../devices/simulation-and-monitoring.md)
 
@@ -167,6 +179,8 @@ PID 配置有后续设备输出风险，准备后必须由受信宿主对精确�
 
 ## 批量添加和 tempRef 示例
 
+内置 `hmi_change_apply` 的 `widget.add` 使用原生新增契约，提交唯一 `tempRef`、`pageId`、`widgetType` 和 `geometry`。永久 CID 由设计器分配，保存回执的 `tempRefMap[临时引用].widgetId` 才能作为另一次提交的 `widgetId`。
+
 先从 `hmi_capability_query(widgetType="label")` 取属性字段和默认。以下例子省略查询结果中的 workspaceRevision：
 
 ```json
@@ -238,6 +252,8 @@ PID 配置有后续设备输出风险，准备后必须由受信宿主对精确�
 `interactionV2.parameterValueContracts` 给出参数实际JSON形状，而不只有类型名字。离线对应[参数值合同](../../catalogs/config/interaction_parameter_values_v2.json)。同一类型在不同action/key的例外查 `actionKeyRules`；例如target是字符串还是设备地址对象取决于动作，不能只按单词猜。
 
 交互写在 `properties.interactions`，不是 `properties.events` 或工程报警 events。`widget.setProperties` 不接受操作顶层 `displayName`；友好名称另用 `widget.setMetadata.metadata.displayName`，需要描述本次操作时使用 `changeId`，不要增加未发布字段。
+
+提交时把 `changes`、`events`、`steps` 以及公共函数的 `inputs`、`outputs` 作为实际 JSON 数组。交互中要读写新控件属性时，先保存控件并从 `tempRefMap` 取得实际 CID，再用 `widget.setProperties.properties.interactions` 更新已有按钮，保持按钮 CID 和已存在的事件 ID。嵌套 `controlId` 和 `control.update.target` 都使用实际同页 CID。
 
 下面是一条 `changes[]`，目标按钮和标签都必须已存在于同页；替换两个占位 ID。此例只是配置将来的点击效果，不是现在执行点击：
 

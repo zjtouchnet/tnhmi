@@ -30,6 +30,10 @@
 
 模板必须是独立 `.tui` 页面；先创建模板，再创建宿主，再填 rows。不能把 HTML 字符串或 widgets 数组塞进 templateUiCode。模板引用应无循环，宿主页与模板页一起进行重载及渲染验证。运行器为每个行实例创建页面上下文，不能假设所有行共用同一个 widget 实例。
 
+每条 `rows` 记录是一个对象。直接显示的字段键用模板页保存后的真实 CID。运行端把对应值写入该控件的 `value`。额外业务字段仍保留在每行的 Lua 上下文中。若模板中已读回两个标签 CID 为 `la1` 和 `la2`，可提交 `"rows":[{"la1":"一号泵","la2":"运行"},{"la1":"二号泵","la2":"待机"}]`。先确认两个模板控件支持该值，再保存宿主数据并读回。卡片列数由 `layoutMode:"fixed"` 和 `columnCount` 配置，`pageSize` 是每页项目数。
+
+Lua 更新时可分别绑定 `CLuaUIListUtil` 和 `CLuaListViewUtil` 的 `setWnd`，用 `CSelectHelp` 的列名放入相同的模板 CID，调用 `setHelp` 后检查返回值、实际行数和窗口内容。验证分页时查看第二页的实际记录。设计器预览只画一份模板样例。
+
 ## 树、组合框与导航
 
 tree 的配置节点使用稳定 `id`，显示字段为 `name`；直接写 `props.nodes` 时，父子关系由递归
@@ -73,7 +77,13 @@ BCG 命令型图表和仪表使用各自 widgetType 与结构；从包内真实�
 
 `event_view` 显示真实运行事件，不通过给 `value` 填演示行接入报警。常用字面键是 `eventViewAllowAcknowledge`、`eventViewConfirmBeforeAcknowledge`、`eventViewDoubleClickAcknowledge`、`eventViewShowCommandBar`、`eventViewShowObject`。允许确认仍须先选中有效事件行；无选中行时内置确认按钮禁用是正常状态。关闭对象列只隐藏显示，不改变事件 source、设备引用或后台记录；确认也不等于触发源恢复。用真实输入变化、未确认计数、确认状态及运行记录区分“触发→确认→恢复”，不能只看按钮回调成功。禁用确认/二次确认开关属于真实产品语义，不为方便验收修改用户原设置；隔离案例可显式选择无模态确认路径。
 
-`gant.value[].type` 的当前原生枚举是 `task/summary/milestone`，不是其它甘特库的 `project`。任务 ID 非空且唯一、任务名非空；progress 为0..100整数，开始/结束时间须有效且不倒置，milestone 以 start 为节点时间。`parent_id` 若非空必须引用真实任务且无环；依赖线同样必须引用有效任务且无环。不要把别的 Web 甘特组件的数据格式直接移植过来。Lua getHelp/getLinkHelp 的返回类型及一次批量检索方式见 [对象与表格流程](../logic/lua-objects-and-tables.md)。
+### 甘特图
+
+用 `hmi_capability_query` 查询原生 `gant` 的 `value` 和 `links`，在新增控件或修改属性时保存这两组数组。每个数组都是全量替换。任务 ID 或依赖端点变化时，在一次提交中提供最终的两个数组。调整某一行进度时可以只提交完整 `value`，现有 `links` 会保留并校验。样式变更可以省略两组数组。
+
+- `value` 的必填键为 `id`、`task` 和 `start`。任务和汇总还需 `end`，里程碑以 `start` 为节点时间。`type` 可选 `task`、`summary`、`milestone`，默认 `task`。`progress` 为 0 至 100 的整数，`parent_id` 为空或引用同一图内的任务。保存会校验唯一 ID、日期顺序和无环父子关系。
+- `links` 的必填键为 `id`、`source` 和 `target`。端点引用 `value[].id`，依赖必须无环。常用 `type=finish_to_start`，其他类型查字段定义。`lag` 是保留的数值，图上的依赖线按任务边界绘制。
+- 运行中用 `ui:getGant(cid)` 与 `getHelp`、`setHelp` 读取和更新任务。保持原任务 ID 即可保留现有依赖。用 `hmi_runtime_status` 核对实际的 `gant.taskCount`、`gant.linkCount` 与 `gant.tasks[].progress`，并用 `hmi_runtime_view` 检查任务条、里程碑和依赖线。Lua 返回类型见 [对象与表格流程](../logic/lua-objects-and-tables.md)。
 
 ## 时间线 value 行
 
@@ -99,7 +109,7 @@ start/end/time 接受原生可解析的 ISO 日期时间、`yyyy-MM-dd HH:mm:ss`
 }
 ```
 
-`mergeAdjacent` 仅合并相邻、同 lane/state/color 且区间接续的条目，不代表查询到了完整报警历史。原生会按开始时间稳定排序；倒置 start/end 会交换，两者缺失会使用回退值。这些容错不是生产时间正确的证明。静态 value 渲染、运行端动态数据接入和真实事件历史是不同验证层级。
+`mergeAdjacent` 按泳道合并同状态、同颜色且区间接续的条目。其它泳道的条目可以插在两段之间，同一泳道中间换了状态或颜色则保留为独立区间。原生会按开始时间稳定排序；倒置 start/end 会交换，两者缺失会使用回退值。仿真用 `hmi_runtime_status` 核对 `timeline.sourceCount`（当前实际输入行数）、`entryCount`（合并后条数）、`visibleItemCount` 和按实际时间解析的 `entries`，再用 `hmi_runtime_view` 检查区间和卡片。汇报时间时直接使用 `entries[].startLocal/endLocal` 的本地 ISO 时间，数值断言用 `startMs/endMs`。验证历史来源时，还需实际执行对应的数据查询或绑定。
 
 水平事件时间线需要给边缘卡片和内容留空间：`rangeMode=auto` 会把最早事件放到轴边缘；若卡片被裁切，按实际事件时间设置有前后余量的 `fixed` 范围，并为启用的时间/标题/持续时间/内容增加 `itemHeight`。不要删内容或隐藏字段掩盖布局问题。标题只描述控件职责，动态条数由实际 Lua 读回，不把初始条数写死。范围与高度调整后只复核受影响的初始/更新画面，保留原 value、links 和脚本。
 

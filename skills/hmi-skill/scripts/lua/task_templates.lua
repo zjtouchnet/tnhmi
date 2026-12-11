@@ -40,7 +40,123 @@ local definitions={
     purpose="Map table labels and independent saved numeric points to CSelectHelp and apply once to a verified SVG chart.",
     rowForms=core.array({"{label,values:[constant numeric cells]}","{label,pointIds:[saved point IDs]}"}),
     columnContract="First column label, followed by 1..13 numeric columns. Only for chart families that accept this layout."},
+  ["query-grid"]={required=core.array({"functionName","gridId","fetchFunction","keyFields"}),
+    optional=core.array({"pageSize","onStateFunction","renderFunction"}),
+    purpose="Page a query grid through an engineer-supplied data adapter and return the stable key of the selected row."},
 }
+
+local function query_grid_source(p,fn)
+  array_param(p.keyFields,1,32,"keyFields requires one or more actual result fields (up to 32)")
+  local seen={}
+  for _,field in ipairs(p.keyFields) do
+    if type(field)~="string" or not field:match("%S") or field:match("%c") or seen[field:lower()] then
+      core.fail("invalid_parameter","keyFields must contain distinct nonempty field names")
+    end
+    seen[field:lower()]=true
+  end
+  local size=p.pageSize
+  if size==nil then size=50 end
+  if not finite(size) or size%1~=0 or size<1 or size>10000 then
+    core.fail("invalid_parameter","pageSize must be an integer from 1 to 10000")
+  end
+  local fetch=identifier(p.fetchFunction)
+  local observer=p.onStateFunction~=nil and identifier(string_param(p,"onStateFunction"))
+  local render=p.renderFunction~=nil and identifier(string_param(p,"renderFunction"))
+  if fetch==fn or observer==fn or render==fn then
+    core.fail("invalid_callback","Use distinct adapter and query entry names")
+  end
+  return string.format([=[do
+  local page, pending, grid
+  local pageSize = %d
+  local keyFields = %s
+  local function bindGrid()
+    grid = grid or CLuaGridUtil()
+    grid:setWnd(ui:getDialogName(), %s)
+  end
+  local function notify(state, details)
+    %s
+  end
+
+  local function request(filters, start)
+    local ticket = {}
+    pending = ticket
+
+    local function finish(rows, hasMore, reason)
+      if pending ~= ticket or ticket.applying then return end
+      ticket.applying = true
+      local rowCount
+      if reason == nil and rows and type(hasMore) == "boolean" then
+        local ok, count, problem = pcall(function()
+          local length = rows:size()
+          if length > pageSize or (hasMore and length ~= pageSize) then
+            return nil, "invalid_query_page_size"
+          end
+          for _, field in ipairs(keyFields) do
+            if rows:getIndexByName(field) < 0 then return nil, "query_key_field_missing" end
+          end
+          bindGrid()
+          if not %s or grid:rowCount() ~= length then
+            return nil, "query_grid_fill_failed"
+          end
+          return length
+        end)
+        if ok then rowCount, reason = count, problem else reason = "query_grid_fill_failed" end
+      end
+      if pending ~= ticket then return end
+      pending = nil
+      if rowCount == nil then
+        notify("error", {reason=reason or "invalid_query_result", start=start})
+        return
+      end
+      page = {start=start, filters=filters, hasMore=hasMore}
+      notify(rowCount == 0 and "empty" or "ready", {start=start, count=rowCount,
+        hasPrevious=start > 0, hasMore=hasMore})
+    end
+
+    local ok = pcall(function()
+      notify("loading", {start=start, count=pageSize})
+      if pending == ticket then %s({filters=filters, start=start, count=pageSize}, finish) end
+    end)
+    if not ok then finish(nil, nil, "query_adapter_failed") end
+    return ok
+  end
+
+  function %s(operation, filters)
+    if pending and pending.applying then return false, "query_grid_updating" end
+    if operation == "cancel" then
+      pending = nil
+      return true
+    elseif operation == "search" then
+      if type(filters) ~= "table" then return false, "query_filters_required" end
+      return request(filters, 0)
+    end
+
+    if pending then return false, "query_pending" end
+    if not page then return false, "query_not_loaded" end
+    if operation == "refresh" then
+      return request(page.filters, page.start)
+    elseif operation == "next" and page.hasMore then
+      return request(page.filters, page.start + pageSize)
+    elseif operation == "previous" and page.start > 0 then
+      return request(page.filters, math.max(0, page.start - pageSize))
+    elseif operation == "selectedKey" then
+      bindGrid()
+      local row = grid:getSelectedRow()
+      if row < 0 or row >= grid:rowCount() then return false, "query_row_not_selected" end
+      local key = {}
+      for _, field in ipairs(keyFields) do
+        local value = grid:getValue(row, field)
+        if type(value) ~= "string" or value == "" then return false, "query_row_key_missing" end
+        key[field] = value
+      end
+      return key
+    end
+    return false, "query_operation_unavailable"
+  end
+end
+]=],size,literal_array(p.keyFields),q(p.gridId),observer and observer.."(state, details)" or "-- No observer configured.",
+    render and render.."(grid, rows)" or "grid:FromSelectHelp(rows)",fetch,fn)
+end
 
 local function picture_value_source(p,fn)
   for _,key in ipairs({"factor","offset","min","max"}) do
@@ -139,11 +255,11 @@ end
 return function(req)
   local name,p=req.name,req.params
   local def=definitions[name]
-  if not def then core.fail("unknown_template","Available: write-number, navigate-page, refresh-number, cycle-picture-state, refresh-picture-value, refresh-picture-table") end
+  if not def then core.fail("unknown_template","Available: write-number, navigate-page, refresh-number, cycle-picture-state, refresh-picture-value, refresh-picture-table, query-grid") end
   if p==nil or p==core.null then return {ok=true,name=name,definition=def} end
   if core.kind(p)~="object" then core.fail("invalid_parameter","Template parameters must be an object") end
   for _,key in ipairs(def.required) do
-    if key~="integer" and key~="values" and key~="columns" and key~="rows" then string_param(p,key) end
+    if key~="integer" and key~="values" and key~="columns" and key~="rows" and key~="keyFields" then string_param(p,key) end
   end
   local source,fn,hooks,callback,requiredApis
   local messages={}
@@ -232,6 +348,12 @@ end
 end
 ]=],fn,table.concat(values,","),q(p.pictureId),q(p.feedbackId),message("stateUnknown"),q(p.pictureId),q(p.pictureId),
       q(p.feedbackId),message("stateFailed"),q(p.feedbackId),message("stateConfirmed"))
+  elseif name=="query-grid" then
+    fn=identifier(p.functionName)
+    source=query_grid_source(p,fn)
+    requiredApis=core.array({"CUILuaUtil.getDialogName","CSelectHelp.size","CSelectHelp.getIndexByName",
+      "CLuaGridUtil.setWnd","CLuaGridUtil.rowCount","CLuaGridUtil.getSelectedRow","CLuaGridUtil.getValue"})
+    if p.renderFunction==nil then requiredApis[#requiredApis+1]="CLuaGridUtil.FromSelectHelp" end
   elseif name=="refresh-picture-value" or name=="refresh-picture-table" then
     fn=identifier(p.functionName)
     if name=="refresh-picture-value" then

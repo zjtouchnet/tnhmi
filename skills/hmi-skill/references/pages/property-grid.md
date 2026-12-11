@@ -4,6 +4,7 @@
 
 非空 `props.gridRecipeId` 使普通grid直接读取配方服务的真实记录；不是`dataSourceMode`。
 浏览所有记录须明确 `gridRecipeSelectedOnly:false`，普通grid该字段缺省为true（仅当前记录）。
+在设计器会话中，先用 `hmi_project_data_query` 的 `recipes` 查询取得实际 `recipeId`，再用普通 `grid` 的原生字段提交并读回。`gridRecipeId` 和 `gridRecipeSelectedOnly` 是可选属性，分别使用字符串和布尔值。传空字符串清除配方数据源。
 通常用 `gridBindingMode:"singleRow"` 表示一条记录一行；`singleColumn/table`是参数描述-值布局，
 不是另一种数据源。静态`value/rows`不能覆盖运行配方记录。
 

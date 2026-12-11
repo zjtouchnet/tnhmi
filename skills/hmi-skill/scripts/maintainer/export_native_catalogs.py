@@ -49,13 +49,14 @@ def main():
     # otherwise newly added controls are silently omitted from native snapshots.
     subprocess.run([sys.executable, "-B", str(scripts / "refresh_catalogs.py"),
                     "--repo", str(repo), "--types-only"], check=True, timeout=600)
-    drawlib_src = repo.parent / "draw_meta/drawlib/src"
+    drawlib_relative = "../../thirdparty/hmi_draw"
+    drawlib_src = (repo / drawlib_relative).resolve(strict=True)
     pipe_metadata = SKILL / "catalogs/controls/pipe-endpoints.json"
     pipe_header = drawlib_src / "tn_draw_pipe.h"
     pipe_implementation = drawlib_src / "tn_draw_pipe.cpp"
     flags = [compiler, "/nologo", "/std:c++17", "/Zc:__cplusplus", "/permissive-",
              "/utf-8", "/EHsc", "/MD", "/I" + str(repo / "src")]
-    flags += ["/I" + str(qt / "include" / part) for part in ("", "QtCore", "QtGui", "QtCore5Compat")]
+    flags += ["/I" + str(qt / "include" / part) for part in ("", "QtCore", "QtGui")]
     flags += ["/I" + str(drawlib_src)]
     flags += ["/Fo" + str(output) + os.sep]
     def run(command):
@@ -73,9 +74,9 @@ def main():
     compiled_sources = ["src/editor/WidgetDefaults.cpp", "src/editor/TimelineRenderer.cpp",
                         "src/editor/bcg_chart_gauge/BCGChartGaugeCatalog.cpp",
                         "src/common/TranslationManager.cpp",
-                        "../draw_meta/drawlib/src/tn_draw_pipe.cpp"]
+                        f"{drawlib_relative}/tn_draw_pipe.cpp"]
     sources = compiled_sources + [
-        "../draw_meta/drawlib/src/tn_draw_pipe.h",
+        f"{drawlib_relative}/tn_draw_pipe.h",
         "doc/hmi-skill/scripts/maintainer/export_defaults.cpp",
         "doc/hmi-skill/scripts/maintainer/export_defaults.qrc",
         "doc/hmi-skill/scripts/maintainer/export_settings.cpp",
@@ -84,7 +85,7 @@ def main():
     defaults_exe = output / "export_defaults.exe"
     run(flags + [scripts / "export_defaults.cpp"] + [repo / p for p in compiled_sources] +
         [resource, "/Fe" + str(defaults_exe), "/link", "/LIBPATH:" + str(qt / "lib"),
-         "Qt6Core.lib", "Qt6Gui.lib", "Qt6Core5Compat.lib"])
+         "Qt6Core.lib", "Qt6Gui.lib"])
     run([defaults_exe, SKILL / "catalogs/widget-types.json",
          SKILL / "catalogs/controls/authoritative", pipe_metadata,
          pipe_header, pipe_implementation])

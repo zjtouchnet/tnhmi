@@ -8,7 +8,7 @@ BCG 的 chart/gauge 不是同一套 props 通吃。先按 `requestedType` 选精
 
 已知方法名时一次取所需签名：`python scripts/lua_api.py --queries CLuaChartUtil.setWnd CLuaChartUtil.setOption CLuaChartUtil.redraw CLuaChartUtil.exportData CLuaChartUtil.resetToDesignerConfig`。每个方法是独立参数，不能把整串方法合成一个带空格的引号参数；这种输入会直接报错并给出正确调用示例，不是接口不存在。不要先查44项整个类、把limit提高到无效的50，再逐方法发5次请求。批量仅返回真实声明，不等于函数已执行；具体语义/示例仍按需单查。
 
-批量创建同族图时可复用布局和按钮逻辑，但每个图种必须合并自己的默认 `value`：分类多系列（area/column/bar及其3D/smart变体、line3d）用原生 y/y2 等列；单系列的 pie/doughnut/funnel/pyramid 等保留 x/y，不将 y2 当第二环。historical-line/long-data 的数值X用 `xValue`；特殊 bubble/polar/ternary/stock/boxplot 分支见下文。nested-doughnut 虽有独立图种，目前数据构造没有专用多环行契约，不能凭名字承诺多层环。`chart.sub_type` 是系列样式层，不能代替 commandKey，股票的该字段另选 bar/candlestick 等样式。
+批量创建同族图时可复用布局和按钮逻辑，但每个图种必须合并自己的默认 `value`：分类多系列（area/column/bar及其3D/smart变体、line3d）用原生 y/y2 等列；单系列的 pie/doughnut/funnel/pyramid 等保留 x/y。多环使用 `nested-doughnut-chart`，每行 `x` 为各环共用类别，`y` 至 `y5` 按实际启用的列从内向外排列。先查当前精确变体，确认发布了对应列。historical-line/long-data 的数值 X 用 `xValue`。`chart.sub_type` 是系列样式层；股票的该字段另选 bar/candlestick 等样式。
 
 **MCP 快路径**：先查 `hmi_capability_query(widgetType="chart", variantKey="line-chart")`。新增图表的差量形状如下，页面和布局按本轮实际目标替换；服务会补默认值，不要把原生文件 defaults 全部手抄进来：
 
@@ -21,6 +21,8 @@ BCG 的 chart/gauge 不是同一套 props 通吃。先按 `requestedType` 选精
 外部文件模式保存原生默认中的字面键 `bcg.commandKey` 和 `bcg.kind`。**内部 MCP 模式不同**：以 `hmi_capability_query(widgetType="chart", variantKey="line-chart")` 返回的 selectedVariant 为准；新增使用 `widgetType:"chart"` 和 `properties["bcg.commandKey"]:"line-chart"`，服务补齐对应原生预设及内部 kind。不要把整份文件模式示例照搬成 MCP properties；`bcg.kind` 和预览内部字段不是模型可写属性。精确批量示例见 [图表 MCP 差量](../mcp/typed-changes.md#bcg-图表的原生变体)。
 
 ## 普通多系列图表
+
+清空实时曲线的已采样数据时，先用 `hmi_lua_query` 按 `owner:"CLuaChartUtil", name:"clearData"` 精确查签名，再调用 `chart:clearData()`。保留采样绑定、动态系列配置和采样周期，清空后定时器继续接收新样本。`clearSeries()` 删除动态系列定义，用于切换数据组织方式。验收时核对清空前后的实际采样时间与数据行，并检查后续样本恢复。
 
 ### 按钮更新分类图：不要把类别改成数字
 
@@ -130,6 +132,8 @@ MCP 对 `chartBindings` 作完整数组原子替换：要保留的旧系列也�
 
 `maxPointCount` 对 historical-line-chart/long-data-chart 是最多保留的尾部样本数；<=0 不在此层截断。historical-line-chart 另有 `historyDepth`，两个正数同时存在取更小值。单位是**点数，不是秒**。要显示近 60 秒，不能仅写 historyDepth=60 而不确定采样间隔。
 
+显示上限作用于绘图。修改指定样本时，先用 `CLuaChartUtil:exportData()` 取得当前完整数组，再用 `CTNJsonValue:fromString` 解析。按 `xValue` 等业务键找到唯一目标，通过 JSON Pointer（第 1 行 `/0/y`）对该字段使用 `setDouble`，成功后将 `dump(false)` 结果传给 `setOption("value", ...)`。保留其余行、字段、顺序和不可见旧样本。读回定位不到唯一目标时，跳过写入并报告原因。用连续两次编辑验收，第二次修改后也要读回第一次改过的值。
+
 正确：对已有 200 个按时间排序的样本，历史折线设 maxPointCount=100、historyDepth=60，显示尾部最多 60 个样本。错误：对倒序输入期待运行时自动按 x 排序；截断基于数组尾部，并非按文本时间排序。
 
 ## 极坐标与三元图：复位数据不等于排版复位
@@ -148,11 +152,19 @@ MCP 对 `chartBindings` 作完整数组原子替换：要保留的旧系列也�
 |---|---|
 | bubble-chart | x 为横坐标，y 为纵坐标，y2 为气泡大小；没有 y2 时还有 size/z 兼容回退。不是第二条折线。 |
 | ternary-chart | x/y/y2 表示三个组成量，另接受 a/b/c 作为优先字段；应按业务同一基数组织分量。 |
-| stock-chart | y/y2/y3/y4 传入 OHLC 数据，y5 为可选成交量附加系列，x 参与时间解析。不要把 y2 当独立设备趋势。 |
-| boxplot-chart | x 为组名，y..y5 为箱线图的五项统计数据；复制相应默认行结构，不要直接塞未聚合的原始测量列表。 |
+| stock-chart | x 填 `HH:mm`、`HH:mm:ss` 或 ISO 日期时间。y、y2、y3、y4 依次为开、高、低、收，y5 可带成交量并显示在独立量区。 |
+| boxplot-chart | x 是组名，y、y2、y3、y4、y5 依次为最小值、Q1、中位数、Q3、最大值。先计算五数概括，再传入每组一行。 |
+| histogram-chart | x 是区间标签，y 是该区间已算好的件数或频数。属性窗口保存时保留 x（例如 `"001"` 或 `"7.5–10"`）和数值 y。`sizePercent` 为 0 时绘制细线，设正值可用填充柱表示频数，宽度按数据间隔的百分比计算。 |
+| nested-doughnut-chart | 例如 `[{"x":"合格","y":45,"y2":78},{"x":"待检","y":15,"y2":22}]`。填入的每列形成一个环，比例按该环自己的合计计算。空数值单元格对应的字段省略，批次类别 `"001"` 保留为文本。只改外环时，从 `exportData()` 读取当前完整数组，再修改对应列。 |
 | pie/doughnut/funnel/pyramid | 普通静态行以 x 标类别、y 给量；百分比、尺寸和展示角度由图种属性决定，不能把 y 机械当屏幕角度。 |
 
-箱线图五统计量顺序、各库版本的特殊角度和缺失数据细节，本页未逐项验证全部公式；应查对应专用面板/源快照，不能凭表格列名扩张为已完整证明。
+箱线图默认显示分类轴和数值轴。给每行的 `x` 填实际组名，轴标题用 `axis.x.name` 和 `axis.y.name`。需要隐藏轴或网格时，分别给 `xAxis` 和 `yAxis` 保存对应的 `visible` 或 `gridVisible` 布尔值。两轴均隐藏时，箱体仍按原数据绘制。
+
+已保存的静态 `value` 行可以在任何动态写入前通过 `CLuaChartUtil:exportData()` 读回。更新这些图种时保留每行完整结构，使用 `setOption('value', JSON数组)` 后再回读。通用 `appendPoint` 只携带 X/Y，无法表达气泡大小、三元组成、K 线或箱线所需的其余列。
+
+核对行数时用 `CTNJsonValue:fromString` 解析导出数组，再用 `size("")` 读根数组长度。保留 JSON 字符串内的空格和原类别名称。若追加助手返回 `appended, beforeCount, afterCount`，用 `local callOk, appended, beforeCount, afterCount = pcall(appendRows, chartId)` 接收，先检查 `callOk` 和 `appended`，再显示实际回读的行数。失败后先回读四张图的状态，避免重放已执行的部分。
+
+使用字符串拼接整行时，在非空数组末尾和新对象之间写入一个逗号，例如 `"[" .. body .. (beforeCount > 0 and "," or "") .. rowJson .. "]"`。先用 `CTNJsonValue:fromString` 验证新数组，再调用写入接口。`setOption("value", ...)` 收到非法 JSON 或非数组时返回 `false` 和 `chart_value_requires_json_array`，并保留原数据。
 
 可复制气泡数据片段（合并 bubble-chart 默认）：
 

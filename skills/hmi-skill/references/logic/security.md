@@ -25,15 +25,15 @@ TouchNet（ICE）中心 MES 用户属于独立的账号、角色和认证体系�
 
 数值权限 `rightLevel` 为 0–9；role ID 唯一，userName 不区分大小写唯一。带 `roleId` 的用户/权限必须引用存在角色且 rightLevel 与角色一致。权限 ID 唯一；`targetKind` 为 `page/control`，必须有 pageId，control 类型还必须有 controlId。
 
-**直接编辑工程时同步源字段**：页面权限声明在 `.tui` 根级 `rightLevel`；控件权限在 `widgets[].props.rightLevel`。`security.permissions` 声明不应被当作自动注入这些字段的保证。生成上述手动启动权限时，还需把 `manual` 页的 `start` 控件 `props.rightLevel` 设为 3；如要求整个页面受限，同时保存页面级声明，并明确下面的运行端边界。引用 pageId 使用真实 uiCode，controlId 使用实际控件 ID。
+**同步工程字段**。页面权限设在 `.tui` 根级 `rightLevel`，控件权限设在 `widgets[].props.rightLevel`。`security.permissions` 中的权限声明需要与工程实际字段分别保存。生成上述手动启动权限时，将 `manual` 页的 `start` 控件 `props.rightLevel` 设为 3。用户要求整个页面受限时，同时设置该页根级 `rightLevel`。引用 pageId 使用真实 uiCode，controlId 使用实际控件 ID。
 
 用户明确要求“角色、用户、权限声明、页面、按钮同步为 4”时，逐项核对这五处真实字段；不能只把按钮或权限说明文字写成 4，却保留 `.tui.rightLevel:0`。字段一致不证明所有层级已执行授权。仅改权限数值时不要顺带修改未请求的说明文案或其他页面。
 
-**运行端能力不能混算**：普通控件的 `props.rightLevel` 由控件安全门控处理；当前核对的
-`page.navigate`/页面加载链未见目标页根级 `rightLevel` 授权检查，页面级拒绝应保留为程序缺口，
-不能用隐藏导航、控件被禁用或源校验通过来证明页面受保护。Toolbar/Dock 的 `buttons[].rightLevel`
-用于条目显示过滤，不是通用动作执行授权；父控件权限与具体系统动作自己的鉴权是另外两层。
-验收须看真实登录身份和操作/数据结果，不能仅凭菜单项是否显示判定越权或已授权。
+**页面准入**。当前配套运行端在载入页面前比较本地会话权限与页面根级 `rightLevel`。访客权限为 0。普通导航和窗口动作目标权限不足时返回 `page_permission_denied`，留在可访问页面。退出或切换到较低权限后，正在显示的受限页面隐藏并停止页面生命周期。让自定义登录页保持公开，回调分别处理身份认证和目标页导航结果。项目部署前用低权限和足够权限的本地账号分别尝试打开目标页，再从已进入的受限页退出，核对画面与回调。
+
+控件 `props.rightLevel`、Toolbar/Dock 条目显示过滤和系统动作的授权各自独立。单独验收动作是否真正执行、数据是否改变。
+
+需要追踪登录、退出及受限操作时，按[操作记录](operation-records.md)加上系统 `__system__/userSession` 和受限控件目标。实际验证错误口令、低权限和足够权限的测试会话，核对日志内的账号、等级和结果。密码只从掩码输入控件临时读取。
 
 `deliveryRequired` 声明交付所需账号，但不自动激活账号；能完整生成待激活工程，不代表可以预先登录。实际账号激活/密码配置遵循运行端交付过程。编辑既有工程不删除用户声明、不降低控件权限、不移除确认步骤。
 

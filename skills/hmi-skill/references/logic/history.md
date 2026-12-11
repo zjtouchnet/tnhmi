@@ -1,6 +1,16 @@
 # 采集历史与趋势数据
 
-测量历史写到 `.tnp.history.groups`。创建点位、绑定一个数值控件、创建趋势图都不会自动等同于采集历史任务；需要显式配置采样组并在显示控件中关联所需点位/任务。
+测量历史写到 `.tnp.history.groups`。显式配置采样组后，可在图表中关联对应点位。
+
+## 在设计器里新增或修改采集组
+
+1. 调用 `hmi_project_data_query`，把 `{"section":"history"}` 与 `{"section":"device_points","deviceId":"0"}` 放在同一个 `queries` 数组里，取得已保存的组、点位 ID 和工程版本。这里 `deviceId:"0"` 表示本地 HMI。
+2. 用 `hmi_change_apply` 提交 `project.set`。新增组时，`section` 用 `"history"`，`path` 用 `["groups"]`，`value` 放查询返回的原有组和完整的新组。已保存的组为空时，直接传新组数组。修改既有组的周期或开关时，按 `groupId` 在最新查询中取实际数组下标，用 `["groups",下标,"samplePeriodMs"]` 或 `["groups",下标,"enabled"]`。点位开关的路径为 `["groups",组下标,"points",点下标,"enabled"]`。组 ID 和点位 ID 用来定位记录，路径里的数组下标用 JSON 整数。
+3. 提交成功后独立查询 `history`，核对启用状态、周期、目录和点位引用。构建后核对运行包的任务和启用点位。如果还要验证实际采样，启动隔离运行端并查真实历史记录。
+
+新增组使用 `project.set` 的数组替换入口。数组下标只用于已有历史组或点位，新增点位时更新目标组的 `points` 数组并保留已有点位。普通采集周期和组内点位的 `enabled` 都应显式写入。
+
+下面是 `value` 所用的组数组所在结构，示例中的点位 ID 须替换为当前工程查询到的记录。
 
 ```json
 {
@@ -9,7 +19,7 @@
     "sampleMode":"periodic","samplePeriodMs":1000,
     "trigger":{"expression":""},
     "storage":{"directory":"data/history","retentionDays":30},
-    "points":[{"deviceId":"PLC1","pointId":"temperature","enabled":true,"deadband":0.1}]
+    "points":[{"deviceId":"0","pointId":"1003","enabled":true,"deadband":0}]
   }]
 }
 ```
@@ -26,12 +36,20 @@
 
 编译后对应 `history_task`、`history_task_point` 表；后续原生验证应检查任务解析、点位能读取、到周期确有写记录、历史显示能查到。离线生成只需这些配置和实际点位引用。
 
+## 打开原生历史窗口
+
+页面的历史查询按钮使用 `window.open`，目标 `targetKind:"system"`、`target:"system.history.collected_data"`。在窗口中选择采样点和起止时间，按「查询」，同一批结果可切换「趋势」和「数据表」。趋势绘制当前结果页。重新筛选时，若当前点仍匹配，可继续查看已有结果。换点或无匹配时先清除旧结果，选择有效点后再查询。
+
 当前实现复用现有日库 `dc_db_YYYYMMDD.db` 的 `dc_data(var_id,var_name,pick_time,value)`，直接读取有效 LOCAL 地址；失败读数不保存，不启用 PLC 采集或网络上报。history 任务使用独立元数据，不能把点位的 reporting/cycle_report_type 打开来冒充历史任务。禁用组或组内点不参加这条采样链路；其它独立的点位上报/存储设置应分别说明。
 
-目录和保留天数是现有单存储根目录契约：明确设置的站点 `data_save_directory/data_retention_days` 优先（即使显式值等于默认值），未明确设置时使用启用任务的唯一目录/保留天数。没有站点覆盖且多个任务值冲突时必须报错，不能擅自合并或忽略；相对目录按运行器应用目录解析，不是工作目录。隔离 QA 的绝对 owned 根目录覆盖不会写回工程源文件。存储、原生历史点位列表和查询使用同一解析结果；跨多个目录的独立存储尚不支持。
+明确设置的站点 `data_save_directory/data_retention_days` 优先（即使显式值等于默认值），未明确设置时使用启用任务的唯一目录和保留天数。没有站点覆盖且多个任务值冲突时，配置检查会报告冲突。正式运行的相对目录按运行器应用目录解析。AI 隔离仿真的历史库位于当次运行目录的 `data/history`，`fresh` 从空的历史目录开始，`resume` 使用原运行的历史库并核对检查点。仿真无需修改工程的存储目录设置。存储、原生历史点位列表和查询使用同一解析结果。
+
+自动保留按运行端的本地日历日期清理。保留期为 2 天时，日期早于「今天减 2 天」的日库会清理，恰好位于边界的日库继续保留。日库正在查询或主库暂时无法移除时，运行端保留该日的 SQLite 文件及 WAL、SHM，随后自动重试。此流程与显式的历史清理操作分别验证。
 
 验收须包含周期到达后的真实数据库行、原生查询结果及禁用后不采样；只打开历史窗口或生成空日库均不算通过。不要由评估器插入标准答案或伪造采样时间和值。
 
 任务和点位均有效但没有行时，先查存储服务错误与实际目标磁盘空间。现有 `data_min_free_disk_percent` 默认为 5%，另有最低剩余字节保护；磁盘还有几十 GB 也可能低于比例门槛而拒绝写入。保留用户的保护设置，不能靠降低门槛、打开网络上报或直接插 SQL 伪造成功。释放空间后只复测受阻的采样/查询链路。
+
+「导出 CSV」按当前点位和起止时间读取匹配记录，包含结束时间显示的整秒。CSV 使用带 BOM 的 UTF-8 编码，包含时间、点位、段、地址、值和变量 ID。当前查询页和完整 CSV 的行数可以不同。验证时按点位 ID、采样时间和值与日库核对。取消写入或日库读取失败时保留已有目标文件。
 
 源码依据：`src/document/SourceProjectDataDocument.cpp::validate` 对历史组的验证；`SourceProjectDataCompiler.cpp::compileHistory`；运行端 `../tn_ai_app/src/service/collected_data_history_service.cpp`、`src/runtime/runtime_collected_history_dialog.cpp`。

@@ -44,13 +44,15 @@
 
 工具复用原生“页面翻译”窗口的独立翻译模型配置，**不跟随聊天会话的模型选择**。后端自动提取、分页及分批请求，校验占位符、格式标记、URL 和换行，再由原生编码器合并 `lang_tr`、保存并刷新设计器。它不会改源文案、控件/页面 ID、脚本、PLC 值、软件 `sys_lan` 或运行端当前语言。当前页／工程翻译表示增加目标语言翻译表，不能把成功回执说成已切换显示语言。原生翻译设置禁止发送文字时会返回 `translation_consent_required`，不能改用聊天或文件通道绕过。
 
+内置翻译默认使用 `qwen`，公司模型地址可使用已配置的 `TN_HMI_COMPANY_QWEN_KEY`。使用独立的本地或兼容服务时，由设计器启动环境提供 `TN_HMI_TRANSLATION_BASE_URL`、`TN_HMI_TRANSLATION_MODEL_ID` 和服务需要的 `TN_HMI_TRANSLATION_API_KEY`。凭据只发送至其配置匹配的翻译接口。若返回 HTTP 401，查看独立翻译模型的地址和凭据配置。凭据由用户环境维护，避免把它写入工程、提示词或工具参数。
+
 覆盖页面标题、控件静态文案、下拉选项、表头、树节点、菜单及工具栏文本，以及显式 `ui:trs("文字")` 的 Lua 字面量；不翻译 PLC／数据库运行数据、未标记的任意 Lua 字符串。图片中烧录的文字不属于文本翻译。源文案修改后重新提取，不能猜测旧 source 到新 source 的映射。
 
 工程翻译**按页保存**，不是全工程原子事务：`completedPageIds` 是实际保存的页；后续页失败时返回 `status:"partial"`。保留同一个 operationId 和参数重试可续做未完成页；结果不确定先调用 `hmi_operation_get` 查询该 ID，不改 ID 盲目重复。新任务／修改参数使用新 ID。`completed:true` 才表示本次范围全部完成。占位符丢失、模型响应不完整或版本不匹配时不保存当前页，已完成页保留。
 
 部分保存后工程又被修改时，同 ID 续做返回 `translation_resume_stale`；重新取得当前工程，使用新 ID 只补缺失译文，不能把旧页面回执当成当前页已经翻译完整。
 
-需要检查待翻译文字或覆盖范围时才调用 `hmi_translation_read`，通过 pageIds、languageIds、offset/limit 取小批次；它不发送文字、不写文件。通常直接 `hmi_translate`，不需要先完整扫描一遍。连接模式翻译不调用下文的文件脚本，也不直接提交模型构造的 `langTr`。
+通常直接调用 `hmi_translate`。要检查待翻译文字，用 `hmi_translation_read` 的默认 `mode:"pending"`；返回零条表示当前语言没有待补条目。要核对已保存译文，用 `mode:"saved"`，例如 `{"mode":"saved","pageIds":["home"],"languageIds":["en","fr"]}`。返回的 `translations` 保留实际存储的语言键，查询 `en` 时也会返回已有的 `en-US` 等同义键。通过 `offset/limit` 分页，续页同时保留模式、过滤条件和工作区版本。两种模式均不发送文字、不写文件。
 
 ### 存储契约与外部文件模式
 
@@ -115,6 +117,8 @@ python "$skillRoot\scripts\translations.py" "$pagePath" --expected-sha256 $pageH
 该工具只编辑 `lang_tr`，不会翻译/改写控件当前的 `props.text`，也不会自动修正页面源文案。若源文案已经改变，应显式提供新的 source；不要猜测旧 source 到新 source 的映射。
 
 Lua 动态文本可以通过现有 `ui:trs` 使用页翻译表，调用参数以包内 Lua API 文档为准。只加翻译表不会自动把每段业务拼接字符串变为多语言。
+
+需要在画面中提供语言切换按钮时，执行 `command.execute`，例如 Lua 调用 `ui:executeAction("command.execute", {commandId="system.switchLanguage", language="en"})`。简体中文的语言 ID 为 `cn`。切换动作刷新页面后，分别读回静态控件文字和 `ui:trs` 更新的动态文字。新工程的页面脚本按 UTF-8 保存，由设计器编译保留编码。
 
 ## 检查
 

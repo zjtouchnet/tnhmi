@@ -31,6 +31,126 @@ def find_definition(schema, path):
 
 
 class ControlSchemaSyncTest(unittest.TestCase):
+    def test_grid_recipe_binding_is_writable_without_changing_static_defaults(self):
+        native = read_json(CATALOGS / "controls/authoritative/grid.json")
+        fields = read_json(CATALOGS / "controls/fields/grid.json")
+        source = read_json(RUNTIME_SCHEMA_SOURCE / "grid.schema.json")
+        packaged = read_json(CATALOGS / "controls/controls/grid.schema.json")
+        refreshed = REFRESH._sync_one_control_schema("grid", native, fields, source)
+        for schema in (source, packaged, refreshed):
+            for path, kind in (("gridRecipeId", "string"), ("gridRecipeSelectedOnly", "boolean")):
+                with self.subTest(path=path, schema=schema["schemaVersion"]):
+                    definition = find_definition(schema, path)
+                    self.assertEqual(definition["type"], kind)
+                    self.assertIs(definition["presentByDefault"], False)
+                    self.assertNotIn(path, schema["defaultProps"])
+                    self.assertNotIn(path, schema["nonAuthoritativeDedicatedPaths"])
+
+    def test_slider_step_and_orientation_are_published_optional_fields(self):
+        native = read_json(CATALOGS / "controls/authoritative/slider.json")
+        fields = read_json(CATALOGS / "controls/fields/slider.json")
+        source = read_json(RUNTIME_SCHEMA_SOURCE / "slider.schema.json")
+        packaged = read_json(CATALOGS / "controls/controls/slider.schema.json")
+        refreshed = REFRESH._sync_one_control_schema("slider", native, fields, source)
+        for path, kind in (("step", "integer"), ("orientation", "string"),
+                           ("invertedAppearance", "boolean")):
+            with self.subTest(path=path):
+                self.assertEqual(find_definition(refreshed, path)["type"], kind)
+                self.assertNotIn(path, refreshed["defaultProps"])
+                self.assertNotIn(path, refreshed["nonAuthoritativeDedicatedPaths"])
+        self.assertEqual(find_definition(refreshed, "step")["minimum"], 1)
+        self.assertEqual(find_definition(refreshed, "orientation")["enum"], ["horizontal", "vertical"])
+
+    def test_boxplot_axis_options_match_native_defaults(self):
+        native = read_json(CATALOGS / "controls/authoritative/boxplot-chart.json")
+        defaults = native["defaultProperties"]
+        for root in (RUNTIME_SCHEMA_SOURCE, CATALOGS / "controls" / "controls"):
+            with self.subTest(schema=root):
+                variant = read_json(root / "chart.schema.json")["variantDefs"]["boxplot-chart"]
+                for axis_label, axis in (("xAxis", "x"), ("yAxis", "y")):
+                    for key in ("visible", "gridVisible"):
+                        definition = find_definition(variant, f"{axis_label}.{key}")
+                        self.assertEqual(definition["type"], "boolean")
+                        self.assertIs(defaults[axis_label][key], True)
+                        self.assertIs(variant["defaultProps"][axis_label][key], True)
+                    for key in ("min", "max", "labelFormat"):
+                        path = f"axis.{axis}.{key}"
+                        self.assertEqual(find_definition(variant, path)["type"], "string")
+                        self.assertEqual(variant["defaultProps"][path], defaults[path])
+                        self.assertIn(path, variant["flatPropertyPaths"])
+
+    def test_time_gauge_interval_shapes_remain_writable_after_catalog_refresh(self):
+        native = read_json(CATALOGS / "controls/authoritative/time-gauge.json")
+        fields = read_json(CATALOGS / "controls/fields/time-gauge.json")
+        schema = read_json(RUNTIME_SCHEMA_SOURCE / "time-gauge.schema.json")
+        packaged = read_json(CATALOGS / "controls/controls/time-gauge.schema.json")
+        self.assertEqual(schema, packaged)
+        refreshed = REFRESH._sync_one_control_schema("time-gauge", native, fields, schema)
+        self.assertEqual(refreshed, packaged)
+        for path in ("durationHours", "intervals", "majorStep", "maximum", "minimum",
+                     "minorStep", "scaleLabels", "startPosition", "startTime", "frameWidth"):
+            with self.subTest(path=path):
+                self.assertFalse(find_definition(refreshed, path)["presentByDefault"])
+                self.assertNotIn(path, refreshed["nonAuthoritativeDedicatedPaths"])
+                self.assertNotIn(path, refreshed["defaultProps"])
+        self.assertEqual(find_definition(refreshed, "scaleLabels")["itemSchema"], {"type": "string"})
+        properties = find_definition(refreshed, "intervals")["itemSchema"]["properties"]
+        self.assertEqual(properties["startTime"], {"type": "string"})
+        self.assertEqual(properties["duration"], {"type": "number"})
+        self.assertEqual(properties["color"], {"type": "string"})
+
+    def test_bit_lamp_dialog_fields_are_published_but_not_initial_defaults(self):
+        native = read_json(CATALOGS / "controls/authoritative/bit_lamp.json")
+        fields = read_json(CATALOGS / "controls/fields/bit_lamp.json")
+        schema = read_json(RUNTIME_SCHEMA_SOURCE / "bit_lamp.schema.json")
+        packaged = read_json(CATALOGS / "controls/controls/bit_lamp.schema.json")
+        self.assertEqual(schema, packaged)
+        refreshed = REFRESH._sync_one_control_schema("bit_lamp", native, fields, schema)
+        self.assertEqual(refreshed, packaged)
+        expected = {
+            "outputReverse": ("boolean", False),
+            "indicatorMode": ("string", "none"),
+            "fallbackImageEnabled": ("boolean", True),
+        }
+        for path, (value_type, editor_default) in expected.items():
+            with self.subTest(path=path):
+                definition = find_definition(refreshed, path)
+                self.assertEqual(definition["type"], value_type)
+                self.assertEqual(definition["editorDefault"], editor_default)
+                self.assertFalse(definition["presentByDefault"])
+                self.assertNotIn(path, native["defaultProperties"])
+                self.assertNotIn(path, refreshed["defaultProps"])
+                self.assertNotIn(path, refreshed["nonAuthoritativeDedicatedPaths"])
+        self.assertEqual(find_definition(refreshed, "indicatorMode")["enum"],
+                         ["none", "showWhen0", "showWhen1", "blinkWhen0", "blinkWhen1"])
+
+    def test_template_lists_publish_row_objects_keyed_by_template_cid(self):
+        for widget_type in ("ui_list", "list_view"):
+            with self.subTest(widget_type=widget_type):
+                native = read_json(CATALOGS / f"controls/authoritative/{widget_type}.json")
+                fields = read_json(CATALOGS / f"controls/fields/{widget_type}.json")
+                name = f"{widget_type}.schema.json"
+                schema = read_json(RUNTIME_SCHEMA_SOURCE / name)
+                packaged_schema = read_json(CATALOGS / "controls/controls" / name)
+                row_contract = find_definition(schema, "rows")
+                self.assertEqual(row_contract, find_definition(packaged_schema, "rows"))
+                item_schema = row_contract["itemSchema"]
+                self.assertEqual(item_schema, {"type": "object", "properties": {},
+                                               "additionalProperties": True})
+                self.assertNotIn("rows", schema["unsupportedArrayMutationPaths"])
+                self.assertNotIn("rows", packaged_schema["unsupportedArrayMutationPaths"])
+                self.assertTrue(REFRESH._array_item_schema_is_exact(
+                    [{"la1": "设备一号", "lcd1": 37.5, "meta": {"station": "W01"}},
+                     {"la1": "设备二号", "lcd1": 24}], item_schema))
+                self.assertFalse(REFRESH._array_item_schema_is_exact(["设备一号"], item_schema))
+                legacy_schema = json.loads(json.dumps(schema))
+                find_definition(legacy_schema, "rows").update(
+                    sourceLayer="authoritative-default-types", itemSchema={})
+                legacy_schema["unsupportedArrayMutationPaths"].append("rows")
+                refreshed = REFRESH._sync_one_control_schema(widget_type, native, fields, legacy_schema)
+                self.assertEqual(find_definition(refreshed, "rows"), row_contract)
+                self.assertNotIn("rows", refreshed["unsupportedArrayMutationPaths"])
+
     def test_function_key_dialog_fields_stay_optional_not_native_defaults(self):
         native = read_json(CATALOGS / "controls/authoritative/function_key.json")
         fields = read_json(CATALOGS / "controls/fields/function_key.json")
@@ -338,6 +458,14 @@ class ControlSchemaSyncTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Shared binding property type conflict"):
             REFRESH._sync_one_control_schema(widget_type, authoritative, fields, conflict)
 
+    def test_authoritative_index_field_counts_match_catalog(self):
+        controls = CATALOGS / "controls"
+        index = read_json(controls / "authoritative-index.json")
+        for entry in index["controls"]:
+            with self.subTest(control=entry["requestedType"]):
+                fields = read_json(controls / entry["fields"])["fields"]
+                self.assertEqual(entry["fieldCount"], len(fields))
+
     def test_shared_binding_only_sync_preserves_both_schema_baselines(self):
         index = read_json(CATALOGS / "controls" / "authoritative-index.json")
         native_types = sorted({entry["widgetType"] for entry in index["controls"]},
@@ -353,8 +481,8 @@ class ControlSchemaSyncTest(unittest.TestCase):
                 write_supported.add(widget_type)
         self.assertEqual(set(native_types), {row["widgetType"] for row in read_json(CATALOGS / "widget-types.json")["types"]})
         self.assertEqual(len(read_supported), 48)
-        self.assertEqual(len(write_supported), 20)
-        self.assertEqual(len(read_supported & write_supported), 19)
+        self.assertEqual(len(write_supported), 21)
+        self.assertEqual(len(read_supported & write_supported), 20)
 
         baselines = (
             ("runtime", RUNTIME_SCHEMA_SOURCE),
@@ -372,7 +500,7 @@ class ControlSchemaSyncTest(unittest.TestCase):
                     self.assertEqual(report["nativeTypes"], len(native_types))
                     self.assertEqual(set(report["selectedTypes"]), set(native_types))
                     self.assertEqual(report["readEnabledTypes"], 48)
-                    self.assertEqual(report["writeEnabledTypes"], 20)
+                    self.assertEqual(report["writeEnabledTypes"], 21)
                     self.assertEqual(len(report["writtenSchemas"]), len(native_types))
                     self.assertEqual({path.name for path in schema_output.glob("*.schema.json")},
                                      {f"{widget_type}.schema.json" for widget_type in native_types})
@@ -406,7 +534,8 @@ class ControlSchemaSyncTest(unittest.TestCase):
 
                         for list_name in ("flatPropertyPaths", "nonAuthoritativeDedicatedPaths"):
                             old_paths = old.get(list_name, [])
-                            if widget_type in {"lcd", "bit_lamp", "numeric-indicator"} and list_name == "nonAuthoritativeDedicatedPaths":
+                            if (widget_type in {"lcd", "bit_lamp", "numeric-indicator", "switch-gauge"}
+                                    and list_name == "nonAuthoritativeDedicatedPaths"):
                                 expected_paths = [path for path in old_paths if path not in expected_by_path]
                             else:
                                 expected_paths = old_paths + [path for path in expected_by_path if path not in old_paths]
@@ -512,7 +641,23 @@ class ControlSchemaSyncTest(unittest.TestCase):
                         self.assertNotIn(field_name,
                                          schema["defaultProps"].get(binding_name, {}))
             self.assertEqual(read_supported, 48)
-            self.assertEqual(write_supported, 20)
+            self.assertEqual(write_supported, 21)
+            switch = read_json(package_out / "switch-gauge.schema.json")
+            self.assertIs(switch["supportsWriteBinding"], True)
+            self.assertIs(switch["defaultProps"]["writeDevice"]["enabled"], False)
+            self.assertNotIn("write.algorithm", switch["defaultProps"])
+            self.assertIn("write.algorithm", switch["flatPropertyPaths"])
+            algorithm = find_definition(switch, "write.algorithm")
+            self.assertIn(algorithm, switch["optionalPropertyDefs"])
+            self.assertEqual(algorithm["properties"]["type"]["enum"],
+                             ["setOn", "setOff", "toggle", "toggle2"])
+            waiting_line = read_json(package_out / "line_wait.schema.json")
+            for path, kind in (("min", "integer"), ("max", "integer"), ("value", "integer"),
+                               ("fillColor", "string"), ("dimColor", "string")):
+                self.assertNotIn(path, waiting_line["defaultProps"])
+                self.assertIn(path, waiting_line["flatPropertyPaths"])
+                self.assertNotIn(path, waiting_line["nonAuthoritativeDedicatedPaths"])
+                self.assertEqual(find_definition(waiting_line, path)["type"], kind)
             second = REFRESH.synchronize_control_schemas(
                 CATALOGS, RUNTIME_SCHEMA_SOURCE, runtime_out, package_out)
             self.assertEqual(second["nativeTypes"], len(native_types))
@@ -592,8 +737,15 @@ class ControlSchemaSyncTest(unittest.TestCase):
             self.assertEqual(find_definition(pipe, "pipe.flow_direction")["defaultValue"],
                              read_json(CATALOGS / "controls" / "authoritative" / "pipe.json")
                              ["defaultProperties"]["pipe.flow_direction"])
-            with self.assertRaises(AssertionError):
-                find_definition(pipe, "pipe.endpoint_flow_directions")
+            directions = find_definition(pipe, "pipe.endpoint_flow_directions")
+            self.assertEqual(directions["type"], "object")
+            self.assertEqual(directions["defaultValue"], {})
+            self.assertIs(directions["additionalProperties"], False)
+            self.assertEqual(set(directions["properties"]),
+                             {"west", "east", "north_branch", "north", "south"})
+            for value in directions["properties"].values():
+                self.assertEqual(value, {"type": "integer", "enum": [-1, 0, 1]})
+            self.assertIn("pipe.endpoint_flow_directions", pipe["flatPropertyPaths"])
 
     def test_pipe_only_sync_does_not_rewrite_other_control_schemas(self):
         with tempfile.TemporaryDirectory(prefix="hmi-pipe-schema-sync-") as temporary:

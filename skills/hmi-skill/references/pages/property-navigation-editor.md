@@ -20,9 +20,9 @@ showBox 是节点勾选框，不是边框；showSearchRow 是搜索输入行；t
 
 静态 `props.nodes` 只需按稳定ID选择/恢复当前节点时，优先用 `ui:set("实际treeID", "真实节点ID")`，检查bool返回，再以 `ui:get("实际treeID")` 核对ID；该接口操作真实树当前项，不是改label，也不重填节点。不存在的ID/控件或设置失败须报告，不能仅凭set返回就宣告成功。程序化选中不等于真实鼠标选择或选择回调已触发。
 
-不要将上述路径与旧 `ui:getTree(id)` 包装器无条件互换。静态加载的原生节点ID保存在Qt公开角色；旧树包装器的 `setCurrentNode/getSelectedNode` 读取兼容角色，未经 `setHelp` 初始化的纯静态树可能出现 `ui:get` 有ID、旧getter却空串且恢复无效。本轮正式运行器已出现这组实际结果；这是两个原生接口的衔接边界，不是DSH改写参数，不能修改期望、清空重填或伪造选中来通过。仅选择静态树无需引入第二份五列初始化数据；确实需要旧增删改/勾选API时再按下文的初始化与契约处理，这条选择快路径不代表所有旧API已修复。
+静态树也支持 `ui:getTree(id)` 的 `getSelectedNode()` 和 `setCurrentNode(id)`。这两个接口与 `ui:get(id)` 使用同一个稳定节点 ID。切换前先读取当前 ID，切换后同时回读 `getSelectedNode()` 和 `ui:get(id)`，两者都应返回目标 ID。只切换静态节点时保留原 `props.nodes`，无需调用 `setHelp`。
 
-需要旧树操作时，先取得当前页的真实树 `ui:getTree(id)`，并确认该树已按下文完成兼容初始化，再选择已发布接口，不从其它库猜简写：
+需要用 `CSelectHelp` 初始化动态树或增删数据时，先取得当前页的真实树 `ui:getTree(id)`，再按下面的五列契约和接口操作。静态树的选择和 ID 读回可直接操作。
 
 | 操作 | 接口与实际核对 |
 |---|---|
@@ -84,9 +84,21 @@ orientation=vertical 为纵向；imagePosition=top 表示图标上文字下，�
 {"buttons":[{"id":"open_overview","name":"总览","image":"","rightLevel":0}],"orientation":"horizontal","showText":true,"imagePosition":"left","iconWidth":16,"iconHeight":16,"showBoundaryLine":true}
 ```
 
-正确：先建立可见工具项，再按动作契约添加合法事件。错误：仅将id命名为save、name设“保存”，就声称点击会保存工程。rightLevel控制访问过滤，不是动作执行等级或自动登录。
+产生页面动作时，用 `buttons[].id` 拼接页面 Lua 的全局回调 `onClick<条目ID>`。运行端把 `click` 派发给工具条的子按钮，回调没有参数。为每个条目定义一个短回调，把它的稳定 ID 交给同一个处理函数。ID 使用字母或下划线开头，后续可用字母、数字和下划线，并在页面的控件和工具条条目之间保持唯一。点击回调执行时，工具条父控件的 `currentButtonId` 可能仍是上一项。
 
-## dock：图标布局和已保存但未消费字段
+```lua
+local function selectItem(itemId)
+    ui:set("selection_feedback", "已选：" .. itemId)
+end
+
+function onClickopen_overview()
+    selectItem("open_overview")
+end
+```
+
+示例中的 `selection_feedback` 换成读回的标签 CID。用户提供了反馈文本时，按原文保留标点和空格。验收时点击两个不同条目，再点回第一项，每次读取标签确认 ID 对应本次点击。对限制权限的项，先以低权限确认该项不可见，再以有权限的账号点击并核对回写。按钮标题仅作显示，`rightLevel` 控制条目访问过滤。
+
+## dock：图标布局与悬停标题
 
 当前 dock 使用 buttons，同样过滤 rightLevel；dockIconSize 控制图标大小1..512，dockIconScale 是悬停比例（至少1），dockHoverScaleEnabled 决定悬停缩放，dockIconSpacing 为非负间距。dockJumpIntervalMs 是跳跃动画 tick 毫秒（至少1），dockJumpCount 为非负循环次数。dockMargins.left/top/right/bottom 控制布局预留，不是父页面边距。
 
@@ -98,7 +110,7 @@ orientation=vertical 为纵向；imagePosition=top 表示图标上文字下，�
 
 不要把 toolbar 的兼容 `items` 字符串清单用于 dock，dock 只消费 `buttons`；`dockMargins:8` 不是四边8像素，会回退运行器默认留白。`hmi.py check` 对这两个字段及树节点 `isfolder/isFolder` 给出定向 warning，不自动删字段或猜用户意图；修正新生成的错误字段后再验证。无图标按钮只用于文字结构示例，若请求图标必须从真实图库查询并填写已核对的图标来源；名称本身不会自动生成图标或动作。
 
-重要限制：authoritative 中的 dockOrientation/dockTextMode/dockShowIndicator 等名字能保存，但当前 dock_control.cpp 未直接消费这些键，不能仅凭默认 schema 宣称纵向停靠、固定标题或指示器开关有效。对于当前实现，优先采用已核对的图标布局选项；完整模式兼容需要产品源码补齐/验证，不是技能可编造解决。
+Dock 采用水平图标布局。`showText:true` 让指针移到图标时显示标题，`dockHoverScaleEnabled:false` 只关闭图标放大。`dockMargins` 的四个边分别填写整数像素。交互仿真先读 `dock.items` 取得当前有权限且可见的项，用 `dock-hover` 或 `dock-choose`，把实际项 ID 放在 `nodeId`。分别核对 `dock.captionItemId` 和 `dock.selectedItemId`。
 
 ## breadcrumb：选择路径，不自动跳页面
 
@@ -115,6 +127,12 @@ items 对象列表保存 id/name/image/target，value 是当前项ID；控件只
 value必须来自当前items。仅看到路径文字或get返回非空并不能证明任意未知ID有效；选中后代要检查实际路径长度和名称，选祖先要检查后续项确实隐藏。改分隔符、节点或初值时一次inspect取目标字段/hash，再一次update合并，恢复按钮保持新清单/分隔符而只恢复选择状态。
 
 验证边界：由普通按钮驱动的set/get和截断路径PNG，不等于直接点击内部祖先按钮、绑定写入/失败回滚或页面跳转已经通过；这些是不同操作链路，不能混算。
+
+用交互仿真直接验证祖先选择时，先读 `breadcrumbItems`，按其中已启用的稳定 ID 调用 `hmi_runtime_operate`，目标填写 breadcrumb 控件 CID，操作为 `choose` 并传入 `nodeId`。例如选择 `line_a` 后，可断言 `value:"line_a"` 与 `visibleNodeIds:["plant","line_a"]`。当前项和已经隐藏的后代无法被点击。没有发布这条运行能力时，按当前工具实际能执行的范围描述结果。
+
+点位绑定时，写入的是节点 ID。字符串 ID 可绑定足够长度的本地 String 点，独立读端应绑定同一设备、段、地址、类型和长度。在只测写入的场景中，可关闭面包屑自身的读绑定并保留其初始路径，使用一个独立标签读取点位。String 点的长度以字节计，不使用数值 `simulationRange`。即使没有配置仿真范围，运行端也可为当前页面的订阅自动创建模拟存储。
+
+写入失败时同时核对路径和独立读端。面包屑回执在发生写入尝试后可读 `writeFailed`。失败时读取 `writeErrorCode`，并核对旧路径和点值仍保持。用有效节点再次写入后核对失败标志清除。仿真中的本地数值写入也按实际目标类型校验，例如 UINT16 拒绝不能转为无符号整数的节点 ID。只看控件选中值无法证明数据已写入点位。
 
 ## sci_edit：代码样式不是执行器
 
@@ -144,6 +162,8 @@ local displayedCode = ui:get("code_view")
 补全须看真实输入结果：文档内已有`pumpPressure`时再输入`pumpP`，原生候选可用Enter确认或Esc取消；关闭autoCompletion后不应期待候选。它只检索当前文档词汇，不执行代码、不提供完整Lua签名。原生键盘证据与脚本直接setText/预先写完整单词不同，不得混算。
 
 主题、行号和折行分别验收：dark主题看真实背景/字色，关闭showLineNumbers后看边栏；wordWrap用超过视口宽度的单行文本看视觉折行，同时ui:get仍应保留原逻辑行，不预插换行制造假折行。QsciScintilla有些选项不是QObject动态属性，getProp或QA属性快照的null不证明默认不存在，也不证明设置生效；结合真实文本、画面和实际实现判断。
+
+在交互仿真中，先查 `hmi_runtime_status` 的 `canInput`。对可编辑区执行 `hmi_runtime_input`，用 UTF-8 `textSha256`、`textLength`、`lineCount` 核对文档内容。只读区单独核对 `readOnly` 和原文哈希，按真实恢复按钮后再次核对两区。多行输入走编辑器自己的键盘与自动缩进行为，末尾 LF 要计入哈希和逻辑行数。
 
 ## 溯源
 

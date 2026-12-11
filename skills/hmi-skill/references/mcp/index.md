@@ -2,7 +2,7 @@
 
 设计器连接会话的工程读写必须通过绑定当前 `.tnp` 的 MCP stdio 服务。它不接受模型指定其他工程路径；修改先形成有 workspaceRevision 的类型化计划，再在隔离副本中调用原生序列化和校验。提交后以 operationId 查询真实状态。
 
-此目录说明当前注册的方法、风险、批次、回退和验证边界。机器契约见 [contracts.json](../../catalogs/mcp/contracts.json)，当前实现与缺口见 [coverage.json](../../catalogs/mcp/coverage.json)。契约版本不匹配或能力标为 unsupported 时，不要以任意 JSON、脚本或本地文件访问代替缺失功能。
+设计器连接会话以当前工具列表和 schema 为准。[原生 MCP 契约](../../catalogs/mcp/contracts.json)记录底层方法。[能力清单](../../catalogs/mcp/coverage.json)中的 `designerConnectedMethods` 记录设计器宿主另外提供的入口。
 
 ## 先取材
 
@@ -64,4 +64,13 @@
 
 页面／工程多语言使用 Designer 宿主发布的 `hmi_translate`，不是把文案逐条改写为另一种语言。它复用原生页面翻译后端和 `lang_tr`，按页准备、保存、刷新，默认保留已有译文；部分完成、恢复和语言设置见[文本与翻译](../pages/text-and-translation.md#设计器连接模式直接翻译页面工程)。`hmi_translation_read` 只读提取，`hmi_translation_prepare` 是底层准备接口；一般不需要模型分别编排这些底层步骤。CLI 的原始 tools/list 没有宿主合成的 `hmi_translate`；以当前连接会话实际发布的 schema 为准。
 
-当前模型可用服务有页面、控件、几何、已发布属性、静态绑定、页面设置、项目 schema 路径、Lua、图片/Lua 查询、检查、预览、项目创建与类型化修改准备/提交/查询。图片素材可通过 `hmi_resource_import` 的prepare-only请求导入用户自定义/AI上传，宿主检查/HMAC提交；来源、真实文件名回执和截图复刻边界见 [方法与权限](methods-and-permissions.md#上传图片与可编辑界面复刻)。独立原生构建开放prepare-only，由宿主检查/HMAC提交隔离快照；旧版本工具列表未公开时仍报告缺口。回退handler仍缺独立undo准备契约，`modelVisible=false`。方法注册不等于所有设计器功能已通过运行端/桌面/硬件验收。设备驱动配置与发现、仿真、在线业务、完整项目传输、部署和实时 PLC 写入仍是显式缺口；查询 [coverage.json](../../catalogs/mcp/coverage.json)，不得把这些方法的拒绝结果描述成成功。
+设计器连接会话中，下面的工具按当前项目范围执行。分别用本次原生回执验证保存、构建、运行和文件交付。
+
+| 任务 | 工具与完成证据 |
+|---|---|
+| 生成 XDP | `hmi_project_build({operationId})`。核对实际产物的来源版本和哈希。 |
+| 本机仿真 | `hmi_run_project`。用 `hmi_runtime_status` 或 `hmi_runtime_view` 查看实际运行端，最后用 `hmi_stop_project` 核对关闭。详见[运行验收](../project/dsh-runtime.md)。 |
+| 导出可编辑工程 ZIP | Windows 使用 `hmi_project_transfer`，传已保存版本的 `expectedWorkspaceRevision` 和 `scope:"project"`。以导出回执的本地路径、大小和 SHA-256 为准。详见[工程交付](../project/delivery.md)。 |
+| 撤销某次 AI 保存 | 用户要求撤销时，以原保存的 `operationId` 调用 `hmi_change_undo`，核对 `rolledBack` 和当前工程内容。后续修改可能触发版本冲突。 |
+
+原生 `hmi_simulation_control`、`hmi_device_discover`、`hmi_deploy_execute`、`hmi_external_service` 返回未提供能力。设备静态配置有独立的原生工具。现场下发、外部服务调用和云端发布分别核验。

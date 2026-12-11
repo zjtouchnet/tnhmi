@@ -10,13 +10,17 @@
 
 表示从一个 16 位值中取 bit 4…6，读出 `(raw >> 4) & 7`。不是读取 3 个 UINT16。普通值 bitStart=-1；位域要求 `0 <= bitStart < typeBits` 且 `1 <= length <= typeBits-bitStart`。点位使用 `fields.bit_start`（snake_case），绑定使用 `bitStart`（camelCase）。不要互换键名。
 
+在设计器 AI 中使用 `hmi_external_plc_apply` 给已有外部设备新增位域点。提交基础地址、整数 `dataType`、`bitStart` 和以位计的 `length`。例如 Modbus `4x` 的 HMI 显示地址 `31`，`UINT16`、`bitStart:4`、`length:3`。同一底层整数中不重叠的位域可分别保存。使用原生回执的点位 ID 和读写绑定，回读时核对实际偏移、位起点及位宽。
+
 位域写入需要保留其他位，运行器采用整型读改写投影；它不是 PLC 程序级原子操作保证。生成文件只能表达目标位域，不能宣称与 PLC 并发写入无竞争。
 
 ## 点位字节序和驱动字节序
 
-点位级覆盖保存 `fields.byte_code`，不是 `byte_order`。默认用空字符串。32 位支持 ABCD/BADC/CDAB/DCBA；64 位支持 ABCDEFGH、BADCFEHG、CDABGHEF、DCBAHGFE、EFGHABCD、FEHGBADC、GHEFCDAB、HGFEDCBA。32 位数据包括 INT32/UINT32/BCD32/REAL32；64 位包括对应 64 位类型。
+使用 `hmi_external_plc_apply` 新增外部点位时，可按 `hmi_device_meta_query` 返回的类型选项为该行设置 `byteOrder`。例如 Modbus `4x_32Bit` 的 `REAL32` 可使用 `byteOrder:"CDAB"`。保存后核对点位 `fields.byte_code` 和工具的 `byteOrder` 回执，再使用保存的点位 ID 绑定控件。控件继承该点的值，绑定载荷只使用原生地址字段。
 
-驱动级字节序位于 extProperties，键和值必须用所选 catalog。例如通用 Modbus TCP 的 `word_byte_order:"AB"`、`dword_byte_order:"AB CD"`。驱动的带空格模式和点位 byte_code 的紧凑模式不是同一个字段。没有明确设备资料时保留默认，避免同时随意翻转两层导致重复换序。
+32 位支持 ABCD/BADC/CDAB/DCBA；64 位支持 ABCDEFGH、BADCFEHG、CDABGHEF、DCBAHGFE、EFGHABCD、FEHGBADC、GHEFCDAB、HGFEDCBA。默认省略 `byteOrder`。32 位数据包括 INT32/UINT32/BCD32/REAL32，64 位包括对应 64 位类型。一个底层整数中的多条位域使用相同字序，并按该字序检查位范围是否重叠。
+
+驱动级字节序位于 extProperties，使用所选 catalog 给出的键和值。例如通用 Modbus TCP 的 `word_byte_order:"AB"`、`dword_byte_order:"AB CD"`。运行端在驱动解码后执行点位字序，再提取位域，写入时按反向顺序处理。按设备资料选择需要设置的一层，未指定的层沿用默认，避免两次换序。
 
 点位处理脚本保存 `fields.enable_lua`（0/1）与 `fields.lua_str`；保留已有脚本，不要把页面事件脚本填入这里。脚本上下文和函数签名应按脚本专题核对。
 
@@ -35,5 +39,5 @@
 - `src/workspace/DeviceVariableEditorUtils.h`：`devicePointByteOrders`、`normalizedDevicePointByteOrder`、`advancedDevicePointAddress`。
 - `src/workspace/DeviceVariableEditorDialog.cpp`：`editExistingPoint` 保存 byte_code/enable_lua/lua_str，批量预览与地址键。
 - `src/workspace/AddressBindingPayloadUtils.h`：位数与默认类型。
-- `../tn_ai_app/src/runtime/collected_device_worker_session.cpp`：位域提取和写回时的 mask/shift 处理。
+- `../tn_ai_app/src/collector/dc_hmi.cpp` 与 `../tn_ai_app/src/collector/dc_mgr.cpp`：点位字序、位域提取和写回。
 - `../tn_ai_app/src/database/project_db.cpp`：读取 bit_start、data_len、byte_code。

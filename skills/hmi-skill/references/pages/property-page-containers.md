@@ -4,7 +4,7 @@
 
 ## tab：标签项绑定页面身份
 
-`props.value` 是标签配置数组，不是当前页索引。每项 `{id,name,image,visible,params}`：id 是目标页面 ui_code，name 是标签文字，image 是图标引用，visible 控制该标签可见，params 是传给子页面的参数条目数组。不要用中文显示名替换 id；不要把 params 简化成未经契约允许的字符串。
+`props.value` 保存按顺序排列的标签配置。每项 `{id,name,image,visible,params}`。id 用目标页面实际 ui_code，name 写标签文字，image 写图标引用，visible 控制标签可见，params 保存类型化输入和输出数组。旧字段 `param` 是占位文字。
 
 正确（工程已存在 overview 和 alarms 两对 .tui/.lua 文件）：
 
@@ -12,6 +12,7 @@
 {
   "showTabBar": true,
   "singleActivePage": false,
+  "lazyLoadPages": true,
   "value": [
     {"id":"overview","name":"总览","image":"","visible":true,"params":[]},
     {"id":"alarms","name":"报警","image":"","visible":true,"params":[]}
@@ -52,8 +53,12 @@ tab的props.value必须是条目数组；`{"value":[条目...],"Count":2}` 不�
 
 源控件初始化/值变化的发布依赖当前运行器链路；验收应真实输入至少两个不同值后分别读取父页，不能只看
 `params`存在或把预期文字写死。不要用子页`ui:set`更新源控件来代替真实输入事件：通用setter会屏蔽信号，
-不能据此假定与用户输入具有相同发布时序。`grid/tree`输出还走`widgetType/field`专用分支，不能从普通edit
-的字符串结果外推。缺控件、空别名、关闭后的输出及生命周期组合需要另验，不把本说明当作全部版本已通过。
+不能据此假定与用户输入具有相同发布时序。
+
+- 输出当前表格行的业务字段时，在参数中写 `widgetType:"grid"` 及逻辑列 `field`。例如用户点了数量单元格，`field:"record_code"` 仍取同一行的编码。省略 field 时输出从 1 开始的行号。
+- 输出树的当前选择时，写 `widgetType:"tree"`。父页得到节点显示文字。业务需要稳定节点 ID 时，在子页用实际树控件的 Lua getter 读 ID。
+
+缺控件、空别名、关闭后的输出及生命周期组合分别验收。
 
 源码：`container_controls.cpp::watchTabOutputControls`、`runtime_page_host.cpp::publishTabOutputsToOwner`、
 `runtime_lua_util.cpp::CUILuaUtil::getIt`；公开查询为`python scripts/lua_api.py ui:getIt`。
@@ -63,6 +68,10 @@ tab的props.value必须是条目数组；`{"value":[条目...],"Count":2}` 不�
 切到其它子页再返回时，保留模式的 Lua 局部计数可继续，单活动模式则随新VM重新初始化；不能用父页缓存或全局变量假装“子页实例未释放”。运行 `pageInstanceId` 是宿主/页面/槽位身份，可在重建后复用，不是唯一创建代次；要核对释放，应检查真实旧对象销毁、活动子页及重新初始化行为，不能只比较ID。
 
 父页自定义导航按钮用 `ui:set("page_host", "overview")` 选择 tab 中已配置的页面；`page_host` 必须是当前页的 tab 控件 ID。它不替换父页，可与 `showTabBar:false` 配合避免重复导航栏。`lazyLoadPages:true,singleActivePage:false` 表示首次访问才创建、之后保留，并非每次返回都重建；`singleActivePage:true` 则按单活动页策略释放非当前页。
+
+`lazyLoadPages` 是原生布尔属性，默认 `true`。需要预载全部可访问的配置页时，设置 `props.lazyLoadPages:false` 和 `props.singleActivePage:false`。通过 `hmi_capability_query` 查询 `tab` 的这两个字段，并从保存后的控件属性读回实际布尔值。
+
+配置页使用目标页面的 `rightLevel`。权限不足时隐藏该标签，并保持其余标签的配置顺序。降权会关闭受限子页，保留预载或延迟加载模式中其他已加载的可访问实例。重新授权会恢复标签，子页按当前加载策略重新创建。验收时在同一父页完成低权限登录、尝试打开、授权后操作、退出和重新授权，并实际验证子页可见性及动作回执。
 
 ### 真正关闭后重新打开
 
@@ -81,7 +90,7 @@ local ok = ui:executeAction("page.navigate", {
 
 真正关闭会丢失只存在该页Lua局部变量和控件中的草稿，重开应自然重新初始化；需要保留业务数据应显式设计持久层，不能用额外复位脚本伪装对象重建。运行pageInstanceId可能复用，不能单靠编号变化断言销毁；应核对旧对象失效、owner中不再存在，以及新页实际初值和Lua状态。
 
-**运行器版本边界**：旧通用 set 路径的 QSignalBlocker 会阻断 currentChanged，可能只切到占位页、回显目标 ID，却未创建惰性子页。配对运行端源码已让被屏蔽信号的选择属性路径完成内部创建/状态同步，不解除信号屏蔽或伪造用户事件；同一冻结XDP的首次按钮导航与往返已在隔离运行器通过。此修复**不表示正式随包运行器已经替换**。旧版遇此缺口应报告，不让AI偷偷关闭惰性、加定时器或重建tab绕过；业务本来就需要预加载时，仍可明确选择 `lazyLoadPages:false,singleActivePage:false`，不要推广为所有工程的默认值。目标未匹配时也可能返回 true 并回显请求 ID，返回值/回显不能代替真实活动子页、可见页面及按钮验证；未知目标、关闭拦截和全部兼容配置未据此认证。
+`ui:set` 切换配置页后，用真实活动子页、页面可见性及按钮动作验证结果。返回值和请求 ID 回显只表明设置调用已处理。配对运行端已在隔离工程验证延迟加载子页的首次导航、切换和权限恢复。业务确实需要预加载时，再显式使用 `lazyLoadPages:false,singleActivePage:false`。
 
 新建多个子页时显式填写各页根 `displayName`，同时保持唯一稳定 `ui_code`。`page_builder` 未给显示名时可回退“首页”，不能只在需求里写“名称不同”却让产物仍同名；名称也不能代替 tab 条目的 id。
 
@@ -92,6 +101,8 @@ local ok = ui:executeAction("page.navigate", {
 正确：大页面很多、状态已由工程变量/数据模型托管，可选择 singleActivePage=true 并让子页初始化可重复执行。错误：把编辑中的关键数据只放 Lua 局部变量，再切换单活动页并期待下次进入还在。旧工程未保存 singleActivePage 时可能结合 showTabBar 走兼容推断；新工程显式保存，不依赖旧推断。
 
 子页尺寸和父容器区域需要同时设计。当前 tab 的托管 `CScaledPageWidget` 会启用 `setScaleControlsToFit(true)`，按可用视口适配子页的既有绝对布局；这不是 Web 响应式重排，也不能据此承诺字始终可读或 list_view/ui_list 同样缩放。`hmi.py check` 深检查拒绝可见 tab/列表模板的无效引用及承载环；普通 page.navigate 的往返不属于承载。运行端 `hostedPageWouldReenter()` 会拒绝自引用/递归创建并可能留下空白嵌入页，这不是功能成功证据，不应依赖该回退掩盖配置错误。
+
+导入固定尺寸的 WinCC 子画面窗口时，若读回 `props.clipHostedPage:true`，子页按原设计尺寸从左上角绘制，超出窗口边界的部分裁切。该属性本身不会提供滚动条或滚动交互。保留该布尔属性和 `showTabBar:false` 可保持无边框的导入效果。核对时分别读取父窗口和子页的尺寸及初始可见性。
 
 ## ui_list：一行一个模板页面
 

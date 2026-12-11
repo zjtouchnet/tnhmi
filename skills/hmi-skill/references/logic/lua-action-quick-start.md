@@ -42,6 +42,7 @@
 - 工程对话中的现有页面业务优先一次 `hmi_lua_edit_context`。用 `event:{widgetId,eventType}` 定位控件的实际回调及原生入口，用 `widgetIds` 限定相关控件，按需用 `query` 查常用脚本。按 `lua.eventEdit.strategy` 决定修改实际回调、创建约定回调、沿用已有原生步骤或进一步读页面脚本。
 - 只读采样可在同一个 `hmi_lua_edit_context` 传入实际 `pointTargets`、反馈控件 ID 和 `nativeUiApis:["readByID","luaError","set"]`。使用返回的运行时签名和已保存的字符串点位 ID，每次读取后立即检查错误。查询已返回所需信息时，直接进入保存和运行验证。
 - 只保存 Lua 时，直接用 `hmi_lua_apply` 提交 `pageId`、`operationId` 和局部 `edits`。精准修改一个控件事件时带同一个 `event`，工具按当前工作区版本和实际脚本校验。初始脚本为空时用 `initialSource`。收到保存回执后，用运行器触发真实控件事件并检查效果。结果待确认时用同一个 `operationId` 查询。
+- 新控件保存并取得真实 CID 后，读 `hmi_lua_edit_context` 的事件上下文。若返回 `lua.newHandler`，按其参数调用 `hmi_lua_apply`，用 `newHandlerBody` 传入回调内部语句。宿主生成函数声明并追加到现有脚本。已有回调按 `lua.eventEdit` 精确修改。
 - 在提交的 Lua 源码中用实际换行分隔语句。字符串内部的 `\n` 保留为 Lua 转义。收到 `lua_source_escaped_newlines` 时直接修正原提交参数，用同一 `operationId` 重试。
 - 页面脚本和生命周期按 Lua 5.1 编写。需要向下取整时用 `math.floor(a / b)`。检查普通文件是否存在用已发布的 `cutil:isFileExist(path)`。给 CSV 补表头时，用 `cutil:fileSize(path) == 0` 一次判断空文件或缺失文件。
 - 读取逐行 CSV 时可用 `for line in string.gmatch(csv, "[^" .. string.char(13, 10) .. "]+") do ... end` 跳过空行。这种写法在 JSON 中提交 Lua 时无需嵌套换行转义。

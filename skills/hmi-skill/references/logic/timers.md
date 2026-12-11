@@ -24,6 +24,10 @@
 
 全局定时器在 `.tnp.settings.globalTimers`：每项 `id/name/enabled/timer`，timer 配置携带同类模式/地址/预设参数，运行时会强制 `scope:"global"`。例如把上述 timer 对象放进 `{"id":"timer_run_delay","name":"运行延时","enabled":true,"timer":{...}}`，不是直接把 timer 放到数组，也不是只放 intervalMs。若仅在页面需要计时，保留页面控件方式；全局计时不应随页面关闭而丢失业务归属。
 
+通过 AI 配置页面定时器时，用 `hmi_capability_query` 查 `timer` 控件。传入 IN、Q、TI、ET、PT、R 的完整地址对象，例如 `timer.elapsed.address`，并使用各自的实际设备 ID、段、地址、类型和长度。ET 启用时提供其写入地址，PT 使用点位时提供其读取地址，累计模式提供 R。普通页面 `readDevice` 和 `writeDevice` 绑定也显式填写 `type`、`length`。
+
+写全局定时器时，先用 `hmi_project_data_query` 读 `settings`。通过 `project.set` 提交 `section:"settings", path:["globalTimers"]`，用已读到的数组保留其它定义，再执行工程检查和回读。验收可在到达 PT 前切到另一页，确认计时完成后两页绑定的同一 Q 点有一致反馈。
+
 运行端优先使用显式 `settings.globalTimers`，只有该设置缺失时才扫描页面 timer 的 `scope:"global"` 兼容配置。空数组也是显式配置，会阻止兼容扫描，因此编辑已有工程不能随手新增空数组而使旧全局计时器失效。
 
 当前源工程编译器会把 `loadGlobalTimers` 得到的数组（包括缺省空数组）写入XDP。新编译工程需要实际全局计时器时，应在 `settings.globalTimers` 写入完整非空定义，不能只给页面timer追加scope后期待兼容扫描。它由运行端项目级manager持有，根页replace后仍计时，但只执行上述五种地址计时模式，**没有任意Lua回调/阶段脚本字段**；ET内部状态在卸载后不保证跨进程恢复，不把它当业务持久层。

@@ -33,7 +33,7 @@
 
 pointId 使用全工程唯一十进制字符串（程序从 1001 分配），修改名称或地址不更换 ID；DevicePoint 将该字符串转换为数据库 var_id。`name` 是业务名，不能用它替代 pointId 做稳定引用。现有字段 `fields.var_name` 会在加载后的同步中覆盖点位 name，因此重命名时必须一起修改；description/displayName 也保持一致。
 
-顶层以下字段加载时覆盖 fields：segment→dc_addr_map_name，address→offset_addr，dataType→data_type_name，length→data_length，accessMode→read_write_type。不得仅修改 fields.offset_addr 后保留旧顶层 address。
+顶层以下字段加载时覆盖 fields：segment→dc_addr_map_name，address→offset_addr，dataType→data_type_name，length→data_length。只有 `fields.read_write_type` 缺失时，加载器才用顶层 `accessMode` 补齐。修改普通点位的读写模式时同步保存这两个字段。不得仅修改 fields.offset_addr 后保留旧顶层 address。
 
 `sampling` / `reporting` 是兼容摘要，不覆盖已经存在的原生采集、上报字段。加载时仅用摘要补齐缺失的 `is_collect` / `collect_interval` / `is_change_report` / `change_report_type` / `cycle_report_time` / `cycle_report_type`；已有 `false`、`0` 和关闭状态必须保留。修改上报时同时更新摘要和实际原生字段，不能只改摘要期待它覆盖旧 fields。保存 `reporting.change` 优先读取 `fields.change_report_type`，仅在该字段缺失时回退到 `is_change_report`。
 
@@ -72,6 +72,12 @@ members 是稳定业务名称到点位的映射，不是第二份地址配置：
 memberId 与 name 在设备内唯一；pointId 必须存在于同设备。程序自动成员 ID 以 `m.` 加数字分配。修改点位类型应同步 member.dataType。自动生成且未锁名的成员跟随点位重命名；手动/锁名成员保留业务名称。删除点位后保留成员时将 pointId 置空、status 置 `missing`；不能留下悬空引用。新增点位如要通过设备成员使用，离线时显式创建对应 member，不能依赖打开软件时自动补齐。
 
 `local_hmi.json` 是特殊文件，当前加载器只加载 points，不恢复文件中的 members；不要依赖本地成员持久化。使用 local deviceId=0 的直接地址绑定或已保存点位 ID。
+
+## 设计器点表 CSV
+
+点表窗口使用带 BOM 的 UTF-8 CSV。`Description` 允许带引号的多行说明。`Address` 填设计器按该设备地址规则显示的地址，Modbus 使用一基显示时，界面 `131` 对应原生地址 `130`。AI 查询点位后，以工具返回的真实段、原生地址、类型和访问权限建立绑定。
+
+普通点位可用 `Access Mode` 设置 `read`、`write` 或 `readWrite`。缺列或空白时沿用该地址段的默认值。未知模式、地址段不支持的权限、重复点位及未闭合的引号应在保存前纠正。被拒绝的批次不会创建其中的其它点。虚拟点、被动监听和触发模式，以及采集周期和 Lua 等完整配置，应通过原生工程迁移。
 
 ## 修改检查
 

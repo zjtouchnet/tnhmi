@@ -15,3 +15,18 @@
 新增工程仅填用户需要改变的值，其余可由产品默认值加载；修改工程保留既有设置。源码的默认启动宏/屏保名称可能来自模板，目标工程没有相应页面时不能把默认名称当已实现业务。
 
 依据：`src/workspace/SiteSettingsTypes.h`、`SiteSettingsRepository.cpp::loadSiteValuesFromJson/siteValuesToJson`；运行端按 `site_sys_setting_l` 读取站点值。该配置可直接生成，硬件背光/RTC/读卡等行为要在对应设备上验证。
+
+## 系统动作
+
+用 `hmi_capability_query` 查询确切的 `actionIds`，例如 `["system.action","action.alarm.export"]`。对 `action.*` 条目，返回的 `interactionAction` 指定应写入步骤的动作类型。目录映射到 `window.open`、`control.update`、`command.execute` 等专用动作时，再查询所返回动作的参数。
+
+当返回 `system.action` 时，`parameters.config.actionId` 使用原始 `action.*` ID。目录 `parameters[].name` 对应 `config.arguments` 的键名，`target.bindingKey` 对应 `config.target` 的键名。`value_source` 参数使用原生值来源对象，设备目标使用已保存的真实设备 ID 字符串。按目录填写要求的目标和参数。
+
+```json
+{
+  "actionId":"action.alarm.export",
+  "arguments":{"destination_path":{"sourceType":"constant","constant":{"value":"<授权测试输出路径>"}}}
+}
+```
+
+按组确认报警用 `action.alarm.acknowledge_group` 与 `target.alarmGroupId`，值来源指向实际报警组的运行时编号。取消打印任务用 `action.print.cancel` 与 `target.printJobId`，值来源指向当前排队任务的 ID。验收时分别核对按钮保存后的动作、实际输出文件或任务状态。

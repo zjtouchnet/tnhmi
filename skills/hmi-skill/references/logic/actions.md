@@ -58,7 +58,7 @@
 | 请求 | 动作和关键字段 |
 |---|---|
 | 页面切换/返回 | `page.navigate(target,navigationMode,arguments)` / `page.back` |
-| 打开页面或系统窗 | `window.open(targetKind,target,openMode,placement,sizeMode,...)`，系统窗 ID 查 `systemInterfaces` |
+| 打开页面或系统窗 | `window.open(targetKind,target,openMode,placement,sizeMode,...)`，系统窗 ID 随动作契约返回 |
 | 关闭并返回结果 | `window.close(targetKind,target,results)`；打开侧 `waitForClose/resultMapping` |
 | 更改控件 | `control.update(target,property,value)`、`control.batchUpdate(updates,stopOnError)`、`control.setFont` |
 | 用户确认/提示/等待 | `ui.confirm`、`ui.message`、`ui.loading`；每项参数按目录 |
@@ -68,7 +68,13 @@
 | 控件数据操作 | `grid.operate/tree.operate/selection.operate/grid.addRow`，各控件目标必须存在 |
 | CSV 导出 | `chart.export_csv(target,destinationPath)`；`records.export_csv(destinationPath,headers,rows)`，见下方记录形状 |
 | HTTP/远端数据库 | `remote.http.call`、`remote.database.*`，详见 [外部接口](external-services.md) |
-| 其他系统操作 | `system.action(config)` / `command.execute`，不自行发明系统命令 ID |
+| 其他系统操作 | [系统动作目录与参数](system-and-hmi.md#系统动作) |
+
+配置工程按钮打开系统窗口时，调用 `hmi_capability_query {"actionIds":["window.open"]}`，从 `runtimeContracts.interactions.registry.systemInterfaces` 按名称选取 `id`。离线可查同一动作目录的 `systemInterfaces`。例如事件中心使用 `{"targetKind":"system","target":"system.event.center","openMode":"modal"}`，允许继续操作主画面时使用 `modeless`。保存后按实际 CID 读回 `interactions`，运行时点击该 CID 验证窗口的打开方式。
+
+按钮弹出整数输入并把结果写回同页输入框时，查询 `input.user`，使用 `inputType:"integer"`、`outputToControl:true`、`outputControl` 为目标输入框的已保存 CID。只写控件时设 `outputToAddress:false`。目标和按钮同时新建时，先保存两个控件，再从 `tempRefMap` 读出正式 CID，用 `widget.setProperties` 挂接交互。确认输入应更新目标，取消应保留原值。
+
+工程按钮需要退出确认时，查询 `command.execute`，传 `{"commandId":"runtime.exit","confirmExit":true}`。分别验证点击「否」后原页面还能操作，以及点击「是」后本次运行关闭。Windows 上原生标题栏关闭和工程按钮各走自己的入口。
 
 `ui.confirm` 是一个真实步骤；放在设备写入前并配置失败停止，才能使取消阻止后续操作。文字中的“请确认”不会产生此行为。对现有工程做样式修改时保留这些步骤。
 

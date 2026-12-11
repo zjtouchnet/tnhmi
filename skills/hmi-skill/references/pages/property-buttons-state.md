@@ -20,9 +20,19 @@
 
 普通按钮的 `imageStates` 用 `"0"` 和 `"1"` 分别登记释放和按压外观。系统图库预设保留原文件名和各帧的 `pic_options`。按钮的业务动作独立配置，写入行为由已确认的点位和动作模式决定。`set_bit` 的选中外观可由值驱动，`set_word`、组合按钮及功能键使用各自的配置。
 
+普通 `button` 的直接写绑定使用按键状态 0/1。点击按钮写固定数值时，配置原生 `click → variable.write` 动作，清除这个按钮原有的直接写绑定，避免两条写入路径竞争。使用已校验的字点地址作为 `parameters.target`，将 `parameters["write.algorithm"]` 设置为 `{"type":"writeConstant","config":{"writeValue":{"sourceType":"constant","constant":{"value":68}}}}`。控件的 `value` 表示控件自身状态。保存后由独立绑定的 LCD 或运行端读回实际点值。
+
+## 字设定 set_word 的步进与回绕
+
+沿用设计器“多位写入”配置，在 `set_word` 的 `props.wordLamp` 写入开关模式、档位数、增减方向和是否循环。例如三档循环递增对应 `{"wordLamp":{"controlMode":"switch","stateCount":3,"operationMode":"increment","cycleMode":"enabled"}}`。`operationMode` 可选 `increment` 或 `decrement`，每次改变 1。`cycleMode` 为 `disabled` 时在 `0..stateCount-1` 限幅，为 `enabled` 时到头回绕。使用设计器里的档位数，范围 2 至 256，并容纳已有的图片状态数。原生多位写入表单保存 `wordLamp`。如果已有 `write.algorithm`，先读回并确认当前生效的模式，该旧写入对象可能优先参与运行。
+
+用实际字点地址设置完整 `writeDevice`，包含 `enabled`、`deviceId`、`segment`、`address`、`type`、`length`。图库按压帧决定外观，独立 `word_lamp` 或 `lcd` 通过 `readDevice` 核验实际写值。仿真中测试 `0 → 1 → 2 → 0` 的循环，以及在 0 再减仍为 0 的限幅，通过每步好质量数值回执确认。不要把 `multi_state_switch` 的图片状态序列当成此控件的写入参数。
+
 ## 组合按钮 combo_button
 
 组合按钮将 `comboButton.actions` 操作序列与 `comboButton.indicator` 指示器分开。原生目录 `supportsReadBinding:false/supportsWriteBinding:false` 表示它不是普通控件读写绑定入口；其指示源和动作目的地在组合按钮专用结构内，不能因此断言它不支持任何设备交互。
+
+在设计器内先定向查询 `hmi_capability_query(widgetType="combo_button",fieldPaths=["comboButton.actions","comboButton.indicator.source","comboButton.indicator.ranges"])`。用 `widget.add` 加唯一 `tempRef` 提交完整动作列表，再按保存回执的 CID 读回实际顺序。每个动作使用独立 `id`。`jogPlus`、`jogMinus` 使用正 `step` 和与点位匹配的 `minimum/maximum`，`delay` 使用整数毫秒，`changePage` 和 `closePopup` 只能放在最后。设置动态指示源时，设计器会生成对应的读绑定。
 
 | `comboButton.indicator` 字段 | 语义 |
 |---|---|
@@ -89,6 +99,8 @@ Common Pic 的 `imageSource` 使用原始短文件名（含扩展名），`pic_o
 
 ### 功能键执行本页 Lua：属性配置与运行动作须同时保存
 
+设计器内从能力查询获取 `functionKey.executeScript.functionName`、`functionKey.releaseOnUp` 和对应的 V2 触发器。新增或编辑时可直接提交已发布的函数名字段，原生工具会创建所需的属性组。保存后分别回读属性页选择的函数名、实际 V2 事件和本页 Lua 定义。显示文字和控件名称分别使用 `properties.text` 和 `displayName`。
+
 `functionKey.actionType:"executeScript"` 和 `executeScript.functionName:"increase_total"` 是属性页配置。**直接生成 `.tui` 时，仅保存这两个字段不会执行函数**：设计器属性页的 `applyToItem` 会将功能键迁移为 `props.interactions`，源工程编译不隐式执行这次迁移。外部文件模式须保留上述配置，并保存等效的 Interaction V2 动作。函数在同页 `.lua` 中真实定义为无参函数；不需要再加 `onClick` 或 `ui:setClickEvent`，否则可能重复执行。
 
 例如在 `props.interactions` 保存以下对象，并在配对 `.lua` 已有 `function increase_total() ... end`：
@@ -126,6 +138,26 @@ Common Pic 的 `imageSource` 使用原始短文件名（含扩展名），`pic_o
 | `stateSettings.invalidInput:"gotoError"` | 未匹配进入错误状态；其它策略保留现态。因此保留旧颜色不能证明当前读数有效。 |
 
 对应回退路径的正确片段：`{"value":6,"wordLamp":{"stateCount":4,"mode":"bitGroup","offset":1}}` 得状态 3。错误地把 offset 理解成统一“+1”会得到错误预期。图片状态、hideWhenNoStateImage 等另见现有图片专题及其运行时快照，不从回退函数推断。
+
+## PLC 数据传送 sync_plc
+
+先查询当前工程的设备和点位。用 `hmi_capability_query` 查询 `sync_plc` 的 `syncPlc.source`、`syncPlc.target`、`syncPlc.mode`、`syncPlc.byteCount`、`syncPlc.releaseOnUp`、`syncPlc.trigger` 和 `syncPlc.triggerEdge`。源选读地址、目标选写地址。提交两个完整地址对象，并按实际传送范围设置字节数。
+
+```json
+{
+  "syncPlc": {
+    "mode": "manual",
+    "releaseOnUp": true,
+    "byteCount": 2,
+    "source": {"enabled": true, "deviceId": "0", "segment": "LW", "address": "20", "type": "UINT16", "length": 1, "addressUnitBits": 16},
+    "target": {"enabled": true, "deviceId": "0", "segment": "LW", "address": "0", "type": "UINT16", "length": 1, "addressUnitBits": 16}
+  }
+}
+```
+
+`manual` 由控件操作发起，`releaseOnUp:true` 在松开时传送，手动模式可省略 `syncPlc.trigger` 或保留空对象。`trigger` 需提供 `syncPlc.trigger` 的位地址，使用 `type:"BOOL"`、`length:1` 和 `addressUnitBits:1`，并选择 `rising`、`falling` 或 `both`。Designer 按原生规则生成 `readDevice.propertyName:"syncTrigger"`。本地传送的源和目标支持 `LB`、`LW` 和 `RW`。使用外部设备时，按点位元数据提供地址单位，外部目标的传送位数必须整除该单位。
+
+保存后用实际控件 CID 回读完整源、目标、模式和字节数。仿真用独立控件检查源、目标和相邻点位，手动方式检查一次点击后的值，边沿方式检查匹配和不匹配的变化。保留原生传送动作和地址，避免另加重复写入。
 
 ## 溯源
 

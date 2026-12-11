@@ -57,7 +57,27 @@ Lua 确认全部报警使用 `ui:executeAction("action.alarm.acknowledge_all")`�
 | `system.alarm.unack_count` | `int32` | 当前未确认报警数量 |
 | `system.alarm.last_event.state` | `int32` | 最近事件的确认状态：已确认 `1`、未确认 `0`、无事件 `-1` |
 
+在设计器连接模式，LCD 读取活动数的 `binding.set` 读绑定使用 `{"enabled":true,"deviceId":"0","segment":"LSYSVAR","address":"system.alarm.active_count","type":"INT32","length":1}`。未确认数换用对应 `address`。这两项用完整系统变量 ID，省略位偏移。
+
 确认状态不是活动/恢复状态：报警确认后仍可能处于活动状态；不能用 `last_event.state` 替代活动数量。读取实际绑定结果，不用标签常量或脚本预填状态来假装验证。
+
+可见的 `event_view` 显示仍活动且未确认的记录。用 `hmi_runtime_status` 读取 `rowCount` 和有限的 `cells`。确认后该报警移出待确认列表，活动数要等故障恢复才减少。单条报警的活动数、未确认数、待确认行数依次为 1/1/1、1/0/0、0/0/0。`hmi_runtime_verify` 可以按本页真实控件 ID 核对各阶段。历史记录独立核对发生与确认信息以及恢复后的活动标记。
+
+验收事件视图自带的确认时，从 `eventView.records` 读取运行记录 `recordId`，用 `event-view-select` 点选，读回 `selectedRecordId`，再用 `event-view-acknowledge` 和同一个 ID。配置二次确认时显式指定 `decision:"cancel"` 或 `decision:"confirm"`，分别验证记录保留和从待确认列表消失。不带确认弹窗的控件仅接受 `confirm`。单行视图可以通过 `event-view-next`、`event-view-previous` 点击自带箭头。检查列表顺序用 `expect.widgets[].eventView.recordIds`，仅在 `recordsTruncated:false` 时可断言全部显示记录。
+
+事件视图的命令栏开启时，使用 `event-center-open` 点击自带的“打开事件中心”。后续操作继续使用同一个页面和事件视图 CID。通过 `event-center-current` 和 `event-center-history` 切换标签，从 `eventCenter.categories` 取实际 `categoryId` 传给 `event-center-category`。需要按名称检查记录时，从 `eventCenter.records` 取 `recordId` 传给 `event-center-select`，读回实际详情。当前标签允许用 `event-center-acknowledge` 确认唯一选中的同一条记录。历史标签可以区分已确认记录和已恢复但未确认的记录。显式刷新使用 `event-center-refresh`，关闭使用 `event-center-close`。`hmi_runtime_view` 传 `eventCenterWidgetId` 截取真实事件中心窗口。多步验收用 `hmi_runtime_verify` 和 `capture:false`，通过 `expect.widgets[].eventCenter` 对账。
+
+事件中心关闭后的断言只写 `eventCenter:{open:false}`。若要核对页面上报警列表的行数，在同一控件断言里使用独立的 `rowCount`。
+
+历史标签确认按钮的状态用 `acknowledgeAvailable:false`，详情文本用实际可见的短语断言 `detailsIncludes`。同时核对这两项时，先写布尔字段，再写文本字段。
+
+批量确认使用 `event-center-acknowledge-visible`，仅处理当前标签及当前分类下完整显示的记录。按 `eventCenter.records` 的顺序传入全部 `recordIds`，并传入真实生效的 `ignoreMinutes`。列表有截断、记录变化、分类变化或忽略时长与界面不一致时，重新读状态确认范围。关闭忽略时，确认的 `ignoreMinutes` 用 0。
+
+忽略选项由 `event-center-ignore-enable` 接收 `ignoreEnabled`，时长由 `event-center-ignore-duration` 接收 `ignoreOptionsMinutes` 中的一个实际值。两项都在当前标签操作。单条确认开启忽略时也应传入已读回的 `ignoreMinutes`。确认后可在历史记录读到 `ignoredUntilMs`。用同一子事件类型和同一对象的恢复、再触发对照忽略窗口。未确认的其他类型或对象独立呈现。历史标签的忽略设置和确认按钮均不可操作。
+
+在 Windows 本地交互仿真中，`systemAlarmMenuAvailable:true` 表示运行端系统栏可操作。通过 `hmi_tool_scope {"mode":"runtime"}` 载入交互工具，再使用 `hmi_runtime_system_alarm` 和实际 `runId` 执行 `action:"open"`，会点击系统菜单里的“报警”。之后可执行 `current`、`history` 和 `close`。回执的 `state.systemEventCenter` 是这个系统窗口的实际状态，`expect` 直接写窗口断言。通过 `hmi_runtime_view` 的 `systemEventCenter:true` 拍摄这个窗口。
+
+无框主页 `sys_runtime_home_mode:"empty"` 隐藏系统栏。验收系统菜单时，先核对工程配置和运行时的菜单状态。历史为空时只断言 `rowCount:0` 或 `recordIds:[]`，不用上一标签的详情文本或已选记录作比较。
 
 机器自定义停机锁存位也不是全部原生活动事件数量。状态控件绑定这种位时，显示名和on/off文字应明确为“停机报警锁存/未锁存”等对应含义；不能用一个尚未置位的停机位显示“无活动报警”。若要求活动数量/确认状态，用上述真实系统变量。
 

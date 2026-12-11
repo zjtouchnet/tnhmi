@@ -6,6 +6,20 @@
 
 需要图片设 `value`、仪表跟随点位、状态反馈或图表使用多列数据时，按[图片和图表数据绑定规范](picture-data-binding.md)核实图库预设及实际数据入口，再放置和绑定。
 
+## 查找已有用户素材
+
+需要复用当前工程随附的图库时，发送 `{"library":"project","queries":["冷却回路流量标牌","循环阀二态图"]}`。这只查当前工程的图片库，适合从交付 ZIP 解包后的工程，即使本机也有同名素材。预览原图时，把完整的 `previewRequest` 交给 `hmi_picture_preview`，保留 `library:"project"`。按确切短名查询 SVG 数据能力时也保留图库来源。确定素材后，将 `placementSelection` 原样交给放置工具。
+
+用户明确要复用之前入库的图片时发送 `{"library":"user","queries":["冷却回路流量标牌","循环阀二态图"],"limitPerQuery":3}`。直接复制每项的 `placementSelection`，加页面和位置后交给 `hmi_picture_place` 或 `hmi_change_apply.picturePlacements`。其中 `userPictureName` 指单张素材，`userStateGroupId` 指保留全部帧的状态组。用 `stateValue` 选择组内初值。无需读取旧会话、提供导入操作 ID 或重新入库。
+
+只知道用户或工程图库的分类时，先用 `{"library":"user","directoryQuery":"AI 上传"}` 按中文或英文目录名查找。拿到 `directories[].directoryId` 后，用 `{"library":"user","browse":true,"directoryId":"<返回的目录 ID>","sampleLimit":3}` 看该分支的少量样例，其中可以包含完整状态组的放置参数。已知名称或关键词时，把 `queries` 与 `directoryId` 合在一次调用；需要查子目录再加 `includeDescendants:true`。只浏览目录或查询候选时读取元数据。用 `library:"project"` 操作当前工程随附图库时遵循同样的步骤，目录 ID 从对应图库查得。翻页用同一回执的 `nextRequest`。
+
+按确切名称检查用户 SVG 的数据能力时使用 `{"library":"user","shortFileNames":["查到的原始文件名.svg"],"includeSvgData":true}`。系统推荐分类用于默认的系统图库。
+
+工程图库与用户图库出现同名不同图时，继续按选中的图库提交 `placementSelection`。设计器会给冲突的用户素材分配工程内的独立引用，并在保存时核对原图内容。复制已保存控件或核对状态帧时，通过回读取得实际的 `imageStates[].imageSource` 和 `fallbackImageSource`，保留选中的 `value` 和原绑定。
+
+## 按用途查系统素材
+
 新建监控工程或画面时，布局前先按设备、实体控制件和仪表取材。每个搜索词对应一个用途。设备相同的页面复用素材。未命中时换同一主体的另一个名称或用实际分类精确筛选，保留用户的颜色、档位等明确条件。仅图库任务中，仍无法匹配的用途作为缺项报告。查询只读当前系统库，返回原文件名和已登记状态。
 
 | 用户要找什么 | 可先查的目录词 | 可直接搜的主体或用途 |
@@ -47,10 +61,10 @@
 
 ## 按需一次查看所选候选
 
-把少数候选的 `previewRequest` 原样放入 requests，一次最多4个。不必看完整多态组的每一张；核对用户关心的外观/档位即可。
+把少数候选的 `previewRequest` 原样放入 requests，一次最多 4 个，可以混合系统、用户和工程图库。保留每项的 `library`，避免同名素材混用。用户和工程状态组的精确详情会给出前 8 帧的 `previewRequests`，每帧都带原始逻辑 `stateValue`。省略状态时显示默认帧。预览素材无需打开或修改页面。
 
 ```json
-{"requests":[{"shortFileName":"<原family名>","stateValue":"<登记值>","width":256,"height":192},{"shortFileName":"<另一原名>","stateValue":"<登记值>","width":256,"height":192}]}
+{"requests":[{"library":"system","shortFileName":"<原family名>","stateValue":"<登记值>","width":256,"height":192},{"library":"project","shortFileName":"<工程素材原名>","width":256,"height":192}]}
 ```
 
 返回的图像按 `items[].imageIndex` 对应；同图重复输入可共用一个图像。图片已直接交付给支持看图的模型，无需再调用skill或其它文件工具。`skill`只接收真正的技能名称，不能接收PNG/SVG文件名。`previewImageDelivered=false` 时不得声称已看图。
@@ -59,12 +73,12 @@
 
 ## 应用完整预设
 
-- 按页批量创建时，把选中图片放进同一 `hmi_change_apply` 的 `picturePlacements`，页面、控件、绑定或 Lua 放在 `changes`。每项把完整 `placementSelection` 与 `{pageId,tempRef,geometry}` 合并。系统图库通过 `hmi_picture_query` 返回含 `shortFileName` 的选择。已导入资源通过 `hmi_resource_import` 或原操作的 `hmi_operation_get` 返回含 `importOperationId`、`resourceId` 的选择。多图导入共用一个 `importOperationId`，各项取自己对应的 `resourceId`。旧回执未提供选择时，取本次导入的 `operationId` 和资源行的 `fileId`，多态组取 `groupId`。`fileName` 和带 `@` 的 `widgetImageSource` 是资源名称及工程引用，不能作为系统图库的 `shortFileName`。遇到 `image_import_selection_required`，用原导入回执修正这些条目后继续原页面批次。
+- 按页批量创建时，把选中图片放进同一 `hmi_change_apply` 的 `picturePlacements`，页面、其他控件、绑定或 Lua 放在 `changes`。每项把完整 `placementSelection` 与 `{pageId,tempRef,geometry}` 合并。每项放置会创建控件，同一个 `tempRef` 只声明一次。要绑定该图片，在 `changes` 的 `binding.set` 中引用这个 `tempRef`。系统图库通过 `hmi_picture_query` 返回含 `shortFileName` 的选择。已导入资源通过 `hmi_resource_import` 或原操作的 `hmi_operation_get` 返回含 `importOperationId`、`resourceId` 的选择。多图导入共用一个 `importOperationId`，各项取自己对应的 `resourceId`。旧回执未提供选择时，取本次导入的 `operationId` 和资源行的 `fileId`，多态组取 `groupId`。`fileName` 和带 `@` 的 `widgetImageSource` 是资源名称及工程引用，不能作为系统图库的 `shortFileName`。遇到 `image_import_selection_required`，用原导入回执修正这些条目后继续原页面批次。
 - 每项的 `tempRef` 必须唯一，最多 32 张且总变更不超过 200 项。`changes` 中的 `binding.set` 可通过同一 `tempRef` 引用新图片并在同批保存读绑定。宿主在提交前解析完整预设。
 - 独立放置图库图片或原生按钮时，用 `hmi_picture_place` 并传 `apply:true`。原生按钮的 `placementSelection` 带 `widgetType:"button"`，批量放置时也原样保留。按钮运行时按释放和按压切换外观，业务动作单独配置。仅图片控件用 `stateValue` 选择初始画面。候选指向 `hmi_picture_details` 时，由该工具返回对应控件的完整预设。
 - 明确要求初始显示命中外观时，仅调整初始value，仍保留整组状态；数值/颜色不证明运行、停止、故障或PLC地址。
 - 替换资源保留控件ID、几何、绑定、动作和Lua。单图也可能合法带一项imageStates，按真实preset处理，不根据数量猜字段形状。
 - 图片与多态互换时按原生替换规则处理旧资源互斥字段；不用null冒充删键，也不留下旧imageStates后声称替换完成。
-- 预览路径和artifact URI不写入imageSource；工程继续引用原短文件名。AI生成/导入的用户资源通过原生回执中的精确名称复用，不开放用户库用途搜索。
+- 预览路径和 artifact URI 不写入 `imageSource`，工程继续引用图库短名。本轮导入可以用原生回执，已有用户素材也可以按登记名称、关键词或组名查询后复用。
 
 选型任务交付简短表格即可：资源/类型、原状态、不确定性；不重复抄写所有候选的元数据。修改后的页面显示、保存和运行行为需要对应验证，素材预览不替代这些验收。

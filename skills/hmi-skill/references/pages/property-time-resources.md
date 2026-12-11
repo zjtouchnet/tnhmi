@@ -10,7 +10,31 @@
 {"type":"datetime","displayFormat":"yyyy-MM-dd HH:mm:ss","selectedDate":"2026-09-12 08:30:00","currentText":"2026-09-12 08:30:00","showWeekNumbers":false}
 ```
 
-正确：固定演示日期用一致的 selectedDate 和显示格式。错误：给 date.type 写 `calendar`，或者把显示格式写 `%Y-%m-%d`。calendar 是独立月历控件，不是 date 的类型枚举。calendar 的 currentMonth 等兼容字段可以保存，但实际创建也通过日期解析设置选中日期；不要只凭 `yyyy-MM` 字符串推断每天都可准确选中。
+固定演示日期使用完整的 `selectedDate`。`date.type` 可用 `date`、`time` 或 `datetime`。`calendar` 是独立月历控件。`calendar.currentMonth` 采用 `yyyy-MM`，决定展示哪个月。`selectedDate` 采用 `yyyy-MM-dd`，决定哪天被选中。
+
+查询 `date` 的字段契约后，把 Qt 格式直接保存到日期输入控件的 `displayFormat`。例如保留真实选中值 `selectedDate:"2026-12-08"`，只更新 `displayFormat:"yyyy/MM/dd"`。保存并读回该属性，再核对仿真里的 `text:"2026/12/08"` 和 `selectedDate:"2026-12-08"`。保存 `displayFormat:""` 可按控件模式恢复默认格式。时间模式可用 `HH:mm`，日期时间模式可用 `dd/MM/yyyy HH:mm`。在属性对话框只改显示格式也保留已保存日期。主动修改日期模式或默认打开预设时，将用新的模式与预设计算初始值。
+
+时间和日期时间控件仍使用 `widgetType:"date"`。在同一次保存里显式设置 `properties.type`。只写 `displayFormat` 会沿用原模式，新增控件的原模式为 `date`。例如时间输入使用 `{"type":"time","selectedDate":"13:05:42","displayFormat":"HH:mm"}`，日期时间输入使用 `{"type":"datetime","selectedDate":"2026-12-08 16:21:12","displayFormat":"dd/MM/yyyy HH:mm"}`。
+
+在本地交互仿真中，`hmi_runtime_status` 的 `date` 控件以 `text` 返回实际显示字符串，`selectedDate` 返回 ISO 日期。`calendar` 同时返回 `selectedDate`、`shownMonth`、`showWeekNumbers` 和 `readOnly`。在 `calendar` 的 `canGesture` 为 `true` 时，用 `hmi_runtime_operate` 的 `calendar-select-date` 点击已显示月份的真实日期。日期写在动作的 `date` 参数，预期结果写在 `expect.widgets`。
+
+```json
+{"operation":"calendar-select-date","pageId":"home","widgetId":"ca1","date":"2026-12-17","expect":{"widgets":[{"widgetId":"ca1","selectedDate":"2026-12-17","shownMonth":"2026-12"}]}}
+```
+
+实际请求还传入本次仿真的 `runId`。在 `hmi_runtime_verify` 的每一步填写 `action:"operate"`，并保留动作自身的 `date`。用 `calendar-next-month` 或 `calendar-previous-month` 点击月历箭头。先核对 `shownMonth`，原选中日期应保留，再选择目标月的日期。只读月历和未显示月份的日期无法点击。
+
+`date` 输入框的原生弹窗使用 `hmi_runtime_operate` 的 `date-picker`。目标为输入框的 CID。只改日期传 ISO `date`，只改时间传 `HH:mm:ss` 的 `time`。同时改两个值时，传一个 `dateTime`，例如 `2027-01-02T09:10:32`，使用本地年月日和时分秒。`decision` 填 `cancel` 或 `confirm`。一次操作实际打开弹窗、选择并点击相应按钮。`picker.proposedDate` 和 `picker.proposedTime` 是弹窗里已选的值，`expect.widgets` 使用输入框关闭弹窗后实际保留的 `selectedDate`、`selectedTime` 或 `text`。时间显示省略秒时，仍用 `selectedTime` 核对秒数。
+
+```json
+{"operation":"date-picker","pageId":"home","widgetId":"dt1","date":"2026-12-17","decision":"cancel","expect":{"widgets":[{"widgetId":"dt1","selectedDate":"2026-12-08","text":"2026/12/08"}]}}
+```
+
+```json
+{"operation":"date-picker","pageId":"home","widgetId":"dt3","dateTime":"2027-01-02T09:10:32","decision":"confirm","expect":{"widgets":[{"widgetId":"dt3","selectedDate":"2027-01-02","selectedTime":"09:10:32"}]}}
+```
+
+批量验收时，每一步在动作上填写对应的 `date`、`time` 或 `dateTime`，并明确 `decision`。跨月、跨年时，弹窗会切换显示月份后点选实际日期格。先验证取消保留原值，再测试确认确实更新。有点位绑定时，还要用独立读端核对写入结果。写入被拒时，检查输入框回滚和 `writeFailed`。若输入框只读、目标超出可选范围或模式不匹配，先读回真实状态后再修正请求。
 
 ### 日期按钮与显示格式
 
@@ -63,6 +87,8 @@ digital-clock 的 `dateTimeStyle` 选择日期/时间展示，`dateParts/timePar
 
 显示要求明确时不要留`system`靠当前机器碰巧显示正确：`timeFormat`使用字符串`"24"/"12"/"system"`，`yearDigits`使用`"4"/"2"/"system"`。`dateTimeStyle`的`date/time/datetime/timedate`分别为仅日期、仅时间、日期在前、时间在前；`dateFormat`的`yearMonthDay/monthDayYear/dayMonthYear`指定日期顺序，不是Qt日期格式串。分隔符用`slash/minus/colon/dot/space/none`等原生枚举，而不是直接写`"/"`或`"-"`。
 
+用户给出的显示样式包含分隔符时，保存指定的原生值。`2026/12/08` 用 `dateSeparator:"slash"`，`2026-12-08` 用 `"minus"`，`2026.12.08` 用 `"dot"`。日期和时间的分隔符分别查 `dateSeparator` 和 `timeSeparator`。数值日期指示器的七段外观支持斜杠。预览后保留已要求的分隔符、字段顺序和固定值。若全页截图看不清，放大局部或回读相同 CID 的精确属性后再判断。
+
 ```json
 {"value":46313.354166666664,"dateTimeStyle":"datetime","dateFormat":"yearMonthDay","dateParts":"yearMonthDay","yearDigits":"4","dateSeparator":"slash","timeFormat":"24","timeParts":"hoursMinutesSeconds","timeSeparator":"colon","hourLeadingZeros":"enable","markerPosition":"none"}
 ```
@@ -73,11 +99,13 @@ digital-clock 的 `dateTimeStyle` 选择日期/时间展示，`dateParts/timePar
 
 ## time-gauge 是区间条，不是定时任务
 
+设计器连接模式用 `hmi_capability_query(widgetType="time-gauge",fieldPaths=["startTime","durationHours","minimum","maximum","majorStep","minorStep","scaleLabels","intervals"])` 获取确切字段。用原生 `widget.add` 或 `widget.setProperties` 保存，按实际 CID 回读轴和各段。主刻度显示对应位置的 `scaleLabels`，小刻度只画刻线。预览时检查区间之间的空档和首尾位置。
+
 `minimum/maximum` 是横轴范围，`majorStep/minorStep` 是数值刻度间距（运行时整数且至少1）；`frameWidth` 是边框宽度。`scaleLabels` 按小刻度遍历的索引取文字，不是仅按主刻度序号排列。
 
 `intervals` 是 `{start,duration,color}` 数组；未指定 start 时接上一区间结束位置，首个由 startPosition 决定。时间模式使用 `yyyy-MM-dd hh:mm:ss` 的startTime起点，interval.startTime换算成起点后的小时；duration和durationHours都以小时计。非时间模式duration与minimum/maximum同单位。区间画出部分会裁剪到条区域。
 
-**当前实现的模式边界**：运行端通过startTime的QVariant是否有效选择时间模式，不等价于日期解析成功；非时间模式不要生成空字符串startTime来表示“无时间”。时间模式应提供真实有效的起点及正的durationHours。区间横坐标/宽度的分母使用durationHours，而刻度轴仍由minimum/maximum生成，例如相对小时轴0..8应配durationHours=8，不能一处8另一处24。scaleLabels若显示钟点，仍按minorStep索引排列，不只写主刻度的几个标签；例如minorStep=1时08至16需要9个条目。
+时间模式使用真实起点和正的 `durationHours`，并按时长比例画区间。省略刻度上下限时，从 0 画到 `durationHours`。只提供 `minimum` 时，缺省上限为 `minimum + durationHours`。显式刻度范围可用于特定业务显示，完整显示 8 小时班次时使刻度范围和 `durationHours` 都覆盖 8 小时。数值模式省略 `startTime`，空字符串也会进入时间模式。`scaleLabels` 若显示钟点，按 `minorStep` 索引排列。例如 `minorStep=1` 时，08 至 16 需要 9 个条目。
 
 ```json
 {"minimum":0,"maximum":24,"majorStep":6,"minorStep":1,"startPosition":0,"intervals":[{"start":0,"duration":8,"color":"#22C55E"},{"duration":2,"color":"#EF4444"}]}
@@ -118,27 +146,28 @@ WebEngine 的 `viewerLoaded:true` 对应加载成功回调，fallback 则不等�
 
 上述片段用于离线空白演示；要显示文档，配置可解析且实际存在的来源并进行运行验证。错误：仅填 `https://...` 就将工程宣称为离线完整可用。相对路径也不自动等于工程根路径，资源路径部署规则见资源专题。
 
-## pdf 与 cad
+## PDF 阅读器与 CAD 查看器
 
-pdf 初始化优先 `filePath`，其次 source，`showToolbar` 控制翻页/缩放/打印工具栏。运行时通过 MuPDF 文档封装打开本地文件；当前缩放和 pageIndex 是内部视图状态，不是看到成员名就可以当已支持的持久化 props。运行器有渲染能力不表示设计器必须链接或打包 MuPDF。
+可移植工程将资料放在 `project.tnp` 同级目录下。例如 PDF 用 `resources/documents/shift-check.pdf`，CAD 用 `resources/cad/fixture-plate.dxf`。保存相对路径后，编译会把引用的文件装入 XDP，运行端直接从 XDP 读取。指定工程资料目录下的文件缺失、路径不合法或格式不受支持时，先查看构建诊断中定位的控件和字段。应用目录文件或本机绝对路径需要由部署环境提供。
 
-正确：同一文档只配置一个权威路径，避免 filePath 指向旧文件而 source 指向新文件。错误：只改 source 就认定覆盖了非空 filePath；或将 PDF 地址当自动下载任务。
+- `pdf` 优先读取 `filePath`，为空时读取 `source`。生成新控件时设置一个权威路径，`showToolbar=true` 提供阅读工具栏。用 `hmi_runtime_status` 核对 `pdf.loaded`、`pdf.pageCount`、从 1 起算的 `pdf.pageNumber` 和实际 `pdf.zoom`。在交互仿真中用 `hmi_runtime_operate` 的 `pdf-next`、`pdf-previous`、`pdf-zoom-in`、`pdf-zoom-out` 分别验证可见工具栏。缩放和当前页保存在运行视图中。
+- `cad` 优先读取 `source`，其次 `filePath`、`address`。文本 DXF 当前支持 LINE 和 CIRCLE，运行视图会翻转二维 y 轴并适配画面。用 `cad.loaded` 和 `cad.primitiveCount` 核对加载与数量，再用 `hmi_runtime_view` 核对实际图元。DWG、二进制 DXF、块、文字、尺寸、复杂曲线和 3D 超出当前解析能力。
 
-cad 当前是轻量 DXF 查看：文本 DXF 解析仅确认 LINE 和 CIRCLE 实体，二维 y 轴做翻转并适配视图。**不是 DWG 阅读器，也不是完整 DXF 解析器**；块、文字、尺寸、复杂曲线、3D 不可依此宣称支持。source/filePath/address 的通用来源优先级同 web，但 CAD 加载用 QFile，并非网络下载器。
-
-正确：提供包含已支持实体的实际 DXF 并验证图元。错误：给 .dwg 改扩展名 .dxf，或看到“viewerLoaded”便宣称工程 CAD 全兼容。
+PDF 与 CAD 都从本地数据加载。PDF 渲染使用配套运行端的 MuPDF 能力。
 
 ## map_view：本地 GeoJSON 矢量图
 
 `map_view` 是当前 canonical 控件，不是 `map` 别名。技能目录已补 source-derived 默认记录（明确未执行原生 exporter），缺省尺寸按当前 `WidgetDefaults` 为200×80；旧 schema 的360×240不能当权威。页面设计按实际用途明确覆盖尺寸。
 
-它使用与 CAD 同一轻量矢量查看器，读取本地 GeoJSON 的 FeatureCollection/Feature/geometry；支持 Point/MultiPoint、LineString/MultiLineString、Polygon/MultiPolygon。`source.mode` 是含点号的字面 key。相对 source 按应用目录解析，不自动以 `.tui` 所在目录或工程目录解析。资源应有明确部署归属，不能把测试机器绝对路径当可移植工程交付。
+它使用与 CAD 同一轻量矢量查看器，读取本地 GeoJSON 的 FeatureCollection、Feature 或几何对象。支持 Point、MultiPoint、LineString、MultiLineString、Polygon 和 MultiPolygon。
 
-当前轻量查看器仍硬编码图元笔刷与标记尺寸；目录保存着的 `strokeColor/strokeWidth/fillColor/fillOpacity/pointFillColor/pointStrokeColor/pointSize` 不代表实际绘制消费它们，不能承诺修改这些字段会换色/缩放点。点标记目前为6个场景单位，不是固定6屏幕像素：输入跨度很小的经纬度时，标记可能遮住其它图元。离线测试几何可用清楚标明的本地工程坐标，不把它伪装成真实地理投影。
+可移植工程将文件放在 `project.tnp` 同级目录下，例如 `resources/maps/workshop.geojson`，最大 16 MiB，也支持符合 GeoJSON 格式的 `.json` 文件。保存 `source=resources/maps/workshop.geojson` 和 `source.mode=file`，其中 `source.mode` 是含点号的字面属性名。编译将引用的资源打入 XDP，仿真和部署都从该 XDP 读取。该目录下缺失或无效的文件会在编译时报告。使用绝对路径或依赖运行程序目录的文件，需要单独负责部署。
 
-`viewerLoaded` 加 `viewerPrimitiveCount` 能佐证文件解析/图元建立，仍需检查文件格式与真实PNG；尤其 Polygon 的 `coordinates` 是环数组，例如 `[[[0,0],[100,0],[100,100],[0,0]]]`，缺一层数组仍是合法JSON，却不是有效多边形。当前解析器可能产生退化路径，图元计数不证明形状正确。
+地图绘制使用 `strokeColor/strokeWidth`、`fillColor/fillOpacity` 和 `pointFillColor/pointStrokeColor/pointSize`。线宽和点直径以逻辑像素计，缩放时点标记保持大小。Polygon 的内环保留为空洞。离线工程可使用本地平面坐标。
 
-同样，保存着 `initialZoom/minZoom/maxZoom/zoomEnabled/panEnabled` 并不证明当前运行时实现缩放或平移；当前查看器加载/resize时 fitInView，不应生成无实际行为的“放大/拖动”按钮冒充功能。它不是联网地图瓦片、定位或 GIS 全功能引擎。这些是明确的原生能力缺口，不能通过反复改技能、硬编码成功反馈或擅自新增接口抹平。
+用 `hmi_runtime_status` 查看 `map.loaded`、`map.primitiveCount`、`map.style`、`map.zoom` 和 `map.centerX/centerY`。运行截图用于核对颜色、区域轮廓和点的位置。Polygon 的 `coordinates` 是环数组，例如 `[[[0,0],[100,0],[100,100],[0,0]]]`。
+
+`initialZoom/minZoom/maxZoom` 是相对完整适配视图的倍数，1 表示适配。运行端鼠标滚轮缩放，按住左键平移，分别受 `zoomEnabled` 和 `panEnabled` 控制。交互仿真用 `map-zoom-in`、`map-zoom-out` 和 `map-pan`，平移需要地图视口内四个归一化坐标 `fromX/fromY/toX/toY`。可在 `expect.widgets[].map.zoom` 核对缩放，平移前后比较实际地图中心。该控件支持本地矢量资源和基本显示交互。
 
 ## 溯源
 

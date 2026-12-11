@@ -17,6 +17,8 @@
 
 `dataFormat` 优先于 `formatConfig.dataFormat`。未获得有效显式格式才从绑定类型/旧格式兼容信息推导。新工程直接给准确格式，不依赖不明显的回退。
 
+普通文字或需要保留前导零、标点的输入框显式设 `dataFormat:"string"`。有符号整数选实际范围对应的 `int8/int16/int32/int64`。新建控件的默认 `uint16` 仍会校验输入，即使 `inputMode:"text"` 且 `contentType:"text"`。验收有符号输入时，用至少一个带负号的值走完按钮动作并核对结果。
+
 `page_builder` 合并默认 edit 后会保留 `dataFormat:"uint16"`。需要压力/液位等小数时，须在 props 顶层同时覆盖为 real32/real64 和真实 decimalPlaces；只给 contentType=text、初值"0.72"、嵌套格式或 Lua tonumber 仍会拒绝键入小数点。先批量回读这些字段，再用真实键盘输入如0.66并经“应用”按钮核对业务读回，不把静态能画出0.72当输入成功。离线检查仅对已证实的“小数初值＋显式整数单行格式”给警告，不推断其它旧格式或自动改配置。
 
 订单号、批号、物料编码是**标识文本**，即使只允许数字，也优先明确 `dataFormat:"string"`，
@@ -88,7 +90,7 @@
 
 不能孤立套用上述片段：原始类型、可输入的小数、写后边界和读方向逆转换需协调。设置 max=1.6 却把写后 35 再送该边界会失败；不应宣称一组 minimum/maximum 自动分别使用不同单位。工业量换算的验收应包括边界值、负值（如允许）、往返误差和实际写入类型。
 
-`readDevice/writeDevice/useDiffAddress` 属于读写地址关系。即使输入文字变化，未启用有效写目的地也不说明 PLC 被修改；也不要为演示补一个生产地址。
+`readDevice/writeDevice/useDiffAddress` 属于读写地址关系。MCP 创建同地址读写的数值输入时，按[写入目标](../devices/bindings-and-value-sources.md#写入目标)中的 `edit` 契约提交。即使输入文字变化，未启用有效写目的地也不说明 PLC 被修改；也不要为演示补一个生产地址。
 
 ## 溯源
 

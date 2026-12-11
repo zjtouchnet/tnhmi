@@ -5,6 +5,7 @@
 #include "document/runtime_project.h"
 #include "runtime/runtime_page_host.h"
 #include "runtime/runtime_page_loader.h"
+#include "runtime/runtime_user_session.h"
 #include "runtime/scaled_page_widget.h"
 #include "runtime/runtime_action_dispatcher.h"
 #include "service/binding_service.h"
@@ -12,6 +13,7 @@
 #include "document/runtime_widget.h"
 #include "widget_factory/controls/control_runtime_utils.h"
 #include "widget_factory/widget_style_utils.h"
+#include "common/TreeSelectionStyle.h"
 
 #include <QApplication>
 #include <QAbstractButton>
@@ -1112,6 +1114,7 @@ public:
     explicit CBoundTabWidget(QWidget* parent = NULL)
         : QTabWidget(parent)
     {
+        setProperty("runtimeObservesUserSession", true);
     }
 
     ~CBoundTabWidget()
@@ -1179,9 +1182,34 @@ public:
         return clearHostedPages();
     }
 
+    bool closeRevokedPage(CRuntimePageHost* owner, CRuntimePageHost* child)
+    {
+        QWidget* surface = child->pageWidget();
+        const int index = indexOf(surface);
+        const QVariantList entries = configuredEntries();
+        if (index < 0 || index >= entries.size() || !surface->property("runtimeConfiguredTabSlot").toBool()
+            || !owner->hasPageAccess()) {
+            return owner->closeChildPage(child);
+        }
+        const QVariantMap entry = entries.at(index).toMap();
+        const QIcon icon = tabIcon(index);
+        const QSignalBlocker blocker(this);
+        // The configured entry owns the slot even while its page host is absent.
+        if (!replaceConfiguredPageAt(index, configuredPlaceholder(entry, icon, true), icon, tabEntryText(entry)))
+            return false;
+        setTabVisible(index, false);
+        QMetaObject::invokeMethod(this, [this] { refreshConfiguredTabAccess(); }, Qt::QueuedConnection);
+        return true;
+    }
+
 protected:
     bool event(QEvent* event)
     {
+        if (event != NULL && event->type() == RuntimeUserSession::sessionChangedEventType())
+        {
+            refreshConfiguredTabAccess();
+            return true;
+        }
         if (event != NULL && event->type() == QEvent::DynamicPropertyChange)
         {
             QDynamicPropertyChangeEvent* changeEvent =
@@ -1353,6 +1381,19 @@ private:
         return next >= 0 ? next : nextVisibleIndex(requested, false);
     }
 
+    QVariantList configuredEntries() const
+    {
+        const QVariant active = property("value");
+        return tabEntriesFromVariant(active.isValid() ? active : m_widget.prop(QStringLiteral("value")));
+    }
+
+    bool canOpenConfiguredPage(const QVariantMap& entry) const
+    {
+        const CRuntimeProject* project = CWidgetFactory::sharedProject();
+        const CRuntimePage* page = project != NULL ? project->page(tabEntryId(entry).toStdString()) : NULL;
+        return page == NULL || RuntimeUserSession::canAccessPage(*page);
+    }
+
     void startHostedPage(QWidget* page)
     {
         CRuntimePageHost* childPageHost = control_runtime_utils::runtimePageHostFromObject(page);
@@ -1515,12 +1556,42 @@ private:
         return page;
     }
 
+    QWidget* configuredPlaceholder(const QVariantMap& entry, const QIcon& icon, bool denied)
+    {
+        QWidget* page;
+        if (usesSingleHostedPage()) page = singlePagePlaceholder(entry, icon);
+        else if (usesLazyHostedPages()) page = lazyPagePlaceholder(entry, icon);
+        else {
+            page = createTabEntryPage(m_widget, entry, icon, this);
+            applyTabPageMetadata(page, entry);
+        }
+        page->setProperty("runtimeConfiguredTabSlot", true);
+        if (denied) page->setProperty("runtimeTabAccessPlaceholder", true);
+        return page;
+    }
+
+    QWidget* createConfiguredPage(const QVariantMap& entry, int index, const QIcon& icon, bool allowed)
+    {
+        if (allowed && !usesSingleHostedPage() && !usesLazyHostedPages())
+        {
+            if (QWidget* page = createHostedSubPage(entry, index))
+            {
+                page->setProperty("runtimeConfiguredTabSlot", true);
+                return page;
+            }
+        }
+        return configuredPlaceholder(entry, icon, !allowed);
+    }
+
     bool replaceConfiguredPageAt(int index, QWidget* replacement,
                                  const QIcon& icon, const QString& text)
     {
         QWidget* previous = widget(index);
+        const bool wasVisible = previous == NULL || tabIndexVisible(index);
         if (previous != NULL)
         {
+            if (previous->property("runtimeConfiguredTabSlot").toBool())
+                replacement->setProperty("runtimeConfiguredTabSlot", true);
             CRuntimePageHost* ownerPageHost = control_runtime_utils::runtimePageHostFromObject(this);
             CRuntimePageHost* childPageHost = control_runtime_utils::runtimePageHostFromObject(previous);
             if (ownerPageHost != NULL && childPageHost != NULL && childPageHost != ownerPageHost)
@@ -1537,13 +1608,53 @@ private:
                 delete previous;
             }
         }
-        insertTab(index, replacement, icon, text);
+        const int inserted = insertTab(index, replacement, icon, text);
+        setTabVisible(inserted, wasVisible);
         return true;
+    }
+
+    void refreshConfiguredTabAccess()
+    {
+        CRuntimePageHost* owner = control_runtime_utils::runtimePageHostFromObject(this);
+        if (owner == NULL || !owner->hasPageAccess()) return;
+        const QVariantList entries = configuredEntries();
+        if (entries.isEmpty()) return;
+
+        const QSignalBlocker blocker(this);
+        const int previousSelection = currentIndex();
+        for (int index = 0; index < count() && index < entries.size(); ++index)
+        {
+            QWidget* surface = widget(index);
+            if (surface == NULL || !surface->property("runtimeConfiguredTabSlot").toBool()) continue;
+            const QVariantMap entry = entries.at(index).toMap();
+            CRuntimePageHost* child = control_runtime_utils::runtimePageHostFromObject(surface);
+            const bool allowed = canOpenConfiguredPage(entry)
+                && (child == NULL || child == owner || child->hasPageAccess());
+            const bool restore = allowed && surface->property("runtimeTabAccessPlaceholder").toBool();
+            if (restore)
+            {
+                const QIcon icon = tabIcon(index);
+                QWidget* replacement = createConfiguredPage(entry, index, icon, true);
+                if (!replaceConfiguredPageAt(index, replacement, icon, tabEntryText(entry))) continue;
+                surface = replacement;
+            }
+            setTabVisible(index, allowed && tabEntryVisible(entry));
+            if (restore) startHostedPage(surface);
+        }
+
+        const int selection = selectableIndex(previousSelection);
+        if (selection >= 0)
+        {
+            setCurrentIndex(selection);
+            if (usesSingleHostedPage()) activateSingleHostedPage(selection);
+            else if (usesLazyHostedPages()) activateLazyHostedPage(selection);
+        }
+        applySelectionState(selection, true);
     }
 
     void activateSingleHostedPage(int index)
     {
-        if (m_switchingSingleHostedPage || index < 0 || index >= count()) return;
+        if (m_switchingSingleHostedPage || !tabIndexVisible(index)) return;
         const QVariant runtimeValue = property("value");
         const QVariant valueSource = runtimeValue.isValid()
             ? runtimeValue : m_widget.prop(QStringLiteral("value"));
@@ -1597,7 +1708,7 @@ private:
 
     void activateLazyHostedPage(int index)
     {
-        if (m_loadingLazyHostedPage || index < 0 || index >= count()) return;
+        if (m_loadingLazyHostedPage || !tabIndexVisible(index)) return;
 
         QWidget* current = widget(index);
         if (current == NULL
@@ -1838,20 +1949,12 @@ private:
             {
                 const QVariantMap entry = entries.at(index).toMap();
                 const QIcon entryIcon = tabEntryIcon(entry, this);
-                QWidget* page = singleHostedPage
-                    ? singlePagePlaceholder(entry, entryIcon.isNull() ? defaultIcon : entryIcon)
-                    : lazyHostedPages
-                        ? lazyPagePlaceholder(entry, entryIcon.isNull() ? defaultIcon : entryIcon)
-                        : createHostedSubPage(entry, index);
-                if (page == NULL)
-                {
-                    page = createTabEntryPage(m_widget, entry, entryIcon.isNull() ? defaultIcon : entryIcon, this);
-                    applyTabPageMetadata(page, entry);
-                }
+                const bool allowed = canOpenConfiguredPage(entry);
+                QWidget* page = createConfiguredPage(entry, index, entryIcon.isNull() ? defaultIcon : entryIcon, allowed);
                 addTab(page,
                     entryIcon.isNull() ? defaultIcon : entryIcon,
                     tabEntryText(entry));
-                tabBar()->setTabVisible(index, tabEntryVisible(entry));
+                setTabVisible(index, allowed && tabEntryVisible(entry));
 
                 if (!singleHostedPage && !lazyHostedPages) startHostedPage(page);
             }
@@ -1920,16 +2023,13 @@ private:
 
     void applySelectionState(int index, bool syncIndexProperty)
     {
-        if (index < 0 || index >= count())
-        {
-            return;
-        }
+        if (!tabIndexVisible(index)) index = -1;
 
         const QVariant runtimeValue = property("value");
         const QVariant valueSource = runtimeValue.isValid() ? runtimeValue : m_widget.prop(QStringLiteral("value"));
         const QVariantList entries = tabEntriesFromVariant(valueSource);
         QVariantMap entry;
-        if (!entries.isEmpty() && index < entries.size())
+        if (index >= 0 && index < entries.size())
         {
             entry = entries.at(index).toMap();
         }
@@ -1964,7 +2064,7 @@ private:
             }
         }
 
-        refreshHostedPage(index);
+        if (index >= 0) refreshHostedPage(index);
     }
 
     void refreshHostedPage(int index)
@@ -2830,7 +2930,7 @@ private:
     QWidget* m_titleHost;
     QVBoxLayout* m_titleLayout;
     QLabel* m_title;
-    QWidget* m_titlePage = NULL;
+    QPointer<QWidget> m_titlePage;
     QScrollArea* m_scrollArea;
     QWidget* m_rows;
     QGridLayout* m_rowLayout;
@@ -3011,6 +3111,7 @@ public:
 
         applyTextStyle(widget, m_searchEdit);
         applyTextStyle(widget, m_treeWidget);
+        m_treeWidget->setProperty("tn_base_style_sheet", m_treeWidget->styleSheet());
         const QFont applicationFont = QApplication::font();
         QFont searchFont = m_searchEdit->font();
         searchFont.setFamily(applicationFont.family());
@@ -3055,6 +3156,7 @@ public:
         const QVariant previousUpdating = property("legacyTreeUpdateInProgress");
         setProperty("legacyTreeUpdateInProgress", true);
         setProperty("showBox", m_widget.prop(QStringLiteral("showBox")).toBool());
+        setProperty("showSearchRow", m_widget.prop(QStringLiteral("showSearchRow")).toBool());
         setProperty("legacyTreeUpdateInProgress", previousUpdating);
         reload();
     }
@@ -3122,6 +3224,9 @@ private:
             ? property("backgroundColor")
             : m_widget.prop(QStringLiteral("backgroundColor"));
         const QColor background = colorFromString(backgroundValue.toString(), QColor());
+        const QString baseStyle = m_treeWidget->property("tn_base_style_sheet").toString();
+        QString treeStyle = baseStyle.isEmpty() ? QString()
+            : QStringLiteral("QTreeWidget{%1}").arg(baseStyle);
         if (background.isValid())
         {
             const QString backgroundStyle = background.alpha() == 0
@@ -3132,13 +3237,13 @@ private:
                 ? QStringLiteral("color:%1;").arg(text.name(QColor::HexArgb)) : QString();
             // reload() replaces the constructor's applyTextStyle stylesheet;
             // keep its configured foreground when applying the tree background.
-            m_treeWidget->setStyleSheet(
-                QStringLiteral("QTreeWidget{background-color:%1;%2}QTreeWidget::viewport{background-color:%1;}")
-                    .arg(backgroundStyle, textStyle));
+            treeStyle = QStringLiteral("QTreeWidget{background-color:%1;%2}QTreeWidget::viewport{background-color:%1;}")
+                .arg(backgroundStyle, textStyle);
             m_treeWidget->viewport()->setAutoFillBackground(false);
             setAttribute(Qt::WA_TranslucentBackground, background.alpha() == 0);
             setAutoFillBackground(background.alpha() != 0);
         }
+        m_treeWidget->setStyleSheet(treeStyle + TreeSelectionStyle::items());
         const QVariant nodes = property("nodes").isValid()
             ? property("nodes")
             : m_widget.prop(QStringLiteral("nodes"));
@@ -3312,6 +3417,12 @@ bool clearRuntimeTabPages(QWidget* tabWidget)
 {
     CBoundTabWidget* tab = dynamic_cast<CBoundTabWidget*>(tabWidget);
     return tab != NULL && tab->closeAllLegacyPages();
+}
+
+bool closeRevokedRuntimeTabPage(CRuntimePageHost* owner, CRuntimePageHost* child)
+{
+    auto* tab = dynamic_cast<CBoundTabWidget*>(child->tabPresentation());
+    return tab != NULL ? tab->closeRevokedPage(owner, child) : owner->closeChildPage(child);
 }
 
 QWidget* createGroupControl(const CRuntimeWidget& widget, QWidget* parent)

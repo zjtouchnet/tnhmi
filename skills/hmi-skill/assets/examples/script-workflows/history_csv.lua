@@ -1,5 +1,5 @@
--- Project common Lua module. Use the native cutil text encoding for both
--- reads and writes. No BOM is added to the exported text.
+-- Project common Lua module. History retains its native text bytes.
+-- Report exports use UTF-8 without BOM.
 local function parseCsv(text, headerOnly)
     text = string.gsub(text, '^\239\187\191', '', 1)
     local rows, row, field = {}, {}, {}
@@ -224,12 +224,22 @@ function hmiHistoryQuery(path, options)
 end
 
 -- Export exactly the supplied filtered rows, replacing a previous export.
-function hmiCsvExport(path, header, rows)
+function hmiCsvExport(path, header, rows, sourceEncoding)
     if #header == 0 then return false, 'CSV header is empty' end
     local lines = {csvLine(header, #header)}
     for _, row in ipairs(rows) do lines[#lines + 1] = csvLine(row, #header) end
+    local text = table.concat(lines)
+    if sourceEncoding == nil or sourceEncoding == 'GBK' then
+        local utf8Text = cutil:a2u(text)
+        if not utf8Text or utf8Text == '' or cutil:u2a(utf8Text) ~= text then
+            return false, 'CSV source is not GBK text: ' .. path
+        end
+        text = utf8Text
+    elseif sourceEncoding ~= 'UTF-8' then
+        return false, 'CSV source encoding must be GBK or UTF-8'
+    end
     createCsvParent(path)
-    if not cutil:writeFile(path, table.concat(lines)) then
+    if not cutil:writeFile(path, text) then
         return false, 'cannot write CSV export: ' .. path
     end
     return true

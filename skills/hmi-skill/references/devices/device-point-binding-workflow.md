@@ -6,6 +6,8 @@
 
 连接设计器时，设备选型和端点需要审核可先用 `hmi_device_add` 的 `previewOnly:true`。核对返回的驱动、型号、连接和新增或复用结果。确认配置后对同一 `operationId` 提交原参数，保存后使用返回的 `deviceId`。批量点位可先用 `hmi_external_plc_apply` 的 `previewOnly:true` 核对地址、跨度、类型、权限及冲突。修改已有点时可用 `hmi_project_review` 的设备和点位 ID 查保存的引用。`addressImpactVerified` 表示原生 Modbus 地址扫描已完成。`indexedAddressCoverage` 表示同时查了本地 HMI 位区间或驱动目录支持的控件地址范围。核对精确绑定与部分重叠，动态 Lua、索引外的地址别名和读写倍率需要结合工艺回环验证。
 
+连接设计器的 `hmi_external_plc_apply` 一次可接收同一设备的 1–256 行。先校验整张表，再把新增项按最多 64 行保存到原生批次。原 `operationId` 对应整张有序点表，按原参数重提可对账并复用已保存 ID。需要核对某次提交时，用 `batchOperations[].statusQuery` 查该原生批次。独立读回用 `hmi_project_data_query` 指定设备与所需 `pointIds`。改设备、换行、重排行或新增行属于另一张表，使用新的操作 ID。
+
 `bind-control` 先区分：绑定已登记点位时使用本页批量工具；用户只要直接地址、常量/表达式或图表系列等专属嵌套绑定时，先精确读取目标控件，沿用[绑定契约](bindings-and-value-sources.md)与 `page_builder`，不额外创建采集点。后者不是当前 `binding.set` 已支持的能力。
 
 信息完整的新建设备由 `device-plan` 内部加载精确 typed 草稿，不再额外查一次同样的默认值。只有驱动/型号/接口未知、缺必填值或 readiness 有冲突时才打开对应专题和元数据。工具拒绝不支持的结构或引用时，不换用标量 `plan/apply` 绕过保护，也不把手工改文件计为批量工具成功。

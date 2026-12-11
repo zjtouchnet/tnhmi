@@ -1,5 +1,11 @@
 # 独立管道与管网
 
+在设计器中制作三通管网，先用 `hmi_context_prepare` 查询当前页以及 `pipe` 的尺寸和属性，再用 `hmi_change_prepare` 批量创建管段。取得真实 CID 后，同批配置互反的 `pipe.connections`。布局和端点可从[四段三通示例](../../assets/examples/pipe-network-static/pages/home.tui)只读查阅。最后用设计器的管道几何结果核对接缝。
+
+水平直管的 `pipe.flow_direction: 1` 从 `start` 向 `end`（左向右），`-1` 反向。竖直直管设 `pipe.rotation.orientation: 1` 时，`start` 在上、`end` 在下，所以向上流设 `-1`。三通向右、向上分流时使用 `pipe.endpoint_flow_directions: {"west":1,"east":-1,"north_branch":-1}`。启动动画需要 `pipe.enable_flow: true` 和正流速。例如测试时设 `pipe.flow_speed: 35`，初始单独关闭 `pipe.enable_flow`。
+
+要随泵状态启停，从实际点位读回运行状态后，以字符串 `"true"` 或 `"false"` 调用 `ui:setProp(cid,"pipe.enable_flow", value)`，逐段检查返回值是否为 `1`。验收时先比较两张静止画面，再比较启动后的多张画面，最后验证停止后纹样不再移动。接缝和动态流动要分别核对。
+
 ## 类型与平面结构
 
 管网统一使用 `widgetType: "pipe"`，每段是普通页面 widget。`pipeh`、`pipev` 是禁用的旧类型：AI 不得新建、复制或继续保留，也不得写进 `props.bcg.commandKey`。旧工程遇到 `pipeh` 时迁移为 `pipe` 并设 `pipe.type: "straight"`、`pipe.rotation.orientation: 0`；遇到 `pipev` 时迁移为 `pipe` 并设 `pipe.type: "straight"`、`pipe.rotation.orientation: 1`。两者的 `pipe.rotation.angle_degrees` 初始为 `0`，同时保留原几何尺寸与能够映射的业务属性，再用设计器复核。精确机器规则见 `catalogs/controls/generation-policy.json`。

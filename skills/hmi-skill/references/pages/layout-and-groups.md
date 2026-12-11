@@ -28,13 +28,27 @@
 
 `group_id` 是 0～2147483647 的整数。整组复制时，复制出的组要分配工程页面内未占用的新组号；只复制一个组成员时清除它的组号。源码克隆辅助函数按“复制成员至少两个”保留组合，避免单成员幽灵组。
 
+在设计器的 AI 会话里，先用 `hmi_workspace_inspect` 读取本页控件的 `widgetId` 和 `groupId`。新建组合选择本页尚未占用的正整数，在同一次 `hmi_change_apply` 中为所有成员提交 `widget.setMetadata`，每项写 `metadata:{"group_id":编号}`。同一批新增的控件可以用前面的 `tempRef`。解组时将目标成员的 `metadata.group_id` 写成 0。提交后读回本页各成员的 `groupId`、CID 和位置。可视框的标题单独写 `props.text`。
+
 `locked` 是编辑保护标记；`enabled`、`visible`、`readOnly` 影响控件状态，不能用 `locked` 表示运行时权限。
+
+## 设计图层与前后顺序
+
+将控件归到原生背景层、控件层或其他层时，用 `widget.setMetadata.metadata.designLayer`，值依次为 `background`、`main`、`other`。设计器在 `.tui` 的 `props.designGroup` 保存背景层和其他层，控件层省略这个属性。`hmi_workspace_inspect` 在控件摘要中返回实际的 `designLayer`。
+
+需要调整遮挡时，先读取目标和相邻控件的 `geometry.z`。把 `widget.setGeometry` 的 `geometry.z` 与图层设置在同一批提交，只修改必要的 Z 值。较高 Z 值的控件会覆盖重叠位置上较低 Z 值的控件。保存后核对图层与 Z 值，重开页面检查遮挡，实际点击原有交互控件确认反馈。
 
 ## 页面承载控件
 
 `tab`、`ui_list`、`list_view` 可以关联已有页面，属于专用运行逻辑，不是平面控件的任意嵌套机制。`ui_list/list_view` 的 `templateUiCode` 必须指向独立存在的页面。防止模板页直接或间接引用自己；运行器有重入保护，但生成器应先检查引用环。
 
 `toolbar`、`dock` 内部项目用对应数组数据定义。工具按钮的 ID 与页面 widgetId 不同，不能用同一个位置字段替代其列表项格式。
+
+## 大页面分批与续做
+
+先保存页面骨架，再逐个保存可独立验收的区域，例如导航、设备状态、趋势、报警表。每批带新的 `operationId`，把该区域所需的 `changes` 和 `picturePlacements` 一起提交。参数只包含本批的属性覆盖，优先复用已保存的控件、点位及资源 ID。绑定和跨批引用使用回执中的真实 ID。同批的 `tempRef` 仅在本批内使用。
+
+保存后按回执中的控件 ID 定向读回所需字段，保留提交回执。输出截断时丢弃半截工具参数，缩小下一批并发出完整调用。已有提交结果待确认时，先按原 `operationId` 查回执。所有区域保存并核对后，再在最后一批设置 `completedPageIds`，并按任务要求做预览和运行验证。
 
 ## 精确修改与交付
 

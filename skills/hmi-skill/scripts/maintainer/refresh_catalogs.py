@@ -17,7 +17,17 @@ SHARED_BINDING_CAPABILITIES = (
 SHARED_BINDING_FIELD_TYPES = (("type", "string"), ("length", "integer"),
                               ("bitStart", "integer"))
 # Native mutation checks cover these process displays, including their typed bindings.
-PUBLISHED_SHARED_BINDING_WIDGET_TYPES = {"lcd", "bit_lamp", "numeric-indicator"}
+PUBLISHED_SHARED_BINDING_WIDGET_TYPES = {"lcd", "bit_lamp", "numeric-indicator", "switch-gauge"}
+PUBLISHED_OPTIONAL_CONTROL_PATHS = {
+    "bit_lamp": {"fallbackImageEnabled", "indicatorMode", "outputReverse"},
+    "grid": {"gridRecipeId", "gridRecipeSelectedOnly"},
+    "lcd": {"readExpression"},
+    "line_wait": {"min", "max", "value", "fillColor", "dimColor"},
+    "slider": {"orientation", "step", "invertedAppearance"},
+    "switch-gauge": {"write.algorithm"},
+    "time-gauge": {"durationHours", "frameWidth", "intervals", "majorStep", "maximum",
+                   "minimum", "minorStep", "scaleLabels", "startPosition", "startTime"},
+}
 
 
 def load(path):
@@ -633,6 +643,12 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
             definition["type"] = "array"
         definition["defaultValue"] = _preserve_native_translation_marker(
             definition.get("defaultValue"), native_default)
+        if definition.get("valueSchema"):
+            # Some controls support distinct typed values beyond their array default.
+            # The full schema owns those mutations, including its array alternatives.
+            definition.pop("itemSchema", None)
+            unsupported_arrays.discard(path)
+            continue
         item_schema = definition.get("itemSchema")
         if not isinstance(item_schema, dict):
             item_schema = {}
@@ -643,6 +659,12 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
                 item_schema = timeline_schema
                 definition["itemSchema"] = item_schema
                 definition["sourceLayer"] = "native-timeline-row-contract"
+        if path == "rows" and widget_type in {"ui_list", "list_view"} and not item_schema:
+            # The runtime maps matching keys to template CIDs and passes
+            # the entire row to the template's Lua context.
+            item_schema = {"type": "object", "properties": {}, "additionalProperties": True}
+            definition["itemSchema"] = item_schema
+            definition["sourceLayer"] = "native-template-list-row-contract"
         if item_schema and "type" not in item_schema:
             for item_field, item_type in array_record["itemFields"].items():
                 if item_type not in CONTROL_SCALAR_TYPES or item_field in item_schema:
@@ -681,11 +703,12 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
     non_authoritative_paths.update(dedicated_paths - native_paths)
     if widget_type in PUBLISHED_SHARED_BINDING_WIDGET_TYPES:
         non_authoritative_paths.difference_update(shared_binding_paths)
-    if widget_type == "lcd" and "readExpression" in definition_locations:
-        # The binding dialog persists this optional expression and the paired
-        # runtime evaluates it before refreshing the LCD's native reading.
-        non_authoritative_paths.discard("readExpression")
-        added_paths.append("readExpression")
+    # These fields have a verified native authoring and rendering contract.
+    # They are optional and therefore absent from the initial native defaults.
+    published_optional_paths = (PUBLISHED_OPTIONAL_CONTROL_PATHS.get(widget_type, set())
+                                & definition_locations.keys())
+    non_authoritative_paths.difference_update(published_optional_paths)
+    added_paths.extend(published_optional_paths)
     for path, location in definition_locations.items():
         list_name, index = location
         definition = schema[list_name][index]

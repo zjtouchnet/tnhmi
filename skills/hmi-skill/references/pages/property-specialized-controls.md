@@ -34,7 +34,7 @@ local actual = ui:get("record_text") -- 用实际结果更新本页反馈
 
 这是默认目录仍保留旧段式字段的兼容控件；按当前运行器的实际字段生成，不把旧默认当成完整绘制契约：
 
-- 运行时以整数读取 `min`、`max`、`value`，画出从左向右的实心进度矩形。新页显式给出三者，即使默认/authoritative目录没有列出这些键，也不能据此改用activeIndex。不要改写原始默认快照或把运行时字段伪装成默认值。
+- 用 `hmi_capability_query(widgetType="line_wait")` 查可写字段。线性进度保存整数 `min`、`max`、`value`，例如 `{"min":10,"max":110,"value":60}`。同页圆形进度单独使用 `minValue`、`maxValue`。点位绑定提供实际 `deviceId`、`segment`、`address`、`type` 和 `length`，运行反馈会更新线性条的 `value`。
 - 当前比例为 `clamp((value-min)/(max-min), 0, 1)`，不是旧资料中的value/range；非零起点可用。必须`max > min`；范围无效时仍有底色，但不绘制高亮，不代表已完成。例：10..110，值60是真正50%；低于起点只夹取画面比例，真实ui:get仍可回0而不是10。
 - 默认快照提供的`segments`、`activeIndex`未被当前绘制路径消费；它也不是自动循环的等待动画。
 - 高亮优先`highlightColor`，无效时回退`fillColor`；未完成区依次取非空`dimColor → grayColor → backgroundColor`，最终回退灰色。grayColor当前会参与底色，不能把它与未消费的segments/activeIndex一起当成无效字段。要换配色，改实际生效字段，不能只改被有效highlightColor或dimColor遮住的回退值。
@@ -52,11 +52,11 @@ local actual = ui:get("record_text") -- 用实际结果更新本页反馈
 
 - 类型名必须写成历史兼容拼写 `spliter`，不能改成 `splitter`。
 - 它是一根可拖动窄条，不是容器，也不会创建左右或上下窗格。
-- `orientation="horizontal"`（以及除 `vertical` 外的值）表示左右分隔：控件画竖线、光标水平调整，拖动时修改 `left1..left5` 与 `right1..right5` 所指同级控件的宽度和 x 位置。
-- `orientation="vertical"` 表示上下分隔：画横线、光标垂直调整，目标字段改为 `top1..top5` 与 `bottom1..bottom5`。
+- `orientation="horizontal"` 表示水平拖动。竖条调整 `left1..left5` 和 `right1..right5` 目标的宽度和 x 位置。
+- `orientation="vertical"` 表示垂直拖动。横条调整 `top1..top5` 和 `bottom1..bottom5` 目标的高度和 y 位置。
 - 每个目标值必须是该分隔条父控件下的直接子控件 ID；空值、找不到的 ID、自身 ID 会被忽略。
-- 默认快照只列到第 4 组，但运行时兼容第 5 组。若要使用 `left5/right5/top5/bottom5`，必须做设计器保存再载入与运行时拖动验证，不能只依赖默认快照。
-- 拖动只改变当前运行时几何，不等于持久修改 `.tui` 布局。
+- 设计器和原生属性均支持五组目标。先保存两侧控件并回读真实 CID，再将 CID 填入对应方向的字段。
+- 用 `hmi_runtime_operate` 的 `operation:"drag"` 在可交互仿真中拖动。分隔条起点是条中心，`toX/toY` 相对于父页面归一化到 `0..1`。核对分隔条、两侧目标的 `x/y/width/height`，确认运行时的尺寸修改与原 `.tui` 文件分别符合预期。
 
 ## `circular-progress-indicator`
 
@@ -74,15 +74,15 @@ local actual = ui:get("record_text") -- 用实际结果更新本页反馈
 - `style` 枚举：`rectangle`、`rectangleNarrowGutter`、`roundedRectangle`、`roundedRectangleNarrowGutter`、`circle`、`circleNarrowGutter`；比较不区分大小写，未知值回退矩形。
 - `drawTextLabels` 决定是否显示 `onLabel/offLabel`；`animationTimeMs` 是拨动动画时长。
 - `switch.*` 均为带点的字面键；分别控制槽、开关状态、滑块、标签和边框颜色。`visualManagerTheme=true` 允许 BCG 视觉管理器主题参与绘制。
-- 虽然默认目录将它标为无写绑定，当前运行时具有交互写入路径。仅在完整写入配置存在时才应作为输入控件：`readOnly` 会禁止交互，点击根据 `write.algorithm.type` 的 `setOn`、`setOff`、`toggle`/`toggle2` 生成 1/0，并在写失败时遵循统一写控制器策略。
-- 该差异有明确的源码层次：默认快照的 `supportsWriteBinding=false` 来自 `WidgetDefaults.cpp::supportsWriteCapability`，不是所有专用属性页的能力总表。当前 `BindingDropUtils.h::usesBitWriteBindingPageForDrop` 包含 `switch-gauge`，设计器走 `BitWriteBindingPropertyPage`，不是通用写绑定页。不要修改原始快照标志，也不要仅据该标志把用户要求的 BCG 操作开关替换成图片或普通开关。
-- 状态显示明确设置 `readOnly=true`；用户要求操作时设置 `readOnly=false`，依照位写页保存完整 `writeDevice` 和 `write.algorithm`，见 [读写绑定](../devices/bindings-and-value-sources.md)。生成本身不依赖真实 PLC；本地 LB 可以验证本地写入，真实 PLC 的写成功仍必须在目标采集链路核实。外观、`ui:set` 更新或静态预览不等于点击写入通过。
+- 操作开关设 `readOnly=false`，用 `binding.set` 保存实际写目标，方向填 `write`。同时用原生控件属性保存字面键 `"write.algorithm":{"type":"toggle","config":{}}`。即时位写可选 `setOn`、`setOff`、`toggle` 或 `toggle2`。目标路由与设计器的原生位写属性页一致。
+- 同一次点击对同一位地址只配置一个写入口。补回原生写绑定时，先定向读回该控件的 `writeDevice`、`write.algorithm` 和 `interactions.events`，移除为同一翻转临时增加的重复写动作，保留其他事件。两次翻转会使实际反馈回到原值，单凭点击回执无法发现。
+- 只读回显设 `readOnly=true`，只绑定读地址。验收时点操作开关，用读同一个点位的独立 LCD 或状态灯确认每次实际读回 0/1。本地 LB 用于验证本地写入。目标设备的写结果通过对应采集链路核实。[读写绑定](../devices/bindings-and-value-sources.md)
 
 ## `color-indicator`
 
 - 这是只读颜色状态指示器，不是 `color_button`，也不提供用户选色。
 - `style` 只有 `ellipse` 与 `rectangle`；其它值回退椭圆。`stretched` 控制 BCG 指示器拉伸，`opacity` 范围建议 0..1。
-- `fillColor`、`gradientColor`、`borderColor` 分别是主填充、渐变和边框色。
+- 要求指定配色时同时设置 `fillColor`、`gradientColor` 和 `borderColor`。三者分别影响填充、渐变、边框，未指定的字段会沿用默认。例如蓝色可使用 `{"fillColor":"#2168AA","gradientColor":"#4684B6","borderColor":"#174A80"}`。
 - `flashing=true` 且 `flashTimeMs>0` 时按该毫秒间隔在正常透明度和 0 之间切换。`flashCount=0` 表示持续闪烁；正数表示完成指定次数的亮灭循环后保持点亮。
 - 它没有独立 `value` 默认字段；若要根据 PLC 数值映射多种业务颜色，应使用动画/状态规则改变颜色字段，不能假设它自动解析状态码。
 

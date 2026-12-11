@@ -72,26 +72,27 @@ class CatalogOutputTests(unittest.TestCase):
                 self.assertTrue(expected <= {entry["requestedType"] for entry in payload["results"]})
 
     def test_property_miss_routes_to_semantics_without_inventing_a_default(self):
-        for query in ("lazyLoadPages", "unknownPharmaProperty"):
-            with self.subTest(query=query):
-                result = subprocess.run(
-                    [sys.executable, "-B", str(CATALOG), "controls", "show", "tab", "--property", query],
-                    capture_output=True, text=True, encoding="utf-8", check=False)
-                payload = json.loads(result.stdout)
-                self.assertEqual(result.returncode, 1)
-                self.assertFalse(payload["success"])
-                self.assertEqual(payload["fields"], [])
-                self.assertEqual(payload["lookupStatus"], "not-in-default-snapshot")
-                self.assertEqual(payload["supportConclusion"], "undetermined")
-                self.assertEqual(payload["nextRead"], "references/pages/property-page-containers.md")
-                self.assertTrue((SKILL / payload["nextRead"]).is_file())
-                self.assertNotIn("defaults", payload)
+        result = subprocess.run(
+            [sys.executable, "-B", str(CATALOG), "controls", "show", "tab", "--property", "unknownPharmaProperty"],
+            capture_output=True, text=True, encoding="utf-8", check=False)
+        payload = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["fields"], [])
+        self.assertEqual(payload["lookupStatus"], "not-in-default-snapshot")
+        self.assertEqual(payload["supportConclusion"], "undetermined")
+        self.assertEqual(payload["nextRead"], "references/pages/property-page-containers.md")
+        self.assertTrue((SKILL / payload["nextRead"]).is_file())
+        self.assertNotIn("defaults", payload)
+
+    def test_tab_lazy_load_is_discoverable_with_native_boolean_default(self):
         matched = subprocess.run(
-            [sys.executable, "-B", str(CATALOG), "controls", "show", "tab", "--property", "showTabBar"],
+            [sys.executable, "-B", str(CATALOG), "controls", "show", "tab", "--property", "lazyLoadPages"],
             capture_output=True, text=True, encoding="utf-8", check=False)
         payload = json.loads(matched.stdout)
         self.assertEqual(matched.returncode, 0)
         self.assertEqual(len(payload["fields"]), 1)
+        self.assertEqual(payload["fields"][0]["pathComponents"], ["props", "lazyLoadPages"])
         self.assertIs(payload["fields"][0]["default"], True)
         self.assertNotIn("lookupStatus", payload)
 

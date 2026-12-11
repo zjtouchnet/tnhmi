@@ -12,6 +12,8 @@ python scripts/authoring_context.py --tasks write-lua --lua CLuaGantUtil.getHelp
 
 不要跨包装器猜同名方法或返回值：`CLuaGantUtil.getHelp/getLinkHelp` 返回number，不是bool；`clear` 返回nil，不应写 `if not gant:clear()` 判失败。`CLuaTimelineUtil.setHelp/clear/resetToDesignerConfig` 则返回bool，`size` 返回number。0在Lua中是真值，空容器0行也是合法状态；结合绑定结果、实际行数和错误信息判断。修改后仍要核对真实控件数据与画面，不能只更新反馈标签。
 
+更新现有甘特任务时，先用 `getHelp(rows)` 读到 `CSelectHelp`，用 `rows:valueString(row, "id")` 在从 0 起算的行中定位目标。调用 `rows:setValueString(row, "progress", tostring(progress))` 后，把完整的 `rows` 传给 `gant:setHelp(rows)`。检查返回值和 `gant:lastError()`，成功后读回同一任务的进度及依赖。初始化或调整计划图时，把需要持久化的任务与依赖作为控件属性保存。
+
 ## 对象从哪里来
 
 `ui/cutil/db/ldb` 等由宿主注入；不要 `ui=...` 覆盖它们，也不手工 delete。`CIntent()`、`CSelectHelp()` 是 Lua 可构造的原生容器，不是普通 table；字段和方法按各自 owner 使用。`CLuaGridUtil` 是已存在表格控件的操作包装，不会创建 `.tui` 控件。

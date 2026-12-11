@@ -25,20 +25,33 @@
 | combo_button组合按钮 | 互动验收中，已发布 canActivate 的组合按钮使用 `action:click`、pageId 和 widgetId | 支持原生动作链。等待实际读回值满足断言，动作含延时也按业务完成结果验收 | 只读组合按钮和非互动运行不可触发；渲染、图片状态和点击回执不能代替对业务结果的断言 |
 | checkbox/radiobutton/原生开关 | click；前后状态各核对一次 | checked或原生value；按控件实际发布字段 | 不填selectedCellText/currentRow；切换不是幂等set，不确定时不再点击 |
 | edit普通输入 | `action:input`，text；普通输入按需 replace/commit。已发布 numericSoftKeyboard 的数值输入使用 replace:true 和 commit:true | readOnly、echoMode、textLength；非敏感输入可核对合成值的 textSha256。数值绑定通过独立读回控件检查实际点位值 | 原生软键盘按绑定的整数或浮点规则提交；动作回执只证明操作，范围限制和写入结果要读回断言 |
-| 专用mult_edit | 创建/修改仍用原生mult_edit；真实input仅在本轮artifact scope明确开放时提交 | 只读字段按实际QPlainTextEdit状态；不假定有echoMode/acceptableInput或与edit相同的字段 | 能观察不等于能输入；control_not_allowed保留未验，不换普通edit、不改scope或调用setter冒充键盘 |
+| 多行输入 mult_edit | 原生状态 `canInput:true` 时使用 `hmi_runtime_input`。替换多行文本时在各行之间使用 LF。追加新行用 `editOperation:"appendLine"` 和正文。清空用 `editOperation:"clear"`，省略 `text`。用 `commit:true` 结束焦点 | 用 `lineCount`、`textLength` 和 UTF-8 `textSha256` 核对实际内容。用业务控件的实际反馈验证 `valueChanged` 和 `focusOut` | 使用 `editOperation` 时省略 `replace`。这些字段也适用于批量 input 步骤 |
+| 代码编辑器 `sci_edit` | 原生状态 `canInput:true` 时用 `hmi_runtime_input`，按保存的类型识别多行。只读区可观察，不接收输入 | 用 `lineCount`、`textLength` 和 UTF-8 `textSha256` 比对实际文档，程序恢复后再次观察同样字段 | 输入遵循原生缩进选项，编辑器内容不会执行。折行不改变逻辑行数 |
 | 密码输入 | input，纯测试数据 | 实际echoMode、字符长度、真实PNG | 不读明文，不向text断言密码，不把演示反馈当认证 |
 | 单选combobox | `action:operate,operation:choose,index`，0基实际项索引 | currentIndex及value（稳定项ID/实际原生值） | 不用click替代choose；不把显示文字当ID，不填selectedCellText |
+| 可编辑单选 combobox | `canInput:true` 时使用 `hmi_runtime_input`，提交 `replace:true`、`commit:true` 和合成文字 | 用 `text`、`currentIndex`、`value`、`optionCount` 核对有无命中、实际 ID 及选项数量 | suggest 对未知文字恢复上次选项，custom 可提交自由文字。两种都不向选项表增加新行 |
 | 单选listbox | operate/choose，0基index | currentRow及value | currentRow是可见行位置，不是持久记录身份；不填selectedCellText |
-| 可编辑/多选选择器 | 只使用本轮原生scope/schema实际允许的操作 | 原生返回的值和所选集合 | 不能从单选choose推导出可编辑/多选全部已支持；缺操作时记录缺口 |
+| 多选 listbox | `operate/choose` 配合实际 0 基行索引切换一项 | `selectedRows` 和 `checkedRows` 是按显示顺序排列的行号。`value` 是选中的稳定 ID 集合，`currentRow` 独立 | 空数组表示未勾选。列表最多 128 行时返回完整的行号断言字段。只读列表可观察实际值，控件拒绝切换 |
+| 模板列表 ui_list、list_view | operate/list-next-page 或 list-previous-page | listPage.pageNumber、listPage.rowIndices | 操作控件自带箭头。页码从 1 开始，当页行索引从 0 开始。 |
+| breadcrumb 路径选择 | operate/choose，nodeId 为已启用的祖先项 ID | 实际 value、currentNodeId、visibleNodeIds | 读取 breadcrumbItems 确认可点项。点击祖先后检查后代从可见路径消失，页面仍为原页。 |
+| 多选 combobox | `operate/choose` 和实际 0 基行索引，单次点击切换该项 | 以运行时 `value` 的 ID 数组核对选择增减和清空 | 多选框的行编辑器用于显示。验收以原生弹出列表和已选 ID 集合为准 |
 | tree选中 | operate/choose，稳定nodeId | currentNodeId | 不用数组下标代nodeId；不填currentIndex/currentRow/textLength/value，保存字段不等于运行观察 |
 | tree展开/折叠 | operate/expand或collapse，nodeId | 原生状态、可见节点及必要PNG | 只操作真实可见/启用节点，不强设展开属性 |
 | tree搜索 | schema明确支持时operate/tree-search，显式text；空串清空 | treeSearchText、visibleNodeIds、treeNodeCount | 无匹配是visibleNodeIds:[]；不是currentRow:0，过滤不应删节点 |
 | tree勾选 | schema明确支持时operate/toggle-check，nodeId | checkedNodeIds；完整集合需未截断 | 文件夹可在checkedNodeIds中；Lua叶集合是另一结果，不能混用 |
 | grid选择 | operate/cell，显式0基逻辑row/column | currentRow/currentColumn/selectedCellText，实际rowCount/columnCount | 不能只给期望行；排序后可见位置不等于记录身份 |
 | grid普通文字编辑 | operate/edit-cell，row/column及非空text | 实际单元格内容、模型数据与保存结果 | 只覆盖已开放的普通文字委托；不推广到配方专用代理/任意系统窗口 |
-| slider | operate/drag，控件内归一化toX/toY | value或需求确定的valueMin/valueMax | 从真实滑块出发；不能直接setProp当拖动，不人为扩大容差 |
+| 报警列表 event_view | 使用 `event-view-select` 和实际 `recordId`。`event-view-acknowledge` 需要同一已选记录和明确的 `decision`。单行列表用 `event-view-next`、`event-view-previous` 点击自带箭头 | 核对 `eventView.selectedRecordId` 和显示记录。取消保留事件，确认后再核对活动标志及真实确认记录 | 运行时记录 ID 来自 `eventView.records`。确认某条记录前核对选择，相同文本或行号不能替代 ID |
+| 事件中心 | 从事件视图用 `event-center-open` 打开，切换当前或历史标签，按实际分类筛选和选中记录 | 用 `eventCenter` 断言标签、分类、行和详情。历史标签的确认按钮禁用，也可读到恢复和确认状态 | 给 `hmi_runtime_view` 传同一事件视图的 `eventCenterWidgetId` 拍摄真实事件中心窗口 |
+| slider | `operate/drag`，控件内归一化 `toX`/`toY` | 原生 `value`、只读状态及独立绑定回显 | 从真实滑块出发。可写滑块在松开后核对目标点，锁定滑块的拖动应保持值和回显。配置 `step` 后拖动值仍可落在相邻整数 |
 | knob | operate/drag，fromX/fromY和toX/toY | 原生value及合理范围 | 起点决定拖动，不从slider假设旋钮坐标；不是目标绝对值赋值 |
+| spliter 分隔条 | operate/drag，控件中心到父页内的归一化终点，必须同时提交 `toX` 和 `toY` | 分隔条和已绑定两侧控件的 `x/y/width/height` | 拖动只作用于已配置轴。检查另一轴及无关控件的位置与大小，保存的源布局保持原值 |
 | 页面导航 | 点击真实导航按钮 | expect.pageId为实际目标；返回也点击真实入口 | 不强制切页代替导航；replace后旧页对象不能再作结果来源 |
+
+分隔条的精确几何断言按运行端父页的逻辑像素计算。水平拖动的起点为 `x + floor((width - 1) / 2)`，终点为 `round(toX * (父页宽度 - 1))`，终点减起点得到有符号距离 `delta`。垂直拖动用 `y`、`height`、`toY` 和父页高度计算。
+
+- 左右分隔按 `左窗格.width += delta`、`右窗格.x += delta`、`右窗格.width -= delta` 核对。例如分隔条 `x=400、width=12`，父页宽 `1920`，`toX=0.242314` 对应 `465`，起点为 `405`，右移 `60`。左右窗格原宽都是 `280`，拖动后分别为 `340` 和 `220`。
+- 上下分隔按 `上窗格.height += delta`、`下窗格.y += delta`、`下窗格.height -= delta` 核对。例如向下拖 `45`，上下窗格原高度都是 `125`，拖动后分别为 `170` 和 `80`。下窗格原 `y=637`，拖动后为 `682`，远端下边沿仍为 `762`。在同一个 `expect.widgets` 里断言下窗格的 `y` 和 `height`，避免沿用原高度。
 
 当前树不发布currentRow/currentColumn/currentIndex/rowCount/columnCount/selectedCellText。页面容器、仪表或其它控件没有统一value类型：按实际观察保留字符串/数字/数组类型，不把`"35"`强行断言为35。字段未出现不能当false/0/空集合。
 

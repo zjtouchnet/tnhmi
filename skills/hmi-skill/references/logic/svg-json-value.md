@@ -1,6 +1,6 @@
 # SVG 图表与 SmartArt 的统一表格数据
 
-先按[图片和图表数据绑定规范](../pages/picture-data-binding.md)核实已登记 SVG 的可编辑能力，并选择 `value` 或 `json-value`。自绘动态图源稿应保留绘图声明，经图库管理流程检验入库字节。AI 上传会清理 `<metadata>`。
+先按[图片和图表数据绑定规范](../pages/picture-data-binding.md)核实已登记 SVG 的可编辑能力，并选择 `value` 或 `json-value`。自绘动态图入库后，用 AI 导入回执的 `svgDataModes` 核实保留的声明。
 
 在图片属性中打开图示数据窗口，直接编辑表格单元格。允许按图表规则增删数据行，双击系列表头可修改系列名。设计器保存和运行端 Lua 共用同一种数据结构。通过 SVG 的数据声明确定列的含义。修改同类图表时可以沿用同一段 Lua，只需换控件 ID 或表格内容。
 
@@ -15,7 +15,7 @@
 local json = [=[{"columns":["label","产量"],"rows":[["一月",12],["二月",18]]}]=]
 assert(ui:setJsonValue("pic1", json))
 
-local data = CSelectHelp:new_local()
+local data = CSelectHelp()
 data:addFieldMult("label,产量")
 data:addStringLine2("一月", "12")
 data:addStringLine2("二月", "18")
@@ -24,7 +24,7 @@ assert(ui:setHelpValue("pic1", data))
 
 两种调用均返回布尔值。图表的数值列也能读取 `CSelectHelp` 中的数字字符串。无效数据、找不到的控件和不支持更新的图片返回 `false`，并保留当前显示。运行时调用只更新当前图片实例。要保存工程默认数据，在设计器的图示数据窗口编辑并保存。
 
-需要 AI 从多个已登记点位填充分类/系列表时，可用 [`refresh-picture-table` 脚本模板](../project/lua-tasks.md#lua-任务模板生成代码不代替运行验收)。先查安装版的 Lua 发布能力。若运行器有方法但设计器保存拒绝该方法，按[动态 SVG 创作和交付](../pages/dynamic-svg-authoring.md#自绘-svg-要保留真正的绘制契约)记录实际缺口。
+需要 AI 从多个已登记点位填充分类/系列表时，可用 [`refresh-picture-table` 脚本模板](../project/lua-tasks.md#lua-任务模板生成代码不代替运行验收)。用 `hmi_lua_query` 的 `api` 模式按 `owner:"CUILuaUtil"` 查询确切方法 `setJsonValue` 或 `setHelpValue`。修改已有页面脚本时，用 `hmi_script_read` 后提交唯一匹配的 `oldText/newText` 编辑。运行后核对返回值和绘制结果。
 
 | 图示 | 列 |
 | --- | --- |

@@ -12,17 +12,19 @@
 | 图表多列、多个点位、节点图 | 选支持「图示数据」的已登记 SVG 图表或 SmartArt，使用 `json-value` 表格。 |
 | 连续采样的趋势、历史查询 | 用[原生 chart](property-charts-gauges.md)及确切变体。按变体选择实时采样或历史数据。 |
 
-先用本轮 `hmi_picture_query` 或[文件模式原生查询](picture-search-file-mode.md)确认实际资源，保留原始短名、完整 preset 和已登记状态。动态能力由系统图库 SVG 声明、设计器的对应编辑入口或已验真的同模板运行行为确认。查询回执的通用 `parameters:[]` 仍可能对应能够编辑「图示数据」的图表。目录、标题、预览和文件名只用于选候选。
+先用本轮 `hmi_picture_query` 或[文件模式原生查询](picture-search-file-mode.md)确认实际资源，保留原始短名、完整 preset 和已登记状态。连接设计器时，用 `hmi_picture_details` 查选中的 SVG，将候选的 `sourceLibrary` 或 `previewRequest.library` 原值作为 `library`。也可用 `hmi_picture_query` 传 `includeSvgData:true` 和 1–4 个确切 `shortFileNames`。按 `svgDataModes` 选择入口，图表的实际渲染器和默认列名在 `svgDataContract["json-value"]`。`svgDataContract.status` 为 `read` 才能据此判断声明。普通关键字查询和独立文件查询只用图库目录信息择图，通用 `parameters:[]` 不能判断 SVG 是否有图示数据。
 
 AI 自创动态 SVG 时按[创作与交付流程](dynamic-svg-authoring.md)自主判断该用单个当前值还是一份表格。单系列趋势可能仍是一份多行表。两套数据结构分别核实，普通静态图按常规选图和入库。
 
 ## 直接设 value、点位绑定和运行控制
 
-1. 设置工程初值时改 `.tui` 的 `props.value`。连接模式使用当前工具 schema 中的 `properties.value`，例如 `widget.setProperties`。用 `picturePlacements` 放整组时，若工具发布 `stateValue`，可用组内实际值选择初始帧，保留全部状态。单张 SVG 的连续读数用控件初值或该实例参数。
+1. 设置工程初值时改 `.tui` 的 `props.value`。连接模式使用当前工具 schema 中的 `properties.value`，例如 `widget.setProperties`。用 `picturePlacements` 放整组时，若工具发布 `stateValue`，可用组内实际值选择初始帧，保留全部状态。单张 SVG 的连续读数用控件初值或该实例参数。系统图库详情的 `svgDataContract.value.range` 按原图声明返回 `[下限,上限]`。按该量程选择本地点位和测试值，字段缺失时以实图刻度或原生参数定义核对。
 2. 多态的根 `value` 是匹配值，每项 `imageStates[].value` 是已登记的对应值，内部 `pic_options.state` 依图库预设。按工艺点表确认含义和类型。普通 `picture` 未命中时先看显式 `fallbackImageSource`，再看默认项和首个可用项。位灯等专属控件按各自契约。当回退图可能被看作正常反馈时，按需求另显示数据质量。
 3. 单张 `picture` / `svg` 有有效实例主值时，且 SVG 声明了 `value`，主值可以驱动图内绘制。内部实例覆写在图片状态的 `pic_options.svgParameters` 或原生保存的根 `pic_options`。未绑定且未保存实例 `value` 的初始零可能视为未设。需要初始读数确切为零时，保存明确的 SVG 实例值或配置有效读绑定，并验证实际图面。
 4. 运行中使用 `ui:set(cid, tostring(value))`，检查返回值，再用 `ui:get(cid)` 核对主值。CID 用宿主保存回执。先以两个有效值检查针、液位、读数或实际帧有变化。设备读绑定或动画的后续刷新可能覆盖手动设值，按需求明确谁持有显示值。
-5. 状态图绑定设备反馈点时，读取实际运行、停止或故障状态。已登记的外部点位用 `hmi_external_plc_bind` 传实际点位 ID，方向为读。需要同批放图和绑点时，用 `binding.set` 的 `tempRef` 引用该图，按实际 schema 写入确定的设备、段、地址、类型、长度等。核对绑定目标是 `value` 和工程单位。运行命令与反馈独立配置。手工设图只更新显示，设备状态以采集回读为准。详见[点位绑定工作流](../devices/device-point-binding-workflow.md)。
+5. 状态图绑定设备反馈点时，读取实际运行、停止或故障状态。已登记的外部点位用 `hmi_external_plc_bind` 传实际点位 ID，方向为读。本地设备 `"0"` 优先复制新增点位回执的 `readBinding`，也可从 `hmi_project_data_query` 的 `device_points` 取得实际段、偏移、类型和长度。在 `hmi_change_apply` 中提交读方向的 `binding.set`。同批放图时以 `tempRef` 标识新图，已存控件使用实际 `widgetId`。通过 `hmi_workspace_inspect` 读回目标的 `readDevice`。图片读绑定驱动 `value`，运行命令与反馈独立配置。验收回退图时，用一个未登记为图片状态的测试值，并把该值纳入本地模拟范围。详见[点位绑定工作流](../devices/device-point-binding-workflow.md)。
+
+图库回执推荐 `widgetType:"container"` 时，保留这个原生控件类型并复制整项 `placementSelection`，再用同一 `tempRef` 绑定液位。该原生控件用 `value / maximum` 计算液位高度。百分比点位使用 `maximum:100`，图内 0–1 参数由原生容器换算。容器的图片状态值只用于识别图库素材，液位初值和运行点位使用控件的工程量。
 
 以下是已选两态图的初值差量，保留原生字符串类型及完整预设。单图连续值按当前 schema 和模板尺度填写，例如经过核实的 0–1 行程可设 `0.37`。
 
@@ -44,7 +46,7 @@ SVG 根节点只放一个直接子节点 `<metadata id="tn-config">`。内容为
 
 公开参数定义保持稳定。设计器保存在实例的 `svgParameters`、`svgEnabled`，沿用原生位置和类型。已核实的模板可能依靠现有节点角色或 `tn-gauge-internal` 的 `tn-gauge-bindings-v1` 执行绘制。要产生实际变化，复制模板的绘制节点、角色和白名单操作，验证 XML、参数、节点映射与缺值。只写 `tn-config` 不会让新图自己响应。
 
-**自绘动态素材的入库限制**。当前 AI SVG 上传归一化删除 `<metadata>`，包括 `tn-config`、`tn-gauge-internal` 和 `tn-json-binding`，即使根的 `json-value` 还在。这个限制同样适用于 `hmi_picture_place.authoredSvg`。需要动态时，优先复用图库中已登记的模板。必须新增时，交付原 SVG、参数与内部绘制说明、默认表、测试数据，由有权限的图库管理入口导入可写库，回读确认声明和运行效果。可通过 AI 上传新静态图或用独立 `stateGroups` 登记多张静态帧，再绑定外层状态值。交付新图时提供语义名称、用途、状态对照、惯用搜索词及来源。
+自绘动态素材通过 `hmi_resource_import` 的 `pictures[].svgContent` 入用户图库，也可用 `hmi_picture_place.authoredSvg` 导入后放置。上传保留通过原生解析的直接子级 `tn-config`、`tn-gauge-internal` 和 `tn-json-binding`，清理其他元数据。图表的 `tn-json-binding` 使用版本 1、`tableFormat:"tn-svg-table.v1"`、原生渲染器，并提供合法默认表。用 `resources[].svgDataModes` 核实入库模式，用原生点位或 Lua 改变两组实际输入，核实绘图效果。普通静态图无需数据声明，离散多帧图使用完整 `stateGroups`。
 
 ## SVG 图表多列数据和原生 chart
 

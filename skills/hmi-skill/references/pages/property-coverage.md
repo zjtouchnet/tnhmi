@@ -26,14 +26,14 @@
 | `container` | [图片](pictures.md) | 专题路由；液位图形不是通用页面容器 |
 | `date` | [时间](property-time-resources.md) | 专属部分；设备日期编码另需校验 |
 | `digital-clock` | [时间](property-time-resources.md) | 专属部分；格式全枚举未逐项说明 |
-| `dock` | [导航](property-navigation-editor.md) | 实现限制；部分已保存选项未被运行器消费 |
+| `dock` | [导航](property-navigation-editor.md) | 专属部分；水平图标布局、四边距、悬停标题与按权限过滤的选择 |
 | `edit` | [输入](property-input.md) | 专属部分；表达式/类型/范围组合需验证 |
 | `ellipse` | [基础图形](property-primitives.md) | 专属部分；全部旋转和动态样式组合未逐项实测 |
 | `event_timeline` | [数据控件](controls-data.md) | 专题路由；时间轴专属字段需进一步语义化 |
 | `event_view` | [数据控件](controls-data.md) | 专题路由；报警视图列和过滤需业务配置 |
 | `function_key` | [按钮](property-buttons-state.md) | 专题路由；系统命令见logic/functions |
 | `inference` | [推理与视频](property-inference-video.md) | 专属部分；Windows图片输入/不支持反馈经隔离原生验证；真实模型、结果映射与目标平台推理未验证 |
-| `map_view` | [时间与资源](property-time-resources.md) | 专属部分；本地GeoJSON来源契约与源代码默认；未执行原生默认导出和目标平台地图实测 |
+| `map_view` | [时间与资源](property-time-resources.md) | 本地 GeoJSON、配色、点标记、缩放和平移，原生默认从源码取得 |
 | `gant` | [数据控件](controls-data.md) | 专题路由；区间、单元宽及编辑行为未穷尽 |
 | `grid` | [表格](property-grid.md) | 专属部分；所有代理/虚拟表/导出未全测 |
 | `group` | [布局](layout-and-groups.md) | 专题路由；可视分组框而非控件父子树 |
@@ -68,7 +68,7 @@
 | `state_timeline` | [数据控件](controls-data.md) | 专题路由；状态区间和时间编码需补充 |
 | `svg` | [SVG](property-svg-state-media.md) | 专属部分；不是浏览器脚本执行器 |
 | `switch` | [图片状态](property-svg-state-media.md) | 专属部分；二态外观，不等于设备写成功 |
-| `switch-gauge` | [专用控件](property-specialized-controls.md) | 实现限制；状态、样式和交互写入已说明，但目录写能力标志与运行时存在差异 |
+| `switch-gauge` | [专用控件](property-specialized-controls.md) | 专属部分；开关样式、只读回显、位写目的地和即时写入算法，目标设备反馈需实测 |
 | `sync_plc` | [交互](../logic/interactions.md) | 专题路由；传送任务实际配置与设备需验证 |
 | `tab` | [页面容器](property-page-containers.md) | 专属部分；单活动页销毁影响已解释 |
 | `thermo` | [数值指示](property-numeric-indicators.md) | 专属部分；阈值仅视觉，不自动产生报警记录 |

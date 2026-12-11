@@ -41,6 +41,8 @@ useDiffAddress=true 表示显式写不同地址；false 时相关控件可复用
 
 注意同名字段的位置：部分控件目录（如listbox）还列出`props.useDiffAddress`，不能据这个顶层开关就假定`props.writeDevice.useDiffAddress`已经存在。实际通用写入助手会检查writeDevice内层标记，并在允许复用时考虑读地址。需要显式写不同地址时保存完整一致的writeDevice，按该控件的原生格式同步相关开关；读地址为空的个例可能仍能写入，不等于两个位置可任意互换。不要只因默认快照未列某个可选内层字段就删除已有合法地址信息。
 
+通过 MCP 新增数值输入控件 `edit` 时，先查 `hmi_capability_query` 的公开属性。同一地址读写时，在 `widget.add.properties` 提交完整的 `readDevice` 和 `writeDevice`，两者使用相同的 `deviceId/segment/address/type/length`，并分别设 `enabled:true`。当前数值输入契约的 `writeDevice` 只填写其公开地址字段，省略上面保存示例里的内层 `useDiffAddress`。已有控件绑定登记点位时，优先使用 `hmi_external_plc_bind`。
+
 同地址的单选listbox可同时启用readDevice和writeDevice，两个地址载荷保持相同的deviceId/segment/address/type/length，并按其原生格式保存一致的useDiffAddress=false；不把“同地址”误配成关闭读取或禁止用户写入。另一控件/脚本真实写入后，由正常绑定读取刷新显示，不重复触发该列表的用户选择动作。最近控件写失败标志和读取质量分开判断，详见[选择控件的读写与回滚语义](../pages/property-selection-and-color.md)。本机LOCAL/UINT16证据不能推定所有协议、数据类型和异步乱序分支已通过。
 
 ## 通用 ValueSource
@@ -70,6 +72,8 @@ useDiffAddress=true 表示显式写不同地址；false 时相关控件可复用
 ## 本地地址和引用变化
 
 本地 deviceId 固定 `"0"`。LB 是位，LW/RW 是字；数值输入应配 UINT16/REAL32 等真实数据类型，不能把系统变量名称塞入 LW 数字地址。系统变量通过 LSYSVAR/专用 ValueSource，配方通过 RECIPE/配方契约。
+
+用 `hmi_local_plc_apply` 保存点位后，将返回的 `points[].readBinding` 原样复制到 `readDevice` 或读方向的 `binding.set.binding`。例如点位列表显示 `LW47`，原生读绑定包含 `segment:"LW"`、`address:"47"` 和实际类型、长度。Lua 使用同一条回执的 `pointId`。
 
 ### 系统变量的直接读绑定
 

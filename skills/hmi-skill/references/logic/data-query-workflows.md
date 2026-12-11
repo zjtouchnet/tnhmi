@@ -1,6 +1,6 @@
 # Redis、实时数据、工艺历史与中心查询
 
-**站点**和**工位**在采集业务中指同一个对象。旧脚本的 `site`、`site_id` 或 `siteId` 通常表示采集站点号 `dc_loc_id`。例如旧工单查询按 `plan_wo.site_id = dc_loc.dc_loc_id` 关联。HMI 工程站点号取 `.tnp.settings.site.dc_loc_id`，调用中心和构造 Redis 键时传实际站点号。
+**站点**和**工位**在采集业务中指同一个对象。HMI 工程站点号取 `.tnp.settings.site.dc_loc_id`，调用中心和构造 Redis 键时传实际站点号。业务表中的字段和关联按当前数据源核对。
 
 工程点位 ID、中心 `var_id` 和设备 `eqpt_id` 分别从各自的配置或服务取得。控件文案按现场习惯用「站点」或「工位」，SQL 和脚本沿用实际表字段和接口参数名。若同一个流程涉及设备下工位 `station_id`，先核对它与采集站点号的映射。
 
@@ -11,7 +11,7 @@
 | 中心实时点值或设备状态 | 全局 `db:execCmd` 调用已部署的中心脚本 |
 | 中心工艺测量历史 | 中心 `tsdb_query_tech` 的 `query_his_data` |
 | 当前 HMI 自己采样保存的历史 | [原生采集历史](history.md)和 `system.history.collected_data` |
-| MES 工单、报工、批次履历 | 工程已启用 TouchNet（ICE）并配置实际中心地址和端口时，按[中心 MES 接入规则](database-actions.md)查表和访问业务数据 |
+| 中心 MES 业务数据 | 工程已启用 TouchNet（ICE）并配置实际中心地址和端口时，按[中心 MES 接入规则](database-actions.md)查表和访问业务数据 |
 | HMI 本地用户、登录与权限 | [运行端本地 SQLite 与原生认证](security.md) |
 
 ## 当前工程的实时数据

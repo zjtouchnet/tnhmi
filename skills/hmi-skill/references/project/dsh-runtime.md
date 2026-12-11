@@ -6,6 +6,8 @@
 
 按用户要求选择证据层级，不为普通文字修改自动运行整个工程。
 
+在设计器的工程会话中，启动、恢复检查点、读状态、运行截图和停止工具可以直接调用。收到“跑一下看看”或“给我仿真截图”这样的实际运行请求时，使用 `hmi_run_project` 启动后取运行状态或窗口截图。静态布局检查使用 `hmi_ui_preview`。需要原生点击、输入或批量验收时，再用 `hmi_tool_scope` 切换到 `runtime`。启动失败时，按实际的构建或启动回执汇报结果。
+
 绑定 LCD 等数值控件时，运行端返回 `quality`（0 为无效，1 为不确定，2 为良好）。无有效采样时保留质量信息并省略 `value`。验证真实零值可同时断言 `quality: 2` 和 `value: 0`。纯监视页面可用预期的有效读数签收。交互页面需实际操作目标按钮或输入控件，并断言计数、文本或选项等发生预期变化。单查标题只证明标题存在。
 
 构造操作/断言前先按[控件操作矩阵](../verification/runtime-operation-matrix.md)选目标类型；只用本轮schema与状态实际发布的字段，不把grid断言套到树/列表。已有成功步骤不为补齐例子重复派发。
@@ -14,17 +16,27 @@
 |---|---|---|
 | 页面布局、配色、资源 | `hmi_ui_preview({"pageId":"home"})` | 设计器静态 PNG，不能证明脚本、按钮或 PLC |
 | 编译当前会话工程 | `hmi_project_build` | 按实际 schema 准备并执行；取得独立 XDP、SHA 和 `runtimeBuildId`，未启动运行端 |
-| 运行刚才构建 | `hmi_run_project({"buildId":"实际返回的ID"})` | 独立 tn_app 可见仿真窗口和实际载入状态 |
+| 构建并启动当前工程 | `hmi_run_project({"operationId":"本次操作ID"})` | 当前已保存版本的独立构建和实际仿真状态 |
+| 启动已核验的构建 | `hmi_run_project({"buildId":"实际返回的ID"})` | 独立 tn_app 可见仿真窗口和实际载入状态 |
+| 恢复已停止的仿真 | `hmi_run_project({"buildId":"实际返回的ID","stateMode":"resume"})` | 新进程复用同一工程的有效检查点 |
 | 查看实际画面 | `hmi_runtime_view({})` | 原生运行窗口 PNG + 页码、错误、PID、构建 SHA；模型应实际读图 |
 | 真实按钮和导航 | `hmi_runtime_click` | 按当前 runId/pageId/widgetId 发送原生控件事件；页面切换必须经过真实导航按钮 |
 | 虚构输入和掩码 | `hmi_runtime_input` | 原生输入事件；输入框实际 echoMode/字符长度和运行图，不读取或回显密码明文 |
 | 选择、表格和拖动 | `hmi_runtime_operate` | 真实下拉弹出项、树节点、列表行、表格单元格/普通文字编辑、滑块/旋钮拖动；不直接设值 |
 | 批量自动验收 | `hmi_runtime_verify` | 1–8 个有明确预期的 click/input/operate/check 步骤；失败或结果不确定立即停止 |
-
-如果实际点击触发的 Lua 回调抛错，`hmi_runtime_click` 返回 `action.outcome:"failed"` 和 `action.luaCallbackError`。其中含操作 ID、页面、控件、事件、回调名、可解析的行号和精简错误。`hmi_runtime_status` 的 `state.lastLuaCallbackError` 用相同操作 ID 关联最近一次点击。按回执只修改对应 Lua，保存后重新编译并用新运行实例复测。批量验收会在这个失败步骤停止，保留该诊断给模型。
 | 查看状态或结束 | `hmi_runtime_status({})` / `hmi_stop_project({})` | 仅本会话、插件自己启动的实例 |
 
-先 `hmi_context` 确认当前工程，只用本轮真实发布的工具。将完成回执的 `runtimeBuildId` 原样传入 `hmi_run_project.buildId`，保留原生 `sourceRevision` 和 artifact SHA。没有运行回执时不声称运行成功，不猜 ID，不传任意宿主 XDP。
+分页模板列表使用 `hmi_runtime_operate` 的 `list-next-page` 和 `list-previous-page`，目标为 `ui_list` 或 `list_view` 的实际 CID。它们点击控件自带的箭头。用 `state.widgets[].listPage` 核对实际分页和箭头状态。页码从 1 开始，空列表为 0，`rowIndices` 是当页已实例化的零基行号。验证下一页可以同时断言 `expect.widgets:[{"widgetId":"ul1","listPage":{"pageNumber":2,"rowIndices":[3,4]}}]`，其中 CID 和行号以当前工程为准。同样可用 `hmi_runtime_verify` 的 `operate` 步骤批验。箭头隐藏或禁用时，工具拒绝派发。先核对 `pagerVisible`、`nextEnabled` 或 `previousEnabled`。
+
+面包屑 breadcrumb 使用 `operate/choose` 和 `nodeId` 直接点击控件上已启用的祖先项，目标 CID 为面包屑控件。先从 `breadcrumbItems` 取得实际可点项，再用 `value` 和 `visibleNodeIds` 核对点击后的路径。复杂路径可能截断观察项，`breadcrumbItemsTruncated:true` 时不要使用返回的部分项断言完整路径。
+
+在 `hmi_runtime_verify` 中，每个 `choose` 步骤本身都必须带目标。树和面包屑使用该步骤的 `nodeId`，组合框和单选列表使用该步骤的零基 `index`。例如选中面包屑祖先 `line_a` 的步骤是 `{"action":"operate","pageId":"home","widgetId":"bc1","operation":"choose","nodeId":"line_a","expect":{"widgets":[{"widgetId":"bc1","value":"line_a","visibleNodeIds":["plant","line_a"]}]}}`。
+
+如果实际点击触发的 Lua 回调抛错，`hmi_runtime_click` 返回 `action.outcome:"failed"` 和 `action.luaCallbackError`。其中含操作 ID、页面、控件、事件、回调名、可解析的行号和精简错误。`hmi_runtime_status` 的 `state.lastLuaCallbackError` 用相同操作 ID 关联最近一次点击。按回执只修改对应 Lua，保存后重新编译并用新运行实例复测。批量验收会在这个失败步骤停止，保留该诊断给模型。
+
+点击回执只列出操作目标和 `expect.widgets` 选中的控件。需要读回被按钮更新的时间线、表格或其他控件内容时，把该控件的 `{"widgetId":"实际控件ID"}` 一并放入 `expect.widgets`，并检查回执里的实际状态。需要的明细未随回执返回时，在下一次操作前调用 `hmi_runtime_status` 读取。
+
+先 `hmi_context` 确认当前工程。调用 `hmi_run_project` 时只传一个标识。用 `operationId` 构建并启动当前已保存工程，用 `buildId` 启动已有构建，其值要逐字复制自 `hmi_project_build` 回执的 `runtimeBuildId` 或运行回执的 `buildId`。核对原生 `sourceRevision`、构建 SHA 和实际 `runId`。
 
 导航按当前构建对应的真实入口和动作目标安排，不能沿用旧会话“首页直达”的假设。已知目标时只查必要页面/按钮的现有配置；`control_not_allowed`先区分错误的所属pageId与尚未发布能力，不扩大权限或改工程来配合错误请求。页面已跳转但断言失败时先读状态，继续未派发步骤，不为了改绿重复点击。
 运行工具启动完整工程入口页；同一会话再次查看正在运行的工程只读取原实例。
@@ -46,9 +58,11 @@ host token、任意写方法或提交参数。不直接调用旧 `--compile`：�
 
 运行默认 `--simulation`，独立工作副本、配置、用户图库和状态。只看图时无需 interactive；
 本轮要求交互验收时 `hmi_run_project({"buildId":"真实返回值","interactive":true})`，宿主按
-不可变构建生成按钮、复选框、标准开关及普通 edit 输入的允许范围。不是任意 Lua/宿主操作
+不可变构建生成按钮、复选框、普通开关、图片位字写入控件及普通 edit 输入的允许范围。不是任意 Lua/宿主操作
 接口，也不允许外部采集写入或部署。交互工具只按真实控件 ID 操作，然后读取新状态和画面；
 静态设计图不能证明交互成功，不使用操作系统鼠标键盘。
+
+普通 `switch`、`toggle_switch` 与图片 `set_bit`、`set_word`、`multi_state_switch` 按实际运行状态的 `canActivate` 点击。测试位写入时同时断言独立 `bit_lamp` 的好质量数值，测试档位时同时断言独立 `word_lamp` 的好质量数值，逐次核对完整循环和回到初值。指示灯只用于观察，已只读的开关只读状态。截图中按钮状态变化、图片加载或事件派发均不能单独证明点位已写入。
 
 原生系统窗口的观察/关闭能力要另查本轮schema，主页面按钮支持不表示系统对话框也可操作。没有该通道时，不用打开模态历史/登录窗口来冒充内容查询通过，也不把主窗口PNG未显示另一个顶层窗口当作未打开。已派发后若出现`modalActive`或超时，先查状态、不重复点击；只停止本次自有实例，并检查实际退出码和clean checkpoint，异常退出不能笼统写成正常关闭或“只是强杀”。数据库查行、窗口打开和窗口内容操作分别计证据。
 
@@ -84,8 +98,11 @@ host token、任意写方法或提交参数。不直接调用旧 `--compile`：�
 这一范围不是所有文件的自动持久化：脚本自定义文件和原生RW内存文件需要另行确认，
 不能从工作库/事件库恢复成功推定它们也已隔离或恢复。
 需要核对配方/本地记录重开保持时，先 `hmi_stop_project` 并确认 `dataCheckpoint.available:true`，
-然后用同一工程、未变源码的真实 buildId 显式调用
-`hmi_run_project({"buildId":"实际ID","interactive":true,"stateMode":"resume"})`。
+然后用同一工程、未变源码的真实 buildId 调用 `hmi_run_project({"buildId":"实际ID","stateMode":"resume"})`。需要实际交互时再加 `interactive:true`。
+若当前实例仍在运行，切换数据模式会返回 `runtime_state_mode_conflict`。先结束当前实例，再核对新回执的 `stateMode:"resume"`、新 `runId` 和旧数据的实际读回。
+用户明确要求运行已有构建并保留工程文件时，使用已核验的 `buildId` 和无交互仿真。工程写入和对控件的运行操作仍受当前请求约束。
+
+用户明确要求继续操作正在运行的本地交互仿真并保留工程文件时，沿用本会话实际运行的 `runId`，直接调用对应交互工具。先确认状态显示 `interactive:true`，再核对控件 CID 和当前页。只看画面或分析方案时使用状态或截图工具。原生只读权限会拦截交互执行。
 插件重载后先重建相同源码取得新 buildId，再 resume。每次都是新进程，不复用磁盘中的 PID。
 恢复校验工程路径、源码版本、配对运行器 SHA 和工作库/SQLite sidecar 哈希；拒绝时保留旧库，
 SHM读标记/索引和零字节WAL属于可再生缓存，不作为已提交数据改动；主库、非空WAL和事务
@@ -156,6 +173,7 @@ SHM读标记/索引和零字节WAL属于可再生缓存，不作为已提交数�
 每个 `click/input/operate` 步骤自身都必须有 `pageId/widgetId`；`expect.widgets` 只描述
 操作后的观察对象，不代替操作目标。`pageId` 是动作控件所属的可定位页，不是导航目的地；导航目标写在
 `expect.pageId`。输入步骤不要附带 choose/nodeId/拖动坐标等无关参数。
+如果运行状态中的编辑框发布了 `numericSoftKeyboard`，批量验收的 `input` 步骤传入合法数字文本即可提交该值，`expect.widgets` 中应核对绑定值的实际变化。单独用 `hmi_runtime_input` 时仍显式传 `commit:true` 和 `replace:true`。配方输入框提交数字只更新当前编辑值，保存记录还需单独点配方保存按钮。
 参数或范围错误先核对实际请求、发布的工具 schema 和 `hmi_runtime_status`；缺少目标字段
 不是授权不足。不要搜索用户目录、安装源码、私有 scope/token/control 文件，也不修改它们
 来绕过检查。请求修正后只继续未执行的步骤，已经执行的联锁/导航不无故重放。
@@ -211,7 +229,7 @@ Selection与grid候选行不同：未真实选中过行时，不能凭Selection=
 独立无外联工程，不擅自改业务参数来“过测”。含敏感内容的页面不得未经授权截图。
 
 启动失败先报告实际错误；不换成静态图假装运行成功，不按名称 kill，不重复派发。
-当前 tn_app 保留原生全局单实例规则：已有其它工程运行时可安全构建，但新实例会拒绝启动。
-不得自动关闭旧实例或切换其工程；明确说明当前不能并行运行，由用户结束原工程后再运行。
+受信任的设计器隔离仿真将本地 ICE 数据库服务绑定到 `127.0.0.1` 的系统分配端口，以避开正式运行通常使用的 9001。工程内本地数据库仍可按原接口使用。
+若启动返回 `runtime_in_use`，原生单实例规则仍在起作用。构建可继续，仿真需等当前实例关闭或切换到可用的运行主机。
 当前运行器/协议缺失、空工程无可观察控件时明确能力缺口。构建成功、窗口可见、模型读图、
 按钮交互和真机/PLC 分开报告。只验证新增或受影响内容，不重复旧案例。

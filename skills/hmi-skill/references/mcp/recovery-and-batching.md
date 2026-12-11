@@ -6,6 +6,8 @@
 
 普通静态配置修改由宿主按已批准的产品策略自动通过。每次 commit 仍需新的 HMAC hostReadyToken，确保工程仍绑定、没有未保存冲突/模态属性页且 hash 未变化。非普通风险另需 HMAC approvalToken。两者必须使用 MCP initialize 时注入的同一子进程密钥，分别声明 `purpose=host_ready/approval`，且精确绑定 workspaceId、operationId、preparationId、planHash、risk 和同一个 checkId；有效期最长 120 秒。范围、版本或参数变化必须重新 prepare 与批准。
 
+设计器提交项目级变更时，会先应用属性面板中的当前输入并保存人工编辑。如果自动保存或用户手动保存更新了工程版本，宿主在 AI 写入前释放过期的准备记录。原生 DSH 基于最新版本重新准备同一操作，保留原操作 ID。设备和点位快捷工具会先重读保存后的设备或点表，再验证原请求。实际保存失败时，读取 `hostBlocker`、`nextAction` 和保存错误，处理后再继续原操作。
+
 提交前先把 `committing` 状态持久化，再核对当前 revision、调用 SourceProjectTransaction 并回读哈希/运行 SourceProjectValidator。重复同一 commit 返回既有回执，不重复创建控件。不同 operationId/hash、工作区 revision 不符或 journal 不明时停止写入。回执含 changedPaths、before/after revision、验证状态和 `uiRefresh=host_refresh_required`。
 
 如果事务返回失败，先调用事务恢复并通过 `hmi_operation_get` 对账。只有当前 revision 等于准备前 revision 才能视为未提交；等于预期 after revision 才能确认已提交；其他值进入 recovery_required。未知操作不是重试许可。
@@ -45,12 +47,12 @@
 
 默认一个已准备批次 all-or-nothing；静态预校验失败时不向工程应用任何项。native transaction 不是跨进程/磁盘的天然原子事务，恢复依据 durable journal 和文件哈希。校验失败后的提交状态会明确区分 `committed_unverified` 或 `recovery_required`，绝不把模型的“已完成”文字当收据。
 
-回退仅在实际工作区仍与操作后的 revision 完全相同时恢复 before 文件；任何之后的人工/外部修改都阻止覆盖。目标安全语义是 hostReadyToken 与新的显式 approvalToken、独立 undo operationId 和回退前 prepare 回执，回退产生新 revision 并要求设计器刷新。当前 handler 尚无独立 prepare 回执并被标记 `modelVisible=false`，所以 Agent 目前不能调用 AI 回退；需要回退时应由受信宿主工作流处理并核对其实际收据。
+连接设计器时，用户要求撤销已提交的源文件变更，可以调用 `hmi_change_undo` 并传目标提交回执的 `operationId`。设计器按原操作的预备标识、计划哈希和提交后的版本授权撤销。含交互参数等受限内容的原回执可以保持隐藏，宿主仍可按这些标识恢复快照。后续人工或外部修改造成版本变化时，保留新改动并返回冲突。成功后核对 `rolledBack`、设计器刷新结果与受影响控件的读回。原生独立 MCP 会话仍须由受信宿主提供授权。
 
 `hmi_project_check` 只证明 native source validation；`hmi_ui_preview` 证明该源 hash 对应的页面图片渲染。独立构建使用上述prepare-only接口；已有修改仍可封存 `validation.build=true`，由受信提交流水线构建隔离产物。只有实际构建回执通过才证明构建成功。以上均不证明宿主 UI 刷新、配对运行端、实时 PLC、设备、部署或生产行为。未请求检查明确 not_requested；未验收的运行端/PLC 保持 notTested。
 
 页面生成/重新布局必须结合最新源 revision 的预览实际检查，而不是只读成功JSON：保留用户旧内容、图表类型和数据符合本轮目标、表格有正确列/内容、文本可读且没有非装饰遮挡。背景、组框与前景的有意层叠合法，不机械把所有矩形交叉判错。预览缺失、未送入视觉模型或布局仍有问题时，这部分仍未验收；回复应说明已保存的草稿与剩余问题，不能把源检查的 passed 扩大成完整界面验收。
 
-调用取消通知不能中断进入同步 native 文件事务的临界区；先用 `hmi_operation_get` 核对状态。需要回滚时由受信宿主工作流核对并执行；当前 Agent 尚无可调用的 undo prepare/commit 方法，不能把取消当自动撤销。
+调用取消通知不能中断已经进入同步文件事务的操作。先用 `hmi_operation_get` 核对状态，再按用户意图处理。撤销已提交变更时使用原 `operationId`，重发同一撤销会返回已有回执。
 
 设计器中的恢复提交仍走受控工具和新的宿主检查/审批。模型使用当前准备身份和操作回执，不读取、构造或复用私有 token；原始 CLI 中隐藏的宿主工具不因恢复而变成通用模型写入口。

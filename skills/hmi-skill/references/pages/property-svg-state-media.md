@@ -53,11 +53,15 @@ svg 的 `svg_cont` 是 SVG XML 文本，不是文件名、Base64 或 JavaScript�
 
 multi_state_switch 使用图片控制器和写算法，不是 `value=1` 就自动循环所有 imageStates。`write.algorithm`、有效写目的地、事件、target.ref 中任一可使图片具有交互路径；显示状态和操作目的需分别核对。wordLamp.controlMode=switch 的写算法可按 operationMode/cycleMode 解析增减/循环，并以 stateCount-1 为范围上界，但这不补齐上述图片显示映射差异。
 
+新增图库三档开关时先批量查三张图及实际 `multi_state_switch` 可写属性。将 `imageStates` 依次设为字符串 `"0"`、`"1"`、`"2"`，并设置真实字地址。原生能力公布 `write.algorithm` 时，给控件属性提交整个对象 `{"write.algorithm":{"type":"cycleState","config":{}}}`。读回 `imageStates`、`writeDevice` 和算法对象后再构建。独立反馈灯读取同一字地址，仿真依次核对 `0 → 1 → 2 → 0`。单独配置三张状态图只完成了显示定义。
+
 显式 `write.algorithm.type:"cycleState"` 的当前分支按现有 `imageStates[].value` 顺序向前循环；不读取 config 中自造的 direction/delta/minValue/maxValue 等方向或步长字段。`config.presetMode:"toggle01"` 是改走0/1 toggle的特判，不是循环方向。两态0/1改成0/2时应保留原图和typed选项、只改真实状态值，并单独核对写出与显示；不能反转两态数组就声称得到新的方向行为。顶层 releaseOnUp 也不等于松开复位，不能塞入 config 伪造语义。
 
 ## bit_lamp 的专属显示规则
 
-bit_lamp 先把原始值转布尔，再按 outputReverse 取反，匹配0/1图片。indicatorMode 的 showWhen0/showWhen1 使用交替状态效果，blinkWhen0/blinkWhen1 在符合条件的闪烁相位隐藏图形。不要把 showWhen0 仅按英文理解为固定隐藏1态。fallbackImageEnabled=false 可使缺少精确状态图时不显示；useState0LabelForBoth 使两个状态共用0态文字。
+在设计器内用 `hmi_capability_query(widgetType="bit_lamp",fieldPaths=["outputReverse","indicatorMode","fallbackImageEnabled"])` 获取原生设置。需要反相时写 `outputReverse:true`，按图库原前后顺序保留 `imageStates` 的 `"0"` 灭灯帧和 `"1"` 亮灯帧，并使用已确认的读绑定。控件先将读值转为布尔，再取反选图。分别回读设置、图片和点位，验证原始值 0 显示亮灯、1 显示灭灯，回执里的点值仍为原值。
+
+默认 `indicatorMode:"none"` 按当前状态固定显示。`showWhen0`、`showWhen1` 在对应有效状态下交替两张图片，`blinkWhen0`、`blinkWhen1` 在对应状态的关闭相位隐藏图片。条件使用反相后的状态。`fallbackImageEnabled:false` 可使缺少精确状态图时不显示。`useState0LabelForBoth:true` 使两个状态共用 0 态文字。
 
 `switch/toggle_switch` 是另一套开关控件，以 onText/offText 和 onColor/offColor 表达二态；不能复制 bit_lamp 的 indicatorMode 就期待同一实现。它们的本地开关显示不等于写设备成功。
 

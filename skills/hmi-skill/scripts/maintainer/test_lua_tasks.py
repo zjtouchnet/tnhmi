@@ -176,6 +176,74 @@ assert(not refresh_chart() and calls == 3 and shown[2][2] == "7")
         invalid=self.cli("template","--name","refresh-picture-table","--params",params,code=2)
         self.assertEqual(invalid["error"]["code"],"invalid_parameter")
 
+    def test_query_grid_keeps_latest_successful_page_and_returns_stable_keys(self):
+        params = self.root / "query-params.json"
+        config = dict(functionName="recordsPage", gridId="records_grid", fetchFunction="fetchRecords",
+                      keyFields=["record_key", "part"], pageSize=2, onStateFunction="queryState")
+        save(params, config)
+        result = self.cli("template", "--name", "query-grid", "--params", params)
+        self.assertIn("CLuaGridUtil.FromSelectHelp", result["requiredNativeApis"])
+        script = self.root / "query-behavior.lua"
+        script.write_text(result["lua"] + """
+local jobs, status, details = {}, nil, nil
+local shown, selected = {}, -1
+local fills = 0
+local grid = {
+  FromSelectHelp = function(self, rows) shown, selected = rows.values, -1; fills = fills + 1; return true end,
+  setWnd = function(self, page, id) assert(page == "home" and id == "records_grid") end,
+  rowCount = function() return #shown end,
+  getSelectedRow = function() return selected end,
+  getValue = function(self, row, field) return shown[row + 1][field] end,
+}
+ui = {getDialogName = function() return "home" end}
+function CLuaGridUtil() return grid end
+function fetchRecords(request, done) jobs[#jobs + 1] = {request=request, done=done} end
+function queryState(state, info) status, details = state, info end
+local function page(values, includeKey)
+  return {values=values, size=function(self) return #self.values end,
+    getIndexByName=function(self, field)
+      if field == "part" then return 1 end
+      return includeKey and 0 or -1
+    end}
+end
+local pair = page({{record_key="001",part="0"},{record_key="002",part="5"}}, true)
+local last = page({{record_key="9007199254740993",part="2"}}, true)
+assert(recordsPage("search", {tag="old"}))
+assert(status == "loading" and not recordsPage("next"))
+assert(recordsPage("search", {tag="fresh"}))
+jobs[1].done(pair, true)
+assert(fills == 0)
+jobs[2].done(pair, true)
+jobs[2].done(last, false)
+assert(status == "ready" and details.start == 0 and details.count == 2 and fills == 1)
+assert(not recordsPage("selectedKey"))
+selected = 0
+local key = recordsPage("selectedKey")
+assert(key.record_key == "001" and key.part == "0")
+assert(recordsPage("next") and jobs[3].request.start == 2 and jobs[3].request.filters.tag == "fresh")
+jobs[3].done(last, false)
+assert(details.hasPrevious and not details.hasMore and not recordsPage("next"))
+selected = 0
+assert(recordsPage("selectedKey").record_key == "9007199254740993")
+assert(recordsPage("search", {tag="error"}))
+jobs[4].done(nil, nil, "timeout")
+assert(status == "error" and details.reason == "timeout" and #shown == 1 and fills == 2)
+assert(recordsPage("previous") and jobs[5].request.start == 0 and jobs[5].request.filters.tag == "fresh")
+jobs[5].done(page({}, false), false)
+assert(details.reason == "query_key_field_missing" and fills == 2)
+assert(recordsPage("refresh") and jobs[6].request.start == 2)
+assert(recordsPage("cancel"))
+jobs[6].done(pair, true)
+assert(fills == 2)
+assert(recordsPage("search", {}))
+jobs[7].done(page({}, true), false)
+assert(status == "empty" and details.count == 0 and fills == 3 and not recordsPage("selectedKey"))
+""", encoding="utf-8")
+        subprocess.run([str(self.host), str(script)], check=True, capture_output=True, timeout=10)
+        save(params, dict(config, keyFields=["id", "ID"]))
+        invalid = self.cli("template", "--name", "query-grid", "--params", params, code=2)
+        self.assertEqual(invalid["error"]["code"], "invalid_parameter")
+
     def test_stale_later_file_prevents_every_write(self):
         receipt=self.plan(); before=self.page.read_bytes(); self.lua.write_bytes(self.lua.read_bytes()+b"-- external edit\r\n")
         r=self.apply(receipt,code=2);self.assertEqual(r["error"]["code"],"stale_source");self.assertEqual(self.page.read_bytes(),before)

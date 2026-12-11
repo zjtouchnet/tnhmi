@@ -10,17 +10,14 @@
 
 错误：只改 format=CODE128 但保留 barcodeDetailType=QR_CODE，仍可能使用二维码。不要把字符串已经能显示当扫描器可读证明；当前主路径调用 Zint 真正编码，但尺寸、留白、对比度、码制输入规则及目标扫描器仍要验证。减少 widget 高度会压缩编码区，不能靠 showText=false 保证任何小尺寸都可扫。
 
-### 动态内容与清空的兼容取值边界
+### 动态内容、读回和清空
 
-运行器绘制时优先取动态`content → barcodeValue → value`的非空内容，再回退保存配置；而`ui:get`通过`value → content → barcodeValue`取第一个非空值，两条路径不是同一个优先顺序。默认快照有content/barcodeValue，不能留下与业务内容不一致的旧默认；若脚本已动态写入这些别名，随后只改value也可能与码图不一致。已有工程先检查真实字段，不删除未知字段或绑定。
+新增 Lua 脚本时使用 `ui:set(cid, text)` 写入条码，并用 `ui:get(cid)` 读回实际内容。通过 `ui:setProp` 写入 `value`、`content` 或 `barcodeValue` 会更新同一个运行值，最后一次写入同时决定绘制和读回结果。运行值尚未写入时，依次读取工程保存的 `content`、`barcodeValue` 和控件默认文本。
 
-**现有配套运行器已实测的清空边界**：`ui:set(cid, "")`产生有效的空运行value，绘制器立即清空整个码区；但`ui:get`会跳过空串，继续读到保存的content/barcodeValue，反馈可能又出现初始码。不能据返回成功/空白PNG声称读取也为空，更不能在反馈中硬编码空值。无需修改原生程序的兼容处理是：对确实存在的content/barcodeValue用已有`ui:setProp`清空，同时清空value；检查每次调用，再从真实`ui:get`确认。以下是单控件路径，另一只码同理；多控件操作并非事务：
+用一次 `ui:set(cid, "")` 清空编码。码区清空后，`ui:get(cid)` 返回空串。反馈应读取控件实际值。
 
 ```lua
-local okValue = ui:set("linear_code", "")
-local okContent = ui:setProp("linear_code", "content", "", true)
-local okAlias = ui:setProp("linear_code", "barcodeValue", "", true)
-if not okValue or okContent ~= 1 or okAlias ~= 1 then
+if not ui:set("linear_code", "") then
     ui:set("code_status", "条码清空失败")
     return
 end
@@ -28,7 +25,7 @@ local actual = ui:get("linear_code")
 ui:set("code_status", actual == "" and "<empty>" or actual)
 ```
 
-这是案例脚本对当前取值行为的兼容，不代表原生getter的空值回退已经修复。恢复或切换批次后仍要核对实际码图和真实回读，不能只确认动态value存在。`showText=false`仅隐藏人眼可读内容，`showType=true`仍可显示码制标签；两者都不清空编码载荷。修改CODE128→CODE39时同步detailType/format和相关说明，按目标码制使用合法内容，本例只用大写字母、数字、连字符，不据QR可编码文本推断所有一维码也接受。
+切换批次、清空和恢复后，分别核对 `ui:get` 与实际扫码结果。`showText=false` 隐藏人眼可读内容，`showType=true` 显示码制标签。修改码制时同步 `barcodeDetailType` 和 `format`，并按所选码制检查输入规则。例如 CODE39 可使用大写字母、数字和连字符。
 
 ## lcd 与 numeric-indicator 不是同一个控件
 
@@ -59,6 +56,8 @@ BCG numeric-indicator 的 `cells` 才是其数码单元数，decimals 为小数�
 
 保留真实类型拼写 `prograss`。这组进度条使用整数 range/value；不要假设能直接以0.35绘制浮点百分比。量程是minimum/maximum，`vertical` 表达方向；range 兼容字段 min/max/step 的解析也存在，生成时不要保留两套冲突值。
 
+`pro_h`、`pro_v` 的布尔属性 `invertedAppearance` 默认为 `false`。设成 `true` 后，横条从右向左填充，竖条从上向下填充，仍使用原量程和原绑定值。用同一中间值观察反向前后的填充起点，例如 0–100 量程观察 25。可用 `hmi_capability_query` 的 `fieldPaths:["invertedAppearance"]` 查验各类型。
+
 进度的填充比例与文本分开：`displayFormat:value` 显示当前值；value_max 显示“值/最大值”；percent_value_max 同时显示百分比及值/最大值；默认 value_percent 实际为百分比文本。旧的非空 `format` 优先，支持 QProgressBar 的 `%v/%m/%p`，不是 edit 的 `%1`。showPercent 关闭的是可见文本，不是禁止比例计算。
 
 ```json
@@ -67,7 +66,11 @@ BCG numeric-indicator 的 `cells` 才是其数码单元数，decimals 为小数�
 
 正确：填充25%，显示当前50/最大200。错误：value=50 就断言显示50%，或把 unit 改成温度后认为比例算法发生变化。
 
-slider 的 step 是整数键盘/单步增量，不是采样周期；readOnly 与顶层只读状态共同控制交互。它没有自己的不透明背景面板，不能用 backgroundColor 当条带背景方案。写入目的地见绑定专题，不要把移动滑块等同真实设备已接收。
+配置 `slider` 前用 `hmi_capability_query` 查询 `minimum`、`maximum`、`value`、`step`、`orientation` 和 `invertedAppearance`。`step` 是正整数，用于键盘单步。`orientation` 可取 `horizontal` 或 `vertical`，`invertedAppearance` 反转滑槽的视觉方向。
+
+只读滑块保留 `readDevice`，并把 `readOnly: true` 放在控件顶层。创建时用 `widget.add` 的顶层 `readOnly`，已保存的控件使用 `widget.setMetadata` 的 `metadata.readOnly`。查回顶层状态和运行时实际值。省略写绑定仍可能允许本地拖动，不能用它代替只读状态。
+
+可写滑块使用原生 `writeDevice`。需要联动回显时，把独立 LCD 的 `readDevice` 绑到写入目标。实测拖动松开后的独立 LCD 值与滑块一致，然后操作只读滑块，确认当前值与回显都保持原样。滑块自身的 `value` 只证明滑块位置。
 
 鼠标拖动按原生滑槽/滑块几何映射到整数范围，不保证结果是 `step` 的整数倍；例如 `step=5` 也不能据此断言拖动值必为0/5/10。`orientation:"vertical"` 与 horizontal 的坐标方向不同；默认非反向的垂直滑块向上增大。检查真实拖动时从当前滑块中心开始，核对移动后的原生value，再由真实按钮 `ui:get` 回读；不要用 `ui:set` 或“更新成功”文字替代拖动。修改量程后以新范围解释同一像素距离，旧截图和旧数值不能直接复用为新范围的验收结果。
 

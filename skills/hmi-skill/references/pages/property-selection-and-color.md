@@ -12,7 +12,15 @@
 
 `readOnly` 或运行器判定的绑定只读状态会阻止用户切换。radio 只在变为选中时触发 click 动作，不能假定取消选中也执行同一动作。
 
-当前存在一处实现不一致：默认目录保存 `indeterminate`，而运行器创建 checkbox 时读取 `tristate` 来启用三态；在没有原生验证前，不得声称 `indeterminate=true` 会产生可操作的第三态，也不要自行增加 `tristate` 冒充设计器正式字段。
+`checkbox` 的 `indeterminate:true` 在设计器和运行端以横杠显示初始不确定。`value` 继续保存 `"0"` 或 `"1"`。成功点击或实际接收到不同的 `value` 后恢复普通二态显示。`readOnly:true` 时点击会保留原值和横杠。`checkedColor` 设置勾选标记和横杠的颜色，`uncheckedBorderColor`、`checkedBorderColor` 设置两种二态边框色。先核对 `hmi_capability_query` 的 `fieldPaths` 再提交。
+
+新增控件时，把选中值、只读和颜色放在 `widget.add` 的 `properties` 里。下面是一条可放入 `hmi_change_apply.changes` 的变更，`pageId` 用当前工程回读的页面 ID。
+
+```json
+{"kind":"widget.add","pageId":"home","tempRef":"alarmState","widgetType":"checkbox","geometry":{"x":40,"y":80,"width":180,"height":38},"properties":{"text":"报警状态","value":"0","indeterminate":true,"readOnly":true,"checkedColor":"#2137e4"}}
+```
+
+运行验收可以对 `checkbox` 的 `indeterminate`、`checked` 和 `value` 设置独立断言。单选组用 `hmi_runtime_verify` 的 `action:"click"` 点击实际 `radiobutton`，在同一回执核对目标选中和同组旧选项取消。两种状态的预期都应从当前工程配置得出。
 
 ## 普通 switch 与 BCG switch-gauge
 
@@ -76,11 +84,13 @@ combo通常发布 `currentIndex`，listbox当前行是 `currentRow`；`selectedC
 
 单选 combo 应用 `value` 的顺序是：先精确匹配 item 的保存值，再把可解析整数当索引，再匹配显示文字，最后才写入可编辑文字。数字字符串因此可能被解释为索引；业务值本身为数字文本时必须用明确 item ID 并验证实际选择。`selectedIndex` 为0基，`-1` 表示无选择。
 
+单选 `combobox`、`listbox` 可以用布尔属性 `strictValueMatch:true` 按选项保存值匹配。绑定传入未知值或空值时会清除当前选择，重复 ID 取首个匹配项。显式设置 `selectedIndex` 仍按行操作。默认值为 `false`。例如选项 ID 为 `1`、`2` 时，严格模式下写入 `"1"` 选中第一项，写入 `"0"` 后为 `-1`。可用 `hmi_capability_query` 的 `fieldPaths:["strictValueMatch"]` 查验类型和默认值。
+
 ### 可编辑单选：建议值与自由输入
 
 可编辑输入需 `editable:true`。`inputSearchMode:"suggest"` 只接受已有显示名称，提交未知文字后恢复已有选择；`"custom"` 允许未知文字作为当前值。两种模式均不把键入内容插入 `items`。匹配已有名称时回读其稳定ID；custom提交未匹配文字时应回读该文字，且 `selectedIndex:-1`，不能仍把旧行的ID当新值。选项数、显示文字、保存值要分别检查，不能只看输入框上已经出现新文字。
 
-配对运行端已修正 custom 提交保留旧索引导致 `ui:get` 返回旧ID的问题：提交时区分匹配行和自由文字，失败写入仍恢复已提交值。此为源码/隔离QA修复，正式程序尚未替换；旧安装版出现“显示CustomZ、回读旧ID”应报告版本缺口，不让AI用缓存、硬编码结果或更换数据域绕过。
+在 Windows 交互仿真中，先从运行状态核对 `canInput` 和 `inputSearchMode`，再用 [原生操作工具](../verification/runtime-operation-matrix.md) 提交文字。核对显示文本、实际 `value`、`currentIndex` 和 `optionCount`。custom 的自由文字应独立于已定义选项，suggest 则恢复上一次有效选项。失败绑定仍需核对实际已提交值。
 
 ### listbox：显示名称不等于脚本身份
 
@@ -117,7 +127,7 @@ ui:set("actual_status_id", shown)
 
 ### listbox：当前行与选中集合分开
 
-listbox 的 `selectedIndex` 是0基当前行，不是combo多选的“有无选择”标志。重排时保留每项ID，并同步初始 `selectedIndex/currentText/value` 及 `items[].selected`；例如B在第3行时是 `selectedIndex:2`，多选初值可保存 `value:["b"]` 且仅B项 `selected:true`。当前构造/选项重载路径可能按已有selectedIndex恢复选择，不保证只改value就覆盖旧当前行；不要把combo的初选优先级直接推广过来。
+listbox 的 `selectedIndex` 是从 0 开始的当前行。新建多选列表时，在 `items` 用 `{id,name}` 定义选项，在 `value` 单独保存 ID 数组。`value:[]` 表示初始不勾选任何项。即使当前行是 B，`value:["a","c"]` 也仅勾选 A 和 C。选项重排后保留每项 ID，按新显示顺序调整 `selectedIndex`。旧工程可以保留完整的 `value` 选项对象数组及 `selected` 标记。用设计器属性窗口调整当前行后，读回 `items` 和 `value` 核对勾选集合。
 
 多项初选时保留完整`items`并为每个初选项设置`selected:true`，不要把`selectedIndex`误当整组选中项。旧构造末尾重装items曾将合法的多项初选缩成当前行一项；配对源码现先发布完整选项，再在启用用户动作派发前恢复配置中的初选集合。该修复限定构造初始化，不代表所有运行时items重载或仅改value的优先级已改变。
 
@@ -154,6 +164,8 @@ listbox 的 `selectedIndex` 是0基当前行，不是combo多选的“有无选�
 ## color_button
 
 `colors` 是补充颜色字符串数组：运行端先保留固定内置色板，再追加有效且不重复的配置颜色；它不是替换整个色板，也不能用空数组表示不显示任何颜色。非法颜色会被跳过；`defaultColor` 是未提供有效当前值时的回退。用户选色后 `value` 与运行属性 `selectedColor` 更新，并触发 `valueChanged`。
+
+只读色样仍用 `color_button`。保存初始 `value`，并通过 `widget.setMetadata` 的 `metadata.readOnly:true` 锁定操作。仿真应能看到当前颜色，点击只读色样时调色盘保持关闭，颜色保持原值。
 
 `enableCustomColor` 或 `allowPalette` 任一为 true 时，菜单允许“无透明颜色”特殊值 `"-1"` 和系统取色器。`"-1"` 不是普通十六进制颜色，不能格式化为 `#FFFFFFFF`。颜色值通常规范化为 `#RRGGBB`，但保存/写入设备前必须确认目标寄存器要求的编码；界面颜色字符串不是 PLC 整数编码的通用定义。
 

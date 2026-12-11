@@ -1,23 +1,30 @@
 #include "runtime/runtime_page_host.h"
+#include "runtime/runtime_control_input_policy.h"
 #include "app/runtime_performance_metrics.h"
 #include "runtime/runtime_lua_util.h"
 
 #include "database/baselib_bridge.h"
 #include "document/runtime_widget.h"
 #include "runtime/runtime_lua_engine.h"
+#include "runtime/runtime_lua_action_diagnostic.h"
 #include "runtime/runtime_fault_reporter.h"
 #include "runtime/scaled_page_widget.h"
 #include "runtime/runtime_shell_dialog_base.h"
+#include "runtime/runtime_user_session.h"
+#include "runtime/runtime_value_resolver.h"
+#include "runtime/runtime_picture_draw_adapter.h"
 #include "service/binding_service.h"
 #include "widget_factory/controls/control_builders.h"
 #include "widget_factory/controls/control_runtime_utils.h"
 #include "widget_factory/controls/grid_control_utils.h"
 #include "widget_factory/controls/write_algorithm_controller.h"
 #include "widget_factory/widget_factory.h"
+#include "widget_factory/widget_style_utils.h"
 
 #include <tn_draw_pipe.h>
 
 #include <QColor>
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -32,6 +39,7 @@
 #include <QLineF>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QMutexLocker>
 #include <QObject>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -41,12 +49,15 @@
 #include <QString>
 #include <QStringList>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QSizePolicy>
+#include <QSlider>
 #include <QTimer>
 #include <QVector>
 #include <QTabWidget>
 #include <QTextStream>
 #include <QToolButton>
+#include <QThread>
 #include <QWidget>
 
 #include <algorithm>
@@ -101,8 +112,7 @@ int lineArrowPaintPadding(const CRuntimeWidget& widget)
 {
     if (QString::fromStdString(widget.widgetType()).trimmed().compare(
             QStringLiteral("line"), Qt::CaseInsensitive) != 0
-        || (!arrowEnabled(widget.prop(QStringLiteral("startArrow")))
-            && !arrowEnabled(widget.prop(QStringLiteral("endArrow")))))
+        )
     {
         return 0;
     }
@@ -110,6 +120,15 @@ int lineArrowPaintPadding(const CRuntimeWidget& widget)
     const QVariantMap border = widget.prop(QStringLiteral("border")).toMap();
     const qreal lineWidth = qMax<qreal>(
         1.0, border.value(QStringLiteral("width"), 2.0).toDouble());
+    if (!arrowEnabled(widget.prop(QStringLiteral("startArrow")))
+        && !arrowEnabled(widget.prop(QStringLiteral("endArrow"))))
+    {
+        // Explicit authored endpoints may lie on a one-pixel box edge.
+        // Reserve paint space for their antialiased stroke instead of
+        // clipping half of it. Keep geometry-absent legacy lines unchanged.
+        return widget.prop(QStringLiteral("geometry")).toMap().isEmpty()
+            ? 0 : qCeil(lineWidth / 2.0 + 1.0);
+    }
     const qreal markerHalfWidth =
         qBound<qreal>(3.5, lineWidth * 2.0, 12.0);
     return qCeil(qMax(markerHalfWidth, lineWidth / 2.0) + 2.0);
@@ -390,6 +409,16 @@ void setRuntimeAnimationColor(QWidget* control,
     }
 
     const QByteArray propertyUtf8 = colorPropertyName.toUtf8();
+    if (QString::fromStdString(widget.widgetType()).trimmed() == QStringLiteral("shape"))
+    {
+        const QString parameter = RuntimeNativeShapeColor::parameterForProperty(colorPropertyName);
+        if (control->property(RuntimeNativeShapeColor::BaseColors).toMap().contains(parameter))
+        {
+            QVariantMap animated = control->property(RuntimeNativeShapeColor::AnimatedColors).toMap();
+            animated.insert(parameter, color);
+            control->setProperty(RuntimeNativeShapeColor::AnimatedColors, animated);
+        }
+    }
     control->setProperty(propertyUtf8.constData(), color);
 
     const QString structuredPropertyName = animationStructuredColorPropertyName(colorPropertyName);
@@ -532,12 +561,14 @@ double translatePathLength(const QVariantMap& params)
     return totalLength;
 }
 
-QRect translatedAnimationRect(const QRect& baseRect, const QVariantMap& params, bool useStartValues)
+QRect translatedAnimationRect(const QRect& baseRect, const QVariantMap& params,
+                              bool useStartValues, qreal screenFitScale)
 {
     if (params.value(QStringLiteral("pathPoints")).toList().size() >= 2
         || isClosedTranslatePath(params))
     {
-        const QPointF offset = translatePathPointAt(params, useStartValues ? 0.0 : 1.0);
+        const QPointF offset = translatePathPointAt(params, useStartValues ? 0.0 : 1.0)
+            * screenFitScale;
         return QRect(qRound(baseRect.x() + offset.x()), qRound(baseRect.y() + offset.y()),
                      baseRect.width(), baseRect.height());
     }
@@ -557,8 +588,8 @@ QRect translatedAnimationRect(const QRect& baseRect, const QVariantMap& params, 
                                                          : QStringLiteral("offsetY"),
                                                      0.0))
                                .toDouble();
-    return QRect(qRound(baseRect.x() + offsetX),
-                 qRound(baseRect.y() + offsetY),
+    return QRect(qRound(baseRect.x() + offsetX * screenFitScale),
+                 qRound(baseRect.y() + offsetY * screenFitScale),
                  baseRect.width(),
                  baseRect.height());
 }
@@ -687,8 +718,8 @@ bool supportsRuntimeColorTarget(const CRuntimeWidget& widget, const QString& tar
     };
     if (shapeTypes.contains(type))
     {
-        return normalizedTarget == QStringLiteral("fill")
-            || normalizedTarget == QStringLiteral("border");
+        return normalizedTarget == QStringLiteral("border")
+            || (type != QStringLiteral("line") && normalizedTarget == QStringLiteral("fill"));
     }
 
     static const QSet<QString> buttonTypes = {
@@ -794,22 +825,22 @@ QString normalizedAnimationPlayMode(const QString& animationKey, const QVariantM
 class RuntimeAnimationClickFilter : public QObject
 {
 public:
-    RuntimeAnimationClickFilter(CRuntimePageHost* host, const QString& widgetId, QObject* parent = NULL)
-        : QObject(parent), m_pHost(host), m_widgetId(widgetId)
+    RuntimeAnimationClickFilter(CRuntimePageHost* host, const CRuntimeWidget& widget, QObject* parent = NULL)
+        : QObject(parent), m_pHost(host), m_widgetId(QString::fromStdString(widget.widgetId())), m_widget(widget)
     {
     }
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
-        Q_UNUSED(watched);
         if (m_pHost == NULL || event == NULL || event->type() != QEvent::MouseButtonRelease)
         {
             return QObject::eventFilter(watched, event);
         }
 
         const QMouseEvent* mouseEvent = static_cast<const QMouseEvent*>(event);
-        if (mouseEvent != NULL && mouseEvent->button() == Qt::LeftButton)
+        if (mouseEvent != NULL && mouseEvent->button() == Qt::LeftButton
+            && !runtimeDisplayOnlyBitLamp(m_widget, watched))
         {
             m_pHost->handleClickTriggeredAnimations(m_widgetId);
         }
@@ -819,6 +850,7 @@ protected:
 private:
     CRuntimePageHost* m_pHost;
     QString m_widgetId;
+    CRuntimeWidget m_widget;
 };
 
 }
@@ -954,6 +986,13 @@ bool CRuntimePageHost::closeChildPage(CRuntimePageHost* pageHost)
         {
             m_sLastError = pageHost->lastError();
             return false;
+        }
+
+        // End scripts may change a declared output control. Capture its final
+        // value after the close lifecycle succeeds and before host teardown.
+        if (pageHost != NULL && pageHost->hasPageAccess())
+        {
+            pageHost->publishTabOutputsToOwner();
         }
 
         // Remove the ownership entry before destroying the host. Destruction
@@ -1198,15 +1237,83 @@ const CRuntimePage* CRuntimePageHost::page() const
     return &m_page;
 }
 
+bool CRuntimePageHost::hasPageAccess() const
+{
+    return !m_pageAccessRevoked && RuntimeUserSession::canAccessPage(m_page);
+}
+
+void CRuntimePageHost::refreshPageAccess()
+{
+    if (!RuntimeUserSession::canAccessPage(m_page))
+        revokePageAccess();
+}
+
+void CRuntimePageHost::revokePageAccess()
+{
+    if (m_pageAccessRevoked) return;
+    m_pageAccessRevoked = true;
+
+    stopLifecycle();
+    m_pBindingFlushTimer->stop();
+    m_pendingBindingResults.clear();
+    m_pTimedAnimationTimer->stop();
+    m_pBlinkTimer->stop();
+    m_pPipeFlowTimer->stop();
+    releaseBindingScope();
+
+    if (m_pPageWidget != NULL)
+    {
+        m_pPageWidget->hide();
+        m_pPageWidget->setEnabled(false);
+        if (m_pTabPresentation != NULL)
+        {
+            const int index = m_pTabPresentation->indexOf(m_pPageWidget);
+            if (index >= 0)
+            {
+                // Single-page tabs can destroy the outgoing host from currentChanged.
+                const QSignalBlocker blocker(m_pTabPresentation);
+                m_pTabPresentation->setTabVisible(index, false);
+            }
+        }
+    }
+    if (m_pDialogPresentation != NULL) m_pDialogPresentation->hide();
+
+    for (auto* child : childPages())
+        child->revokePageAccess();
+
+    // The current action can be the page's logout callback. Keep the host
+    // alive until that callback returns, but remove its presentation now.
+    if (m_pOwnerPageHost != NULL)
+        queueRevokedChildClose(0);
+}
+
+void CRuntimePageHost::queueRevokedChildClose(int delayMs)
+{
+    const QPointer<QWidget> widget(m_pPageWidget);
+    if (!widget) return;
+    QTimer::singleShot(delayMs, widget, [this, widget] {
+        if (!widget || widget->property("runtimePageHost").toULongLong() != qulonglong(quintptr(this)))
+            return;
+        if (m_pOwnerPageHost != NULL && !closeRevokedRuntimeTabPage(m_pOwnerPageHost, this))
+            queueRevokedChildClose(100);
+    });
+}
+
 CRuntimeLuaEngine* CRuntimePageHost::luaEngine() const
 {
     return m_pLuaEngine;
 }
 
-bool CRuntimePageHost::buildPage(CWidgetFactory& widgetFactory)
+bool CRuntimePageHost::buildPage(CWidgetFactory& widgetFactory, qreal screenFitScale)
 {
     RuntimePerformanceTimer pageBuildTimer(RuntimePerformanceMetric::PageBuild);
     m_sLastError.clear();
+    if (!RuntimeUserSession::canAccessPage(m_page))
+    {
+        m_sLastError = "page_permission_denied";
+        return false;
+    }
+    m_pageAccessRevoked = false;
     m_widgetMap.clear();
     m_luaEventCallbacks.clear();
     m_pendingBindingResults.clear();
@@ -1217,9 +1324,17 @@ bool CRuntimePageHost::buildPage(CWidgetFactory& widgetFactory)
     {
         m_pBindingFlushTimer->stop();
     }
-    m_outputVars.clear();
-    m_localVars.clear();
-    m_localHelpVars.clear();
+    {
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        m_outputVars.clear();
+        for (auto it = m_tabOutputGenerations.begin(); it != m_tabOutputGenerations.end(); ++it)
+        {
+            ++it.value();
+            if (it.value() == 0) it.value() = 1;
+        }
+        m_localVars.clear();
+        m_localHelpVars.clear();
+    }
     m_animationOriginalValues.clear();
     m_animationActiveStates.clear();
     m_animationLastBindingValues.clear();
@@ -1259,11 +1374,10 @@ bool CRuntimePageHost::buildPage(CWidgetFactory& widgetFactory)
     const QSize designSize(
         qMax(1, qRound(m_page.pageWidth())),
         qMax(1, qRound(m_page.pageHeight())));
-    m_pPageWidget->resize(designSize);
-    // Controls retain their serialized absolute geometry.  The page surface
-    // may follow the shell size, but it must not scale its child controls.
+    m_pPageWidget->resize((designSize * screenFitScale).expandedTo(QSize(1, 1)));
     m_pPageWidget->setMinimumSize(QSize(0, 0));
     pageWidget->setDesignSize(m_page.pageWidth(), m_page.pageHeight());
+    pageWidget->setScreenFitScale(screenFitScale);
     pageWidget->setPageBackgroundFillType(QString::fromStdString(m_page.backgroundFillType()));
     pageWidget->setPageBackgroundColor(QString::fromStdString(m_page.backgroundColor()));
     pageWidget->setPageBackgroundImage(QString::fromStdString(m_page.backgroundImage()));
@@ -1439,9 +1553,7 @@ bool CRuntimePageHost::buildPage(CWidgetFactory& widgetFactory)
         }
         // Preserve the factory's permission-hidden state when attaching a page.
         // Do not reapply enabled state: controls may have separate binding restrictions.
-        const bool hiddenForPermission = control->property("tn_security_hide_denied").toBool()
-            && !control->property("tn_security_permission_granted").toBool();
-        control->setVisible(widgets[i].isVisible() && !hiddenForPermission);
+        setCommonControlVisible(control, widgets[i].isVisible());
         m_widgetMap.insert(runtimeWidgetId, control);
         if (traceControlPhases)
         {
@@ -1491,6 +1603,9 @@ bool CRuntimePageHost::attachToShell(CRuntimeShellDialogBase* shell)
         return false;
     }
 
+    // Reparenting/showing the page in an existing shell can resize it to that
+    // shell's old layout. Keep the incoming size, not that feedback geometry.
+    const QSize requestedContentSize = m_pPageWidget->size();
     const char* phasePageCode = m_sPageInstanceId.empty()
         ? "page"
         : m_sPageInstanceId.c_str();
@@ -1509,15 +1624,21 @@ bool CRuntimePageHost::attachToShell(CRuntimeShellDialogBase* shell)
         RuntimePerformancePhaseTimer phase("attachSetContent", phasePageCode);
         shell->setContentWidget(m_pPageWidget);
     }
-    // Reset a minimum inherited from a previously attached page, then retain
-    // the design size as the first displayed size only.
+    // Reset the previous page's minimum and use the incoming display size.
     {
         RuntimePerformancePhaseTimer phase("attachSetMinimum", phasePageCode);
+        // Retain the normal shell minimum for larger pages, but allow a
+        // deliberately smaller authored HMI page to open at its own size.
+        const QSize requestedShellSize = shell->shellSizeForContent(requestedContentSize);
+        shell->setShellMinimumSize(QSize(qMin(640, requestedShellSize.width()),
+                                        qMin(480, requestedShellSize.height())));
         shell->setContentMinimumSize(QSize(0, 0));
     }
     {
         RuntimePerformancePhaseTimer phase("attachResize", phasePageCode);
-        shell->resizeForContent(m_pPageWidget->size());
+        const auto* pageWidget = static_cast<const CScaledPageWidget*>(m_pPageWidget.data());
+        if (pageWidget->screenFitScale() == 1.0 || (!shell->isFullScreen() && !shell->isMaximized()))
+            shell->resizeForContent(requestedContentSize);
     }
     {
         RuntimePerformancePhaseTimer phase("attachPageShow", phasePageCode);
@@ -1573,6 +1694,14 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
             m_sLastError = "binding_widget_not_found";
             return false;
         }
+        const QString widgetType = QString::fromStdString(runtimeWidget->widgetType()).trimmed().toLower();
+        const bool progressSource = (widgetType == QStringLiteral("pro_h") || widgetType == QStringLiteral("pro_v"))
+            && (propertyName == QStringLiteral("minimum") || propertyName == QStringLiteral("maximum")
+                || propertyName == QStringLiteral("lowAlarmValue") || propertyName == QStringLiteral("highAlarmValue"));
+        const bool svgSource = (widgetType == QStringLiteral("picture") || widgetType == QStringLiteral("svg"))
+            && (propertyName == QStringLiteral("data-tn-main-color") || propertyName == QStringLiteral("data-tn-ext-color")
+                || propertyName == QStringLiteral("visual_value") || propertyName == QStringLiteral("tn-text"));
+        const bool auxiliarySource = progressSource || svgSource;
 
         // Acquisition quality is the source of truth. A failed/uncertain read
         // must not enter an expression or replace the last successfully
@@ -1580,6 +1709,9 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
         // business value and is intentionally not filtered here.
         if (result.quality() != kRuntimeValueQualityGood)
         {
+            // A missing limit/range retains its static or last good value. It
+            // must not mark a healthy primary measurement as unavailable.
+            if (auxiliarySource) continue;
             const bool hasLiveValue = m_bindingTargetLiveDelivered.value(targetKey, false);
             bool stateChanged = false;
             if (control->property("tn_bound_quality") != result.quality())
@@ -1621,7 +1753,6 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
         }
 
         QString effectivePropertyName = propertyName;
-        const QString widgetType = QString::fromStdString(runtimeWidget->widgetType()).trimmed().toLower();
         static const QString kGridBindingPrefix = QStringLiteral("grid.binding.");
         static const QString kChartBindingPrefix = QStringLiteral("chart.binding.");
         if (widgetType == QStringLiteral("grid") && propertyName.startsWith(kGridBindingPrefix))
@@ -1661,11 +1792,16 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
             effectivePropertyName = QStringLiteral("value");
         }
 
+        const bool sliderOrientation = widgetType == QStringLiteral("slider")
+            && effectivePropertyName.compare(QStringLiteral("orientation"), Qt::CaseInsensitive) == 0
+            && qobject_cast<QSlider*>(control) != NULL;
+        if (sliderOrientation) {
+            effectivePropertyName = QStringLiteral("orientation");
+        }
         const QByteArray propertyUtf8 = effectivePropertyName.toUtf8();
         const QVariant currentValue = control->property(propertyUtf8.constData());
-        QVariant nextValue = evaluateBindingValue(result.widgetId(),
-                                                  result.value(),
-                                                  result.valueType());
+        QVariant nextValue = auxiliarySource ? result.value() : evaluateBindingValue(result.widgetId(),
+                                                  result.value(), result.valueType());
         if (effectivePropertyName.compare(QStringLiteral("text"), Qt::CaseInsensitive) == 0
             || effectivePropertyName.compare(QStringLiteral("value"), Qt::CaseInsensitive) == 0)
         {
@@ -1675,6 +1811,17 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
             && nextValue.type() == QVariant::Bool)
         {
             nextValue = control_runtime_utils::valueText(nextValue);
+        }
+        if (sliderOrientation && nextValue.metaType().id() == QMetaType::QString) {
+            const QString orientation = nextValue.toString().trimmed().toLower();
+            if (orientation == QStringLiteral("vertical")) {
+                nextValue = QVariant::fromValue(Qt::Vertical);
+            } else if (orientation == QStringLiteral("horizontal")) {
+                nextValue = QVariant::fromValue(Qt::Horizontal);
+            } else {
+                m_sLastError = "invalid_slider_orientation:" + widgetId.toStdString();
+                return false;
+            }
         }
         if (pageBindingTraceEnabled())
         {
@@ -1687,15 +1834,15 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
                                          currentValue.toString(),
                                          QString::number(result.quality())));
         }
-        if (control->property("tn_bound_read_only").toBool())
+        if (!auxiliarySource && control->property("tn_bound_read_only").toBool())
         {
             control->setProperty("tn_bound_read_only", false);
         }
-        if (control->property("tn_bound_quality") != result.quality())
+        if (!auxiliarySource && control->property("tn_bound_quality") != result.quality())
         {
             control->setProperty("tn_bound_quality", result.quality());
         }
-        if (!result.isFallbackValue()
+        if (!auxiliarySource && !result.isFallbackValue()
             && control->property("tn_waiting_bound_value").toBool())
         {
             // A successful live binding resolves the placeholder state for
@@ -1723,7 +1870,15 @@ bool CRuntimePageHost::applyBindingResults(const std::vector<CRuntimeBindingResu
                         currentValue.toString(),
                         nextValue.toString()));
             }
-            control->setProperty(propertyUtf8.constData(), nextValue);
+            const bool propertySet = control->setProperty(propertyUtf8.constData(), nextValue);
+            if (runtimeAcquisitionProbeEnabled())
+            {
+                runtimeAcquisitionProbeApplied(control, widgetId, propertyUtf8);
+            }
+            if (sliderOrientation && !propertySet) {
+                m_sLastError = "slider_orientation_property_write_failed:" + widgetId.toStdString();
+                return false;
+            }
             anyUiStateChanged = true;
         }
     }
@@ -2034,10 +2189,10 @@ bool CRuntimePageHost::setAnimationActivation(const QString& widgetId,
     {
         const bool visibleWhenMatched = params.value(QStringLiteral("visible"), true).toBool();
         const bool targetVisible = active ? visibleWhenMatched : !visibleWhenMatched;
-        const bool changed = control->isHidden() == targetVisible;
+        const bool changed = commonControlRequestedVisible(control) != targetVisible;
         if (changed)
         {
-            control->setVisible(targetVisible);
+            setCommonControlVisible(control, targetVisible);
         }
         m_animationActiveStates.insert(stateKey, active);
         if (outStateChanged != NULL)
@@ -2292,7 +2447,8 @@ void CRuntimePageHost::applyAnimationProgress(const QString& widgetId,
         const double startSize = params.value(QStringLiteral("startSize"), 9.0).toDouble();
         const double endSize = params.value(QStringLiteral("endSize"),
                                             params.value(QStringLiteral("size"), 9.0)).toDouble();
-        const double fontSize = qMax(1.0, lerp(startSize, endSize, boundedProgress));
+        const double fontSize = qMax(1.0, lerp(startSize, endSize, boundedProgress)
+            * CScaledPageWidget::screenFitScaleForControl(control));
         control->setProperty("fontSize", fontSize);
         control->update();
         return;
@@ -2339,13 +2495,14 @@ void CRuntimePageHost::applyAnimationProgress(const QString& widgetId,
 
     if (animationKey == QStringLiteral("translate"))
     {
+        const qreal screenFitScale = CScaledPageWidget::screenFitScaleForControl(control);
         const QRect originalRect = rectFromVariant(
             animationOriginalValue(widgetId, animationKey, QStringLiteral("geometry"), control, widget),
             control->geometry());
         if (params.value(QStringLiteral("pathPoints")).toList().size() >= 2
             || isClosedTranslatePath(params))
         {
-            const QPointF offset = translatePathPointAt(params, boundedProgress);
+            const QPointF offset = translatePathPointAt(params, boundedProgress) * screenFitScale;
             control->setGeometry(QRect(qRound(originalRect.x() + offset.x()),
                                        qRound(originalRect.y() + offset.y()),
                                        originalRect.width(),
@@ -2365,7 +2522,8 @@ void CRuntimePageHost::applyAnimationProgress(const QString& widgetId,
                                   params.value(QStringLiteral("endOffsetY"),
                                                params.value(QStringLiteral("offsetY"), 0.0)).toDouble(),
                                   boundedProgress));
-        control->setGeometry(translatedAnimationRect(originalRect, currentParams, false));
+        control->setGeometry(translatedAnimationRect(originalRect, currentParams, false,
+                                                     screenFitScale));
         return;
     }
 
@@ -2513,7 +2671,7 @@ void CRuntimePageHost::applyAnimationState(const QString& widgetId,
     if (animationKey == QStringLiteral("visible"))
     {
         animationOriginalValue(widgetId, animationKey, QStringLiteral("visible"), control, widget);
-        control->setVisible(params.value(QStringLiteral("visible"), true).toBool());
+        setCommonControlVisible(control, params.value(QStringLiteral("visible"), true).toBool());
         return;
     }
 
@@ -2540,8 +2698,10 @@ void CRuntimePageHost::applyAnimationState(const QString& widgetId,
     if (animationKey == QStringLiteral("font_size"))
     {
         animationOriginalValue(widgetId, animationKey, QStringLiteral("fontSize"), control, widget);
-        const double fontSize = qMax(1.0,
-            params.value(QStringLiteral("endSize"), params.value(QStringLiteral("size"), 9.0)).toDouble());
+        const double designSize = params.value(
+            QStringLiteral("endSize"), params.value(QStringLiteral("size"), 9.0)).toDouble();
+        const double fontSize = qMax(1.0, designSize
+            * CScaledPageWidget::screenFitScaleForControl(control));
         control->setProperty("fontSize", fontSize);
         control->update();
         return;
@@ -2579,7 +2739,8 @@ void CRuntimePageHost::applyAnimationState(const QString& widgetId,
         const QRect originalRect = rectFromVariant(
             animationOriginalValue(widgetId, animationKey, QStringLiteral("geometry"), control, widget),
             control->geometry());
-        control->setGeometry(translatedAnimationRect(originalRect, params, false));
+        control->setGeometry(translatedAnimationRect(
+            originalRect, params, false, CScaledPageWidget::screenFitScaleForControl(control)));
         return;
     }
 
@@ -2601,7 +2762,7 @@ void CRuntimePageHost::applyAnimationState(const QString& widgetId,
         if (!m_blinkVisibleStates.contains(stateKey))
         {
             const bool nextVisible = !originalVisible;
-            control->setVisible(nextVisible);
+            setCommonControlVisible(control, nextVisible);
             m_blinkVisibleStates.insert(stateKey, nextVisible);
             m_blinkLastToggleMs.insert(stateKey, QDateTime::currentMSecsSinceEpoch());
         }
@@ -2656,7 +2817,7 @@ void CRuntimePageHost::restoreAnimationState(const QString& widgetId,
             widgetId, animationKey, QStringLiteral("visible"), control, widget);
         if (original.isValid())
         {
-            control->setVisible(original.toBool());
+            setCommonControlVisible(control, original.toBool());
         }
         return;
     }
@@ -2681,9 +2842,11 @@ void CRuntimePageHost::restoreAnimationState(const QString& widgetId,
 
     if (animationKey == QStringLiteral("font_size"))
     {
-        const QVariant restoreValue = params.contains(QStringLiteral("startSize"))
-            ? params.value(QStringLiteral("startSize"))
-            : animationOriginalValue(widgetId, animationKey, QStringLiteral("fontSize"), control, widget);
+        QVariant restoreValue = animationOriginalValue(
+            widgetId, animationKey, QStringLiteral("fontSize"), control, widget);
+        if (params.contains(QStringLiteral("startSize")))
+            restoreValue = params.value(QStringLiteral("startSize")).toDouble()
+                * CScaledPageWidget::screenFitScaleForControl(control);
         if (restoreValue.isValid())
         {
             control->setProperty("fontSize", qMax(1.0, restoreValue.toDouble()));
@@ -2723,7 +2886,8 @@ void CRuntimePageHost::restoreAnimationState(const QString& widgetId,
             control->geometry());
         const QRect restoreRect = params.contains(QStringLiteral("startOffsetX"))
                                   || params.contains(QStringLiteral("startOffsetY"))
-            ? translatedAnimationRect(originalRect, params, true)
+            ? translatedAnimationRect(
+                originalRect, params, true, CScaledPageWidget::screenFitScaleForControl(control))
             : originalRect;
         control->setGeometry(restoreRect);
         return;
@@ -2752,7 +2916,7 @@ void CRuntimePageHost::restoreAnimationState(const QString& widgetId,
             widgetId, animationKey, QStringLiteral("visible"), control, widget);
         if (original.isValid())
         {
-            control->setVisible(original.toBool());
+            setCommonControlVisible(control, original.toBool());
         }
         return;
     }
@@ -2781,10 +2945,23 @@ void CRuntimePageHost::restoreAnimationState(const QString& widgetId,
             && !propertyName.isEmpty())
         {
             restoreValue = animationOriginalValue(widgetId, animationKey, propertyName, control, widget);
+            if (QString::fromStdString(widget.widgetType()).trimmed() == QStringLiteral("shape"))
+            {
+                const QVariant selectedColor = control->property(RuntimeNativeShapeColor::BaseColors).toMap()
+                    .value(RuntimeNativeShapeColor::parameterForProperty(propertyName));
+                if (selectedColor.isValid()) restoreValue = selectedColor;
+            }
         }
         if (!propertyName.isEmpty() && restoreValue.isValid())
         {
             setRuntimeAnimationColor(control, widget, propertyName, restoreValue);
+            if (params.value(QStringLiteral("startColor")).toString().trimmed().isEmpty()
+                && QString::fromStdString(widget.widgetType()).trimmed() == QStringLiteral("shape"))
+            {
+                QVariantMap animated = control->property(RuntimeNativeShapeColor::AnimatedColors).toMap();
+                animated.remove(RuntimeNativeShapeColor::parameterForProperty(propertyName));
+                control->setProperty(RuntimeNativeShapeColor::AnimatedColors, animated);
+            }
             control->update();
         }
     }
@@ -2803,9 +2980,18 @@ QVariant CRuntimePageHost::animationOriginalValue(const QString& widgetId,
     }
 
     QVariant value;
-    if (propertyName == QStringLiteral("visible"))
+    const QString nativeParameter = RuntimeNativeShapeColor::parameterForProperty(propertyName);
+    const QVariantMap nativeBase = control->property(RuntimeNativeShapeColor::BaseColors).toMap();
+    if (QString::fromStdString(widget.widgetType()).trimmed() == QStringLiteral("shape")
+        && !nativeParameter.isEmpty() && nativeBase.contains(nativeParameter))
     {
-        value = !control->isHidden();
+        // Restore the actual selected resource color, not unused fill/border
+        // maps or a guessed generic default.
+        value = nativeBase.value(nativeParameter);
+    }
+    else if (propertyName == QStringLiteral("visible"))
+    {
+        value = commonControlRequestedVisible(control);
     }
     else if (propertyName == QStringLiteral("opacity"))
     {
@@ -2930,7 +3116,7 @@ bool CRuntimePageHost::initializeNonBindingAnimations()
         if (hasClickAnimation)
         {
             RuntimeAnimationClickFilter* clickFilter =
-                new RuntimeAnimationClickFilter(this, widgetId, control);
+                new RuntimeAnimationClickFilter(this, widget, control);
             control->installEventFilter(clickFilter);
         }
     }
@@ -3072,17 +3258,24 @@ void CRuntimePageHost::advanceTimedAnimations()
         state.lastProgress = state.toProgress;
         if (state.loop)
         {
-            state.startedAtMs = now;
-            if (state.pingPong)
+            // Keep the configured period anchored to the original start. A
+            // late refresh may cross several cycles; it must not add that
+            // delay to every subsequent loop or lose ping-pong parity.
+            const qint64 completedCycles = qMax<qint64>(1,
+                (now - state.startedAtMs) / state.durationMs);
+            state.startedAtMs += completedCycles * state.durationMs;
+            if (state.pingPong && (completedCycles % 2 != 0))
             {
                 std::swap(state.fromProgress, state.toProgress);
             }
-            state.lastProgress = state.fromProgress;
+            const double remainingRatio = qBound(0.0,
+                double(now - state.startedAtMs) / double(state.durationMs), 1.0);
+            state.lastProgress = lerp(state.fromProgress, state.toProgress, remainingRatio);
             m_timedAnimationStates.insert(stateKey, state);
             applyAnimationProgress(state.widgetId,
                                    state.animationKey,
                                    state.params,
-                                   state.fromProgress,
+                                   state.lastProgress,
                                    control,
                                    *runtimeWidget);
             continue;
@@ -3165,7 +3358,7 @@ void CRuntimePageHost::advanceBlinkState()
         }
 
         const bool nextVisible = !m_blinkVisibleStates.value(stateKey, control->isVisible());
-        control->setVisible(nextVisible);
+        setCommonControlVisible(control, nextVisible);
         m_blinkVisibleStates.insert(stateKey, nextVisible);
         m_blinkLastToggleMs.insert(stateKey, now);
     }
@@ -3182,7 +3375,7 @@ void CRuntimePageHost::advanceBlinkState()
 
 void CRuntimePageHost::executePageScript()
 {
-    if (m_pLuaEngine == NULL)
+    if (m_pLuaEngine == NULL || !hasPageAccess())
     {
         return;
     }
@@ -3205,7 +3398,7 @@ void CRuntimePageHost::executePageScript()
     {
         return;
     }
-    if (m_pLuaEngine->executeRawScript(luaContent, QStringLiteral("page script")))
+    if (m_pLuaEngine->executeScriptBytes(luaContent, m_page.luaUsesUtf8(), QStringLiteral("page script")))
     {
         autoRegisterLuaEventCallbacks();
     }
@@ -3284,7 +3477,7 @@ void CRuntimePageHost::autoRegisterLuaEventCallbacks()
 
 void CRuntimePageHost::startLifecycle()
 {
-    if (m_pPageWidget == NULL || m_pLuaEngine == NULL || m_bLifecycleStarted)
+    if (m_pPageWidget == NULL || m_pLuaEngine == NULL || m_bLifecycleStarted || !hasPageAccess())
     {
         return;
     }
@@ -3336,7 +3529,7 @@ void CRuntimePageHost::stopLifecycle()
 
 void CRuntimePageHost::processDynamicConditions()
 {
-    if (m_pPageWidget == NULL || m_pLuaEngine == NULL || !m_bHasDynamicConditions)
+    if (m_pPageWidget == NULL || m_pLuaEngine == NULL || !m_bHasDynamicConditions || !hasPageAccess())
     {
         return;
     }
@@ -3353,7 +3546,7 @@ void CRuntimePageHost::processDynamicConditions()
             const QString expr = colorConditionMap.value(QStringLiteral("expression")).toString().trimmed();
             if (!expr.isEmpty())
             {
-                std::string result = m_pLuaEngine->evaluateDynamicCondition(expr.toStdString());
+                std::string result = m_pLuaEngine->evaluateTextCondition(expr);
                 if (!result.empty())
                 {
                     // Update property based on condition
@@ -3371,6 +3564,11 @@ void CRuntimePageHost::processDynamicConditions()
 bool CRuntimePageHost::invokeScriptFunction(const std::string& functionName)
 {
     m_sLastError.clear();
+    if (!hasPageAccess())
+    {
+        m_sLastError = "page_permission_denied";
+        return false;
+    }
     if (functionName.empty())
     {
         m_sLastError = "script_function_empty";
@@ -3435,8 +3633,9 @@ bool CRuntimePageHost::registerLuaEventCallback(
         QString::fromStdString(widgetId).trimmed();
     const QString normalizedEventName =
         QString::fromStdString(eventName).trimmed().toLower();
-    const QString normalizedCallback =
-        QString::fromStdString(callback).trimmed();
+    const bool utf8 = CRuntimeLuaEngine::currentCallbackUsesUtf8();
+    const QString normalizedCallback = QString::fromStdString(
+        utf8 ? callback : tnconvert::a2u(callback)).trimmed();
     if (normalizedWidgetId.isEmpty())
     {
         m_sLastError = "widget_id_empty";
@@ -3479,7 +3678,11 @@ bool CRuntimePageHost::registerLuaEventCallback(
 
     const QString key =
         normalizedWidgetId + QLatin1Char('\n') + normalizedEventName;
-    m_luaEventCallbacks.insert(key, normalizedCallback);
+    LuaEventCallback entry;
+    entry.code = normalizedCallback;
+    entry.rawCode = callback;
+    entry.utf8 = utf8;
+    m_luaEventCallbacks.insert(key, entry);
     m_sLastError.clear();
     return true;
 }
@@ -3494,18 +3697,25 @@ bool CRuntimePageHost::hasLuaEventCallback(
         + QString::fromStdString(eventName).trimmed().toLower();
     return !key.startsWith(QLatin1Char('\n'))
         && m_luaEventCallbacks.contains(key)
-        && !m_luaEventCallbacks.value(key).trimmed().isEmpty();
+        && !m_luaEventCallbacks.value(key).code.trimmed().isEmpty();
 }
 
 bool CRuntimePageHost::invokeLuaEventCallback(
     const std::string& widgetId,
-    const std::string& eventName)
+    const std::string& eventName,
+    const QStringList& arguments)
 {
+    if (!hasPageAccess())
+    {
+        m_sLastError = "page_permission_denied";
+        return false;
+    }
     const QString key =
         QString::fromStdString(widgetId).trimmed()
         + QLatin1Char('\n')
         + QString::fromStdString(eventName).trimmed().toLower();
-    const QString callback = m_luaEventCallbacks.value(key).trimmed();
+    const LuaEventCallback entry = m_luaEventCallbacks.value(key);
+    const QString callback = entry.code.trimmed();
     if (callback.isEmpty())
     {
         return true;
@@ -3513,6 +3723,8 @@ bool CRuntimePageHost::invokeLuaEventCallback(
     if (m_pLuaEngine == NULL)
     {
         m_sLastError = "lua_engine_null";
+        RuntimeLuaActionDiagnostic::record(this, QString::fromStdString(widgetId),
+            QString::fromStdString(eventName), callback, QStringLiteral("Lua VM is not initialized"), false);
         return false;
     }
 
@@ -3522,13 +3734,19 @@ bool CRuntimePageHost::invokeLuaEventCallback(
         || callback.contains(QLatin1Char('\n'))
         || callback.contains(QLatin1Char(';'));
     const bool ok = executeAsScript
-        ? m_pLuaEngine->executeRawScript(
-              callback.toStdString(),
-              QStringLiteral("runtime lua event"))
-        : invokeScriptFunction(callback.toStdString());
+        ? (entry.utf8 ? m_pLuaEngine->executeTextChunk(callback)
+                      : m_pLuaEngine->executeRawScript(
+                            entry.rawCode,
+                            QStringLiteral("runtime lua event")))
+        : (arguments.isEmpty() ? invokeScriptFunction(callback.toStdString())
+                              : m_pLuaEngine->callFunction(callback.toStdString(), NULL, arguments));
     if (!ok && m_sLastError.empty())
     {
         m_sLastError = "legacy_lua_event_invoke_failed";
+    }
+    if (!ok) {
+        RuntimeLuaActionDiagnostic::record(this, QString::fromStdString(widgetId),
+            QString::fromStdString(eventName), callback, QString::fromStdString(m_sLastError), executeAsScript);
     }
     return ok;
 }
@@ -3804,7 +4022,10 @@ bool CRuntimePageHost::executeLifecycleScript(const std::string& script,
         return false;
     }
 
-    if (m_pLuaEngine->executeChunk(script, outReturnValue))
+    const bool executed = m_page.luaUsesUtf8()
+        ? m_pLuaEngine->executeTextChunk(QString::fromStdString(script), outReturnValue)
+        : m_pLuaEngine->executeChunk(script, outReturnValue);
+    if (executed)
     {
         RuntimeFaultReporter::resolve(
             QStringLiteral("TN.CTL.ACTION.EXECUTION_FAILED"), eventObject);
@@ -3906,6 +4127,11 @@ bool CRuntimePageHost::closeFromShell(CRuntimeShellDialogBase* shell)
     m_bHasPipeWidgets = false;
     m_bHasDynamicConditions = false;
 
+    // A shell-parented page can outlive its non-QObject host. Invalidate the
+    // page boundary before teardown so surviving controls cannot resolve it.
+    if (m_pPageWidget != NULL)
+        m_pPageWidget->setProperty("runtimePageHost", qulonglong(0));
+
     if (shell != NULL && shell->contentWidget() == m_pPageWidget)
     {
         QWidget* detached = shell->takeContentWidget();
@@ -3947,9 +4173,10 @@ bool CRuntimePageHost::requestClose()
         return false;
     }
 
-    if (!m_sLuaCloseScript.empty()
+    const bool executeCloseScripts = hasPageAccess();
+    if (executeCloseScripts && !m_sLuaCloseScript.empty()
         && (m_pLuaEngine == NULL
-            || !m_pLuaEngine->executeRawScript(m_sLuaCloseScript, QStringLiteral("legacy close script"))))
+            || !m_pLuaEngine->executeScriptBytes(m_sLuaCloseScript, m_bLuaCloseScriptUtf8, QStringLiteral("legacy close script"))))
     {
         if (m_sLastError.empty())
         {
@@ -3959,7 +4186,7 @@ bool CRuntimePageHost::requestClose()
     }
 
     std::string returnValue;
-    const bool endScriptExecuted = executeEndLifecycleScript(&returnValue);
+    const bool endScriptExecuted = executeCloseScripts && executeEndLifecycleScript(&returnValue);
     if (endScriptExecuted && isCloseRejectedValue(returnValue))
     {
         m_sLastError = "close_rejected_by_end_script";
@@ -3990,7 +4217,7 @@ bool CRuntimePageHost::requestClose()
 
 QWidget* CRuntimePageHost::getWidget(const std::string& cid) const
 {
-    if (cid.empty())
+    if (cid.empty() || !hasPageAccess())
     {
         return NULL;
     }
@@ -4018,85 +4245,354 @@ void CRuntimePageHost::setLastError(const std::string& error)
 
 void CRuntimePageHost::setDialogInput(CIntent* input)
 {
-    fillStringHashFromIntent(input, m_dialogVars);
+    QHash<QString, QString> dialogVars;
+    fillStringHashFromIntent(input, dialogVars);
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    m_dialogVars.swap(dialogVars);
 }
 
 void CRuntimePageHost::setDialogVar(const std::string& key, const std::string& value)
 {
-    m_dialogVars.insert(QString::fromStdString(key), QString::fromStdString(value));
+    const QString localKey = QString::fromStdString(key);
+    const QString localValue = QString::fromStdString(value);
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    m_dialogVars.insert(localKey, localValue);
 }
 
 std::string CRuntimePageHost::getDialogVar(const std::string& key) const
 {
-    return m_dialogVars.value(QString::fromStdString(key)).toStdString();
+    const QString localKey = QString::fromStdString(key);
+    QString value;
+    {
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        value = m_dialogVars.value(localKey);
+    }
+    return value.toStdString();
 }
 
 void CRuntimePageHost::setOutputVar(const std::string& key, const std::string& value)
 {
-    m_outputVars.insert(QString::fromStdString(key), QString::fromStdString(value));
+    const QString localKey = QString::fromStdString(key);
+    const QString localValue = QString::fromStdString(value);
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    m_outputVars.insert(localKey, localValue);
+    qulonglong generation = m_tabOutputGenerations.value(localKey) + 1;
+    if (generation == 0) generation = 1;
+    m_tabOutputGenerations.insert(localKey, generation);
 }
 
 std::string CRuntimePageHost::getOutputVar(const std::string& key) const
 {
-    return m_outputVars.value(QString::fromStdString(key)).toStdString();
+    const QString localKey = QString::fromStdString(key);
+    QString value;
+    {
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        value = m_outputVars.value(localKey);
+    }
+    return value.toStdString();
+}
+
+void CRuntimePageHost::publishTabOutputsToOwner(
+    const QStringList& outputNames,
+    const QVariantMap& expectedGenerations)
+{
+    CRuntimePageHost* const ownerPageHost = m_pOwnerPageHost;
+    QWidget* const pageWidget = m_pPageWidget;
+    if (ownerPageHost == NULL || pageWidget == NULL
+        || control_runtime_utils::runtimePageHostFromObject(pageWidget) != this)
+    {
+        return;
+    }
+
+    const QVariantMap tabEntry = pageWidget->property("tabEntry").toMap();
+    const QVariantList parameters = tabEntry.value(QStringLiteral("params")).toList();
+    if (parameters.isEmpty())
+    {
+        return;
+    }
+
+    bool hasPublishableControl = false;
+    for (int index = 0; index < parameters.size(); ++index)
+    {
+        const QVariantMap parameter = parameters.at(index).toMap();
+        const QString name = parameter.value(QStringLiteral("name")).toString().trimmed();
+        const QString controlId = parameter.value(QStringLiteral("controlId")).toString().trimmed();
+        if (parameter.value(QStringLiteral("type")).toString().trimmed()
+                .compare(QStringLiteral("control"), Qt::CaseInsensitive) == 0
+            && !name.isEmpty() && !controlId.isEmpty()
+            && getWidget(controlId.toStdString()) != NULL)
+        {
+            hasPublishableControl = true;
+            break;
+        }
+    }
+    if (!hasPublishableControl)
+    {
+        return;
+    }
+
+    const bool filterByOutputName = !outputNames.isEmpty();
+    QSet<QString> requestedOutputNames;
+    for (const QString& outputName : outputNames)
+    {
+        requestedOutputNames.insert(outputName);
+    }
+    QSet<QString> acceptedGenerationNames;
+    for (auto it = expectedGenerations.cbegin(); it != expectedGenerations.cend(); ++it)
+    {
+        if (ownerPageHost->tabOutputGenerationIsCurrent(it.key(), it.value().toULongLong()))
+        {
+            acceptedGenerationNames.insert(it.key());
+        }
+    }
+
+    CUILuaUtil standardValueGetter;
+    standardValueGetter.setPageHost(this);
+    RuntimeValueResolver resolver;
+    const CRuntimeWidget sourceWidget;
+    for (int index = 0; index < parameters.size(); ++index)
+    {
+        const QVariantMap parameter = parameters.at(index).toMap();
+        if (parameter.value(QStringLiteral("type")).toString().trimmed()
+                .compare(QStringLiteral("control"), Qt::CaseInsensitive) != 0)
+        {
+            continue;
+        }
+
+        const QString name = parameter.value(QStringLiteral("name")).toString().trimmed();
+        const QString controlId = parameter.value(QStringLiteral("controlId")).toString().trimmed();
+        const QString widgetType = parameter.value(QStringLiteral("widgetType")).toString().trimmed().toLower();
+        if (name.isEmpty() || controlId.isEmpty()
+            || (filterByOutputName && !requestedOutputNames.contains(name))
+            || (!expectedGenerations.isEmpty() && !acceptedGenerationNames.contains(name))
+            || getWidget(controlId.toStdString()) == NULL)
+        {
+            continue;
+        }
+
+        QString outputValue;
+        if (widgetType == QStringLiteral("grid") || widgetType == QStringLiteral("tree"))
+        {
+            QVariantMap valueSpec{
+                {QStringLiteral("vType"), QStringLiteral("control")},
+                {QStringLiteral("value1"), controlId},
+                {QStringLiteral("value2"), widgetType == QStringLiteral("grid")
+                    ? QStringLiteral("currentRow") : QStringLiteral("currentItem")},
+                {QStringLiteral("value4"), parameter.value(QStringLiteral("field"))},
+                {QStringLiteral("valueWidgetType"), widgetType}
+            };
+            const ValueResolveResult resolved = resolver.resolve(sourceWidget, valueSpec, pageWidget);
+            if (resolved.success)
+            {
+                outputValue = resolved.value.toString();
+            }
+            else if (resolved.message != QStringLiteral("grid_row_out_of_range")
+                     && resolved.message != QStringLiteral("tree_item_not_found"))
+            {
+                continue;
+            }
+        }
+        else
+        {
+            const std::string legacyValue = standardValueGetter.get(controlId.toStdString());
+            const QByteArray rawValue = QByteArray::fromStdString(legacyValue);
+            outputValue = QString::fromUtf8(rawValue);
+            if (outputValue.toUtf8() != rawValue)
+            {
+                const std::string decodedValue = tnconvert::a2u(legacyValue);
+                const std::string& effectiveValue = decodedValue.empty()
+                    ? legacyValue : decodedValue;
+                outputValue = QString::fromUtf8(effectiveValue.data(),
+                                                static_cast<int>(effectiveValue.size()));
+            }
+        }
+
+        // The parent owns the existing string-based setIt/getIt contract.
+        // Do not hold this child's variable lock while calling into the owner;
+        // setOutputVar takes only the owner's short map lock.
+        ownerPageHost->setOutputVar(name.toStdString(), outputValue.toStdString());
+    }
+}
+
+void CRuntimePageHost::queueTabOutputPublishToOwner(const QStringList& outputNames)
+{
+    CRuntimePageHost* const ownerPageHost = m_pOwnerPageHost;
+    QWidget* const pageWidget = m_pPageWidget;
+    if (ownerPageHost == NULL || pageWidget == NULL
+        || outputNames.isEmpty()
+        || control_runtime_utils::runtimePageHostFromObject(pageWidget) != this)
+    {
+        return;
+    }
+
+    QVariantMap queuedGenerations = pageWidget->property("tabOutputQueuedGenerations").toMap();
+    for (const QString& outputNameValue : outputNames)
+    {
+        const QString outputName = outputNameValue.trimmed();
+        if (outputName.isEmpty()) continue;
+        const qulonglong generation = ownerPageHost->advanceTabOutputGeneration(outputName);
+        if (generation != 0)
+        {
+            queuedGenerations.insert(outputName, QVariant::fromValue(generation));
+        }
+    }
+    if (queuedGenerations.isEmpty()) return;
+    pageWidget->setProperty("tabOutputQueuedGenerations", queuedGenerations);
+    if (pageWidget->property("tabOutputPublishQueued").toBool())
+    {
+        return;
+    }
+    pageWidget->setProperty("tabOutputPublishQueued", true);
+
+    const QPointer<QWidget> guardedPageWidget(pageWidget);
+    QTimer::singleShot(0, pageWidget, [guardedPageWidget]() {
+        QWidget* const queuedPageWidget = guardedPageWidget.data();
+        if (queuedPageWidget == NULL)
+        {
+            return;
+        }
+
+        const QVariantMap queuedGenerations = queuedPageWidget
+            ->property("tabOutputQueuedGenerations").toMap();
+        queuedPageWidget->setProperty("tabOutputPublishQueued", false);
+        queuedPageWidget->setProperty("tabOutputQueuedGenerations", QVariantMap());
+        CRuntimePageHost* const childPageHost =
+            control_runtime_utils::runtimePageHostFromObject(queuedPageWidget);
+        if (childPageHost == NULL)
+        {
+            return;
+        }
+        CRuntimePageHost* const owner = childPageHost->ownerPageHost();
+        if (owner == NULL || queuedGenerations.isEmpty())
+        {
+            return;
+        }
+        childPageHost->publishTabOutputsToOwner(queuedGenerations.keys(), queuedGenerations);
+    });
+}
+
+qulonglong CRuntimePageHost::advanceTabOutputGeneration(const QString& outputName)
+{
+    QWidget* const pageWidget = m_pPageWidget;
+    if (outputName.trimmed().isEmpty() || pageWidget == NULL
+        || QThread::currentThread() != pageWidget->thread()
+        || control_runtime_utils::runtimePageHostFromObject(pageWidget) != this)
+    {
+        return 0;
+    }
+
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    qulonglong generation = m_tabOutputGenerations.value(outputName) + 1;
+    if (generation == 0)
+    {
+        generation = 1;
+    }
+    m_tabOutputGenerations.insert(outputName, generation);
+    return generation;
+}
+
+bool CRuntimePageHost::tabOutputGenerationIsCurrent(const QString& outputName,
+                                                     qulonglong generation) const
+{
+    QWidget* const pageWidget = m_pPageWidget;
+    if (generation == 0 || outputName.trimmed().isEmpty() || pageWidget == NULL)
+    {
+        return false;
+    }
+    if (QThread::currentThread() != pageWidget->thread()
+        || control_runtime_utils::runtimePageHostFromObject(pageWidget) != this)
+    {
+        return false;
+    }
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    return m_tabOutputGenerations.value(outputName) == generation;
 }
 
 void CRuntimePageHost::getOutputVarKeys(std::vector<std::string>& keys) const
 {
-    keys.clear();
-    for (QHash<QString, QString>::const_iterator it = m_outputVars.constBegin(); it != m_outputVars.constEnd(); ++it)
+    QStringList outputKeys;
     {
-        keys.push_back(it.key().toStdString());
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        outputKeys = m_outputVars.keys();
+    }
+
+    keys.clear();
+    for (int index = 0; index < outputKeys.size(); ++index)
+    {
+        keys.push_back(outputKeys.at(index).toStdString());
     }
 }
 
 void CRuntimePageHost::setLocalVar(const std::string& key, const std::string& value)
 {
-    m_localVars.insert(QString::fromStdString(key), QString::fromStdString(value));
+    const QString localKey = QString::fromStdString(key);
+    const QString localValue = QString::fromStdString(value);
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    m_localVars.insert(localKey, localValue);
 }
 
 std::string CRuntimePageHost::getLocalVar(const std::string& key) const
 {
-    return m_localVars.value(QString::fromStdString(key)).toStdString();
+    const QString localKey = QString::fromStdString(key);
+    QString value;
+    {
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        value = m_localVars.value(localKey);
+    }
+    return value.toStdString();
 }
 
 void CRuntimePageHost::setLocalHelpVar(const std::string& key, const std::string& valueJson)
 {
-    m_localHelpVars.insert(QString::fromStdString(key), QString::fromStdString(valueJson));
+    const QString localKey = QString::fromStdString(key);
+    const QString localValue = QString::fromStdString(valueJson);
+    QMutexLocker varsLocker(&m_pageVarsMutex);
+    m_localHelpVars.insert(localKey, localValue);
 }
 
 std::string CRuntimePageHost::getLocalHelpVar(const std::string& key) const
 {
-    return m_localHelpVars.value(QString::fromStdString(key)).toStdString();
+    const QString localKey = QString::fromStdString(key);
+    QString value;
+    {
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        value = m_localHelpVars.value(localKey);
+    }
+    return value.toStdString();
 }
 
 void CRuntimePageHost::deleteLocalVar(const std::string& key)
 {
     const QString localKey = QString::fromStdString(key);
+    QMutexLocker varsLocker(&m_pageVarsMutex);
     m_localVars.remove(localKey);
     m_localHelpVars.remove(localKey);
 }
 
 void CRuntimePageHost::clearLocalVars()
 {
+    QMutexLocker varsLocker(&m_pageVarsMutex);
     m_localVars.clear();
     m_localHelpVars.clear();
 }
 
 void CRuntimePageHost::getLocalVarKeys(CVector& keys) const
 {
-    keys.clear();
-
-    QStringList localKeys = m_localVars.keys();
-    const QStringList helpKeys = m_localHelpVars.keys();
-    for (int index = 0; index < helpKeys.size(); ++index)
+    QStringList localKeys;
     {
-        if (!localKeys.contains(helpKeys.at(index)))
+        QMutexLocker varsLocker(&m_pageVarsMutex);
+        localKeys = m_localVars.keys();
+        const QStringList helpKeys = m_localHelpVars.keys();
+        for (int index = 0; index < helpKeys.size(); ++index)
         {
-            localKeys.push_back(helpKeys.at(index));
+            if (!localKeys.contains(helpKeys.at(index)))
+            {
+                localKeys.push_back(helpKeys.at(index));
+            }
         }
     }
 
+    keys.clear();
     std::sort(localKeys.begin(), localKeys.end());
     for (int index = 0; index < localKeys.size(); ++index)
     {
@@ -4112,6 +4608,7 @@ void CRuntimePageHost::setCloseable(bool closeable)
 void CRuntimePageHost::setLuaCloseScript(const std::string& script)
 {
     m_sLuaCloseScript = script;
+    m_bLuaCloseScriptUtf8 = CRuntimeLuaEngine::currentScriptUsesUtf8();
 }
 
 bool CRuntimePageHost::isCloseable() const

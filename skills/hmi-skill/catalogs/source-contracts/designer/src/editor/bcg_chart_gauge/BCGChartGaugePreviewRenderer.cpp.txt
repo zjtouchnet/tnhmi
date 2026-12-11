@@ -10,16 +10,23 @@
 #include "BCGPChartCtrl.h"
 #include "BCGPChartFormat.h"
 #include "BCGPChartSeries.h"
+#include "editor/bcg_chart_gauge/BCGChartResponsiveLayout.h"
+#include "editor/bcg_chart_gauge/BCGChartSurfaceStyle.h"
+#include "editor/bcg_chart_gauge/BCGGaugeResponsiveLayout.h"
+#include "editor/bcg_chart_gauge/BCGGaugeTextStyle.h"
+#include "editor/bcg_chart_gauge/BCGGaugeValueSource.h"
 #include "BCGPCircularGaugeImpl.h"
 #include "BCGPCircularProgressIndicator.h"
 #include "BCGPColorIndicatorImpl.h"
 #include "BCGPKnob.h"
 #include "BCGPLinearGaugeImpl.h"
 #include "BCGPNumericIndicatorImpl.h"
+#include "editor/bcg_chart_gauge/BCGDigitalClockMarker.h"
 #include "BCGPSwitchImpl.h"
 #include "BCGPVisualCtrl.h"
 
 #include <QCryptographicHash>
+#include <QApplication>
 #include <QDateTime>
 #include <QImage>
 #include <QMetaType>
@@ -30,9 +37,13 @@
 #include <QVariantList>
 #include <QVector>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
+#ifdef TN_BCG_ALIGNMENT_CAPTURE_STATE
+void bcgCaptureChartState(CBCGPChartVisualObject* chart);
+#endif
 
 namespace {
 
@@ -374,6 +385,10 @@ QString gaugePreviewCacheKey(const WidgetRenderState &state,
     if (logicalDpiY > 0) {
         root.insert(QStringLiteral("logicalDpiY"), logicalDpiY);
     }
+    for(const auto& item:state.props.value(QStringLiteral("levelBars")).toList())
+        if(item.toMap().value(QStringLiteral("valueSource")).toMap().value(QStringLiteral("sourceType"))==QStringLiteral("controlProperty")){
+            root.insert(QStringLiteral("widgetId"),state.widgetId);break;
+        }
     if (isRealTimeGaugePreviewCommand(commandKey)) {
         root.insert(QStringLiteral("timeBucket"), QString::number(QDateTime::currentSecsSinceEpoch()));
     }
@@ -414,7 +429,9 @@ bool renderGaugePreviewCached(QPainter *painter,
     }
 
     const qreal devicePixelRatio = painter->device() == nullptr ? 1.0 : painter->device()->devicePixelRatioF();
-    const QString cacheKey = gaugePreviewCacheKey(state, rect, commandKey, devicePixelRatio);
+    const int logicalDpiY = commandKey == QStringLiteral("circular-gauge") && painter->device()
+        ? painter->device()->logicalDpiY() : 0;
+    const QString cacheKey = gaugePreviewCacheKey(state, rect, commandKey, devicePixelRatio, logicalDpiY);
     const QHash<QString, QImage> &cache = gaugePreviewCache();
     const auto cached = cache.constFind(cacheKey);
     if (cached != cache.constEnd()) {
@@ -730,10 +747,13 @@ void applyBarLikeProps(CBCGPChartSeries *series, const QVariantMap &props)
         barSeries->SetColumnOverlapPercent(intProp(props, "columnOverlapPercent", 0));
     }
     if (props.contains(QStringLiteral("customSizePercent"))) {
-        barSeries->SetCustomSizePercent(intProp(props, "customSizePercent", 50), TRUE);
+        const int customSize = intProp(props, "customSizePercent", 100);
+        barSeries->SetCustomSizePercent(customSize, customSize != 100 ? TRUE : FALSE);
     }
     if (props.contains(QStringLiteral("customOffsetPercent"))) {
-        barSeries->SetCustomOffsetPercent(intProp(props, "customOffsetPercent", 0), TRUE);
+        // Zero means normal grouped bars, just as it does in the runtime.
+        const int customOffset = intProp(props, "customOffsetPercent", 0);
+        barSeries->SetCustomOffsetPercent(customOffset, customOffset != 0 ? TRUE : FALSE);
     }
 
     const QString barShape = lowerProp(props, "barShape", QStringLiteral("box"));
@@ -944,8 +964,43 @@ void applyTernaryProps(CBCGPChartSeries *series, const QVariantMap &props)
     }
 }
 
+void applyTernaryMarkerOpacity(CBCGPChartVisualObject *chart)
+{
+    const double opacity = chart->GetColors().GetOpacity();
+    if (chart->GetChartCategory() != BCGPChartTernary || opacity >= 1.0) {
+        return;
+    }
+    // BCG theme opacity affects element fills, not marker brushes. Resolve
+    // each point before setting the series fallback, preserving theme colors.
+    for (int s = 0; s < chart->GetSeriesCount(); ++s) {
+        CBCGPChartSeries *series = chart->GetSeries(s, FALSE);
+        if (series == nullptr) continue;
+        for (int p = series->GetDataPointCount() - 1; p >= -1; --p) {
+            BCGPSeriesColorsPtr colors;
+            series->GetColors(colors, p);
+            if (colors.m_pBrMarkerFillColor != nullptr) {
+                CBCGPBrush fill(*colors.m_pBrMarkerFillColor);
+                fill.SetOpacity(fill.GetOpacity() * opacity);
+                series->SetMarkerFill(fill, p);
+            }
+            if (colors.m_pBrMarkerLineColor != nullptr) {
+                CBCGPBrush line(*colors.m_pBrMarkerLineColor);
+                line.SetOpacity(line.GetOpacity() * opacity);
+                series->SetMarkerLineColor(line, p);
+            }
+        }
+    }
+}
+
 void applySeriesProps(CBCGPChartSeries *series, const QVariantMap &props, const QString &commandKey)
 {
+    if (series != nullptr) {
+        BCGPChartFormatSeries format = series->GetSeriesFormat();
+        const CString family = toCString(QApplication::font().family());
+        format.m_legendLabelFormat.m_textFormat.SetFontFamily(family);
+        format.m_dataLabelFormat.m_textFormat.SetFontFamily(family);
+        series->SetSeriesFormat(format);
+    }
     if (series == nullptr) {
         return;
     }
@@ -981,6 +1036,16 @@ QStringList configuredSeriesNames(const QVariantMap &props)
         }
     }
     return names;
+}
+
+QVariantMap configuredRuntimeSeries(const QVariantMap &props, const QString &key)
+{
+    const QVariantList definitions = props.value(QStringLiteral("runtime.chart.series")).toList();
+    for (const QVariant &entry : definitions) {
+        const QVariantMap definition = entry.toMap();
+        if (definition.value(QStringLiteral("key")).toString() == key) return definition;
+    }
+    return {};
 }
 
 QString bindingDisplayName(const QVariantMap &props, int index)
@@ -1075,7 +1140,14 @@ bool supportsMultiSeries(const QString &commandKey,
         || !hasSecondarySeriesValues(rows)) {
         return false;
     }
-    return category == BCGPChartLine
+    if (category == BCGPChartPolar) {
+        // Every polar series must use the same explicitly supplied angle.
+        return std::all_of(rows.cbegin(), rows.cend(), [](const QVariant &row) {
+            return rowHasValue(row.toMap(), QStringLiteral("xValue"));
+        });
+    }
+    return category == BCGPChartDoughnutNested
+        || category == BCGPChartLine
         || category == BCGPChartLine3D
         || category == BCGPChartArea
         || category == BCGPChartArea3D
@@ -1097,6 +1169,7 @@ void populateMultiSeries(CBCGPChartVisualObject *chart,
     }
 
     const QStringList configuredNames = configuredSeriesNames(props);
+    const bool nestedDoughnut = commandKey == QStringLiteral("nested-doughnut-chart");
     QVector<QPair<QString, CBCGPChartSeries *>> seriesEntries;
     for (int index = 0; index < 5; ++index) {
         const QString valueKey = seriesValueKey(index);
@@ -1111,13 +1184,17 @@ void populateMultiSeries(CBCGPChartVisualObject *chart,
             continue;
         }
 
-        const QString seriesName = resolvedSeriesName(
+        QString seriesName = resolvedSeriesName(
             props,
             configuredNames,
             index,
             commandKey == QStringLiteral("line3d-chart")
                 ? line3dSeriesName(index)
                 : defaultSeriesName(index, commandKey));
+        if (commandKey == QStringLiteral("polar-chart")) {
+            const QString configured = configuredRuntimeSeries(props, valueKey).value(QStringLiteral("name")).toString().trimmed();
+            if (!configured.isEmpty()) seriesName = configured;
+        }
         if (CBCGPChartSeries *series = chart->CreateSeries(
                 toCString(resolvedLegendVisible(props) ? seriesName : QString()))) {
             seriesEntries.push_back(qMakePair(valueKey, series));
@@ -1136,7 +1213,9 @@ void populateMultiSeries(CBCGPChartVisualObject *chart,
                 continue;
             }
             const double value = row.value(valueKey).toDouble();
-            if (hasXValue) {
+            if (nestedDoughnut) {
+                series->AddDataPoint(toCString(categoryName), value);
+            } else if (hasXValue) {
                 series->AddDataPoint(value, xValue);
             } else if (seriesIndex == 0) {
                 series->AddDataPoint(toCString(categoryName), value);
@@ -1151,6 +1230,16 @@ void populateMultiSeries(CBCGPChartVisualObject *chart,
         series->SetCurveType(effectiveCurveTypeForCommand(commandKey, props));
         applySeriesProps(series, props, commandKey);
         applyBindingSeriesColor(series, props, index);
+        if (commandKey == QStringLiteral("polar-chart")) {
+            const QColor color(configuredRuntimeSeries(props, seriesEntries.at(index).first).value(QStringLiteral("color")).toString());
+            if (color.isValid()) {
+                const CBCGPBrush brush(toBcgColor(color));
+                series->SetSeriesFill(brush);
+                series->SetSeriesLineColor(brush);
+                series->SetMarkerFill(brush);
+                series->SetMarkerLineColor(brush);
+            }
+        }
         applyAutomaticPointColors(series, props, commandKey);
     }
 }
@@ -1247,6 +1336,16 @@ void applyCommonChartProps(CBCGPChartVisualObject *chart, const QVariantMap &pro
     const QString title = props.value(QStringLiteral("chart.title")).toString();
     chart->SetChartTitle(toCString(title));
     chart->ShowChartTitle(!title.trimmed().isEmpty(), FALSE, FALSE);
+    // Runtime charts inherit the application font. The designer must measure
+    // titles, legends and axes with that same family, not BCG's Calibri default.
+    const CString defaultFamily = toCString(QApplication::font().family());
+    chart->GetTitleLabelFormat().m_textFormat.SetFontFamily(defaultFamily);
+    for (int axisId = BCGP_CHART_Y_PRIMARY_AXIS; axisId <= BCGP_CHART_C_TERNARY_AXIS; ++axisId) {
+        if (CBCGPChartAxis *axis = chart->GetChartAxis(axisId)) {
+            axis->m_axisNameFormat.m_textFormat.SetFontFamily(defaultFamily);
+            axis->m_axisLabelsFormat.m_textFormat.SetFontFamily(defaultFamily);
+        }
+    }
     // The control rectangle already defines the design-time chart area.  BCG
     // adds these margins by default, shrinking the actual diagram even when
     // no title, legend, or other content occupies the surrounding space.
@@ -1279,11 +1378,11 @@ void applyCommonChartProps(CBCGPChartVisualObject *chart, const QVariantMap &pro
         themeStyle = int(CBCGPChartTheme::CT_DEFAULT);
     }
     chart->SetColors(static_cast<CBCGPChartTheme::ChartTheme>(themeStyle), FALSE);
+    bcgApplyExplicitChartSurface(chart,props);
     if (props.contains(QStringLiteral("themeOpacity"))) {
         const double opacity = qBound(0.0, doubleProp(props, "themeOpacity", 1.0), 1.0);
         chart->SetThemeOpacity(qRound(opacity * 100.0));
     }
-    chart->SetSeriesShadow(boolProp(props, "seriesShadow", false));
     chart->SetLegendInsideChartBounds(boolProp(props, "legend.insideChartBounds", false));
     chart->EnableSmartLabels(boolProp(props, "smartLabels", false));
     chart->EnableAntialiasing(boolProp(props, "antialiasing", true));
@@ -1439,6 +1538,17 @@ void applyChartAxisDisplayRanges(CBCGPChartVisualObject *chart,
         return;
     }
 
+    if (props.value(QStringLiteral("bcg.commandKey")).toString() == QStringLiteral("polar-chart")) {
+        bool minOk = false, maxOk = false;
+        const double minimum = props.value(QStringLiteral("axis.y.min")).toString().toDouble(&minOk);
+        const double maximum = props.value(QStringLiteral("axis.y.max")).toString().toDouble(&maxOk);
+        if (CBCGPChartAxis *axis = chart->GetChartAxis(BCGP_CHART_Y_POLAR_AXIS)) {
+            if (minOk && maxOk && maximum > minimum) axis->SetFixedDisplayRange(minimum, maximum);
+            else axis->SetAutoDisplayRange();
+        }
+        return;
+    }
+
     const auto applyRange = [&](int axisId, const QString &minimumKey, const QString &maximumKey) {
         CBCGPChartAxis *axis = chart->GetChartAxis(axisId);
         if (axis == nullptr) {
@@ -1500,6 +1610,7 @@ void applyChartDataTableProps(CBCGPChartVisualObject *chart, const QVariantMap &
     }
 
     BCGPChartFormatDataTable dataTableFormat;
+    dataTableFormat.m_labelFormat.m_textFormat.SetFontFamily(toCString(QApplication::font().family()));
     dataTableFormat.m_bShowLegendKeys = props.value(QStringLiteral("dataTable.legendKeys"), false).toBool();
     dataTableFormat.m_bInterlaceRows = props.value(QStringLiteral("dataTable.interlaceRows"), false).toBool();
     dataTableFormat.m_bDrawHorizontalGridLines = props.value(QStringLiteral("dataTable.horizontalLines"), true).toBool();
@@ -1592,6 +1703,10 @@ void applyChartLegendAxisProps(CBCGPChartVisualObject *chart, const QVariantMap 
             axisX->SetFixedDisplayRange(minimum, maximum);
         } else {
             axisX->SetAutoDisplayRange();
+            if (commandKey == QStringLiteral("stock-chart")) {
+                // The first indexed candle is centered on zero.
+                axisX->SetFixedMinimumDisplayValue(-0.5, FALSE);
+            }
         }
     }
 
@@ -1659,8 +1774,15 @@ void populateGenericChartSeries(CBCGPChartVisualObject *chart,
                 }
             }
             if (CBCGPChartAxis *axisX = chart->GetChartAxis(BCGP_CHART_X_PRIMARY_AXIS)) {
+                // The native stock series enables fixed-pixel intervals when attached.
+                // Fit the saved history to the chart while retaining indexed time labels.
+                axisX->SetFixedIntervalWidth(0, -1);
                 axisX->m_bFormatAsDate = TRUE;
                 axisX->m_strDataFormat = _T("%H:%M");
+            }
+            CBCGPChartAxis *priceAxis = chart->GetChartAxis(BCGP_CHART_Y_PRIMARY_AXIS);
+            if (priceAxis != nullptr) {
+                priceAxis->m_crossType = CBCGPChartAxis::CT_MINIMUM_AXIS_VALUE;
             }
             if (!volumes.isEmpty()) {
                 auto *volumeSeries = new CBCGPChartHistogramSeries(chart, toCString(trs("Volume")));
@@ -1669,8 +1791,9 @@ void populateGenericChartSeries(CBCGPChartVisualObject *chart,
                 }
                 chart->AddSeries(volumeSeries);
                 volumeSeries->m_bIncludeSeriesToLegend = FALSE;
-                if (CBCGPChartAxis *axisY = chart->GetChartAxis(BCGP_CHART_Y_PRIMARY_AXIS)) {
-                    if (CBCGPChartAxis *volumeAxis = axisY->Split(70, 4, nullptr, FALSE)) {
+                if (priceAxis != nullptr) {
+                    if (CBCGPChartAxis *volumeAxis = priceAxis->Split(70, 4, nullptr, FALSE)) {
+                        volumeAxis->m_crossType = CBCGPChartAxis::CT_MINIMUM_AXIS_VALUE;
                         volumeAxis->m_strDataFormat = _T("%.0f");
                         volumeSeries->SetRelatedAxis(volumeAxis, CBCGPChartSeries::AI_Y);
                     }
@@ -1820,9 +1943,11 @@ void configureChartControl(CBCGPChartCtrl &control,
             if (commandKey == QStringLiteral("historical-line-chart")) {
                 if (auto *historicalSeries = DYNAMIC_DOWNCAST(CBCGPChartHistoricalLineSeries, series)) {
                     const int historyDepth = (std::max)(0, intProp(props, "historyDepth", 0));
-                    if (historyDepth > 0) {
-                        historicalSeries->SetHistoryDepth((std::max)(1, (std::min)(historyDepth, static_cast<int>(rows.size()))), TRUE, 0.0);
-                    }
+                    // Zero means automatic depth, not BCG's prefilled 1000-point
+                    // buffer whose empty tail pushes the real samples offscreen.
+                    const int rowDepth = (std::max)(1, static_cast<int>(rows.size()));
+                    historicalSeries->SetHistoryDepth(historyDepth > 0
+                        ? (std::max)(1, (std::min)(historyDepth, rowDepth)) : rowDepth, TRUE, 0.0);
                 }
             }
             series->SetCurveType(effectiveCurveTypeForCommand(commandKey, props));
@@ -1859,6 +1984,8 @@ void configureChartControl(CBCGPChartCtrl &control,
         chart->SetCurveType(effectiveCurveTypeForCommand(commandKey, props));
     }
 
+    chart->SetSeriesShadow(boolProp(props, "seriesShadow", false));
+    applyTernaryMarkerOpacity(chart);
     applyChartAxisDisplayRanges(chart, props, rows);
     applyChartDataTableProps(chart, props);
     applyChartLegendAxisProps(chart, props);
@@ -1905,6 +2032,10 @@ void applyCircularGaugeColors(CBCGPCircularGaugeImpl *gauge, const QVariantMap &
     const QColor textColor = toQColor(props.value(QStringLiteral("gaugeTextColor")), QColor());
     if (textColor.isValid()) {
         colors.m_brText.SetColor(toBcgColor(textColor));
+    }
+    if (props.value(QStringLiteral("bcg.commandKey")).toString() == QStringLiteral("circular-gauge")
+        && props.value(QStringLiteral("transparentFace"), false).toBool()) {
+        colors.m_brFill.SetOpacity(0.0);
     }
     gauge->SetColors(colors);
 }
@@ -2357,11 +2488,14 @@ void applyColoredRanges(CBCGPGaugeImpl *gauge, const QVariantMap &props)
             : CBCGPBrush(toBcgColor(endColor));
         gauge->AddColoredRange(range.value(QStringLiteral("start")).toDouble(),
                                range.value(QStringLiteral("end")).toDouble(),
-                               brush, CBCGPBrush(), range.value(QStringLiteral("scale"), 0).toInt());
+                               brush, CBCGPBrush(), range.value(QStringLiteral("scale"), 0).toInt(),
+                               qMax(0.0,range.value(QStringLiteral("width"),0.0).toDouble()),
+                               qMax(0.0,range.value(QStringLiteral("width"),0.0).toDouble()),
+                               range.value(QStringLiteral("offsetFromFrame"),0.0).toDouble());
     }
 }
 
-void applyLevelBars(CBCGPGaugeImpl *gauge, const QVariantMap &props)
+void applyLevelBars(CBCGPGaugeImpl *gauge, const QVariantMap &props,const QString& widgetId)
 {
     if (gauge == nullptr) return;
     gauge->RemoveAllLevelBars(FALSE);
@@ -2378,7 +2512,7 @@ void applyLevelBars(CBCGPGaugeImpl *gauge, const QVariantMap &props)
         const int index = gauge->AddLevelBar(CBCGPBrush(toBcgColor(fill)), CBCGPBrush(toBcgColor(outline)), CBCGPBrush(toBcgColor(valueFill)),
                                              bar.value(QStringLiteral("scale"), 0).toInt(), bar.value(QStringLiteral("width"), 0.0).toDouble(),
                                              bar.value(QStringLiteral("offsetFromFrame"), 0.0).toDouble(), style, FALSE);
-        gauge->SetLevelBarValue(bar.value(QStringLiteral("value"), 0.0).toDouble(), index, kStaticPreviewAnimationTimeMs, FALSE);
+        gauge->SetLevelBarValue(bcgGaugeLevelBarValue(bar,props,widgetId), index, kStaticPreviewAnimationTimeMs, FALSE);
     }
 }
 
@@ -2416,7 +2550,7 @@ void configureLegacyNumericIndicator(CBCGPCircularGaugeImpl *gauge, const QVaria
                         CBCGPPoint(0, 20));
 }
 
-void configureCircularGauge(CBCGPCircularGaugeCtrl &control, const WidgetRenderState &state, int width, int height)
+void configureCircularGauge(CBCGPCircularGaugeCtrl &control, const WidgetRenderState &state, int width, int height, int logicalDpiY)
 {
     CBCGPCircularGaugeImpl *gauge = control.GetGauge();
     if (gauge == nullptr) {
@@ -2424,6 +2558,7 @@ void configureCircularGauge(CBCGPCircularGaugeCtrl &control, const WidgetRenderS
     }
 
     applyCircularGaugeColors(gauge, state.props);
+    bcgApplyCircularGaugeTextStyle(gauge, state.props, logicalDpiY);
     gauge->SetFrameSize(doubleProp(state.props, "frameSize", 5.0));
     gauge->SetCapSize(doubleProp(state.props, "capSize", 15.0));
     gauge->SetRange(doubleProp(state.props, "minValue", 0.0), doubleProp(state.props, "maxValue", 100.0));
@@ -2478,7 +2613,7 @@ void configureCircularGauge(CBCGPCircularGaugeCtrl &control, const WidgetRenderS
         gauge->SetTicksAreaAngles(scale.value(QStringLiteral("startAngle"), startAngle).toDouble(), scale.value(QStringLiteral("finishAngle"), finishAngle).toDouble(), scaleIndex);
     }
     applyColoredRanges(gauge, state.props);
-    applyLevelBars(gauge, state.props);
+    applyLevelBars(gauge, state.props,state.widgetId);
     QVariantList pointers = state.props.value(QStringLiteral("pointers")).toList();
     if (pointers.isEmpty()) {
         pointers.push_back(QVariantMap{{QStringLiteral("value"), state.props.value(QStringLiteral("value"), 68.0)},
@@ -2522,6 +2657,7 @@ void configureCircularGauge(CBCGPCircularGaugeCtrl &control, const WidgetRenderS
     const double circularLeft = (double(width) - circularSide) / 2.0;
     const double circularTop = (double(height) - circularSide) / 2.0;
     gauge->SetRect(CBCGPRect(circularLeft, circularTop, circularLeft + circularSide, circularTop + circularSide), FALSE);
+    bcgApplyResponsiveCircularGaugeLayout(gauge, control.GetGraphicsManager(), state.props);
     gauge->SetDirty(TRUE, FALSE);
 }
 
@@ -2570,7 +2706,7 @@ void configureLinearGauge(CBCGPLinearGaugeCtrl &control, const WidgetRenderState
         gauge->SetTickMarkSize(scale.value(QStringLiteral("majorTickMarkSize"), state.props.value(QStringLiteral("majorTickMarkSize"), 10.0)).toDouble(), TRUE, scaleIndex);
     }
     applyColoredRanges(gauge, state.props);
-    applyLevelBars(gauge, state.props);
+    applyLevelBars(gauge, state.props,state.widgetId);
     QVariantList pointers = state.props.value(QStringLiteral("pointers")).toList();
     if (pointers.isEmpty()) {
         pointers.push_back(QVariantMap{{QStringLiteral("value"), state.props.value(QStringLiteral("value"), 68.0)},
@@ -2751,6 +2887,9 @@ void configureDigitalClock(CBCGPDigitalClockCtrl &control, const WidgetRenderSta
         clock->SetMarkerCellType(markerCellTypeForProps(state.props), FALSE);
         clock->SetMarkerVerticalAlign(markerVerticalAlignForProps(state.props), FALSE);
         clock->SetMarkerSeparator(dateTimeSeparatorForProps(state.props, "markerSeparator", QStringLiteral("none")), FALSE);
+        if (auto *customClock = dynamic_cast<TNDigitalClockWithMarker *>(clock))
+            customClock->setMarkerTexts(state.props.value(QStringLiteral("markerAMText")).toString(),
+                                        state.props.value(QStringLiteral("markerPMText")).toString());
         clock->SetDrawInvisibleSegments(boolProp(state.props, "drawInvisibleSegments", false));
         clock->SetInvisibleSegmentsOpacity(doubleProp(state.props, "invisibleSegmentsOpacity", 0.15));
         const int timeOffsetSeconds = timeOffsetSecondsForProps(state.props);
@@ -2923,6 +3062,7 @@ bool renderChartPreview(QPainter *painter, const WidgetRenderState &state, const
     control.SetWindowPos(nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     control.SetRect(CBCGPRect(0.0, 0.0, width, height), FALSE);
     configureChartControl(control, state, logicalDpiY);
+    bcgApplyResponsiveChartLayout(control.GetChart());
 
     QImage image(imageWidth, imageHeight, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
@@ -2930,6 +3070,9 @@ bool renderChartPreview(QPainter *painter, const WidgetRenderState &state, const
     QPainter imagePainter(&image);
     CPaintDC dc(&imagePainter, &control);
     control.DoPaint(&dc, CRect(0, 0, width, height));
+#ifdef TN_BCG_ALIGNMENT_CAPTURE_STATE
+    bcgCaptureChartState(control.GetChart());
+#endif
     imagePainter.end();
     storeGaugePreviewCache(cacheKey, image);
 
@@ -2942,8 +3085,9 @@ bool renderChartPreview(QPainter *painter, const WidgetRenderState &state, const
 bool renderGaugePreview(QPainter *painter, const WidgetRenderState &state, const QRectF &rect, const QString &commandKey)
 {
     if (commandKey == QStringLiteral("circular-gauge")) {
-        return renderGaugePreviewCached<CBCGPCircularGaugeCtrl>(painter, state, rect, commandKey, [&state](CBCGPCircularGaugeCtrl &control, int width, int height) {
-            configureCircularGauge(control, state, width, height);
+        const int logicalDpiY = painter && painter->device() ? painter->device()->logicalDpiY() : 0;
+        return renderGaugePreviewCached<BcgResponsiveCircularGaugeCtrl>(painter, state, rect, commandKey, [&state,logicalDpiY](CBCGPCircularGaugeCtrl &control, int width, int height) {
+            configureCircularGauge(control, state, width, height,logicalDpiY);
         });
     }
     if (commandKey == QStringLiteral("linear-gauge")) {
@@ -2962,7 +3106,7 @@ bool renderGaugePreview(QPainter *painter, const WidgetRenderState &state, const
         });
     }
     if (commandKey == QStringLiteral("digital-clock")) {
-        return renderGaugePreviewCached<CBCGPDigitalClockCtrl>(painter, state, rect, commandKey, [&state](CBCGPDigitalClockCtrl &control, int width, int height) {
+        return renderGaugePreviewCached<TNDigitalClockMarkerControl>(painter, state, rect, commandKey, [&state](CBCGPDigitalClockCtrl &control, int width, int height) {
             configureDigitalClock(control, state, width, height);
         });
     }

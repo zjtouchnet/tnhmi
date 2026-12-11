@@ -2,7 +2,7 @@
 
 适用于设计器连接模式。新素材存入用户图库，再由普通 `picture` 控件引用。单张自绘静态 SVG 若要同时上页，使用 `hmi_picture_place` 的 `authoredSvg`。多张图、状态组及只入库的任务使用 `hmi_resource_import`。保留文字、数值、按钮和管道等原生控件的可编辑性。原有手工 SVG 控件仍可按要求编辑或明确复制。
 
-要设置图片 `value`、绑定点位或制作多列动态图时，先读[图片和图表数据绑定规范](picture-data-binding.md)。AI 上传路径会删除 SVG 的 `<metadata>`。动态 SVG 优先复用已登记图库模板，新动态源稿按保留声明的图库管理流程交接。多张静态图可经独立状态组实现按值选图。
+要设置图片 `value`、绑定点位或制作多列动态图时，先读[图片和图表数据绑定规范](picture-data-binding.md)。动态 SVG 优先复用已登记图库模板。新动态源稿经 AI 导入后查 `svgDataModes`，保留通过校验的原生声明。多张静态图可经独立状态组实现按值选图。
 
 明确要求设计新的动态图时，按[动态 SVG 创作和交付](dynamic-svg-authoring.md)选择数据入口，沿用真实图种的绘制契约与脚本入口。
 
@@ -18,18 +18,26 @@
 
 | 素材 | 入口与保真 |
 |---|---|
-| 已有系统图库、多态图 | 实时查询和完整preset；用户图库不参与AI用途搜索 |
+| 已有系统图库、多态图 | 用默认系统图库查询类别和关键词，复用完整预设。 |
+| 已有用户图库、多态图 | 用 `hmi_picture_query` 的 `library:"user"` 查名称、已登记关键词或组名，直接复制 `placementSelection`。本轮新导入的素材也可直接用导入回执。 |
 | 新静态 SVG | `hmi_resource_import.pictures[].svgContent`。宿主验证、清理 Metadata、计算哈希并用 zstd 保存。 |
-| PNG/JPEG/BMP/WebP | 当前工程的批准附件/产物或安全相对文件；保留原编码，不额外套zstd，不统一转PNG |
+| 新制静态位图 | 默认按图库规格制成 256 色索引 PNG，再用已批准的产物或工程相对文件导入；详见[静态位图制作规格](#静态位图制作规格)。 |
+| 已有 PNG/JPEG/BMP/WebP | 当前工程的批准附件或安全相对文件；按用户要求保留原编码，不额外套 zstd。 |
 | GIF、支持的动态WebP | 保留编码帧、逐帧延时和文件循环次数；GIF时间帧不自动当作PLC状态 |
 | 多状态图 | 显式声明状态值、类型、默认态、回退态和图片对应关系，同事务成组写入；不根据颜色猜业务含义 |
 
 `image_model_unconfigured` 仅表示缺少位图生成模型，不影响可用的SVG创作、已有图片导入或图库查询。缺凭据时只在DSH原生设置填写，不在聊天、工具、工程或日志暴露。常用格式仍须通过本机真实解码器验证；单图20MiB、40MP、120帧，累计解码160MP；一批1..16张、64MiB。
 
+## 静态位图制作规格
+
+- AI 新制的设备插画、图标、静态背景和多状态图的位图帧默认使用 PNG-8。先按目标控件或整页的实际像素尺寸缩放，再量化为最多 256 色。透明素材保留边缘透明度并在目标背景上预览。动态 SVG、GIF 和动态 WebP 继续使用其原有动态格式。
+- 生图原稿可保留用于再编辑，实际组态使用量化后的文件。用可用的本地图片工具量化，例如 `pngquant --output output.png 256 -- input.png`。保存后检查 PNG 的 IHDR 位深为 8、颜色类型为 3、PLTE 不超过 256 项，并实际解码预览。固定分辨率静态背景直接引用 PNG，避免把位图作为 Base64 放入 SVG。原生控件继续独立摆放。
+- 入库或引用时使用量化后文件的实际路径和 SHA-256。生成器返回的原稿编码尚未达到默认格式时，先另存合规产物，再通过 `hmi_resource_import` 使用批准的附件或工程相对 `sourceFile`。工具链没有量化能力时，明确报告缺少这一步。用户明确指定其他格式或要求忠实保留已有素材时，按该要求处理。
+
 ## 设计或引入图片
 
 1. SVG用自包含 `svgContent`、`semanticName`、可选 `keywords`。同一批需要的新素材一次提交，不逐张反复导入。相同设备画一次并复用入库回执，不为每一行重复生成SVG。不要创建内联SVG控件试验渲染路径；导入回执已有经过验证的picture路径。不传外部脚本/链接/嵌入位图，不自行猜哈希。PNG/JPEG/BMP/WebP/GIF用准确 `artifactUri` 和 `expectedSha256`；已有工程文件用安全相对 `sourceFile`。只选一种来源；`sourceUrl`仅记录来源，不能用它选择附件。
-2. 写实生成先 `hmi_image_generate(action:"capabilities")`，复制真实provider/model到 `action:"generate"`，给稳定operationId、prompt、semanticName。然后用同一operationId的 `action:"import"` 入库；桥接层复用实际产物和哈希，不让模型重输。不能仅返回图片地址就结束“设计并引用”的任务。
+2. 写实生成先 `hmi_image_generate(action:"capabilities")`，复制真实provider/model到 `action:"generate"`，给稳定operationId、prompt、semanticName。原生返回的产物已经符合本任务要求时，用同一operationId的 `action:"import"` 入库，由桥接层复用其产物和哈希。需要量化时按上节导入实际派生文件。设计并引用的任务继续完成放置、保存和验证。
 3. 连接模式向 `hmi_resource_import` 提供稳定operationId和pictures/stateGroups，省略prepareOnly即可在一次调用中完成原生准备与提交。需要单独准备时仍可显式prepareOnly:true，随后原样回传nextRequest给hmi_resource_import；不能用hmi_change_commit提交入库计划，不猜哈希。只写独立用户图库“用户自定义／AI上传”，宿主分配全局唯一tnu_新名，不改现有名称或拆分多态组。
 4. 不确定是否成功时查询同一operationId。生图 `received/admitted` 用 `nextRequest` 或 `resume` 完成本地处理；整批文件经哈希校验并落盘后才可恢复。`storage-failed` 表示本地产物尚不完整或无法读取，修复存储后先查同一operationId，不宣称已恢复；`outcome-unknown` 不重复付费请求。入库重试由宿主查询原生日志，只有同一操作明确确认未新增内容时才重新准备；未知结果不换ID。
 

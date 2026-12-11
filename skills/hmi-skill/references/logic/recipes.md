@@ -2,6 +2,8 @@
 
 `.tnp.recipes` 是数组。一个配方同时定义字段、预置记录和传输目标；运行时当前编辑值、数据库已保存记录、PLC 当前值是三个状态，必须分别处理。
 
+在设计器中用 `hmi_project_data_query({"queries":[{"section":"recipes"}]})` 查已保存的配方定义、字段和预置记录。界面工具范围内也可直接调用，包括绑定前和保存后回读。`hmi_project_review` 返回工程审查发现，配方内容用 `hmi_project_data_query` 读取，运行中编辑或保存的记录用实际仿真读回。
+
 内部 MCP 编辑记录值使用 `project.set` 的 section-relative 路径：例如 `section:"recipes", path:[0,"records",0,"values","temperature"]`。下标是本轮实际数组位置的 JSON 数字，不能重复 `"recipes"` 前缀，不能用 recipeId/recordName 或字符串 `"0"` 代替；完整差量及查错规则见 [工程级字段路径](../mcp/typed-changes.md#工程级字段路径section-relative)。这条规则只适用于 MCP 参数；外部文件模式仍编辑真实 `.tnp.recipes` 数组。
 
 ```json
@@ -34,7 +36,7 @@
 
 `current` 跟随原生 `RECIPE.<recipeId>.sys.Selection` 的0基运行记录索引，不跟随任意grid的当前行、Lua的`cur_rec`字符串或页面标签。自建编辑页选择记录后，先按稳定记录身份映射到真实运行记录顺序，写入并回读Selection，再读写current字段；不能到保存时才换选择，否则草稿可能已写进另一记录的镜像。排序/筛选后的可见行号不能直接当运行索引。
 
-只要求选择已有记录时，可在真实页面按钮上配置已发布的 `variable.write`，写入Selection并单独读回，不必先执行保存命令或新增Lua。它的完整原生deviceAddress目标形状是：
+只要求选择已有记录时，在按钮的 `properties.interactions` 中写入 `schemaVersion:2` 和 `events`。在 `click` 事件的 `steps` 中配置 `variable.write`，将记录索引写入 Selection。用 `hmi_capability_query({"actionIds":["variable.write"]})` 查动作参数和 `interactionAuthoring`，按[控件事件配置](../mcp/typed-changes.md#控件事件配置)核对触发器和步骤，再保存并读回。该步骤的 `parameters.target` 是完整的原生设备地址：
 
 ```json
 {"deviceId":"0","segment":"RECIPE","address":"RECIPE.batch_recipe.sys.Selection","type":"UINT16","length":1,"bitStart":-1}
@@ -55,6 +57,20 @@ command 1/2直接执行原生命令，不等于打开系统配方管理模态窗
 其它页面也不能借用已销毁页面的grid对象。需要在批次页浏览或选择真实记录时，在该页放自己的
 recipe-backed grid并读取其实际recordName/运行索引，再同步Selection；不要凭预置名字数组或
 `"data"..(index+1)`推导运行记录身份。新增命名会避让既有名字，增删/导入后顺序与名字更不能等同。
+
+## 使用原生配方管理窗口
+
+在按钮的点击事件中使用 `window.open`。查询动作目录，采用 `targetKind: "system"`、`target: "system.recipe.management"` 和模态打开方式。先保存配方定义与预置记录，再定向读回按钮动作和系统目标。
+
+选中候选记录会显示它的字段。确认“切换到系统”才更新当前记录和 `sys.Selection`。取消切换或取消修改保留现有状态。确认修改只保存选中记录的字段。用配方表格和系统字段分别核对记录数、当前记录和保存值。
+
+新增和修改按字段的数据类型校验输入。`UINT16` 的有效范围是 0 到 65535。越界时运行端显示警告并拒绝保存该次编辑。验收需要核对编辑记录、其它记录和重新读取的保存值。
+
+## 导入导出配方 JSON
+
+设计器的配方导出使用 `tn.recipe.database.v3`，包含 `definitions`、`parameters` 和 `dataRecords` 三个数组。记录字段值写在 `dataRecords[].fieldValues`。需要同时交付设备和 PLC 传输目标时，使用完整的可编辑工程交付流程。
+
+同一文件内的配方 ID 和每条记录的字段键按不区分大小写检查重复。更新已有配方时保留工程里原有的配方 ID 拼写，并把记录字段键统一到声明中的字段名。保留导出的 `sortIndex`，包括 0。导入按原生字段类型检查 JSON 值及范围。所有校验通过后再保存整个导入批次，保存后用配方数据查询按原 ID 读回字段、记录和实际排序。
 
 ## 当前字段的读写地址与保存
 

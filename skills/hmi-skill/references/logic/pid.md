@@ -33,23 +33,35 @@
 | `kp/ti/td/derivativeFilter/deadband` | 非负；时间参数按运行算法秒单位 |
 | `spMin/spMax`、`outMin/outMax` | 严格下限小于上限 |
 
-地址使用 `deviceId/segment/address/type/length`，可带 `bitStart`。`mode/manualOutput/statusOutput` 在 enabled 时需完整嵌套 address。当前验证器检查所有启用回路的 OUT 和 STATUS 写地址冲突；生成时也应检查与其他控制逻辑写同一执行器的冲突。
+地址使用 `deviceId/segment/address/type/length`，可带 `bitStart`。`mode/manualOutput/statusOutput` 在 enabled 时需完整嵌套 address。
+用 `project.set` 修改一条已保存回路时，先查询 `pidLoops`，按实际 `id` 找到零基下标 `i`。PV 和 OUT 直接存地址对象。
+仅改 OUT 的存储地址使用 `path:[i,"out","address"]` 和字符串值，改类型使用 `path:[i,"out","type"]`。
+状态输出的地址对象在 `statusOutput.address` 内，修改其中的地址字符串使用 `path:[i,"statusOutput","address","address"]`。
+同一批可提交多条精确路径，只改所需字段。
+启用回路的 OUT 和 STATUS 都占用写目标。同一设备同一存储区的相同目标，即使数据类型不同也会冲突。
+本地 HMI 和 Modbus 还会检查实际寄存器跨度。本地 `LW_BIT`、`RW_BIT` 与对应整字使用同一存储区，相交的字和位不能同时占用。
+禁用回路暂不占用写目标。若预检报冲突，保留已有回路，核对报错中的两个写入方，再按用户指定地址调整或禁用其中一条。生成时也应检查其他控制逻辑是否写同一执行器。
 
 ## 手自动、方向与本地闭环
 
 `mode.enabled:true` 时，模式地址读0为手动、非0为自动；没有启用模式地址才采用`startupMode`。
 可调手动输出还需`manualOutput.enabled:true`及其输入地址：服务读取该值并按`outMin/outMax`限幅后写`out`。
 状态输出启用时写0禁用、1自动、2手动、3故障。Lua可写SP/模式/手动设定并读回结果，不另算一套PID或直接改OUT冒充原生输出。
+故障策略 `hold` 保持输出，`safe` 写 `outMin`。`manual` 在自动输入故障时沿用有效的手动设定并限幅；未启用手动幅值或无法读取时保持输出。
+自动输入故障持续时，手动接管输出仍保留状态 3 和原故障诊断；输入恢复后按实际输出无扰切回自动。
 
 当前原生误差定义为`direct: PV-SP`、`reverse: SP-PV`。根据“输出增大使PV升高还是降低”选择方向，不仅按英文名称猜测。
 `sp.source:"device"`需完整`sp.address`，界面设定须写同一实际地址；已有频率/开度读值不自动等于可写执行器命令点。
+
+回路初次进入自动或由手动切到自动时，以切换前的实际 OUT 做无扰切换。位置式纯比例回路可用输入阶跃验证。例如反作用、Kp=1、Ti=Td=0、SP=60，以 PV=25、OUT=0 启动，自动状态下先读到 OUT=0。保持参数和 SP，把 PV 降到 15 后应读到 OUT=10，恢复 PV=25 则应读到 OUT=0。核对实际状态和绑定值。
 
 LOCAL演示也需被控对象真实读取PID OUT后更新PV，PV/SP同值的static配置不能证明闭环。
 PID服务属项目级，根页面replace不卸载它；但该页Lua周期器会随host关闭。跨导航继续的演示对象应由持久父页等真实机制唯一推进，
 子页只刷新或发命令，见[页面容器](../pages/property-page-containers.md)。不能用返回页面时补算进度或复制多个推进器假装连续运行。
 
-PV新鲜时间戳来自`runtimeAddressValueChanged`，超出`pvTimeoutMs`将报`pv_timeout`；静态值不变时的采集新鲜性须实际核验。
-出现故障先保留实际模式、PV/OUT/状态与时间证据，不延长超时、伪造变化或反复写同值来掩盖问题；本段不代表该边界已完成运行验收。
+外部 PV 使用采集端最后一次成功样本的单调时间判断新鲜度。成功采样的值即使相同也会更新此时间，重复使用缓存值不会续期。
+超出`pvTimeoutMs`报`pv_timeout`，没有可用样本时可报`pv_unavailable`。本地 HMI 使用当前内存读取时间。
+测试时分别核对稳定采样与停止采样后的 PV、OUT、状态和诊断。
 
 运行端有输出限幅、积分和微分处理；不能根据字段存在就承诺整定稳定。离线可完整生成/编辑回路，但最后应在仿真或实际设备验证方向、量程、故障输出和采样周期，再启用实际控制。
 

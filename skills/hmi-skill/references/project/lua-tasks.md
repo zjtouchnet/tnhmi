@@ -52,6 +52,7 @@ python scripts/hmi_tasks.py template --name write-number --params <参数.json>
 | `cycle-picture-state` | buttonId/pictureId/feedbackId/values/language；values为完整preset的真实状态值字符串列表（2–32条），用现有ui:get/ui:set切换并读回，不改图片配置 |
 | `refresh-picture-value` | functionName/pictureId/pointId；可选 buttonId、factor、offset、min、max。读取单个已登记点并刷新已声明 `value` 的 SVG。 |
 | `refresh-picture-table` | functionName/pictureId/columns/rows；可选 buttonId。对于分类加数值系列的图库模板，生成 `CSelectHelp` 并调用 `ui:setHelpValue`。 |
+| `query-grid` | functionName/gridId/fetchFunction/keyFields；可选 pageSize、onStateFunction、renderFunction。用工程传入的查询适配器管理分页和选中行键。见[查询表格框架](../logic/query-grid.md)。 |
 
 表格模板的 `columns` 按真实模板写 `label` 和 1–13 个数值列，每行提供 `label` 以及等宽的 `values` 或按列排列的 `pointIds`。例如：
 
