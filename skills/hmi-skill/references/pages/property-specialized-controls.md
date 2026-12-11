@@ -36,7 +36,7 @@ local actual = ui:get("record_text") -- 用实际结果更新本页反馈
 
 - 用 `hmi_capability_query(widgetType="line_wait")` 查可写字段。线性进度保存整数 `min`、`max`、`value`，例如 `{"min":10,"max":110,"value":60}`。同页圆形进度单独使用 `minValue`、`maxValue`。点位绑定提供实际 `deviceId`、`segment`、`address`、`type` 和 `length`，运行反馈会更新线性条的 `value`。
 - 当前比例为 `clamp((value-min)/(max-min), 0, 1)`，不是旧资料中的value/range；非零起点可用。必须`max > min`；范围无效时仍有底色，但不绘制高亮，不代表已完成。例：10..110，值60是真正50%；低于起点只夹取画面比例，真实ui:get仍可回0而不是10。
-- 默认快照提供的`segments`、`activeIndex`未被当前绘制路径消费；它也不是自动循环的等待动画。
+- `segments`、`activeIndex` 是可保存和读回的旧字段，设计器与运行端都仍绘制连续色块。用户要求可见分段时，用独立原生图形表示各段，在运行端核对段数和实际亮灭。若用户接受连续显示，才使用 `line_wait` 的量程和进度值表示完成比例。
 - 高亮优先`highlightColor`，无效时回退`fillColor`；未完成区依次取非空`dimColor → grayColor → backgroundColor`，最终回退灰色。grayColor当前会参与底色，不能把它与未消费的segments/activeIndex一起当成无效字段。要换配色，改实际生效字段，不能只改被有效highlightColor或dimColor遮住的回退值。
 - 控件自身不是输入按钮，不能据普通按钮调用ui:set成功宣称写绑定/控件点击动作已验收。脚本可以设置主值后从ui:get真实回读，再看实际填充；初值及min/max可能仅在控件保存配置中，没有同名Qt动态属性镜像。getProp/属性快照为空不等于正文配置没生效，不能为补镜像随意改程序；同时核对真实get、配置及实际PNG比例。
 

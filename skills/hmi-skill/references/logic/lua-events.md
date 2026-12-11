@@ -98,6 +98,8 @@ end
 
 页面加载先执行公共宏库，再执行同名页面脚本，随后自动补注册：前缀依次为 `onClick/onDoubleClick/onPress/onRelease/onFocusIn/onFocusOut/onValueChange/onSelChange/onGridRowSelChange/onGridCellValueChange/onRightMenuClick`，直接拼 widgetId；ID 须匹配 `[A-Za-z_][A-Za-z0-9_]*`，且该控件/事件尚无显式注册。最后进入已启用的生命周期脚本。普通函数名没有初始化含义，`init()` 要显式调用或配置生命周期。
 
+回调前缀登记只负责连接函数。先核对控件实际派发的事件。普通 `switch` 和 `toggle_switch` 在操作拨动并尝试写入后派发 `click`，例如在 `onClickts1()` 中读取绑定点的实际值并更新反馈。拨动及被动绑定刷新都不会派发该控件的 `valueChanged`。本地即时写可在回调里直接核对 `ui:readByID` 和错误状态。外部采集或延时写的反馈以实际读回及数据质量为准。
+
 `tn_` 开头的回调有额外宏返回契约，见 [值与失败处理](lua-values-and-errors.md)。一个点击处理器 return false 不等于 JavaScript preventDefault；若要停止后续动作，使用 Interaction V2 对应的执行/失败规则，不依赖未定义的事件返回协议。
 
 完整无硬件写入案例：[脚本练习工程](../../assets/examples/script-workflows/README.md)。直接编辑 `.lua` 不经过内置 AI 的审批回执接口；那些接口属于设计器 AI 编辑工作流，不是源文件格式要求。完成检查包括 Lua 语法、控件 ID、注册是否重复、参数数量和类型。设备/网络功能最终是否成功需要运行环境验证，但这不妨碍离线生成代码。

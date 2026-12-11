@@ -59,7 +59,7 @@
 | tree | 常规外观、图标、节点内容 | buildTreeGeneralTab/buildTreeContentTab |
 | breadcrumb | 节点、分隔符、导航内容 | buildBreadcrumbGeneralTab |
 | pipe | 管型、方向、厚度、连接、流动；`pipeh`/`pipev` 仅识别旧工程并必须迁移为 pipe | buildPipeGeneralTab/buildImportedWaterPipeGeneralTab |
-| line_wait | 分段与高亮 | buildLineWaitGeneralTab |
+| line_wait | 连续线性进度条的高亮色、未完成色 | buildLineWaitGeneralTab |
 | event_view | 行数、排序、对象、确认方式、命令条 | buildEventViewGeneralTab |
 | state_timeline / event_timeline / mileston | 时间线/事件/里程碑专项参数 | buildTimelineGeneralTab、TimelinePropertiesWidget::properties |
 | recipe_view | 配方选择、操作按钮、表格外观与列 | buildRecipeViewGeneralTab/buildGridGeneralTab/buildGridColumnsTab |
