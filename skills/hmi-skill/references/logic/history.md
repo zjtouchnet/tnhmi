@@ -38,7 +38,7 @@
 
 ## 打开原生历史窗口
 
-页面的历史查询按钮使用 `window.open`，目标 `targetKind:"system"`、`target:"system.history.collected_data"`。在窗口中选择采样点和起止时间，按「查询」，同一批结果可切换「趋势」和「数据表」。趋势绘制当前结果页。重新筛选时，若当前点仍匹配，可继续查看已有结果。换点或无匹配时先清除旧结果，选择有效点后再查询。
+页面的历史查询按钮使用 `window.open`，参数为 `{"targetKind":"system","target":"system.history.collected_data","openMode":"modal","waitForClose":false}`。独立查询按钮不需要等待窗口返回结果，窗口打开后点击调用即可完成。在窗口中选择采样点和起止时间，按「查询」，同一批结果可切换「趋势」和「数据表」。趋势绘制当前结果页。重新筛选时，若当前点仍匹配，可继续查看已有结果。换点或无匹配时先清除旧结果，选择有效点后再查询。
 
 当前实现复用现有日库 `dc_db_YYYYMMDD.db` 的 `dc_data(var_id,var_name,pick_time,value)`，直接读取有效 LOCAL 地址；失败读数不保存，不启用 PLC 采集或网络上报。history 任务使用独立元数据，不能把点位的 reporting/cycle_report_type 打开来冒充历史任务。禁用组或组内点不参加这条采样链路；其它独立的点位上报/存储设置应分别说明。
 

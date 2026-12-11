@@ -61,7 +61,7 @@ Lua 确认全部报警使用 `ui:executeAction("action.alarm.acknowledge_all")`�
 
 确认状态不是活动/恢复状态：报警确认后仍可能处于活动状态；不能用 `last_event.state` 替代活动数量。读取实际绑定结果，不用标签常量或脚本预填状态来假装验证。
 
-可见的 `event_view` 显示仍活动且未确认的记录。用 `hmi_runtime_status` 读取 `rowCount` 和有限的 `cells`。确认后该报警移出待确认列表，活动数要等故障恢复才减少。单条报警的活动数、未确认数、待确认行数依次为 1/1/1、1/0/0、0/0/0。`hmi_runtime_verify` 可以按本页真实控件 ID 核对各阶段。历史记录独立核对发生与确认信息以及恢复后的活动标记。
+可见的 `event_view` 显示仍活动且未确认的记录。用 `hmi_runtime_status` 读取控件的 `rowCount` 和有限的 `cells`。在 `hmi_runtime_verify` 的 `expect.widgets` 中使用 `{"widgetId":"event_view1","rowCount":1}`，将 ID 换成实际控件 ID。确认后该报警移出待确认列表，活动数要等故障恢复才减少。单条报警的活动数、未确认数、待确认行数依次为 1/1/1、1/0/0、0/0/0。历史记录独立核对发生与确认信息以及恢复后的活动标记。
 
 验收事件视图自带的确认时，从 `eventView.records` 读取运行记录 `recordId`，用 `event-view-select` 点选，读回 `selectedRecordId`，再用 `event-view-acknowledge` 和同一个 ID。配置二次确认时显式指定 `decision:"cancel"` 或 `decision:"confirm"`，分别验证记录保留和从待确认列表消失。不带确认弹窗的控件仅接受 `confirm`。单行视图可以通过 `event-view-next`、`event-view-previous` 点击自带箭头。检查列表顺序用 `expect.widgets[].eventView.recordIds`，仅在 `recordsTruncated:false` 时可断言全部显示记录。
 
