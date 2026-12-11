@@ -74,6 +74,10 @@
 
 按钮弹出整数输入并把结果写回同页输入框时，查询 `input.user`，使用 `inputType:"integer"`、`outputToControl:true`、`outputControl` 为目标输入框的已保存 CID。只写控件时设 `outputToAddress:false`。目标和按钮同时新建时，先保存两个控件，再从 `tempRefMap` 读出正式 CID，用 `widget.setProperties` 挂接交互。确认输入应更新目标，取消应保留原值。
 
+计算并写回点位或同页控件时，定向查 `calculator.open`。地址输出使用 `outputToAddress:true` 和完整的 `outputAddress`，包括地址段、存储地址、真实类型和长度。控件输出使用 `outputToControl:true` 和当前页的实际目标 CID。两种输出可以同时启用，设 `keepOpenAfterPaste:true` 可在一次打开中多次确认。除零、非有限结果和缺少操作数会在弹窗内显示错误，清除或重新输入后可以继续计算。
+
+在获准的本机仿真中，给 `hmi_runtime_click` 或 `hmi_runtime_verify` 的 `click` 步骤提供 `calculatorKeys`，验证一个单独的 `calculator.open` 点击动作。使用 1–24 个真实按键，以 `enter` 或 `cancel` 结束。例如 `["6","+","7","enter"]` 确认 13，`["9","/","0","enter","cancel"]` 显示错误后退出。连续模式可用 `["6","+","7","enter","4","*","5","enter","cancel"]` 在同一弹窗确认两次。控件回显验收应指定同页明确且非敏感的目标。按键回执提供实际显示和窗口状态，再对照独立绑定的 LCD，或使用编辑框公开的长度及文本哈希核对写回。
+
 工程按钮需要退出确认时，查询 `command.execute`，传 `{"commandId":"runtime.exit","confirmExit":true}`。分别验证点击「否」后原页面还能操作，以及点击「是」后本次运行关闭。Windows 上原生标题栏关闭和工程按钮各走自己的入口。
 
 `ui.confirm` 是一个真实步骤；放在设备写入前并配置失败停止，才能使取消阻止后续操作。文字中的“请确认”不会产生此行为。对现有工程做样式修改时保留这些步骤。

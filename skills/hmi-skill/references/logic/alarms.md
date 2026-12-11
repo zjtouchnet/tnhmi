@@ -41,7 +41,13 @@
 
 注意此处字段叫 `dataType`，不同于交互 deviceAddress 的 `type`。`trigger` 可使用 `valueMode` 和 `source` 引用另一个比较地址，字段也为 `deviceId/segment/address/dataType/length/bitStart`；具体模式取事件 schema/既有模板，不能把 Lua 表达式填进数字比较值假装支持。
 
-`notification.enabled:true` 表示向设备写通知，必须给完整 `deviceId/segment/address/dataType/length`，可带 `bitStart/writeMode/resetEnabled`。不能仅开启开关而缺地址。声音 `soundId` 应引用实际资源。`statistics.count/duration` 各自控制次数/持续时间统计。
+`notification.enabled:true` 表示向设备写通知，必须给完整 `deviceId/segment/address/dataType/length`，并使用实际点位的位偏移。`writeMode:"fixed"` 写入 1，`"eventValue"` 写入触发时的测量值，`"triggerValue"` 写入比较阈值。`resetEnabled:true` 在已经触发的报警恢复时写 0，关闭时保留原通知值。短于监控延时且未触发的条件不应改动通知点。声音 `soundId` 应引用实际资源。
+
+验收通知时独立绑定 LCD 或状态控件到通知目标，测试触发、恢复、再次触发及延时内撤销。需要用普通按钮写入测试值时，使用 [按钮的常量写入动作](../pages/property-buttons-state.md#普通按钮的图文和交互外观)，并另外读取测量点确认实际写值。
+
+`statistics.count` 和 `statistics.duration` 独立生效。次数按每条规则达到监控条件和延时后的实际触发累计。时长从触发起计，到实际恢复或正常停止监测为止，以毫秒累计。持续的高值、确认报警和未达到延时的短脉冲不会增加次数。事件中心的选中记录详情会显示已启用的“发生次数”和“总时长”。如果多条规则共享同一个事件类型及源地址，详情按规则名称分别列出统计。
+
+统计随运行端事件数据库按源工程 ID 和规则 `eventId` 保存（保留原 ID 才能接续）。正常停止监测会保存已观测时长。继续使用同一数据库时，仍未恢复的报警延续原次数，重新开始计算运行时长。停机空档不计入时长。验收时用 `hmi_run_project` 的 `stateMode:"fresh"` 建立干净数据，触发、恢复各两次，在原生事件中心的历史详情核对按开关显示的字段，再用 `hmi_resume_project` 核对原累计仍在。需要证明时长增长时，应实际维持一段高值再恢复，读取真实时长，不用固定标签模拟统计。
 
 报警历史 `events.settings.history` 与趋势采集 `history.groups` 是不同数据源。报警条幅/事件中心显示配置不会自动创建测量历史。
 
