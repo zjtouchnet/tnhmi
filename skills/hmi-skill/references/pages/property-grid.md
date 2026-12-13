@@ -79,6 +79,12 @@ canMutateStaticRows与`recipe_view_control.cpp`，设计器ControlPropertiesDial
 `"secret":"1.5"` 或 `"tags":["A","2"]`。单元格 getter 返回字符串也不构成重建整行数据的依据；
 修改可见字段时保留隐藏值、未知字段和其它行，不用显示快照覆盖完整行对象。
 
+### 原生行回填
+
+用 `grid.copyRowToControls` 把同页表格的数据回填到编辑框或选择控件。`fields[].field` 使用实际列定义的字段键，`type` 与该列类型一致，`targetControlId` 为目标控件实际 CID。`rowMode:"selected"` 使用当前选中数据行。`rowMode:"number"` 的 `rowNumber` 从 1 开始，原生仿真 `operate/cell` 的 `row` 从 0 开始。
+
+选择控件按选项 ID 匹配。一个映射的 ID 不存在时，返回错误并保留同一步中其余目标的原值。验收时分别读回文本、选项 ID 和错误分支状态。编辑框可用已知测试文本的 UTF-8 哈希核对，含生僻字的内容也需完整保留。
+
 ## 表级呈现和选择
 
 `headerHeight` 是表头**高度**，与每列 width 无关；`rowHeight` 是行高。静态预览与配对运行时有不同的有效最小尺寸，不能把一个渲染器的 clamp 推广到另一个。`headerVisible` 配合 `disableColumnHeader` 控制列头；`showRowNumber` 若遇到 `disableRowHeader:true` 仍然不显示行头。
@@ -238,6 +244,27 @@ Lua刷新后也要核对同一份列呈现。`setHelp(CSelectHelp)`会重建列�
 必须换行集合时，清空和恢复都经过同一个列配置 helper：在每次 `setHelp` 后重设所需标题、宽度及
 编辑状态。不能只在恢复按钮中重设，让空表短暂显示 field 名/默认列宽。清空后用真实行数确认零行，
 原先 `rows` 不是零时还须区分占位行与数据；不要只改状态标签。
+
+## 高级表格设置与批量粘贴
+
+先读当前 grid 的 columns、value、advancedGrid 和绑定。查询安装版本的可写属性，确认发布了 advancedGrid 或 gridPaste 再使用。用 widget.setProperties 把同表的修改放在一次变更里。预演用 hmi_change_prepare，用户确认修改后按连接模式使用 hmi_change_apply，读回并核对，撤销走 hmi_change_undo。控件属性弹窗若有未提交的草稿，先说明读取的是已确认版本。发生版本冲突时重读，不重复追加。
+
+advancedGrid 是完整的可选对象。保留不相关规则，字段优先取列的 gridKey，否则用 field。重名字段先给各列指定唯一 gridKey。示例假设字段 out、good 相邻，另有独立的计算列 rate。若不存在 rate，把原列和绑定原样保留并在 columns 末尾补一列。已存在则复用。
+
+```json
+{
+  "advancedGrid": {
+    "groups": [{"title":"生产指标","fields":["out","good"]}],
+    "formulas": [{"field":"rate","expression":"=IF([@out]>0,[@good]/[@out],\"\")","format":"percent"}],
+    "footer": true,
+    "totals": [{"field":"out","kind":"SUM"},{"field":"rate","kind":"ratio","numerator":"good","denominator":"out"}]
+  }
+}
+```
+
+- 只合并表头时只更新 groups，保持原叶列名。跨表复制时按目标标识重映射组、格式、公式和统计，勿复制设备地址、配方、事件或数据绑定。
+- 行公式支持四则运算、比较、IF、ROUND、SUM、AVERAGE、COUNT、MIN、MAX。尾行自定义公式用 kind 为 formula 和 expression，如 `=SUM([good])/SUM([out])`。整体合格率用 ratio，只计分子分母均有效且分母大于零的行。仅问原因时解释参与行数、排除原因和算式，不写入。例中 90/100 和 10/10 的整体为 100/110 即 90.91%，不能对两行百分比取平均。查询分页使用 scope 为 page。确认得到完整筛选结果才用 filtered。
+- 静态区域粘贴示例 `{"gridPaste":{"startRow":2,"fields":["good","out"],"rows":[[45,50]],"append":false,"skipEmpty":false}}`。行号从零开始，按字段映射，空字段跳过。预演列明覆盖范围、原值和新值。追加用 append 为 true。禁止同时提交 value。准备时转换为单次 value 更新，gridPaste 不写入页面。遇到只读、绑定、类型冲突或部分合并格时先修正再整批提交。没有已授权的剪贴板内容时不能推测其值。
 
 ## 溯源
 

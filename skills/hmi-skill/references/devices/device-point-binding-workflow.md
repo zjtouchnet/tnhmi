@@ -73,14 +73,37 @@
 ```text
 python scripts/hmi_tasks.py device-inspect --project <工程> --device-ids 1001 --limit 40
 python scripts/hmi_tasks.py device-plan --project <同一工程> --spec <任务.json> --output <新计划.json>
-python scripts/hmi_tasks.py device-apply --project <同一工程> --plan <计划.json> --plan-sha256 <返回的sha256> --receipt <新回执.json>
+python scripts/hmi_tasks.py device-apply --project <同一工程> --plan <计划.json> --plan-sha256 <返回的sha256> --receipt <工程外私有目录>/device.receipt.json
 ```
 
 `device-inspect` 默认每页40项，上限200；点位用 `--offset`、引用用 `--reference-offset` 分页。
 只查指定点可加 `--point-ids`，`--fields name address dataType` 缩小摘要；ID始终保留。
+
+### 先分清反馈与命令
+
+用 `--fields name segment address bitStart dataType length nativeAccess readable writable change cycleMs` 读点。属性 `fields.read_write_type` 存在时优先于 `accessMode`，对照设计器的 `DevicePoint` 语义。查询结果中的 `accessMode` 表示可使用的方向，`nativeAccess` 保留原始模式。设备是否启用与点位权限分开确认。
+
+| 原生值 | 可用于反馈 | 可用于命令 |
+| --- | --- | --- |
+| 0 只读、2 虚拟、3 监听、4 触发读 | 是 | 否 |
+| 1 只写、5 触发写 | 否 | 是 |
+| 6 读写 | 是 | 是 |
+| 无法识别 | 待确认 | 待确认 |
+
+变化上报读 `change`，周期上报读 `cycleMs`。两者按原生开关计算。离线规划中的 `reporting.cycleSeconds` 沿用设备文件命名，实际填 0 到 86400000 毫秒，0 表示关闭周期。禁止把写命令点当作采样反馈。
+
+当 `writeDevice.enabled` 为真且 `writeDevice.useDiffAddress` 为假，运行端写入会跟随读取目标。只要求换显示值时，保留原有独立写入地址。遇到共用写入地址先核对命令用途，不能让写入跟着换机。用户明确两者都要换时，在同一计划里先绑定读，再对同一个可读写点显式绑定写。遇到 `explicit_binding_requires_review` 先核对页面 `bindings` 中的 `controlId`，以免改了属性却被另一条绑定覆盖。
+
 读取 `pointsComplete/referencesComplete/membersTruncated`，截断不代表无更多引用。
 规划器内部读取完整有界快照，不依赖模型看完所有分页。当前最多256个原生源文件、合计8 MiB，超过则拒绝，不静默漏扫；更大工程需另行扩展分区能力。
-输出只放工程外或 `.tn-ai/`，父目录已存在，已有输出不覆盖。宿主路径规则见 [Lua任务助手](../project/lua-tasks.md)。
+`device-plan --output` 可写入工程外的私有目录或工程内已有的 `.tn-ai/`。计划可能含完整设备配置和删除前的原文，优先放在工程外。
+`device-apply --receipt` 必须写到工程和技能目录之外的私有目录，不能放在 `.tn-ai/`。计划和回执都需要已有父目录和新文件名。保留实际回执路径供中断检查。普通计划和回执也遵循[相同规则](../project/lua-tasks.md)。
+
+### 核对设备启停和连接参数
+
+- `device-inspect` 中的设备 `enabled` 表示设计器从文件加载的有效启停状态。外部设备先读整数 `featureFlags`（非零为启用），缺失时才用 `enabled`，两者都缺失时默认启用。若 `enableStateConflict` 为真，先核对意图，再用 `device.update` 明确传入布尔 `patch.enabled`。保留已有非零特征位。固定的本地 HMI 设备 0 不走外部设备的启停流程。
+- 查看 `endpointIssue` 指向的首个缺项或不一致字段。尚无地址时可以先创建禁用草稿。启用 Modbus TCP 前，在 `patch.connection` 中提供实际的 `ipAddress` 和整数 `port`（1 到 65535）。不要写 `host`、`station` 等兼容读取名。改动地址或端口会同步已有的 `tcp_ip`、`tcp_port`，保留原类型。基础 `stationNumber` 与驱动参数 `dev_addr` 独立，详见[连接规则](drivers-and-connections.md)。
+- 保存后重新查询设备和点位。离线结果的 `connectionTested` 为 `false`，不能据此报告通信成功。
 
 以下是在已存在通用 Modbus TCP 设备1001上新增3个 REAL32点，再分别绑定已有label的示例；ID、控件和地址须换成本轮真实目标。模板的 `step=2` 表示每个浮点跨2个寄存器；单元素 `length=1` 不表示只占1个寄存器。
 
@@ -123,10 +146,12 @@ python scripts/hmi_tasks.py device-apply --project <同一工程> --plan <计划
 ## 引用和错误边界
 
 - 可自动迁移的是明确授权、唯一来源的完整canonical JSON地址元组，包含已禁用声明；已知嵌套引用也检查。旧别名、地址共享、多次改同一点及地址交换/串联一律要求先明确处理，避免误改。
-- `ui:readByID/writeByID` 保留稳定ID；显式 `ui:read/write` 地址及动态调用仅列影响，不自动改Lua。词法扫描忽略注释/字符串，支持多行调用；不能证明自定义包装、变量别名或任意脚本无引用。
+- 保留点位 ID。页面变量中的 `LW000` 等显式本地地址和 `EXTERNAL:0|LW|0|UINT16|1` 这类完整外部地址，只有在唯一匹配原点、完整地址一致且该操作设置 `migrateBindings: true` 时才可迁移。用 `refs --point` 复核页面、报警、历史和 `simulation.json`。标准仿真记录保留 `dataType` 和原取值范围。记录重复、目标已有仿真或类型、长度变化时，先核对冲突。
+- 保留 `ui:readByID/writeByID` 的稳定 ID。对 `ui:read/write`、`ui:executeAction("variable.write", …)` 里的显式地址或可能指向原点的动态写入，按文件和行号复核，不自动替换 Lua。已确认目标无关的写入不阻塞迁址。词法扫描忽略注释和字符串，支持多行调用。自定义包装、变量别名和动态代码需另行核对。
 - 收紧点位读写权限时检查已知使用方；原写绑定不能继续指向改成只读的点。缺类型的同地址载荷也不能静默漏过迁移或删除；需要先补齐或明确解除。未知使用方向要求核对，不猜成读值。
-- apply核对计划digest、完整源快照及元数据能力，再重新计算内容；手改计划并重新算digest不能跳过校验。每次写入前再查源hash；共享任务锁只协调助手，不锁设计器。
-- 提交失败先恢复已写文件；并发编辑保留，返回partial_commit及恢复回执，删除备份不清理。普通失败返回commit_rolled_back及原因；不要自动重放或删除锁。进程崩溃、断电和其它编辑器竞争并无全局原子保证。
+- `device-apply` 核对计划摘要、源快照和元数据能力，重新计算内容。暂存后再次检查引用文件和目录成员。设备任务与普通任务共用写入保护，遇到设计器正在保存或其他写入任务持锁时，保留锁并等写入结束后重读。
+- `commit_rolled_back` 表示本次已写入的文件已回退，先查 `cause`。`partial_commit` 时读取 `hmi-device-recovery` 回执的 `restored`、`retained` 和 `retainedDeletionBackups`。如果回执写入也失败，查看错误中的 `recovery`。保留人工改动和删除备份，逐项核对，禁止自动重放。
+- 若写入进程中断，确认原进程已退出，再运行 `python scripts/hmi.py recover <工程> --receipt <实际输出回执>`。即使回执尚未生成，也传原 `device-apply --receipt` 的目标路径。仅在核对结果且 `repairable=true` 后给同一命令加 `--repair`。详见[保存或撤销中断](../project/external-file-mode.md#保存或撤销中断)。`hmi_tasks.py recovery` 只做历史摘要，不能修复设备文件。
 - 所有工具只修改源文件，不执行PLC读写、不启用模型、不证明运行效果。禁用设备仍须在真实运行中确认不采集；工具检查不能替代通信验收。
 
 ## 写入与验收一次成链

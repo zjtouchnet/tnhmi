@@ -247,14 +247,194 @@ def project_path(root, relative):
 def resolve_manifest_argument(path):
     resolved = path.resolve(strict=True)
     if resolved.is_dir():
-        preferred = resolved / "project.tnp"
-        candidates = sorted(resolved.glob("*.tnp"))
-        if preferred.is_file():
-            return preferred
-        if len(candidates) == 1:
-            return candidates[0]
-        raise ValueError("Project directory must contain project.tnp or exactly one .tnp file")
+        from hmi_tasks import manifest_candidates
+        candidates = manifest_candidates(resolved)
+        if len(candidates) != 1:
+            raise ValueError("Specify exactly one .tnp file for this workspace")
+        return candidates[0]
     return resolved
+
+
+def project_sources(argument, *, staged=None):
+    if argument.is_symlink():
+        raise ValueError("Specify the actual project directory or manifest, not a link")
+    manifest_path = resolve_manifest_argument(argument)
+    if manifest_path.suffix.lower() != ".tnp" or manifest_path.is_symlink():
+        raise ValueError("Expected one regular .tnp file")
+    root = manifest_path.parent
+    observed = {}
+
+    def source(path):
+        if path.is_symlink() or path.resolve() != path or not path.is_file():
+            raise ValueError("Expected a regular project file: " + str(path))
+        # During request undo, inspect callers after their own inverse edits.
+        # Keep removed page definitions available for page-scoped lookup.
+        raw = staged.get(path) if staged else None
+        if raw is None:
+            raw = b"" if staged and path in staged and path.suffix.lower()==".lua" else path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if observed.setdefault(path, digest) != digest:
+            raise ValueError("Source changed during inspection. Read the target again")
+        return ({"path": path.relative_to(root).as_posix(), "sha256": digest},
+                strict_json_loads(raw.decode("utf-8-sig")) if path.suffix.lower() != ".lua" else raw)
+
+    entry, manifest = source(manifest_path)
+    from hmi_tasks import project_key
+    entry["projectKey"] = project_key(manifest_path)
+    if type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"] != 1:
+        raise ValueError("Unsupported project schemaVersion")
+    pages = project_path(root, manifest["paths"]["pages"])
+    devices = project_path(root, manifest["paths"]["devices"])
+    if not pages.is_dir() or not devices.is_dir():
+        raise ValueError("Missing pages or devices directory")
+    return root, entry, manifest, pages, devices, source
+
+
+def _weintek_report(path, manifest_path, entry, project_id, offset, limit):
+    """Read the native conversion summary. Never follow paths embedded in a report."""
+    from hmi_tasks import MAX_BYTES, regular
+    with regular(path).open("rb") as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Import report exceeds 8 MiB")
+    try:
+        report = strict_json_loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid import report JSON") from exc
+    if not isinstance(report, dict) or report.get("evidenceLevel") != "rea-guided-source-project-reader":
+        raise ValueError("Expected a native Weintek conversion report")
+    if report.get("projectCreated") is not True or report.get("success") is not True:
+        raise ValueError("Import report does not confirm project creation")
+    if report.get("losslessVerified") is not False or type(report.get("partialSourceCatalog")) is not bool:
+        raise ValueError("Invalid Weintek report fidelity flags")
+    status = "created-partial-source" if report["partialSourceCatalog"] else "created-with-unverified-semantics"
+    if report.get("conversionStatus") != status:
+        raise ValueError("Inconsistent Weintek conversion status")
+    if not isinstance(report.get("outputPath"), str) or not report["outputPath"].strip():
+        raise ValueError("Missing import report outputPath")
+    same_path = Path(report["outputPath"]) == manifest_path
+    # sourceSha256 identifies the original .emtp/.cmtp, not the resulting TN project.
+    if "outputProjectId" in report or "outputManifestSha256" in report:
+        digest = report.get("outputManifestSha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid import report outputManifestSha256")
+        if not isinstance(project_id, str) or not project_id.strip() or report.get("outputProjectId") != project_id:
+            raise ValueError("Import report project ID mismatch")
+        if digest == entry["sha256"]:
+            match = "manifestMatched"
+        elif same_path:
+            match = "manifestChanged"
+        else:
+            raise ValueError("Import report target path and manifest hash both differ")
+    elif same_path:
+        match = "pathOnly"
+    else:
+        raise ValueError("Cannot associate this import report with the selected project")
+
+    counts = {}
+    for key in ("skippedObjectCount", "partialObjectCount", "unverifiedObjectCount"):
+        count = report.get(key)
+        if key in report and (type(count) is not int or count < 0):
+            raise ValueError("Invalid import report " + key)
+        counts[key] = count
+    # The converter forwards only selected diagnostics. Their number is not
+    # an object count, and an unverified object may have no exported location.
+    categories = {
+        "SOURCE_CONTROL_VISUAL_UNMAPPED": "skipped",
+        "SOURCE_PROJECT_PARTIAL": "skipped",
+        "SOURCE_CONTROL_VISUAL_PARTIAL": "partial",
+        "SOURCE_PICTURE_VISUAL_INCOMPLETE": "partial",
+        "SOURCE_HOME_UNREAD": "needsReview",
+        "SOURCE_PAGE_UNDERLAY_UNREAD": "needsReview",
+        "SOURCE_DEFERRED_PICTURE_SAVE_FAILED": "needsReview",
+    }
+    diagnostics = report.get("diagnostics")
+    if not isinstance(diagnostics, list):
+        raise ValueError("Expected an import report diagnostics array")
+    rows = []
+    for index, item in enumerate(diagnostics):
+        code = item.get("code") if isinstance(item, dict) else None
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", code):
+            raise ValueError("Invalid import diagnostic at index %d" % index)
+        row = dict(index=index, code=code, category=categories.get(code, "unknown"))
+        for key in ("pageId", "sourceRecordIndex", "nativeType", "sourcePageId", "fallbackPageId",
+                    "targetPageId", "sourceOffset", "payloadOffset"):
+            if key in item:
+                if type(item[key]) is not int:
+                    raise ValueError("Invalid import diagnostic %d field %s" % (index, key))
+                if item[key] >= 0:
+                    row[key] = item[key]
+        for key in ("gifInitialFrameOnly", "jpegColorKeyMayDiffer", "statePreviewVariantsUnmapped"):
+            if key in item:
+                if type(item[key]) is not bool:
+                    raise ValueError("Invalid import diagnostic %d field %s" % (index, key))
+                row[key] = item[key]
+        if offset <= index < offset + limit:
+            rows.append(row)
+    end = offset + len(rows)
+    return dict(format="weintek", sha256=hashlib.sha256(raw).hexdigest(), association=match,
+                outputPathMatches=same_path, losslessVerified=False, partialSourceCatalog=report["partialSourceCatalog"],
+                counts=counts, diagnostics=rows, total=len(diagnostics), nextOffset=end if end < len(diagnostics) else None,
+                coverage="Historical conversion diagnostics only. Locations may be incomplete. Current pages, scripts and devices are unverified.")
+
+
+def inspect_project(argument, offset=0, limit=24, *, import_report=None):
+    """Locate source files without returning scripts, point tables or connection values."""
+    if offset < 0 or not 1 <= limit <= 100:
+        raise ValueError("Require offset >= 0 and limit between 1 and 100")
+    root, entry, manifest, pages, devices, source = project_sources(argument)
+    # Discover empty move targets in the same walk as the page files. Folder
+    # pagination must not shift source offsets used by existing inspections.
+    folders, page_files = [], []
+    def fail_walk(error):
+        raise error
+    for directory, names, filenames in os.walk(pages, onerror=fail_walk):
+        parent = Path(directory)
+        children = [parent / name for name in names]
+        children = [p for p in children if not p.is_symlink() and p.resolve() == p]
+        names[:] = [p.name for p in children]
+        folders.extend(p.relative_to(root).as_posix() for p in children)
+        page_files.extend(parent / name for name in filenames if Path(name).match("*.tui"))
+    folders.sort()
+    folder_end = offset + limit
+    files = sorted(page_files) + sorted(devices.glob("*.json"))
+    items = []
+    for path in files[offset:offset + limit]:
+        item, data = source(path)
+        if path.suffix.lower() == ".tui":
+            lua = path.with_suffix(".lua")
+            item.update(pageId=data["ui_code"], widgets=len(data.get("widgets", [])),
+                        lua=source(lua)[0] if lua.exists() else None)
+            state_path = root / ".tn-ai" / "templates" / (path.stem.casefold()+".json")
+            if state_path.is_file():
+                meta, state = source(state_path)
+                if state.get("projectId") == manifest["projectId"] and state.get("pageId") == data["ui_code"]:
+                    snapshot = state.get("snapshot")
+                    changed = None
+                    if (isinstance(snapshot, dict) and snapshot.get("pagePath") == path.relative_to(pages).as_posix()
+                            and all(re.fullmatch(r"[a-f0-9]{64}", str(snapshot.get(k))) for k in ("pageSha256", "luaSha256"))):
+                        changed = [name for name, current in (("page", item), ("lua", item["lua"]))
+                                   if not current or current["sha256"] != snapshot[name + "Sha256"]]
+                    item["inheritance"] = dict(template=state["template"], version=state["version"],
+                                               overrides=len(state["overrides"]), changedSinceSync=changed, metadata=meta)
+        else:
+            item.update(deviceId=data["deviceId"], points=len(data.get("points", [])))
+        item["displayName"] = data.get("displayName", "")
+        items.append(item)
+    end = offset + len(items)
+    result = {"success": True, "manifest": entry, "projectId": manifest["projectId"],
+              "schemaVersion": manifest["schemaVersion"],
+              "paths": {"pages": pages.relative_to(root).as_posix(),
+                        "devices": devices.relative_to(root).as_posix()},
+              "pageFolders": folders[offset:folder_end],
+              "nextFolderOffset": folder_end if folder_end < len(folders) else None,
+              "homePageId": manifest["homePageId"], "sources": items, "total": len(files),
+              "nextOffset": end if end < len(files) else None}
+    if import_report is not None:
+        path = root / entry["path"]
+        result["importReport"] = _weintek_report(import_report, path, entry, manifest["projectId"], offset, limit)
+        source(path)  # Reject a manifest replaced while inspecting the report.
+    return result
 
 
 def device_capability(driver_id, model, interface_name):
@@ -445,44 +625,103 @@ def validate_edit_fractional_initial_value(widget, context, warnings):
                         "an explicit integer format. Verify actual input and business readback")
 
 
-PICTURE_REFERENCE_KEYS = {
-    "imageSource", "fallbackImageSource", "startImageSource", "endImageSource"
-}
-
-
-def picture_references(value, path="props"):
-    """Yield persisted picture-library references, excluding inline SVG/media paths."""
+def _picture_fields(value, path, *keys):
     if isinstance(value, dict):
-        for key, child in value.items():
-            child_path = path + "." + str(key)
-            if key in PICTURE_REFERENCE_KEYS and isinstance(child, str) and child.strip():
-                yield child_path, child.strip()
-            yield from picture_references(child, child_path)
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            yield from picture_references(child, path + f"[{index}]")
+        for key in keys:
+            source = value.get(key)
+            if isinstance(source, str) and source.strip():
+                yield f"{path}.{key}", source.strip()
 
 
-def common_picture_file_names(references):
-    """Read only current project references from the actual installed gallery."""
-    from picture_db import registered_names
-    return registered_names(references)
+def _picture_rows(rows, path, key):
+    if isinstance(rows, list):
+        for index, row in enumerate(rows):
+            if isinstance(row, dict):
+                item = f"{path}[{index}]"
+                yield from _picture_fields(row, item, key)
+                if key == "img":
+                    yield from _picture_rows(row.get("children"), item + ".children", key)
+
+
+def picture_references(value, path="props", widget_type=""):
+    """Mirror ProjectStorage::collectWidgetCompiledResources, including embedded icons."""
+    if not isinstance(value, dict):
+        return
+    if widget_type not in ("pdf", "cad", "web", "map_view", "video", "inference"):
+        yield from _picture_fields(value, path, "imageSource")
+        yield from _picture_rows(value.get("imageStates"), path + ".imageStates", "imageSource")
+    yield from _picture_fields(value, path, "fallbackImageSource", "iconSource")
+    icon = value.get("iconSource")
+    if isinstance(icon, dict):
+        yield from _picture_fields(icon, path + ".iconSource", "image", "imageSource", "fallbackImageSource")
+        yield from _picture_rows(icon.get("imageStates"), path + ".iconSource.imageStates", "imageSource")
+    yield from _picture_fields(value.get("treeIcons"), path + ".treeIcons", "folder", "child")
+    yield from _picture_rows(value.get("nodes"), path + ".nodes", "img")
+    yield from _picture_rows(value.get("buttons"), path + ".buttons", "image")
+    animations = value.get("animations")
+    switch = animations.get("image_switch") if isinstance(animations, dict) else None
+    if isinstance(switch, dict):
+        enabled = switch.get("enabled")
+        if isinstance(enabled, str):  # QVariant::toBool for persisted string values
+            enabled = enabled.lower() not in ("", "0", "false")
+        params = switch.get("params")
+        if enabled and isinstance(params, dict):
+            end_key = "endImageSource" if "endImageSource" in params else "imageSource"
+            yield from _picture_fields(params, path + ".animations.image_switch.params", "startImageSource", end_key)
+
+
+def _toolbar_picture_aliases(toolbar_images, catalog):
+    """Only toolbar buttons can use a reserved alias, after an exact miss in all libraries."""
+    from picture_db import database_path, registered_names
+    aliases = {}
+    for _, source in toolbar_images:
+        name = source.lstrip("@").strip()
+        if catalog.get(name, (None,))[0] != "missing" or not re.fullmatch(r"com_tool_[a-z0-9_]+[.]png", name.casefold()):
+            continue
+        stem = name[:-4].casefold()
+        aliases[name] = {"com_tool_debug": "debug_base.svg", "com_tool_save": "legacy_user_om_tool_save_static.svg"}.get(
+            stem, f"legacy_user_{stem}_static.svg")
+    if not aliases:
+        return {}
+    system = database_path()
+    if not system:
+        return {}
+    exact = set()
+    registered_names(aliases.values(), system, exact_names=exact)
+    return {key: ("system", system) for key, alias in aliases.items() if alias in exact}
+
+
+def common_picture_file_names(references, root):
+    from picture_db import resolve_references
+    return resolve_references(root, references)
 
 
 def validate_picture_reference(reference, location, catalog_names, errors, warnings):
     """Enforce the source-project contract: DB basename, never an assets/path value."""
     value = reference.strip()
-    database_name = value[1:].strip() if value.startswith("@") else value
+    database_name = value.lstrip("@").strip()
     if (not database_name or database_name in (".", "..") or ":" in database_name
             or "/" in database_name or "\\" in database_name):
         errors.append(location + ": picture reference must be a common_pic short file name, not a path")
         return
-    if value.startswith("@"):
-        warnings.append(location + ": @ resource reference was not checked in the system gallery; verify it through the target resource resolver")
-    elif catalog_names is None:
+    key = database_name
+    if catalog_names is None:
+        origin = "unverified"
+    elif isinstance(catalog_names, dict):
+        origin = catalog_names.get(key, ("missing", None))[0]
+    else:
+        origin = "system" if key in catalog_names else "missing"
+    if origin == "unverified":
         warnings.append(location + ": picture existence was not verified; configure the actual hmi_picture database")
-    elif database_name.casefold() not in catalog_names:
-        errors.append(location + ": picture short file name is not registered in the actual hmi_picture database")
+    elif origin == "missing":
+        errors.append(location + ": picture short file name is not registered in the actual hmi_picture database: " + database_name)
+    elif origin == "caseMismatch":
+        errors.append(location + ": picture file name case does not match the registered name: " + database_name)
+    elif origin == "conflict":
+        errors.append(location + ": different images share this name in the system and user galleries: " + database_name)
+    elif origin == "userOnly":
+        warnings.append(location + ": only in the local user gallery. Save with the designer to include it in "
+                        "resources/hmi_picture_custom.db before transfer: " + database_name)
 
 
 LEGACY_PIPE_CONNECTION_KEYS = (
@@ -850,11 +1089,52 @@ def validate_page_pipe_topology(page_name, widgets, endpoint_types, catalog_issu
                 )
 
 
-def check(manifest_path, deep=True):
+def effective_device_enabled(device):
+    """Match SourceDeviceStorage featureFlags.toInt(enabled.toBool(true))."""
+    flags = device.get("featureFlags")
+    if (type(flags) in (int, float) and integral_numeric_value(flags) is not None
+            and -2147483648 <= flags <= 2147483647):
+        return flags != 0
+    return device.get("enabled") is not False
+
+
+def staged_page_paths(pages_dir, staged):
+    paths = set(pages_dir.rglob("*.tui"))
+    for path, content in (staged or {}).items():
+        if path.suffix.lower() == ".tui" and path.is_relative_to(pages_dir):
+            if content is None:
+                paths.discard(path)
+            else:
+                paths.add(path)
+    return paths
+
+
+def page_order_targets(order, pages_dir, paths):
+    """Match SourceProjectStorage's relative filenames, including the .tui suffix."""
+    if not isinstance(order, list):
+        raise ValueError("settings.pageOrder must be an array of relative .tui paths")
+    available = {p.relative_to(pages_dir).as_posix().casefold(): p for p in paths}
+    selected = set()
+    for index, item in enumerate(order):
+        key = item.replace("\\", "/").casefold() if isinstance(item, str) else ""
+        if not key.endswith(".tui") or ":" in key or key not in available:
+            raise ValueError(f"settings.pageOrder[{index}] must name an existing .tui relative to paths.pages")
+        if available[key] in selected:
+            raise ValueError(f"settings.pageOrder[{index}] repeats a page")
+        selected.add(available[key])
+    return selected
+
+
+def check(manifest_path, deep=True, staged=None):
+    def read_source(path):
+        if staged is not None and path in staged:
+            return strict_json_loads(staged[path].decode("utf-8-sig"))
+        return read_json(path)
+
     errors = []
     warnings = []
     root = manifest_path.parent
-    manifest = read_json(manifest_path)
+    manifest = read_source(manifest_path)
     if manifest_path.suffix.lower() != ".tnp":
         errors.append("Project entry must use the .tnp extension")
     if type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"] != 1:
@@ -868,6 +1148,9 @@ def check(manifest_path, deep=True):
     if (not isinstance(build, dict) or type(build.get("minimumRuntimeSchema")) is not int
             or build["minimumRuntimeSchema"] <= 0):
         errors.append("build.minimumRuntimeSchema must be a positive integer")
+    if isinstance(build, dict) and "buildOutput" in build:
+        warnings.append("build.buildOutput is ignored and may be removed on save. "
+                        "Check paths.buildOutput before changing the output target.")
     history = manifest.get("history", {})
     if not isinstance(history, dict) or not isinstance(history.get("groups"), list):
         errors.append("history.groups must be an array")
@@ -878,37 +1161,6 @@ def check(manifest_path, deep=True):
                    for key in ("customEventTypes", "customSubEventTypes", "events"))
             or not isinstance(events.get("settings"), dict)):
         errors.append("events must have schemaVersion 1, customEventTypes/customSubEventTypes/events arrays and a settings object")
-    recipes = manifest.get("recipes", [])
-    if not isinstance(recipes, list):
-        errors.append("recipes must be an array")
-    else:
-        for recipe_index, recipe in enumerate(recipes):
-            if not isinstance(recipe, dict):
-                errors.append(f"recipes[{recipe_index}] must be an object")
-                continue
-            targets = recipe.get("plcTargets", [])
-            if not isinstance(targets, list):
-                errors.append(f"recipes[{recipe_index}].plcTargets must be an array")
-                continue
-            for target_index, target in enumerate(targets):
-                location = f"recipes[{recipe_index}].plcTargets[{target_index}]"
-                if not isinstance(target, dict):
-                    errors.append(location + " must be an object")
-                    continue
-                mode = target.get("addressMode", "continuous")
-                if not isinstance(mode, str) or mode.casefold() not in ("continuous", "individual"):
-                    errors.append(location + ".addressMode must be continuous or individual; mapping is not an implemented address mode")
-                transfer = target.get("transferMode", "direct")
-                if not isinstance(transfer, str) or transfer.casefold() not in ("direct", "coordinated", "coordinated_sequence"):
-                    errors.append(location + ".transferMode must be direct/coordinated/coordinated_sequence")
-    # Native loading supplies an empty default security object when absent/empty.
-    security = manifest.get("security", {})
-    if security and (not isinstance(security, dict)
-                     or type(security.get("schemaVersion")) is not int
-                     or security["schemaVersion"] != 1
-                     or any(not isinstance(security.get(key), list)
-                            for key in ("users", "roles", "permissions"))):
-        errors.append("security must have schemaVersion 1 and users/roles/permissions arrays")
     paths = manifest.get("paths")
     if not isinstance(paths, dict) or any(not nonempty_string(paths.get(key)) for key in ("pages", "devices", "buildOutput")):
         raise ValueError("paths must contain nonempty pages, devices and buildOutput strings")
@@ -924,13 +1176,18 @@ def check(manifest_path, deep=True):
     forbidden_types = generation_policy.get("forbiddenWidgetTypes", {})
     control_entries = read_json(SKILL / "catalogs/controls/authoritative-index.json")["controls"]
     control_entries = {entry["requestedType"].casefold(): entry for entry in control_entries}
+    # Only share read-only catalog definitions within this check. A later check
+    # in the same process must see any refreshed catalog.
+    fields_by_file = {}
     if not known_types:
         errors.append("Skill control catalog missing; use the complete packaged skill")
+    from project_references import point_access
     devices = {}
     device_capabilities = {}
     project_point_owners = {}
+    staged_local = None
     for file in sorted(devices_dir.glob("*.json")):
-        device = read_json(file)
+        device = read_source(file)
         if not isinstance(device, dict):
             errors.append(f"{file.name}: device must be an object")
             continue
@@ -950,6 +1207,8 @@ def check(manifest_path, deep=True):
         if device_key in devices:
             errors.append(f"{file.name}: duplicate deviceId")
         devices[device_key] = device
+        if device_key == "0" and staged and file in staged:
+            staged_local = file
         generic_modbus_tcp = False
         generic_modbus_tcp_base = None
         if deep and device_key != "0":
@@ -991,11 +1250,25 @@ def check(manifest_path, deep=True):
             if not isinstance(driver, dict) or not nonempty_string(driver.get("companyName")):
                 errors.append(f"{file.name}: external device manufacturer/companyName is required")
             if interface_name == "Ethernet":
-                port = connection.get("port") if isinstance(connection, dict) else None
+                if not isinstance(connection, dict):
+                    errors.append(f"{file.name}: connection must be an object")
+                    connection = {}
+                port = connection.get("port")
                 if type(port) is not int or not 1 <= port <= 65535:
                     errors.append(f"{file.name}: TCP port must be an integer from 1 to 65535")
-                if device.get("enabled") and not nonempty_string(connection.get("ipAddress")):
-                    errors.append(f"{file.name}: enabled Ethernet device requires connection.ipAddress")
+                enabled = effective_device_enabled(device)
+                # ipAddress.toString(host) keeps an explicit empty string.
+                address = connection.get("ipAddress")
+                if not isinstance(address, str):
+                    address = connection.get("host")
+                if not nonempty_string(address):
+                    if enabled:
+                        errors.append(f"{file.name}: enabled Ethernet device requires connection.ipAddress")
+                    else:
+                        warnings.append(f"{file.name}: device_endpoint_pending: disabled draft needs connection.ipAddress before activation. No communication tested.")
+                elif (isinstance(ext, dict) and nonempty_string(ext.get("tcp_ip"))
+                      and ext["tcp_ip"] != address):
+                    errors.append(f"{file.name}: connection.ipAddress and extProperties.tcp_ip must match")
                 if isinstance(ext, dict) and "tcp_port" in ext and not same_numeric_value(ext["tcp_port"], port):
                     errors.append(f"{file.name}: connection.port and extProperties.tcp_port must match")
             station = connection.get("stationNumber") if isinstance(connection, dict) else None
@@ -1042,7 +1315,7 @@ def check(manifest_path, deep=True):
                 segment_row = next((r for r in rows if len(r) > 6 and r[1].casefold() == str(point.get("segment", "")).casefold()), None)
                 if not segment_row:
                     errors.append(f"{file.name}/{point_id}: segment is not supported by the selected model/interface")
-                elif point.get("accessMode") in ("write", "readWrite") and "w" not in segment_row[6].casefold():
+                elif point_access(point) in ("write", "readWrite") and "w" not in segment_row[6].casefold():
                     errors.append(f"{file.name}/{point_id}: accessMode writes to a read-only segment")
                 elif generic_modbus_tcp and generic_modbus_tcp_base is not None:
                     address_error = generic_modbus_tcp_address_error(
@@ -1051,6 +1324,10 @@ def check(manifest_path, deep=True):
                         errors.append(f"{file.name}/{point_id}: {address_error}")
             if point.get("accessMode") not in ("read", "write", "readWrite"):
                 errors.append(f"{file.name}/{point_id}: invalid accessMode")
+            elif not point_access(point):
+                errors.append(f"{file.name}/{point_id}: unknown fields.read_write_type")
+            elif point_access(point) != point.get("accessMode"):
+                warnings.append(f"{file.name}/{point_id}: fields.read_write_type overrides accessMode, effective access is {point_access(point)}")
             if type(point.get("length")) is not int or point["length"] < 1:
                 errors.append(f"{file.name}/{point_id}: length must be a positive integer")
             else:
@@ -1101,27 +1378,77 @@ def check(manifest_path, deep=True):
             if not isinstance(reference, str) or (reference.strip()
                     and reference.strip().casefold() not in point_ids):
                 errors.append(f"{file.name}: member refers to a missing pointId")
+    from project_monitoring import history_source_warnings, validate_monitoring
+    validate_monitoring(manifest, devices, errors, validate_integer_bitfield)
+    if staged_local and not errors and history.get("groups"):
+        try:
+            before = read_json(manifest_path) if manifest_path in staged else manifest
+            previous = read_json(staged_local)
+        except (OSError, ValueError):
+            pass  # Repairing an unreadable original cannot establish a previous address.
+        else:
+            warnings.extend(history_source_warnings(before, previous, manifest, devices["0"]))
+    from project_parameters import validate_parameters
+    validate_parameters(manifest, devices, errors)
     simulation = root / "simulation.json"
     if simulation.exists():
-        config = read_json(simulation)
+        config = read_source(simulation)
         if config.get("schemaVersion") != 1 or not isinstance(config.get("simulations"), list):
             errors.append("Invalid simulation.json")
     page_ids = set()
     hosted_pages = {}
     widget_count = 0
-    page_items = [(file, read_json(file)) for file in sorted(pages_dir.rglob("*.tui"))]
-    references = {source for _, page in page_items for _, source in picture_references(page, "")}
-    references.update(page.get("backgroundImage", "") for _, page in page_items
-                      if isinstance(page, dict) and isinstance(page.get("backgroundImage"), str)
-                      and page["backgroundImage"].strip())
+    page_paths = staged_page_paths(pages_dir, staged)
+    page_items = [(file, read_source(file)) for file in sorted(page_paths)]
+    settings = manifest.get("settings")
+    if isinstance(settings, dict) and "pageOrder" in settings:
+        try:
+            page_order_targets(settings["pageOrder"], pages_dir, page_paths)
+        except ValueError as error:
+            warnings.append(str(error))
+    site = settings.get("site") if isinstance(settings, dict) else None
+    images = list(_picture_fields(site, "settings.site", "sys_logo", "sys_logo_icon"))
+    toolbar_images = []
+    for file, page in page_items:
+        if not isinstance(page, dict):
+            continue
+        background = page.get("backgroundImage")
+        if isinstance(background, str) and background.strip():
+            images.append((f"{file.name}: backgroundImage", background.strip()))
+        if not isinstance(page.get("widgets"), list):
+            continue
+        for widget in page["widgets"]:
+            if not isinstance(widget, dict):
+                continue
+            kind = str(widget.get("widgetType", "")).strip()
+            for path, source in picture_references(widget.get("props"), widget_type=kind):
+                target = toolbar_images if kind == "toolbar" and path.startswith("props.buttons[") else images
+                target.append((f"{file.name}/{widget.get('widgetId')}: {path}", source))
+    references = {source for _, source in images}
+    references.update(source for _, source in toolbar_images)
+    aliases = {}
     try:
-        catalog_picture_names = common_picture_file_names(references) if references else set()
+        catalog_picture_names = common_picture_file_names(references, root) if references else {}
+        if toolbar_images:
+            aliases = _toolbar_picture_aliases(toolbar_images, catalog_picture_names)
     except (OSError, ValueError, sqlite3.Error) as error:
         catalog_picture_names = None
-        warnings.append("Picture existence was not verified against the live database: " + str(error))
+        errors.append("Cannot verify picture references in the configured gallery: " + str(error))
+    for path, source in images:
+        validate_picture_reference(source, path, catalog_picture_names, errors, warnings)
+    if aliases:
+        # A non-toolbar reference to the very same PNG still needs its own exact match.
+        ordinary = {source.lstrip("@").strip() for _, source in images}
+        catalog_picture_names.update((key, entry) for key, entry in aliases.items() if key not in ordinary)
+    for path, source in toolbar_images:
+        if source.lstrip("@").strip() not in aliases:
+            validate_picture_reference(source, path, catalog_picture_names, errors, warnings)
     pipe_endpoint_types, pipe_endpoint_catalog_issue = (
         load_pipe_endpoint_catalog() if deep else (None, None)
     )
+    picture_checks = []
+    if deep:
+        from project_picture_data import validate_picture_data
     for file, page in page_items:
         if not isinstance(page, dict):
             errors.append(f"{file.name}: page must be an object")
@@ -1151,13 +1478,19 @@ def check(manifest_path, deep=True):
         else:
             if background_fill_type == "image" and not background_image.strip():
                 errors.append(f"{file.name}: backgroundFillType=image requires backgroundImage")
-            if background_image.strip():
-                validate_picture_reference(background_image, f"{file.name}: backgroundImage",
-                                           catalog_picture_names, errors, warnings)
         if not isinstance(page.get("widgets"), list):
             errors.append(f"{file.name}: widgets must be an array")
             continue
         hosted_pages[normalized_page_id] = (file.name, page)
+        check_images = deep and (staged is None or file in staged)
+        previous_widgets = {}
+        if check_images and staged is not None and file.is_file():
+            previous = read_json(file)
+            if isinstance(previous, dict) and isinstance(previous.get("widgets"), list):
+                previous_widgets = {
+                    str(item.get("widgetId")).lower(): item for item in previous["widgets"]
+                    if isinstance(item, dict)
+                }
         widget_ids = set()
         for widget in page.get("widgets", []):
             widget_count += 1
@@ -1199,10 +1532,10 @@ def check(manifest_path, deep=True):
                 rule = forbidden_types[requested_type]
                 errors.append(context + ": forbidden legacy props.bcg.commandKey " + requested_type
                               + "; use " + rule.get("replacement", "pipe") + " instead")
-            for picture_path, picture_source in picture_references(props):
-                validate_picture_reference(picture_source, context + ": " + picture_path,
-                                           catalog_picture_names, errors, warnings)
             action_target_paths = set()
+            if check_images:
+                validate_picture_data(widget, previous_widgets.get(normalized_id), context, errors, warnings,
+                                      picture_checks, catalog_picture_names)
             if deep:
                 action_target_paths = validate_variable_write_targets(props, context, errors)
                 if widget_type == "edit":
@@ -1218,8 +1551,10 @@ def check(manifest_path, deep=True):
                 requested_type = str(props.get("bcg.commandKey", widget.get("widgetType", ""))).casefold()
                 entry = control_entries.get(requested_type) or control_entries.get(str(widget.get("widgetType", "")).casefold())
                 if entry:
-                    field_doc = read_json(SKILL / "catalogs/controls" / entry["fields"])
-                    for field in field_doc.get("fields", []):
+                    fields_file = entry["fields"]
+                    if fields_file not in fields_by_file:
+                        fields_by_file[fields_file] = read_json(SKILL / "catalogs/controls" / fields_file).get("fields", [])
+                    for field in fields_by_file[fields_file]:
                         exists, actual = value_at_path(widget, field.get("pathComponents", []))
                         if exists and not matches_catalog_type(actual, field.get("type")):
                             dotted = ".".join(field.get("pathComponents", []))
@@ -1271,15 +1606,61 @@ def check(manifest_path, deep=True):
             if (str(binding.get("controlId", "")).lower() not in widget_ids
                     or not binding.get("propertyName") or not binding.get("variableId")):
                 errors.append(f"{file.name}: invalid page binding controlId/propertyName/variableId")
+        if deep and bindings and not errors:
+            from project_bindings import page_reads
+            resolved = page_reads(page)
+            by_path = {r["pathComponents"]:r for r in resolved}
+            for row in resolved:
+                if row["sourceKind"]=="invalidDescriptor":
+                    warnings.append(f"{file.name}/{row['controlId']}: check EXTERNAL variableId at {row['pathComponents']}")
+                if "supersededBy" not in row:
+                    continue
+                replacement = by_path[row["supersededBy"]]
+                if replacement["sourceKind"]=="typedAlias" and replacement["node"]==row["node"]:
+                    continue
+                warnings.append(f"{file.name}/{row['controlId']}/{row['propertyName']}: "
+                                f"read at {row['pathComponents']} superseded by {row['supersededBy']}. "
+                                "Check the effective read and independent write before editing.")
+    picture_summary = {}
+    if references and isinstance(catalog_picture_names, dict):
+        origins = {}
+        for origin, _ in catalog_picture_names.values():
+            origins[origin] = origins.get(origin, 0) + 1
+        picture_summary["pictureReferenceCounts"] = origins
+        picture_summary["pictureReferencesPortable"] = all(
+            catalog_picture_names.get(s.strip().lstrip("@").strip(), ("missing",))[0]
+            in ("project", "system") for s in references)
+    if picture_checks:
+        from project_picture_data import validate_pending
+        picture_summary["pictureDataNativeChecks"] = validate_pending(picture_checks, errors, warnings)
+    from project_security import validate_security
+    validate_security(manifest, hosted_pages, errors, warnings)
     if deep:
         validate_hosted_page_graph(hosted_pages, errors, warnings)
+        if staged:
+            # event.invoke addresses a project-wide ID. Only reject newly
+            # orphaned references, including callers on unchanged pages.
+            from project_references import event_invocations, widget_events
+            removed = set()
+            for path in staged:
+                if path.suffix.lower() == ".tui" and path.is_file():
+                    removed.update(widget_events(read_json(path)))
+            if removed:
+                for _,page in hosted_pages.values():
+                    removed.difference_update(widget_events(page))
+            if removed:
+                for filename,page in hosted_pages.values():
+                    for location,event in event_invocations(page):
+                        if event in removed:
+                            errors.append(f"{filename}/{'.'.join(map(str,location))}: event.invoke refers to removed event {event}")
     if str(manifest.get("homePageId", "")).casefold() not in page_ids:
         errors.append("homePageId does not resolve to a page")
-    return {"success": not errors, "level": "offline-deep" if deep else "offline-basic",
+    return {**picture_summary, "success": not errors, "level": "offline-deep" if deep else "offline-basic",
             "pages": len(page_ids), "widgets": widget_count, "devices": len(devices),
             "errors": errors, "warnings": warnings, "nativeValidationExecuted": False,
-            "pictureReferencesVerified": catalog_picture_names is not None
-            and not any(source.startswith("@") for source in references)}
+            "pictureReferencesVerified": catalog_picture_names is not None and all(
+                catalog_picture_names.get(s.strip().lstrip("@").strip(), ("missing",))[0]
+                in ("project", "system", "userOnly") for s in references)}
 
 
 def validate_hosted_page_graph(pages, errors, warnings):
@@ -1382,6 +1763,128 @@ def initialize_project(source, target, into_workspace=False):
             shutil.copyfileobj(original, output)
 
 
+def export_page(source, executable, destination, timeout=90, expected=None):
+    page = source.resolve(strict=True)
+    if page.suffix.casefold() != ".tui" or executable is None:
+        raise ValueError("preview requires a .tui and --designer or TN_HMI_DESIGNER_PATH")
+    designer = executable.resolve(strict=True)
+    digest = hashlib.sha256(page.read_bytes()).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError("Page changed after commit. Preview skipped")
+    output = destination.resolve() / ("preview-" + uuid.uuid4().hex[:12])
+    output.mkdir(parents=True, exist_ok=False)
+    process = subprocess.run([str(designer), "--export-ui-image", str(page),
+                              "--export-ui-output", str(output)], cwd=page.parent,
+                             capture_output=True, timeout=timeout)
+    (output / "stdout.log").write_bytes(process.stdout)
+    (output / "stderr.log").write_bytes(process.stderr)
+    native = {}
+    for line in process.stdout.decode("utf-8-sig", errors="replace").splitlines():
+        try:
+            item = json.loads(line)
+            if isinstance(item, dict) and "success" in item:
+                native = item
+        except ValueError:
+            pass
+    image = Path(native.get("imagePath", "")) if native.get("imagePath") else None
+    unchanged = hashlib.sha256(page.read_bytes()).hexdigest() == digest
+    present = bool(unchanged and image and image.is_file() and image.resolve().is_relative_to(output))
+    result = {"success": process.returncode == 0 and native.get("success") is True and present,
+              "pageSha256": digest, "sourceUnchanged": unchanged,
+              "exitCode": process.returncode, "level": "designer-static-preview", "output": str(output),
+              "native": native, "imagePath": str(image) if present else None,
+              "imageSha256": hashlib.sha256(image.read_bytes()).hexdigest() if present else None,
+              "instruction": "Read imagePath with the image-capable read tool once. This is static rendering, not runtime/PLC verification."}
+    (output / "preview-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def preview_edits(args, receipt):
+    """Preview failures do not change the outcome of an already saved round."""
+    if args.designer is None:
+        return {"status": "designer_unavailable"}
+    expected = {Path(item["path"]):item["after"] for item in receipt["files"]}
+    scripts = {Path(item["path"]).with_suffix(".tui"):item for item in receipt["files"]
+               if Path(item["path"]).suffix.lower()==".lua"}
+
+    # Switching the startup page may only edit the manifest. Include the
+    # resulting page once, even when undo removed the previously visible TUI.
+    homes = {}
+    for row in receipt["files"]:
+        if row.get("homePageSha256") and Path(row["path"]).suffix.lower()==".tnp":
+            path = Path(row["homePagePaths"][row["homePageId"]])
+            expected.setdefault(path,row["homePageSha256"])
+            homes[path] = row
+
+    def check_context(root, path, item):
+        if path in homes:
+            manifest = resolve_manifest_argument(args.project)
+            if hashlib.sha256(manifest.read_bytes()).hexdigest() != homes[path]["after"]:
+                raise ValueError("Project changed after the startup page was saved. Preview skipped")
+        if item:
+            from hmi_tasks import regular
+            script = regular(root/item["path"], exists=False)
+            digest = hashlib.sha256(script.read_bytes()).hexdigest() if script.exists() else None
+            if digest != item["after"]:
+                raise ValueError("Lua changed after commit. Preview skipped")
+
+    pages = sorted({p.with_suffix(".tui") for p in expected if p.suffix.lower() in (".lua", ".tui")
+                    and expected.get(p.with_suffix(".tui"), True) is not None})
+    images = []
+    for path in pages:
+        try:
+            root = resolve_manifest_argument(args.project).parent
+            page = project_path(root, path.as_posix())
+            if page != root / path:
+                raise ValueError("Page path changed")
+            script = scripts.get(path)
+            digest = expected.get(path, script.get("pairedPageSha256") if script else None)
+            check_context(root, path, script)
+            result = export_page(page, args.designer, args.receipt.parent, expected=digest)
+            check_context(root, path, script)
+            # Older or aggregated receipts may describe a script only. The
+            # static image then establishes the current page, not its revision at save.
+            scope = "receiptStaticPage" if digest else "currentStaticPage"
+            images.append(dict(path=path.as_posix(), success=result["success"], scope=scope, pageSha256=result["pageSha256"],
+                               imagePath=result["imagePath"] if result["success"] else None, output=result["output"]))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            images.append(dict(path=path.as_posix(), success=False, error=str(error)))
+    if not pages:
+        return {"status": "no_edited_pages"}
+    return {"status": "ready" if all(row["success"] for row in images) else "incomplete", "pages": images}
+
+
+def pending_file_edit(args):
+    """A partially published batch cannot be used as a verified project snapshot."""
+    if not hasattr(args, "project") or args.command == "recover":
+        return None
+    # Qt keys its journal by the absolute spelling used to open the project.
+    # Resolving a Windows SUBST drive first loses the designer's transaction.
+    root = Path(os.path.abspath(args.project))
+    if not root.is_dir():
+        root = root.parent
+    if not os.path.lexists(root / ".hmi-task.lock"):
+        from file_recovery import native_busy
+        if any(native_busy(path) for path in dict.fromkeys((root, root.resolve()))):
+            return dict(success=False, code="project_busy", state="designerWritePending", nextPlan=None,
+                        automaticReplay=False, error="Designer transaction in progress or interrupted.",
+                        nextAction="Wait for the designer. If interrupted, reopen the project in the designer for recovery.")
+        return None
+    result = dict(success=False, code="project_busy", state="writePending", nextPlan=None,
+                  automaticReplay=False, error="Project save in progress or interrupted. Preserve the lock.",
+                  nextAction="Wait for the writer. If interrupted, inspect with hmi.py recover <project> --receipt <output receipt>.")
+    if getattr(args, "request_dir", None):
+        # Suggest only grouped output names. Never display journal contents or infer ownership.
+        from hmi_tasks import regular
+        folder = regular(args.request_dir, exists=False)
+        if folder.is_dir() and not folder.is_relative_to(root.resolve()) and not folder.is_relative_to(SKILL):
+            result["candidateReceipts"] = sorted(
+                p.name.removesuffix(".recovery.json") for p in folder.glob("*.recovery.json")
+                if re.fullmatch(r"(?:[0-9]{4}\.receipt|request\.undone|handoff-[0-9a-f]{32})\.json\.recovery\.json",p.name)
+            )[:8]
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1395,11 +1898,63 @@ def main():
     init.add_argument("--template", choices=sorted(templates), default="starter",
                       help="Copy a complete self-contained example, preserving its demo safety boundaries")
     commands.add_parser("list-templates", help="List the bundled complete project examples")
-    offline = commands.add_parser("check", help="Deep portable checks; accepts project.tnp or its directory")
-    offline.add_argument("project", type=Path, help="project.tnp file or a directory containing it")
+    inspect = commands.add_parser("inspect", help="List page/device IDs, paths and source hashes, without a designer")
+    inspect.add_argument("--import-report", type=Path, help="Check a saved Weintek conversion report against this project")
+    refs = commands.add_parser("refs", help="Find point, device, page or page-scoped widget usages")
+    trace_cmd = commands.add_parser("trace", help="Trace one control to actions, Lua, points and possible feedback")
+    trace_cmd.add_argument("--page", required=True, help="Page ui_code")
+    trace_cmd.add_argument("--widget", required=True, help="Exact widgetId on that page")
+    project_help = "Explicit .tnp file or a directory containing exactly one .tnp file"
+    for query in (inspect, refs, trace_cmd):
+        query.add_argument("project", type=Path, help=project_help)
+        query.add_argument("--offset", type=int, default=0)
+        query.add_argument("--limit", type=int, default=24)
+    target = refs.add_mutually_exclusive_group(required=True)
+    target.add_argument("--point", help="Point ID or unique exact name")
+    target.add_argument("--device", help="Device ID")
+    target.add_argument("--page", help="Page ui_code")
+    refs.add_argument("--widget", help="Exact widgetId on --page")
+    sync = commands.add_parser("sync", help="Synchronize shared pages, retaining local overrides")
+    sync.add_argument("project", type=Path)
+    recipe = sync.add_mutually_exclusive_group(required=True)
+    recipe.add_argument("--changes-file", type=Path)
+    recipe.add_argument("--template", help="Reapply the saved mappings of one template page")
+    outputs = sync.add_mutually_exclusive_group()
+    outputs.add_argument("--receipt", type=Path)
+    outputs.add_argument("--request-dir", type=Path, help="Join a private request history outside the project")
+    sync.add_argument("--dry-run", action="store_true")
+    sync.add_argument("--checkpoint", action="store_true",
+                      help="Record an already applied shared edit using --template. Never change pages or Lua")
+    sync.add_argument("--designer", type=Path,
+                      default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
+    history = commands.add_parser("history",help="Read the saved batches of one request without applying changes")
+    history.add_argument("project",type=Path)
+    history.add_argument("--request-dir",type=Path,required=True)
+    history.add_argument("--details",action="store_true",help="Include per-file revisions and changed control IDs")
+    recover = commands.add_parser("recover", help="Inspect an interrupted portable save or undo without replay")
+    recover.add_argument("project", type=Path)
+    recover.add_argument("--receipt", type=Path, required=True,
+                         help="Expected output receipt, even if unfinished. Do not pass the .recovery.json file.")
+    recover.add_argument("--repair", action="store_true",
+                         help="Roll back an unfinished write or finalize a verified saved receipt")
+    handoff = commands.add_parser("handoff",help="Share file revisions of one request with the project assistant")
+    handoff.add_argument("project",type=Path)
+    handoff.add_argument("--request-dir",type=Path,required=True)
+    for command in ("apply", "undo"):
+        edit = commands.add_parser(command, help="Apply or undo a guarded round of native file edits")
+        edit.add_argument("project", type=Path)
+        edit.add_argument("--changes-file", type=Path, required=command == "apply",
+                          help="Original plan for apply/undo. Omit for template undo.")
+        outputs = edit.add_mutually_exclusive_group(required=True)
+        outputs.add_argument("--receipt",type=Path)
+        outputs.add_argument("--request-dir",type=Path,help="One private folder per request, plans named 0001.plan.json etc.")
+        edit.add_argument("--designer", type=Path, help="Automatically preview changed pages after saving",
+                          default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
+    offline = commands.add_parser("check", help="Deep portable checks for one project")
+    offline.add_argument("project", type=Path, help=project_help)
     offline.add_argument("--basic", action="store_true", help="Skip catalog compatibility checks")
     verify = commands.add_parser("verify", help="Use the designer's native quality command")
-    verify.add_argument("project", type=Path)
+    verify.add_argument("project", type=Path, help=project_help)
     verify.add_argument("--designer", type=Path,
                         default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
     verify.add_argument("--output", type=Path, required=True)
@@ -1413,6 +1968,15 @@ def main():
     preview.add_argument("--output", type=Path, required=True)
     preview.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
+    pending = pending_file_edit(args)
+    if pending:
+        print(json.dumps(pending, ensure_ascii=False, indent=2))
+        return 1
+    if getattr(args,"request_dir",None):
+        from request_history import RequestHistory
+        journal = RequestHistory(args.project,args.request_dir)
+        if args.command in ("apply","sync"):
+            journal.enroll(args)
     if args.command == "init":
         target = args.directory.resolve()
         initialize_project(templates[args.template], target, args.into_workspace)
@@ -1422,36 +1986,48 @@ def main():
         result = {"success": True, "templates": [{"name": name, "source": str(path.relative_to(SKILL)),
                    "readme": str((path / "README.md").relative_to(SKILL)) if (path / "README.md").is_file() else None}
                   for name, path in sorted(templates.items())]}
+    elif args.command == "inspect":
+        result = inspect_project(args.project, args.offset, args.limit, import_report=args.import_report)
+    elif args.command == "refs":
+        from project_references import references
+        result = references(project_sources(args.project), args)
+    elif args.command == "trace":
+        from project_trace import trace
+        result = trace(project_sources(args.project), args)
+    elif args.command == "history":
+        result = journal.describe(args.details)
+    elif args.command == "recover":
+        from hmi_tasks import recover_files
+        result = recover_files(args.project, args.receipt, repair=args.repair)
+    elif args.command == "handoff":
+        result = journal.handoff()
+    elif args.command == "undo" and args.request_dir:
+        if args.changes_file:
+            raise ValueError("Grouped undo uses all saved plans in --request-dir")
+        from request_history import undo_request
+        args.receipt = journal.output
+        result = undo_request(journal,check)
+        if result["success"]:
+            result["preview"] = preview_edits(args,result)
+    elif args.command == "sync":
+        from template_sync import sync
+        result = sync(args, check)
+        if result["success"] and result["files"] and not args.dry_run:
+            result["preview"] = preview_edits(args, result)
+    elif args.command == "undo" and args.changes_file is None:
+        from template_sync import undo_sync
+        result = undo_sync(args, check)
+        if result["success"]:
+            result["preview"] = preview_edits(args, result)
+    elif args.command in ("apply", "undo"):
+        from file_round import edit_round
+        result = edit_round(args, check)
+        if result["success"]:
+            result["preview"] = preview_edits(args, result)
     elif args.command == "check":
         result = check(resolve_manifest_argument(args.project), deep=not args.basic)
     elif args.command == "preview":
-        page = args.page.resolve(strict=True)
-        if page.suffix.casefold() != ".tui" or args.designer is None:
-            raise ValueError("preview requires a .tui and --designer or TN_HMI_DESIGNER_PATH")
-        designer = args.designer.resolve(strict=True)
-        output = args.output.resolve() / ("preview-" + uuid.uuid4().hex[:12])
-        output.mkdir(parents=True, exist_ok=False)
-        process = subprocess.run([str(designer), "--export-ui-image", str(page),
-                                  "--export-ui-output", str(output)], cwd=page.parent,
-                                 capture_output=True, timeout=args.timeout)
-        (output / "stdout.log").write_bytes(process.stdout)
-        (output / "stderr.log").write_bytes(process.stderr)
-        native = {}
-        for line in process.stdout.decode("utf-8-sig", errors="replace").splitlines():
-            try:
-                item = json.loads(line)
-                if isinstance(item, dict) and "success" in item:
-                    native = item
-            except ValueError:
-                pass
-        image = Path(native.get("imagePath", "")) if native.get("imagePath") else None
-        present = bool(image and image.is_file() and image.resolve().is_relative_to(output))
-        result = {"success": process.returncode == 0 and native.get("success") is True and present,
-                  "exitCode": process.returncode, "level": "designer-static-preview", "output": str(output),
-                  "native": native, "imagePath": str(image) if present else None,
-                  "imageSha256": hashlib.sha256(image.read_bytes()).hexdigest() if present else None,
-                  "instruction": "Read imagePath with the image-capable read tool once. This is static rendering, not runtime/PLC verification."}
-        (output / "preview-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        result = export_page(args.page, args.designer, args.output, args.timeout)
     else:
         project = resolve_manifest_argument(args.project)
         if args.designer is None:
@@ -1481,6 +2057,8 @@ def main():
                   "level": "designer-native", "details": native, "pipeGeometry": pipe_geometry}
         (output / "verification.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.command in ("inspect", "check", "refs", "trace", "history", "verify"):
+        result = pending_file_edit(args) or result
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["success"] else 1
 

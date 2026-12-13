@@ -216,6 +216,38 @@ class JsonDeltaTests(unittest.TestCase):
             with self.assertRaisesRegex(JSON_DELTA.DeltaError, "outside the HMI skill"):
                 JSON_DELTA.apply_delta(skill_target, self.expected_hash(), [self.add(["key"], "value")])
 
+    def test_lua_uses_one_original_snapshot_and_preserves_encoding(self):
+        self.target = self.root / "home.lua"
+        self.target.with_suffix(".tui").write_bytes(b'{"ui_code":"home"}')
+        original = "-- 中文\r\nlocal a = 1\r\nlocal b = 2\r\n"
+        self.target.write_bytes(original.encode("utf-8-sig"))
+        before = self.expected_hash()
+        changes = [{"op": "replaceText", "oldText": "local a = 1\n", "newText": "local b = 2\n"},
+                   {"op": "replaceText", "oldText": "local b = 2", "newText": "local a = 3"}]
+        result = JSON_DELTA.apply_delta(self.target, before, changes)
+        self.assertEqual(self.target.read_bytes(), "-- 中文\r\nlocal b = 2\r\nlocal a = 3\r\n".encode("utf-8-sig"))
+        self.assertEqual(result["sha256After"], self.expected_hash())
+        with self.assertRaisesRegex(JSON_DELTA.DeltaError, "changed since"):
+            JSON_DELTA.apply_delta(self.target, before, changes)
+
+    def test_lua_refuses_non_unique_overlapping_or_unpaired_targets(self):
+        self.target = self.root / "home.lua"
+        original = b"local a = 1\nlocal b = 2\n"
+        self.target.write_bytes(original)
+        def edit(old):
+            return {"op": "replaceText", "oldText": old, "newText": "value"}
+        with self.assertRaisesRegex(JSON_DELTA.DeltaError, "paired page"):
+            JSON_DELTA.apply_delta(self.target, self.expected_hash(), [edit("a")])
+        self.target.with_suffix(".tui").write_bytes(b'{"ui_code":"home"}')
+        for changes in ([edit("local")], [edit("no such text")], [edit("local a"), edit("a = 1")],
+                        [edit("")], [edit("local a"), edit("local a")], [self.add(["a"], 5)]):
+            with self.subTest(changes=changes), self.assertRaises(JSON_DELTA.DeltaError):
+                JSON_DELTA.apply_delta(self.target, self.expected_hash(), changes)
+            self.assertEqual(self.target.read_bytes(), original)
+        self.target.write_bytes(b"print(1)\r\nprint(2)\n")
+        with self.assertRaisesRegex(JSON_DELTA.DeltaError, "mixed"):
+            JSON_DELTA.apply_delta(self.target, self.expected_hash(), [edit("print(1)")])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

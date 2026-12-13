@@ -19,21 +19,25 @@
 
 只有压力 `0/LW/0` 在 `simulation.json` 中模拟，固定为 85，范围 0–100。其它命令、配方、PID 和定时器地址仍是本地 HMI 内存示例；不存在外部设备采集。
 
+开关与按钮写入 LW2，刷新时只显示命令回读。工程没有独立运行反馈点，不能由 LW2 推断泵已启动或停止。需要确认设备动作时，先核实单独的反馈点，再按[命令与独立反馈](../../../references/project/lua-tasks.md#命令与独立反馈)接入。
+
 ## 文件
 
 | 文件 | 内容 |
 |---|---|
 | `project.tnp` | 工程设置、报警/事件历史、测量历史、individual 配方、禁用 PID、待激活用户与禁用全局定时器 |
 | `pages/home.tui` | 画面、局部绑定、Interactions V2 动作与可编辑管道 |
-| `pages/home.lua` | 本地状态回读及显式刷新/开关回调注册 |
+| `pages/home.lua` | 刷新按钮和普通开关都注册 `click`，拨动开关后回读本地 LW2。被动刷新不会触发这个回调。 |
 | `device/local_hmi.json` | 本地点位：压力、启停命令、两个配方字段和禁用 PID 的 PV/OUT |
 | `device/1001.json` | 禁用的 Modbus TCP/Ethernet 配置示例，无凭据 |
 | `simulation.json` | 仅压力点的静态本地仿真值 |
 | `tests/check_lua.py` | 原生结构断言与可选 Lua 5.1 mock 分支测试 |
 | `preview.png` | 设计器导出的静态画面参考，不是运行画面截图 |
-| `verification-summary.json` | 离线、Lua mock、设计器渲染/编译结果与未验证边界 |
+| `verification-summary.json` | `currentStaticPreview` 对应本次静态预览。其余结果为旧版示例的历史记录 |
 
 ## 验证
+
+2026-12-13 用 QA 设计器离屏导出当前 `pages/home.tui`，已核对 1280×720 预览中的“本地启停命令 · LW2”和“命令回读：待刷新”。调整四处标题高度后，渲染器检查的 15 项文字均无溢出提示，28 个控件无越界或重叠。静态画面不能证明按钮已执行、设备已反馈或报警已触发。历史报告中的编译、运行结果和旧图哈希仅适用于当时的版本。
 
 从技能目录运行：
 

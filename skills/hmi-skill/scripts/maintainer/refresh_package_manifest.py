@@ -4,9 +4,13 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 
 SKILL = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SKILL / "scripts"))
+from maintainer.package import consumer_files
+
 PACKAGE = SKILL / "catalogs/package.json"
 
 
@@ -27,10 +31,7 @@ def main():
     data["previewPolicy"] = "No gallery inventory or semantic snapshots. Query the actual hmi_picture database through the native tool; preserve assets/examples screenshots."
     data["filesSha256"] = {
         path.relative_to(SKILL).as_posix(): digest(path)
-        for path in sorted(SKILL.rglob("*"))
-        if path.is_file() and path != PACKAGE and "__pycache__" not in path.parts
-        and not path.is_relative_to(SKILL / "catalogs/pictures")
-        and not path.is_relative_to(SKILL / "assets/picture-previews")
+        for path in consumer_files(SKILL) if path != PACKAGE
     }
     PACKAGE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"success": True, "skillVersion": args.skill_version,

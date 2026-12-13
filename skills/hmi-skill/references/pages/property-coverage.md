@@ -43,7 +43,7 @@
 | `line` | [基础图形](property-primitives.md) | 专属部分；非none箭头名称当前不区分具体形状 |
 | `line_wait` | [专用控件](property-specialized-controls.md) | 实现限制；默认字段与运行时字段不对齐，且当前不是自动等待动画 |
 | `linear-gauge` | [仪表](property-charts-gauges.md) | 专属部分；线性专有外观需继续查默认与面板 |
-| `list_view` | [页面容器](property-page-containers.md) | 专属部分；模板Lua和生命周期组合未实测 |
+| `list_view` | [页面容器](property-page-containers.md) | 已实测模板行数据、Lua 初始化、关闭拦截和原生分页 |
 | `listbox` | [选择控件](property-selection-and-color.md) | 专属部分；动态来源和全部多选组合未实测 |
 | `mileston` | [数据控件](controls-data.md) | 专题路由；里程碑专属数据行为未穷尽 |
 | `mult_edit` | [专用控件](property-specialized-controls.md) | 专属部分；多行、替换/旧版追加、只读与写绑定优先级已说明 |

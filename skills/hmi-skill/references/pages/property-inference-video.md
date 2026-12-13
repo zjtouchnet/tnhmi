@@ -56,7 +56,7 @@ Interaction V2 使用 `video.operate` 对已存在的视频控件执行播放操
 
 文件模式优先使用项目内的有效媒体文件，例如 `resources/media/machine-test.mp4`。设计器把已保存视频控件明确引用的项目内视频列入编译快照及 XDP，保留控件里的相对路径。使用该产物做隔离仿真时，可以直接测试播放、暂停、定位、继续、停止。动态 Lua 路径只有在匹配同一个已打包的视频时才自动取随包内容，任意外部文件仍需在目标机可用。验证时用 `getDuration()`、`getPosition()`、`isPlaying()` 和 `isPaused()` 观察实际播放状态，并检查画面确有解码帧。
 
-用 `hmi_runtime_status` 读取目标 video 控件的 `video` 对象。`positionMs`、`durationMs` 用毫秒，`playing`、`paused` 是实际运行状态。Windows Qt Multimedia 还提供 `frameValid`，有效帧的 `frame.width`、`frame.height`、`frame.startUs` 来自实际视频输出，时间戳用微秒。暂停后定位需等到新帧时间戳接近目标再验收。Windows 窗口抓图可能只包含播放器界面和进度条，硬件视频表面可为空；解码验收可基于连续两次有效帧和实际变化的时间戳。未发布帧字段的平台需用对应后端的观察证据。
+用 `hmi_runtime_status` 读取目标 video 控件的 `video` 对象。`positionMs`、`durationMs` 用毫秒，`playing`、`paused` 是实际运行状态。Windows Qt Multimedia 还提供 `frameValid`，有效帧的 `frame.width`、`frame.height`、`frame.startUs` 来自实际视频输出，时间戳用微秒。暂停后定位需等到新帧时间戳接近目标再验收。原生验收可在 `hmi_runtime_verify` 的 `expect.widgets` 项写入 `video:{"playing":false,"paused":true,"positionMs":5000,"frameValid":true}`。用暂停或停止状态核对准确位置，播放中的位置持续变化。从 `hmi_runtime_status` 回读实际帧尺寸和微秒时间戳。使用 `page.navigate` 的 `replace` 离开后返回时，按重新打开页面的初始控件状态验收。返回后的标签和视频初值来自新页面实例。Windows 窗口抓图可能只包含播放器界面和进度条，硬件视频表面可为空；解码验收可基于连续两次有效帧和实际变化的时间戳。未发布帧字段的平台需用对应后端的观察证据。
 
 ## Windows/Linux 与验证边界
 

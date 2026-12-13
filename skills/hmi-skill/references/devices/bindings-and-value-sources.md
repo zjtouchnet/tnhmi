@@ -2,7 +2,19 @@
 
 完整控件外层结构见控件专题和 catalog；本文件中的片段放入相应控件属性或动作参数，不能把它们当独立页面根对象。
 
-外部 DSH 绑定已登记点位时，按[统一流程](device-point-binding-workflow.md)一次解析真实 pointId，再用 `binding.set/binding.batch`。用户明确指定直接地址或表达式、以及图表系列等专属嵌套载荷时，仍按目标控件契约用已有 `page_builder` 修改；不为迁就点位工具增加采集点。直接地址与已登记点位绑定是不同分支，不把所有值来源硬塞进 `binding.set`。
+外部文件模式绑定已登记点位时，按[统一流程](device-point-binding-workflow.md)找到真实 pointId 和地址，再按下列规则编辑页面。已提供的 `binding.set/binding.batch` 或 `page_builder` 可按支持范围选用。用户明确指定直接地址、表达式或图表系列时，按目标控件实际结构处理，不为迁就工具增加采集点。
+
+## 判断运行时实际读取哪个来源
+
+接手旧页或手改页时，先按页面和控件 ID 做[只读追踪](../project/external-file-mode.md#从一个控件看动作和反馈)。没有命令行时直接对照下列文件结构。只有读取来源遵循此顺序，按钮写入和 Lua 操作需要分别查证。
+
+1. 先看启用的 `props.readDevice`。依次取其非空 `propertyName`、`targetProperty`、`bindingProperty`。都为空时按[运行器默认属性表](../../catalogs/controls/runtime-binding-properties.json)查实际控件类型。未列出的类型不能猜为 `value`。例如管道 `pipe` 的默认属性是 `pipe.enable_flow`。
+2. 图表和表格每列的 `binding.readDevice` 分别对应 `chart.binding.<系列id>` 和 `grid.binding.<列id>`。保留稳定 ID。只改指定的一列，禁止按数组序号把其他列一并改掉。
+3. 最后检查页面根部的 `bindings[]`。同一 `controlId`、同一 `propertyName` 最后一条生效。追踪结果 `supersededRead` 的 `supersededBy` 指向覆盖它的位置。修改显示来源时先确认独立绑定是否需要保留。显式绑定的属性不同，两个来源可以共存。
+4. 若生成的来源是本地 LW/RW、长度为 1、有类型且没有位偏移，同属性同地址的简写如 `LW2` 仍沿用该类型。换成其他地址时不能沿用旧地址的数据类型。已有 `EXTERNAL:` 地址描述符要核对设备、段、地址、类型、长度、位偏移。系统变量、配方和动态值回对应契约核实。
+5. 普通开关启用写入且 `writeDevice.useDiffAddress` 为假时，若 `readDevice` 已启用，写入仍用该地址。覆盖显示值的页面绑定不会同步改写命令地址。分别核对指令和反馈，只有实际读回才可确认运行结果。
+
+以上对应配套运行器的 `project_db.cpp`、`runtime_page.cpp` 和 `binary_controls.cpp`。追踪覆盖普通读源、图表和表格列、页面显式绑定。动画、辅助地址、表达式、系统变量和运行期脚本改变的来源仍须单独检查。
 
 ## 控件设备读取
 

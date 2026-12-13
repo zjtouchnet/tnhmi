@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,7 @@ class DeviceTaskTests(unittest.TestCase):
         self.n=0
     def tearDown(self):self.owner.cleanup()
     def cli(self,*args,code=0):
-        p=subprocess.run([sys.executable,str(SKILL/'scripts/hmi_tasks.py'),'--lua',os.environ['TN_HMI_LUA_PATH'],*map(str,args)],capture_output=True,timeout=30)
+        p=subprocess.run([sys.executable,'-B',str(SKILL/'scripts/hmi_tasks.py'),'--lua',os.environ['TN_HMI_LUA_PATH'],*map(str,args)],capture_output=True,timeout=30)
         self.assertEqual(p.returncode,code,p.stderr.decode('utf8','replace')+p.stdout.decode('utf8','replace'))
         return json.loads(p.stdout)
     def inspect(self,*extra):return self.cli('device-inspect','--project',self.project,*extra)
@@ -48,7 +49,119 @@ class DeviceTaskTests(unittest.TestCase):
         save(spec,dict(expectedProjectSha256=self.inspect()['sourceSnapshotSha256'],operations=operations))
         return self.cli('device-plan','--project',self.project,'--spec',spec,'--output',out,code=code)
     def apply(self,p,code=0):return self.cli('device-apply','--project',self.project,'--plan',p['path'],'--plan-sha256',p['sha256'],'--receipt',self.root/f'receipt-{self.n}.json',code=code)
+    def apply_args(self,p,name):
+        return SimpleNamespace(command='device-apply',project=str(self.project),plan=p['path'],
+                               plan_sha256=p['sha256'],receipt=str(self.root/name),lua=os.environ['TN_HMI_LUA_PATH'])
     def hashes(self):return {p.relative_to(self.project).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in self.project.rglob('*') if p.is_file()}
+    def test_history_rebind_warning_precedes_write_and_survives_commit(self):
+        entry = self.project/'project.tnp'
+        manifest = read(entry)
+        manifest['history'] = read(SKILL/'assets/examples/local-monitoring/project.tnp')['history']
+        save(entry,manifest)
+        original = self.hashes()
+        move = dict(kind='points.update',deviceId='0',pointIds=['1001'],patch=dict(address='10'))
+        proposal = self.plan([move])
+        self.assertEqual(self.hashes(),original)
+        warnings = proposal['warnings']
+        self.assertEqual(len(warnings),1)
+        self.assertIn("history_source_changed: Local HMI pointId='1001' LW/0 -> LW/10",warnings[0])
+        self.assertNotIn('DO_NOT_OUTPUT',json.dumps(proposal))
+        self.assertEqual(read(Path(proposal['path']))['warnings'],warnings)
+        self.assertEqual(self.apply(proposal)['warnings'],warnings)
+        self.assertEqual(read(self.root/'receipt-1.json')['warnings'],warnings)
+        self.assertEqual(read(self.project/'device/local_hmi.json')['points'][0]['address'],'10')
+        self.assertFalse(self.plan([dict(move,patch=dict(displayName='Alias'))]).get('warnings'))
+
+    def test_native_direction_and_report_flags_override_stale_summaries(self):
+        p=self.project/'device/1001.json';d=read(p)
+        point=d['points'][0]
+        point['fields'].update(read_write_type=5,cycle_report_time=2500,cycle_report_type=1,change_report_type=1)
+        save(p,d)
+        row=self.inspect('--point-ids','1002')['points'][0]
+        self.assertEqual((row['accessMode'],row['nativeAccess'],row['readable'],row['writable']),('write',5,False,True))
+        self.assertEqual((row['cycleMs'],row['change']),(2500,True))
+        point['fields'].update(read_write_type='4',cycle_report_type=0)
+        save(p,d)
+        row=self.inspect('--point-ids','1002','--fields','readable','writable','cycleMs')['points'][0]
+        self.assertEqual((row['readable'],row['writable'],row['cycleMs']),(True,False,0))
+
+    def test_wrong_direction_never_reaches_binding_or_report(self):
+        path=self.project/'device/1001.json';doc=read(path)
+        for mode,direction,expected in [(5,'read','write_only_point'),('Triggered Write','read','write_only_point'),
+                                        (0,'write','readonly_point'),(4,'write','readonly_point'),('unknown','read','invalid_native_access')]:
+            doc['points'][0]['fields']['read_write_type']=mode
+            save(path,doc)
+            before=self.hashes()
+            op=dict(kind='binding.set',page='pages/home.tui',widgetId='entry',pointId='1002',direction=direction,useDiffAddress=True)
+            self.assertEqual(self.plan([op],code=2)['error']['code'],expected)
+            self.assertEqual(before,self.hashes())
+        doc['points'][0]['fields']['read_write_type']=5
+        save(path,doc)
+        for patch,code in [(dict(change=True),'write_only_point'),(dict(cycleSeconds=86400001),'invalid_report')]:
+            op=dict(kind='points.update',deviceId='1001',pointIds=['1002'],patch=dict(reporting=patch))
+            self.assertEqual(self.plan([op],code=2)['error']['code'],code)
+
+    def test_independent_read_cannot_redirect_shared_write_or_override_explicit_binding(self):
+        path=self.project/'pages/home.tui';page=read(path)
+        page['widgets'][1]['props']['writeDevice']['useDiffAddress']=False
+        save(path,page)
+        read_op=dict(kind='binding.set',page='pages/home.tui',widgetId='entry',pointId='1001',direction='read')
+        before=self.hashes()
+        self.assertEqual(self.plan([read_op],code=2)['error']['code'],'shared_write_requires_review')
+        self.assertEqual(self.hashes(),before)
+        write_op=dict(read_op,direction='write',useDiffAddress=False)
+        active=self.plan([read_op,write_op])
+        self.apply(active)
+        props=read(path)['widgets'][1]['props']
+        self.assertEqual([props[k]['deviceId'] for k in ('readDevice','writeDevice')],['0','0'])
+        page['bindings']=[dict(controlId='entry',property='value')]
+        save(path,page)
+        self.assertEqual(self.plan([read_op,write_op],code=2)['error']['code'],'explicit_binding_requires_review')
+
+    def test_rebinding_keeps_independent_write_and_preserves_point_fields(self):
+        path=self.project/'pages/home.tui'
+        props=read(path)['widgets'][1]['props']
+        original_write=props['writeDevice']
+        props['readDevice'].update(pointId='1002',variableId='1002',point_id='1002')
+        page=read(path);page['widgets'][1]['props']=props;save(path,page)
+        plan=self.plan([dict(kind='binding.set',page='pages/home.tui',widgetId='entry',pointId='1001',direction='read')])
+        self.apply(plan)
+        props=read(path)['widgets'][1]['props']
+        self.assertEqual([props['readDevice'][k] for k in ('pointId','variableId','point_id')],['1001']*3)
+        self.assertEqual(props['writeDevice'],original_write)
+
+    def test_numeric_string_bit_is_bound_and_migrated_as_a_number(self):
+        path=self.project/'device/1001.json';doc=read(path)
+        doc['points'][0]['fields']['bit_start']='  +03 '
+        save(path,doc)
+        self.assertEqual(self.inspect('--point-ids','1002')['points'][0]['bitStart'],3)
+        bind=dict(kind='binding.set',page='pages/home.tui',pointId='1002',direction='read')
+        self.apply(self.plan([dict(bind,widgetId='value'),dict(bind,widgetId='entry'),
+                             dict(bind,widgetId='entry',direction='write',useDiffAddress=True)]))
+        self.apply(self.plan([dict(kind='points.update',deviceId='1001',pointIds=['1002'],
+                                   patch=dict(address='20'),migrateBindings=True)]))
+        for w in read(self.project/'pages/home.tui')['widgets']:
+            for b in w['props'].values():
+                if isinstance(b,dict) and 'address' in b:
+                    self.assertEqual((b['address'],b['bitStart']),('20',3))
+            self.assertEqual(w['props']['source']['bitStart'],3)
+        self.assertEqual(read(path)['points'][0]['fields']['bit_start'],'  +03 ')
+
+    def test_invalid_bits_and_conflicting_ids_never_migrate_or_rebind(self):
+        path=self.project/'device/1001.json';doc=read(path);point=doc['points'][0]
+        bind=dict(kind='binding.set',page='pages/home.tui',widgetId='value',pointId='1002',direction='read')
+        for data_type,offset,reason in [('BCD16',3,'invalid_bitfield'),('UINT16','0x3','invalid_length'),('UINT16',False,'invalid_length')]:
+            point['fields']['bit_start']=offset;point['dataType']=data_type;save(path,doc)
+            self.assertEqual(self.plan([bind],code=2)['error']['code'],reason)
+        point['fields']['bit_start']=-1;point['dataType']='UINT16';save(path,doc)
+        path=self.project/'pages/home.tui';page=read(path)
+        page['widgets'][0]['props']['readDevice'].update(pointId='1002',variableId='1001')
+        save(path,page);before=self.hashes()
+        move=dict(kind='points.update',deviceId='1001',pointIds=['1002'],patch=dict(address='20'),migrateBindings=True)
+        for op in [bind,move]:
+            self.assertEqual(self.plan([op],code=2)['error']['code'],'point_id_conflict')
+        self.assertEqual(before,self.hashes())
+
     def test_inspect_pages_points_and_redacts_credentials(self):
         p=self.project/'device/1001.json';d=read(p);d['points'].append(dict(copy.deepcopy(d['points'][0]),pointId='1003',name='Other',address='4'));save(p,d)
         result=self.inspect('--device-ids','1001','--limit','1')
@@ -71,6 +184,73 @@ class DeviceTaskTests(unittest.TestCase):
         bound={w['widgetId']:w['props']['readDevice']['address'] for w in read(self.project/'pages/home.tui')['widgets'] if w['widgetId']!='entry'}
         self.assertEqual(list(bound.values()),['10','12','14','16','18'])
         self.assertEqual(read(self.project/'device/1001.json'),before)
+    def test_move_native_simulation_and_page_bindings_keeps_independent_consumers(self):
+        sample=SKILL/'assets/examples/local-monitoring'
+        self.project=Path(shutil.copytree(sample,self.root/'local-monitoring'))
+        ui=self.project/'pages/overview.tui';page=read(sample/'pages/overview.tui')
+        page['bindings']=[dict(controlId=cid,propertyName=prop,variableId=variable)
+                          for cid,prop,variable in [('pressure_value','value','LW000'),
+                                                    ('command_value','value','EXTERNAL:0|LW|0|UINT16|1'),
+                                                    ('command_value','visible','1002')]]
+        save(ui,page)
+        expected=read(sample/'simulation.json');expected['simulations'][0]['address']='20'
+        refs=self.inspect('--point-ids','1001')['references']
+        self.assertEqual({r['sourceKind'] for r in refs if r['kind']=='page-address'},{'descriptor','typedAlias'})
+        move=dict(kind='points.update',deviceId='0',pointIds=['1001'],patch=dict(address='20'),migrateBindings=True)
+        self.apply(self.plan([move]))
+        self.assertEqual(read(self.project/'simulation.json'),expected)
+        self.assertEqual(read(self.project/'project.tnp'),read(sample/'project.tnp'))
+        after=read(ui)
+        self.assertEqual([r['variableId'] for r in after['bindings']],['LW20','EXTERNAL:0|LW|20|UINT16|1','1002'])
+        addresses={w['widgetId']:w['props']['readDevice']['address'] for w in after['widgets']
+                   if w['widgetId'] in ('pressure_value','command_value')}
+        self.assertEqual(addresses,{'pressure_value':'20','command_value':'2'})
+
+    def test_simulation_duplicate_collision_or_layout_change_needs_review(self):
+        sample=read(SKILL/'assets/examples/local-monitoring/simulation.json')
+        move=dict(kind='points.update',deviceId='0',pointIds=['1001'],patch=dict(address='20'),migrateBindings=True)
+        for address in ['0','20',None]:
+            simulation=copy.deepcopy(sample)
+            if address:
+                simulation['simulations'].append(dict(simulation['simulations'][0],address=address))
+            else:
+                move['patch']['dataType']='REAL32'
+            save(self.project/'simulation.json',simulation)
+            self.assertEqual(self.plan([move],code=2)['error']['code'],'simulation_requires_review')
+
+    def test_explicit_local_word_requires_migration_and_prevents_deletion(self):
+        ui=self.project/'pages/home.tui';page=read(ui)
+        page['bindings']=[dict(controlId='value',propertyName='value',variableId='LW000')]
+        save(ui,page)
+        move=dict(kind='points.update',deviceId='0',pointIds=['1001'],patch=dict(address='20'))
+        self.assertEqual(self.plan([move],code=2)['error']['code'],'address_migration_required')
+        delete=dict(kind='points.delete',deviceId='0',pointIds=['1001'])
+        self.assertEqual(self.plan([delete],code=2)['error']['code'],'referenced_object')
+        self.apply(self.plan([dict(move,migrateBindings=True)]))
+        self.assertEqual(read(ui)['bindings'][0]['variableId'],'LW20')
+        self.assertEqual(read(ui)['widgets'][0]['props']['readDevice']['deviceId'],'1001')
+
+    def test_execute_action_fixed_and_dynamic_writes_are_located_without_blocking_other_targets(self):
+        lua=self.project/'pages/home.lua'
+        action='ui:executeAction("variable.write",{target={deviceId="0",segment="LW",address="0",type="UINT16",length=1}})'
+        move=dict(kind='points.update',deviceId='0',pointIds=['1001'],patch=dict(address='20'),migrateBindings=True)
+        dynamic=action.replace('address="0"','address=lookup()')
+        for script,kind,code in [(action,'lua-address','address_migration_required'),
+                                 (dynamic,'lua-dynamic','unresolved_lua_reference')]:
+            lua.write_text('-- '+action+'\n'+script+'\n',encoding='utf8')
+            refs=self.inspect('--point-ids','1001')['references']
+            self.assertEqual([(r['kind'],r['line'],r['method']) for r in refs],[(kind,2,'executeAction')])
+            error=self.plan([move],code=2)['error']
+            self.assertEqual(error['code'],code)
+            self.assertIn('pages/home.lua:2',error['message'])
+            self.assertEqual(self.plan([dict(kind='points.delete',deviceId='0',pointIds=['1001'])],code=2)['error']['code'],'referenced_object')
+        unrelated='\n'.join([action.replace('address="0"','address="2"'),dynamic.replace('segment="LW"','segment="RW"'),
+                             dynamic.replace('deviceId="0"','deviceId="1001"'),'ui:executeAction("page.navigate",{target="home"})'])
+        lua.write_text(unrelated,encoding='utf8')
+        self.assertEqual(self.inspect('--point-ids','1001')['references'],[])
+        self.apply(self.plan([move]))
+        self.assertEqual(lua.read_text(encoding='utf8'),unrelated)
+
     def test_address_change_migrates_read_write_and_preserves_by_id_and_unknowns(self):
         before=read(self.project/'device/1001.json');lua=(self.project/'pages/home.lua').read_bytes()
         p=self.plan([dict(kind='points.update',deviceId='1001',pointIds=['1002'],patch=dict(address='20',dataType='REAL32'),migrateBindings=True)])
@@ -78,6 +258,61 @@ class DeviceTaskTests(unittest.TestCase):
         self.assertEqual(point['pointId'],'1002');self.assertEqual(point['fields']['offset_addr'],'20');self.assertEqual(point['fields']['data_type'],'REAL32');self.assertEqual(point['fields']['unknown'],before['points'][0]['fields']['unknown'])
         self.assertEqual(d['members'][0]['name'],'Custom');self.assertEqual(d['members'][0]['dataType'],'REAL32');self.assertEqual((self.project/'pages/home.lua').read_bytes(),lua)
         widgets=read(self.project/'pages/home.tui')['widgets'];self.assertEqual(widgets[0]['props']['readDevice']['address'],'20');self.assertEqual(widgets[1]['props']['writeDevice']['type'],'REAL32')
+    def test_external_flags_are_authoritative_and_explicit_repair_preserves_nonzero_bits(self):
+        path=self.project/'device/1001.json';device=read(path)
+        for values,enabled,conflict in [({},True,False),({'enabled':False},False,False),
+                                        ({'featureFlags':0},False,False),({'featureFlags':9},True,False),
+                                        ({'featureFlags':0,'enabled':True},False,True),
+                                        ({'featureFlags':9,'enabled':False},True,True)]:
+            device.pop('enabled',None);device.pop('featureFlags',None);device.update(values);save(path,device)
+            result=self.inspect('--device-ids','1001');row=result['devices'][0]
+            self.assertEqual((row['enabled'],row['enableStateConflict']),(enabled,conflict))
+            self.assertIs(result['connectionTested'],False)
+        before=self.hashes()
+        update=lambda **patch:dict(kind='device.update',deviceId='1001',patch=patch)
+        self.assertEqual(self.plan([update(displayName='Alias')],code=2)['error']['code'],'device_enable_conflict')
+        self.assertEqual(before,self.hashes())
+        self.apply(self.plan([update(enabled=True)]))
+        self.assertEqual(read(path),dict(device,enabled=True,featureFlags=9))
+
+    def test_missing_or_conflicting_ethernet_parameters_cannot_be_activated(self):
+        path=self.project/'device/1001.json';original=read(path)
+        for key in ('port','ipAddress','tcp_port','tcp_ip'):
+            device=copy.deepcopy(original)
+            if key.startswith('tcp_'):
+                device['driverProperties']['extProperties'][key]='502' if key=='tcp_port' else '192.0.2.71'
+                field='driverProperties.extProperties.'+key
+            else:
+                del device['connection'][key];field='connection.'+key
+            save(path,device);before=self.hashes()
+            result=self.inspect('--device-ids','1001')
+            self.assertEqual(result['devices'][0]['endpointIssue'],field)
+            self.assertNotIn('DO_NOT_OUTPUT',json.dumps(result))
+            issue=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(enabled=True))],code=2)['error']
+            self.assertEqual(issue['code'],'incomplete_device')
+            self.assertIn(field,issue['message'])
+            self.assertEqual(self.hashes(),before)
+        device=copy.deepcopy(original)
+        del device['enabled'];device['featureFlags']=9;device['connection']['ipAddress']=''
+        save(path,device)
+        self.assertEqual(self.plan([dict(kind='device.update',deviceId='1001',patch=dict(displayName='X'))],code=2)['error']['code'],'incomplete_device')
+
+    def test_connection_patch_targets_native_fields_without_overwriting_station_parameters(self):
+        path=self.project/'device/1001.json';device=read(path)
+        d=device['connection'];d['host']=d.pop('ipAddress')
+        device['driverProperties']['extProperties']['dev_addr']='17'
+        save(path,device);before=self.hashes()
+        update=lambda **kw:dict(kind='device.update',deviceId='1001',patch=dict(connection=kw))
+        self.assertEqual(self.plan([update(host='192.0.2.23')],code=2)['error']['code'],'unsupported_connection_field')
+        self.assertEqual(self.plan([update(stationNumber=2.5)],code=2)['error']['code'],'invalid_connection_value')
+        self.assertEqual(self.hashes(),before)
+        self.apply(self.plan([dict(kind='device.update',deviceId='1001',patch=dict(enabled=True)),
+                              update(ipAddress='192.0.2.23',port=2502,stationNumber=3)]))
+        device=read(path);ext=device['driverProperties']['extProperties']
+        self.assertEqual((device['connection']['ipAddress'],device['connection']['port'],device['connection']['stationNumber']),('192.0.2.23',2502,3))
+        self.assertEqual((ext['tcp_ip'],ext['tcp_port'],ext['dev_addr']),('192.0.2.23','2502','17'))
+        self.assertIs(device['enabled'],True);self.assertEqual(device['featureFlags'],1)
+
     def test_sampling_report_and_connection_edits_keep_unrequested_data(self):
         p=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(connection=dict(port=2502),enabled=False)),dict(kind='points.update',deviceId='1001',selector=dict(segment='4x',namePrefix='Press'),patch=dict(sampling=dict(periodMilliseconds=2000),reporting=dict(change=True,cycleSeconds=5000)))])
         self.apply(p);d=read(self.project/'device/1001.json');self.assertEqual(d['connection']['port'],2502);self.assertEqual(d['driverProperties']['extProperties']['tcp_port'],'2502');self.assertEqual(d['featureFlags'],0)
@@ -106,17 +341,70 @@ class DeviceTaskTests(unittest.TestCase):
     def test_new_source_file_invalidates_plan_and_manual_plan_changes_do_not_bypass_guards(self):
         p=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(displayName='Changed'))]);before=self.hashes();save(self.project/'pages/other.tui',dict(ui_code='other',widgets=[]))
         r=self.apply(p,code=2);self.assertEqual(r['error']['code'],'stale_project');self.assertEqual(read(self.project/'device/1001.json')['displayName'],'PLC')
+    def test_designer_lock_blocks_device_commit_and_retry_keeps_receipt_contract(self):
+        p=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(displayName='Checked'))])
+        args=self.apply_args(p,'checked.json')
+        key=host.sha(self.project.as_posix().casefold().encode('utf8'))
+        lock=self.root/'.touchnet'/'transactions'/key/'project.lock'
+        lock.parent.mkdir(parents=True);lock.write_bytes(b'designer')
+        before=self.hashes()
+        with mock.patch.object(Path,'home',return_value=self.root):
+            with self.assertRaises(host.TaskError) as error:adapter.invoke(args,host)
+            self.assertEqual(error.exception.code,'project_busy')
+            self.assertEqual(lock.read_bytes(),b'designer')
+            self.assertFalse(Path(args.receipt).exists())
+            self.assertEqual(self.hashes(),before)
+            lock.unlink()
+            result=adapter.invoke(args,host)
+        expected=dict(ok=True,kind='hmi-device-commit',automaticReplay=False,
+                      files=[dict(path=e['path'],operation=e['operation'],sha256=e['newSha256']) for e in p['files']])
+        self.assertEqual(read(Path(args.receipt)),expected)
+        self.assertEqual(result,expected)
+        self.assertFalse(Path(args.receipt+'.recovery.json').exists())
+        self.assertEqual(read(self.project/'device/1001.json')['displayName'],'Checked')
+
+    def test_new_reference_during_staging_aborts_before_writes(self):
+        import file_recovery
+        p=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(displayName='Changed'))])
+        args=self.apply_args(p,'stale.json')
+        original=file_recovery.Guard.seal
+        late=self.project/'pages/late.lua'
+        def add_reference(guard,*args,**kwargs):
+            original(guard,*args,**kwargs)
+            late.write_text('return ui:readByID("1002")',encoding='utf8')
+        with mock.patch.object(file_recovery.Guard,'seal',new=add_reference):
+            with self.assertRaises(host.TaskError) as error:adapter.invoke(args,host)
+        self.assertEqual(error.exception.code,'stale_project')
+        self.assertTrue(late.is_file())
+        self.assertFalse(Path(args.receipt).exists())
+        self.assertFalse(Path(args.receipt+'.recovery.json').exists())
+        self.assertFalse((self.project/'.hmi-task.lock').exists())
+        self.assertEqual(read(self.project/'device/1001.json')['displayName'],'PLC')
+
+    def test_first_device_write_failure_preserves_cause_and_clean_project(self):
+        p=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(displayName='Changed'))])
+        args=self.apply_args(p,'failure.json')
+        before=self.hashes()
+        with mock.patch.object(host,'_replace_checked',side_effect=OSError('device write failed')):
+            with self.assertRaises(host.TaskError) as error:adapter.invoke(args,host)
+        self.assertEqual(error.exception.code,'commit_rolled_back')
+        self.assertEqual(error.exception.details['cause'],'device write failed')
+        self.assertEqual(error.exception.details['restored'],[])
+        self.assertFalse(Path(args.receipt).exists())
+        self.assertFalse(Path(args.receipt+'.recovery.json').exists())
+        self.assertEqual(self.hashes(),before)
+
     def test_partial_file_commit_rolls_back_and_retains_concurrent_edits(self):
         proposal=self.plan([dict(kind='device.update',deviceId='1001',patch=dict(displayName='Changed')),dict(kind='points.update',deviceId='1001',pointIds=['1002'],patch=dict(address='20'),migrateBindings=True)])
-        before=self.hashes();args=SimpleNamespace(command='device-apply',project=str(self.project),plan=proposal['path'],plan_sha256=proposal['sha256'],receipt=str(self.root/'failure.json'),lua=os.environ['TN_HMI_LUA_PATH'])
-        original=adapter.os.replace;calls=0
+        before=self.hashes();args=self.apply_args(proposal,'failure.json')
+        original=os.replace;calls=0
         def fail_second(a,b):
             nonlocal calls
-            if '.hmi-device-stage-' in str(a):
+            if Path(a).name.startswith('.hmi-stage-'):
                 calls+=1
                 if calls==2:raise OSError('injected second replacement failure')
             return original(a,b)
-        with mock.patch.object(adapter.os,'replace',side_effect=fail_second):
+        with mock.patch.object(host.os,'replace',side_effect=fail_second):
             with self.assertRaises(host.TaskError) as e:adapter.invoke(args,host)
         self.assertEqual(e.exception.code,'commit_rolled_back');self.assertEqual(self.hashes(),before)
 
@@ -133,29 +421,87 @@ class DeviceTaskTests(unittest.TestCase):
         p['sha256']=hashlib.sha256(raw).hexdigest()
         self.assertEqual(self.apply(p,code=2)['error']['code'],'plan_changed')
 
-    def test_delete_and_create_are_rolled_back_on_later_failure(self):
+    def replacement_plan(self):
         (self.project/'pages/home.lua').write_text('-- no access\n',encoding='utf8')
-        p=self.plan([dict(kind='binding.detach',page='pages/home.tui',widgetId='value',direction='both'),dict(kind='binding.detach',page='pages/home.tui',widgetId='entry',direction='both'),dict(kind='device.delete',deviceId='1001'),
+        return self.plan([dict(kind='binding.detach',page='pages/home.tui',widgetId='value',direction='both'),dict(kind='binding.detach',page='pages/home.tui',widgetId='entry',direction='both'),dict(kind='device.delete',deviceId='1001'),
             dict(kind='device.create',deviceId='1002',driverId='modbus_tcp',model='Modbus TCP',interface='Ethernet',enabled=False)])
-        args=SimpleNamespace(command='device-apply',project=str(self.project),plan=p['path'],plan_sha256=p['sha256'],receipt=str(self.root/'rollback.json'),lua=os.environ['TN_HMI_LUA_PATH']);before=self.hashes();original=adapter.os.replace
-        def fail_page(a,b):
-            if '.hmi-device-stage-' in str(a) and str(b).endswith('home.tui'):raise OSError('injected page failure')
+
+    def test_interrupted_device_replacement_can_recover_and_retry_with_explicit_manifest(self):
+        import file_recovery
+        p=self.replacement_plan()
+        args=self.apply_args(p,'replacement.json')
+        args.project=str(self.project/'project.tnp')
+        save(self.project/'other.tnp',read(Path(args.project)))
+        original=host.write_new;before=self.hashes()
+        def interrupt(path,data):
+            if path==Path(args.receipt):raise KeyboardInterrupt()
+            original(path,data)
+        with mock.patch.object(host,'write_new',side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):adapter.invoke(args,host)
+        self.assertFalse((self.project/'device/1001.json').exists())
+        self.assertTrue((self.project/'device/1002.json').is_file())
+        self.assertFalse(Path(args.receipt).exists())
+        pending=file_recovery.recover(host,args.project,args.receipt,False)
+        self.assertEqual(pending['state'],'pendingRollback')
+        self.assertTrue(pending['repairable'])
+        self.assertTrue((self.project/'device/1002.json').exists())
+        self.assertEqual(file_recovery.recover(host,args.project,args.receipt,True)['state'],'rolledBack')
+        self.assertEqual(self.hashes(),before)
+        result=adapter.invoke(args,host)
+        self.assertEqual(read(Path(args.receipt)),result)
+        files={item['path']:item for item in result['files']}
+        self.assertEqual(files['device/1001.json'],dict(path='device/1001.json',operation='delete',sha256=None))
+        self.assertEqual(files['device/1002.json']['operation'],'create')
+        self.assertEqual(files['device/1002.json']['sha256'],self.hashes()['device/1002.json'])
+        self.assertFalse(Path(args.receipt+'.recovery.json').exists())
+
+    def test_recreated_device_keeps_both_external_file_and_removed_backup(self):
+        p=self.replacement_plan()
+        args=self.apply_args(p,'recreated.json')
+        victim=self.project/'device/1001.json'
+        before=victim.read_bytes();original=os.replace
+        def recreate(a,b):
+            if Path(b)==self.project/'pages/home.tui':
+                self.assertFalse(victim.exists())
+                victim.write_bytes(b'EXTERNAL_EDIT')
+                raise OSError('injected concurrent re-creation')
             return original(a,b)
-        with mock.patch.object(adapter.os,'replace',side_effect=fail_page):
+        with mock.patch.object(host.os,'replace',side_effect=recreate):
+            with self.assertRaises(host.TaskError) as error:adapter.invoke(args,host)
+        self.assertEqual(error.exception.code,'partial_commit')
+        self.assertEqual(victim.read_bytes(),b'EXTERNAL_EDIT')
+        recovery=read(Path(args.receipt))
+        self.assertEqual(recovery['kind'],'hmi-device-recovery')
+        self.assertEqual(recovery['retained'],[str(victim)])
+        backup,=recovery['retainedDeletionBackups']
+        self.assertEqual(Path(backup).read_bytes(),before)
+        self.assertFalse((self.project/'device/1002.json').exists())
+
+    def test_delete_and_create_are_rolled_back_on_later_failure(self):
+        p=self.replacement_plan()
+        args=self.apply_args(p,'rollback.json');before=self.hashes();original=os.replace
+        def fail_page(a,b):
+            if Path(a).name.startswith('.hmi-stage-') and str(b).endswith('home.tui'):raise OSError('injected page failure')
+            return original(a,b)
+        with mock.patch.object(host.os,'replace',side_effect=fail_page):
             with self.assertRaises(host.TaskError) as e:adapter.invoke(args,host)
         self.assertEqual(e.exception.code,'commit_rolled_back');self.assertEqual(self.hashes(),before)
 
     def test_partial_commit_preserves_an_external_edit_and_recovery_receipt(self):
         p=self.plan([dict(kind='points.update',deviceId='1001',pointIds=['1002'],patch=dict(address='20'),migrateBindings=True)])
-        args=SimpleNamespace(command='device-apply',project=str(self.project),plan=p['path'],plan_sha256=p['sha256'],receipt=str(self.root/'partial.json'),lua=os.environ['TN_HMI_LUA_PATH']);original=adapter.os.replace
+        args=self.apply_args(p,'partial.json');original=os.replace
         victim=self.project/'device/1001.json'
         def external_edit(a,b):
-            if '.hmi-device-stage-' in str(a) and str(b).endswith('home.tui'):
+            if Path(a).name.startswith('.hmi-stage-') and str(b).endswith('home.tui'):
                 victim.write_bytes(b'EXTERNAL_EDIT');raise OSError('concurrent editor')
             return original(a,b)
-        with mock.patch.object(adapter.os,'replace',side_effect=external_edit):
+        with mock.patch.object(host.os,'replace',side_effect=external_edit):
             with self.assertRaises(host.TaskError) as e:adapter.invoke(args,host)
         self.assertEqual(e.exception.code,'partial_commit');self.assertEqual(victim.read_bytes(),b'EXTERNAL_EDIT');self.assertTrue(Path(args.receipt).is_file())
+        recovery=read(Path(args.receipt))
+        self.assertEqual(recovery['kind'],'hmi-device-recovery')
+        self.assertEqual(recovery['retainedDeletionBackups'],[])
+        self.assertFalse(recovery['automaticReplay'])
 
     def test_bounds_shared_writes_and_explicit_by_id_comment_handling(self):
         before=self.hashes()

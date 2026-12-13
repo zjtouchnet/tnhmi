@@ -22,7 +22,39 @@ local function flag_mirror(f,k,v)
   elseif type(f[k])=="string" then f[k]=(f[k]=="true" or f[k]=="false") and tostring(v) or (v and "1" or "0")
   else f[k]=v end
 end
+-- SourceDeviceStorage reads featureFlags first on external devices. Local HMI
+-- has its own loader and is never enabled/disabled through device.update.
+local function enabled_state(d)
+  if d.deviceId=="0" then return true,false end
+  local flags=d.featureFlags
+  local enabled=d.enabled~=false
+  local conflict=d.enabled~=nil and type(d.enabled)~="boolean"
+  if flags==nil then return enabled,conflict end
+  if not integer(flags) or flags < -2147483648 or flags > 2147483647 then return enabled,true end
+  return flags~=0,conflict or (d.enabled~=nil and enabled~=(flags~=0))
+end
+local function endpoint_issue(d)
+  if d.deviceId=="0" then return end
+  local mode=(d.interface or {}).mode
+  if key(d.driverId)=="modbus_tcp" and mode~=2 then return "interface.mode" end
+  if mode~=2 then return end
+  local c=d.connection or {}
+  local host=type(c.ipAddress)=="string" and c.ipAddress or c.host
+  if not text(host) then return "connection.ipAddress" end
+  if not integer(c.port) or c.port<1 or c.port>65535 then return "connection.port" end
+  local ext=(d.driverProperties or {}).extProperties or {}
+  if ext.tcp_port~=nil and tonumber(ext.tcp_port)~=c.port then return "driverProperties.extProperties.tcp_port" end
+  if text(ext.tcp_ip) and ext.tcp_ip~=host then return "driverProperties.extProperties.tcp_ip" end
+end
+local connection_types={ipAddress="string",port="number",stationNumber="number",baudRate="number",
+                        dataBits="number",stopBits="number",parity="string",packInterval="number"}
 local function connection(d,patch)
+  for field,value in pairs(patch) do
+    local expected=connection_types[field]
+    need(expected,"unsupported_connection_field","Use connection.ipAddress, port or another native connection field: "..field)
+    need(type(value)==expected and (expected~="number" or (integer(value) and value>=-2147483648 and value<=2147483647)),
+         "invalid_connection_value","Check the JSON type of connection."..field)
+  end
   if patch.port~=nil then
     need(integer(patch.port) and patch.port>=1 and patch.port<=((d.interface or {}).mode==1 and 256 or 65535),"invalid_port","Port is outside the selected interface range")
   end
@@ -53,24 +85,54 @@ local function index(files,devicePaths)
 end
 local aliases={deviceId={"deviceId","dev_id","device_id"},segment={"segment","area","addressType"},address={"address","addr"}}
 local function alias(t,n) for _,k in ipairs(aliases[n]) do if t[k]~=nil then return t[k],k end end end
+-- Device fields can carry decimal strings. Never coerce malformed values to
+-- -1 (the entire word), or accept Lua's hexadecimal/exponent syntax here.
+local function bit_start(v)
+  if v==nil then return -1 end
+  if type(v)=="string" and v:match("^%s*[+-]?%d+%s*$") then
+    local n=tonumber(v);if integer(n) then return n end
+  end
+  return v
+end
+local point_keys={"pointId","variableId","point_id"}
+local function binding_id(t)
+  local id
+  for _,k in ipairs(point_keys) do
+    local v=t[k]
+    if v~=nil and v~="" then
+      need(text(v) and (not id or id==key(v)),"point_id_conflict","Review inconsistent point ID aliases")
+      id=key(v)
+    end
+  end
+  return id
+end
 local function tuple(t)
   if not object(t) then return nil end
   local d,dk=alias(t,"deviceId");local s,sk=alias(t,"segment");local a,ak=alias(t,"address")
   if not text(d) or not text(s) or not text(a) then return nil end
-  return {deviceId=d,segment=s,address=a,type=t.type or t.dataType,length=t.length,bitStart=t.bitStart or -1,keys={deviceId=dk,segment=sk,address=ak}}
+  return {deviceId=d,segment=s,address=a,type=t.type or t.dataType,length=t.length,bitStart=bit_start(t.bitStart),keys={deviceId=dk,segment=sk,address=ak}}
 end
 local function point_tuple(d,p)
-  return {deviceId=d.deviceId,segment=p.segment,address=p.address,type=p.dataType,length=p.length or 1,bitStart=(p.fields or {}).bit_start or -1}
+  return {deviceId=d.deviceId,segment=p.segment,address=p.address,type=p.dataType,length=p.length or 1,bitStart=bit_start((p.fields or {}).bit_start)}
 end
 local function same(a,b)
   local function address(x,y) return x==y or (type(x)=="string" and type(y)=="string" and x:match("^%d+$") and y:match("^%d+$") and tonumber(x)==tonumber(y)) end
   return a and b and key(a.deviceId)==key(b.deviceId) and key(a.segment)==key(b.segment)
-    and address(a.address,b.address) and key(a.type)==key(b.type) and (a.length or 1)==(b.length or 1) and (a.bitStart or -1)==(b.bitStart or -1)
+    and address(a.address,b.address) and key(a.type)==key(b.type) and (a.length or 1)==(b.length or 1) and a.bitStart==b.bitStart
 end
 local function location(a,b)
   if not a or not b then return false end
   local function norm(v) return type(v)=="string" and v:match("^%d+$") and tonumber(v) or v end
   return key(a.deviceId)==key(b.deviceId) and key(a.segment)==key(b.segment) and norm(a.address)==norm(b.address)
+end
+local function dynamic_hit(r,t)
+  if r.kind~="lua-dynamic" then return false end
+  local known=r.target or {}
+  return location({deviceId=known.deviceId or t.deviceId,segment=known.segment or t.segment,
+                   address=known.address or t.address},t)
+end
+local function ref_path(r)
+  return r.path..(r.jsonPath and " "..core.encode(r.jsonPath) or "")..(r.line and ":"..r.line or "")
 end
 local function walk(node,path,visit)
   if kind(node)=="array" then for i,v in ipairs(node) do local p=copy(path);p[#p+1]=i-1;walk(v,p,visit) end
@@ -138,14 +200,26 @@ local function references(files,devicePaths,scripts)
         if definition(path,devicePaths[f.path]) then return end
         local t=tuple(node)
         if t then refs[#refs+1]={kind="address",path=f.path,jsonPath=copy(path),target=t} end
+        local page=f.pageBindings and #path==2 and path[1]=="bindings" and f.pageBindings[tostring(path[2])]
+        if page then
+          refs[#refs+1]={kind="page-address",path=f.path,jsonPath=copy(path),field="variableId",
+                        sourceKind=page.sourceKind,target=tuple(page.target)}
+        end
         for _,field in ipairs({"pointId","variableId","point_id","memberId"}) do
-          if text(node[field]) then refs[#refs+1]={kind=field=="memberId" and "member" or "point",path=f.path,jsonPath=copy(path),field=field,id=node[field]} end
+          if text(node[field]) and not (page and field=="variableId") then refs[#refs+1]={kind=field=="memberId" and "member" or "point",path=f.path,jsonPath=copy(path),field=field,id=node[field]} end
         end
         if not t and text(node.deviceId) then refs[#refs+1]={kind="device",path=f.path,jsonPath=copy(path),id=node.deviceId} end
       end)
     end
   end
   for _,s in ipairs(scripts or {}) do
+    for _,action in ipairs(s.actionWrites or {}) do
+      local t=action.target
+      local fixed=text(t.deviceId) and text(t.segment) and text(t.address)
+      t.bitStart=bit_start(t.bitStart);t.length=tonumber(t.length)
+      refs[#refs+1]={path=s.path,jsonPath=s.jsonPath,line=action.line,method="executeAction",
+                     kind=fixed and "lua-address" or "lua-dynamic",target=t}
+    end
     lua_calls(s.content,function(method,values,simple)
       local ref={path=s.path,jsonPath=s.jsonPath,method=method,kind="lua-dynamic"}
       if simple and (method=="readByID" or method=="writeByID") and text(values[1]) then ref.kind="lua-point";ref.id=values[1]
@@ -156,6 +230,16 @@ local function references(files,devicePaths,scripts)
   return refs
 end
 local function getnode(doc,path) local n=doc;for _,k in ipairs(path) do n=n[type(k)=="number" and k+1 or k] end;return n end
+local function page_variable(source,t)
+  if source~="descriptor" and t.deviceId=="0" and t.length==1 and t.bitStart==-1 then
+    local segment=t.segment:upper()
+    if ((segment=="LW" or segment=="RW") and t.type=="UINT16") or (segment=="LB" and t.type=="BOOL") then
+      return segment..t.address
+    end
+  end
+  need(not t.deviceId:find("|",1,true),"address_migration_required","Cannot encode the device ID in a page descriptor")
+  return "EXTERNAL:"..table.concat({t.deviceId,t.segment,t.address,t.type,t.length},"|")..(t.bitStart>=0 and "|"..t.bitStart or "")
+end
 local function allocate(used,prefix)
   prefix=prefix or "";local n=1000
   for id in pairs(used) do
@@ -169,21 +253,44 @@ local function allocate(used,prefix)
   local id=prefix..string.format("%.0f",n);used[key(id)]=true;return id
 end
 local bits={BOOL=1,INT8=8,UINT8=8,INT16=16,UINT16=16,BCD16=16,INT32=32,UINT32=32,REAL32=32,BCD32=32,INT64=64,UINT64=64,REAL64=64,BCD64=64}
+local function access(req,p)
+  local raw=(p.fields or {}).read_write_type
+  if raw==nil then raw=p.accessMode end
+  local mode=req.accessModes[tostring(raw):lower():gsub("%s+","")]
+  return mode,raw
+end
+local function report_state(p)
+  local f,r=p.fields or {},p.reporting or {}
+  local change=f.change_report_type
+  if change==nil then change=r.change end
+  if change==nil then change=f.is_change_report end
+  local period=tonumber(f.cycle_report_time or r.cycleSeconds) or 0
+  if f.cycle_report_type~=nil and (tonumber(f.cycle_report_type) or 0)<=0 then period=0 end
+  return change==true or (tonumber(change) or 0)~=0,math.max(0,period)
+end
+local function check_report(req,p,patch)
+  if not patch or (not patch.change and (patch.cycleSeconds or 0)==0) then return end
+  local mode=access(req,p)
+  need(mode,"invalid_native_access",p.pointId)
+  need(mode~="write","write_only_point",p.pointId)
+end
 local function validate_point(req,d,p)
   need(text(p.name) and text(p.pointId) and text(p.segment) and text(p.address),"invalid_point","Point needs name/ID/segment/address")
   need(p.accessMode=="read" or p.accessMode=="write" or p.accessMode=="readWrite","invalid_access","Use read/write/readWrite")
   local cap=req.capabilities[key(d.deviceId)];need(cap and cap.segments,"unsupported_address_validation","No verified address adapter for "..d.deviceId)
   local s=cap.segments[key(p.segment)];need(s,"unsupported_segment",p.segment)
-  need(p.accessMode=="read" or s.write,"readonly_segment",p.segment)
+  local mode=access(req,p)
+  need(mode,"invalid_native_access",p.pointId)
+  need(mode=="read" or s.write,"readonly_segment",p.segment)
   local b=bits[p.dataType];need(b,"unsupported_layout","First adapter supports numeric scalar/bitfield points only")
   need(p.address:match("^%d+$") and #p.address<=10,"invalid_address","Expected decimal address")
-  local address=tonumber(p.address);local len=p.length or 1;local start=(p.fields or {}).bit_start or -1
+  local address=tonumber(p.address);local len=p.length or 1;local start=bit_start((p.fields or {}).bit_start)
   need(integer(len) and len>=1 and integer(start) and start>=-1,"invalid_length","Invalid scalar length/bitStart")
   local span
   if s.unit=="bit" then need(p.dataType=="BOOL" and len==1 and start==-1,"invalid_bit_layout","Bit segments require BOOL scalar");span=1
   else
     need(b>1,"invalid_word_type","Use an integer bitfield for bit access in a word segment")
-    if start>=0 then need(not p.dataType:match("^REAL") and start<b and len<=b-start,"invalid_bitfield","Bitfield is outside its integer type")
+    if start>=0 then need(p.dataType:match("^U?INT%d+$") and start<b and len<=b-start,"invalid_bitfield","Bitfield is outside its integer type")
     else need(len==1,"unsupported_array","Numeric arrays are not inferred from length") end
     span=math.ceil(b/16)
   end
@@ -204,25 +311,33 @@ local function mirror(p,patch)
   if patch.reporting then
     local r=p.reporting
     if patch.reporting.change~=nil then need(type(r.change)=="boolean","invalid_report","reporting.change is boolean");number_mirror(f,"change_report_type",r.change and 1 or 0);if f.is_change_report~=nil then flag_mirror(f,"is_change_report",r.change) end end
-    if patch.reporting.cycleSeconds~=nil then need(integer(r.cycleSeconds) and r.cycleSeconds>=0,"invalid_report","Current cycleSeconds contract uses milliseconds");number_mirror(f,"cycle_report_time",r.cycleSeconds);number_mirror(f,"cycle_report_type",r.cycleSeconds>0 and 1 or 0) end
+    if patch.reporting.cycleSeconds~=nil then need(integer(r.cycleSeconds) and r.cycleSeconds>=0 and r.cycleSeconds<=86400000,"invalid_report","Use 0..86400000 milliseconds");number_mirror(f,"cycle_report_time",r.cycleSeconds);number_mirror(f,"cycle_report_type",r.cycleSeconds>0 and 1 or 0) end
   end
 end
 local function inspect(req,idx,refs)
   local selected={};for _,id in ipairs(req.deviceIds or {}) do selected[key(id)]=true end
   local chosenPoints={};for _,id in ipairs(req.pointIds or {}) do chosenPoints[key(id)]=true end
-  local out={ok=true,kind="hmi-device-inspection",sourceSnapshotSha256=req.sourceSnapshotSha256,devices=A(),points=A(),members=A(),references=A(),duplicates=idx.duplicates,
-    coverage="Bounded native files; known JSON payloads/ID keys and lexical ui:read/write/ByID calls only. Wrapped/computed APIs are not proven absent.",snapshotFileCount=#req.fileHashes}
+  local out={ok=true,kind="hmi-device-inspection",connectionTested=false,sourceSnapshotSha256=req.sourceSnapshotSha256,devices=A(),points=A(),members=A(),references=A(),duplicates=idx.duplicates,
+    coverage="Known JSON, page bindings and lexical ui:read/write/ByID/executeAction calls. Wrapped/computed APIs are not proven absent.",snapshotFileCount=#req.fileHashes}
   local all={};for id in pairs(idx.devices) do all[#all+1]=id end;table.sort(all)
   local rows=A();local relevantDevices,relevantPoints={},{}
   for _,id in ipairs(all) do
     local e=idx.devices[id];local d=e.doc
     if next(selected)==nil or selected[id] then
-      out.devices[#out.devices+1]={deviceId=d.deviceId,displayName=d.displayName,driverId=d.driverId,enabled=d.enabled,featureFlags=d.featureFlags,path=e.file.path,sha256=e.file.sha256,pointCount=#(d.points or {}),memberCount=#(d.members or {})}
+      local enabled,conflict=enabled_state(d)
+      out.devices[#out.devices+1]={deviceId=d.deviceId,displayName=d.displayName,driverId=d.driverId,enabled=enabled,
+        featureFlags=d.featureFlags,enableStateConflict=conflict,endpointIssue=endpoint_issue(d),
+        path=e.file.path,sha256=e.file.sha256,pointCount=#(d.points or {}),memberCount=#(d.members or {})}
       relevantDevices[id]=true
       for _,p in ipairs(d.points or {}) do
         if next(chosenPoints)==nil or chosenPoints[key(p.pointId)] then
           relevantPoints[key(p.pointId)]=true
-          rows[#rows+1]={deviceId=d.deviceId,pointId=p.pointId,name=p.name,displayName=p.displayName,segment=p.segment,address=p.address,dataType=p.dataType,length=p.length,accessMode=p.accessMode,bitStart=(p.fields or {}).bit_start or -1,sampling=copy(p.sampling),reporting=copy(p.reporting),hasPointScript=text((p.fields or {}).lua_str)}
+          local mode,raw=access(req,p)
+          local change,ms=report_state(p)
+          rows[#rows+1]={deviceId=d.deviceId,pointId=p.pointId,name=p.name,displayName=p.displayName,segment=p.segment,address=p.address,
+            dataType=p.dataType,length=p.length,accessMode=mode or "unknown",nativeAccess=raw,
+            readable=mode=="read" or mode=="readWrite",writable=mode=="write" or mode=="readWrite",change=change,cycleMs=ms,
+            bitStart=bit_start((p.fields or {}).bit_start),sampling=copy(p.sampling),reporting=copy(p.reporting),hasPointScript=text((p.fields or {}).lua_str)}
         end
       end
       for _,m in ipairs(d.members or {}) do if next(chosenPoints)==nil or relevantPoints[key(m.pointId)] then out.members[#out.members+1]={deviceId=d.deviceId,memberId=m.memberId,pointId=m.pointId,name=m.name,dataType=m.dataType,status=m.status,nameLocked=m.nameLocked} end end
@@ -239,11 +354,15 @@ local function inspect(req,idx,refs)
   local relevantMembers={};for _,m in ipairs(memberRows) do relevantMembers[key(m.memberId)]=true end
   local hits=A();for _,r in ipairs(refs) do
     local addressHit=r.target and relevantDevices[key(r.target.deviceId)]
+    if r.kind=="lua-dynamic" then addressHit=not (r.target and r.target.deviceId) or addressHit end
     if addressHit and next(chosenPoints)~=nil then
-      addressHit=false;for id in pairs(relevantPoints) do local e=idx.points[id];if same(r.target,point_tuple(e.device,e.point)) then addressHit=true end end
+      addressHit=false;for id in pairs(relevantPoints) do
+        local e=idx.points[id];local target=point_tuple(e.device,e.point)
+        if same(r.target,target) or dynamic_hit(r,target) or (r.kind=="lua-address" and location(r.target,target)) then addressHit=true end
+      end
     end
     local idHit=r.id and (((r.kind=="point" or r.kind=="lua-point") and relevantPoints[key(r.id)]) or (r.kind=="device" and next(chosenPoints)==nil and relevantDevices[key(r.id)]) or (r.kind=="member" and relevantMembers[key(r.id)]))
-    if r.kind=="lua-dynamic" or addressHit or idHit then hits[#hits+1]=r end
+    if addressHit or idHit then hits[#hits+1]=r end
   end
   out.referenceOffset=req.referenceOffset or 0
   out.totalReferences=#hits;for i=out.referenceOffset+1,math.min(#hits,out.referenceOffset+out.limit) do out.references[#out.references+1]=hits[i] end
@@ -261,6 +380,7 @@ local function plan(req,idx,refs)
   need(#idx.duplicates==0,"duplicate_point_id","Point IDs collide across the project")
   local usedPoints,usedDevices={},{};for id in pairs(idx.points) do usedPoints[id]=true end;for id in pairs(idx.devices) do usedDevices[id]=true end
   local originals=copy(req.files);local files=req.files;local changes=A();local migrations=A();local removedPoints,removedDevices={},{};local created={};local newDrafts={};local restricted={}
+  local redirected,explicitWrites={},{}
   local function refresh() idx=index(files,req.devicePaths);need(#idx.duplicates==0,"duplicate_point_id","Point IDs must be globally unique") end
   local function device(id) local d=idx.devices[key(id)];need(d,"missing_device",tostring(id));return d end
   local function point(id,did) local p=idx.points[key(id)];need(p and key(p.device.deviceId)==key(did),"missing_point",tostring(id));return p end
@@ -291,10 +411,18 @@ local function plan(req,idx,refs)
     elseif op.kind=="device.update" then
       local d=device(op.deviceId).doc;need(key(d.deviceId)~="0","local_device_protected","Local device identity/configuration is not an external dev")
       for k in pairs(op.patch or {}) do need(k=="connection" or k=="displayName" or k=="deviceCode" or k=="location" or k=="enabled","unsupported_device_patch","Driver/model/identity changes need a separate capability migration: "..k) end
-      merge(d,op.patch or {});connection(d,(op.patch or {}).connection or {});if (op.patch or {}).enabled~=nil then need(type(d.enabled)=="boolean","invalid_enabled","enabled is boolean");d.featureFlags=d.enabled and (type(d.featureFlags)=="number" and d.featureFlags~=0 and d.featureFlags or 1) or 0 end
-      if d.enabled then
-        connection(d,{port=d.connection and d.connection.port})
-        if (d.interface or {}).mode==2 then need(text((d.connection or {}).ipAddress),"incomplete_device","Enabled Ethernet dev needs its actual IP") end
+      local patch=op.patch or {}
+      merge(d,patch);connection(d,patch.connection or {})
+      if patch.enabled~=nil then
+        need(type(d.enabled)=="boolean","invalid_enabled","enabled is boolean")
+        local flags=d.featureFlags
+        d.featureFlags=d.enabled and (integer(flags) and flags>=-2147483648 and flags<=2147483647 and flags~=0 and flags or 1) or 0
+      end
+      local enabled,conflict=enabled_state(d)
+      need(not conflict,"device_enable_conflict",d.deviceId..": resolve enabled/featureFlags with an explicit enabled value")
+      if enabled then
+        local issue=endpoint_issue(d)
+        need(not issue,"incomplete_device",d.deviceId..": check "..(issue or ""))
         if newDrafts[key(d.deviceId)] then need(not newDrafts[key(d.deviceId)].readiness.requiresSemanticConfirmation,"metadata_review_required","New device still requires metadata review") end
       end
       changes[#changes+1]={kind=op.kind,deviceId=d.deviceId}
@@ -314,9 +442,9 @@ local function plan(req,idx,refs)
         need(object(p),"invalid_point","Point must be an object")
         local id=p.pointId or allocate(usedPoints);need(text(id) and id:match("^%d+$") and (not p.pointId or not usedPoints[key(id)]),"duplicate_point_id",tostring(id));usedPoints[key(id)]=true
         p.pointId=id;p.displayName=p.displayName or p.name;p.description=p.description or "";p.length=p.length or 1;p.accessMode=p.accessMode or "read"
-        p.fields=p.fields or {};p.fields.bit_start=p.fields.bit_start or -1
+        p.fields=p.fields or {};p.fields.bit_start=bit_start(p.fields.bit_start)
         p.sampling=p.sampling or {enabled=true,periodMilliseconds=1000};p.reporting=p.reporting or {change=false,cycleSeconds=0}
-        mirror(p,p);validate_point(req,d,p)
+        mirror(p,p);validate_point(req,d,p);check_report(req,p,p.reporting)
         for _,existing in ipairs(d.points) do need(key(existing.name)~=key(p.name),"duplicate_point_name",p.name) end
         d.points[#d.points+1]=p;refresh()
         if op.createMembers==true then
@@ -346,7 +474,7 @@ local function plan(req,idx,refs)
         local e=point(id,op.deviceId);local p=e.point;local old=point_tuple(e.device,p)
         local allowed={name=true,displayName=true,description=true,segment=true,address=true,dataType=true,length=true,accessMode=true,sampling=true,reporting=true}
         for k in pairs(op.patch or {}) do need(allowed[k],"identity_protected","Use canonical point properties, not identities/raw field overwrites: "..k) end
-        local patch=op.patch or {};merge(p,patch);mirror(p,patch)
+        local patch=op.patch or {};merge(p,patch);mirror(p,patch);check_report(req,p,patch.reporting)
         if patch.accessMode and p.accessMode~="readWrite" then restricted[key(id)]=true end
         if patch.name then for _,other in ipairs(e.device.points) do if other~=p then need(key(other.name)~=key(p.name),"duplicate_point_name",p.name) end end end
         if patch.segment or patch.address or patch.dataType or patch.length or patch.accessMode then validate_point(req,e.device,p) end
@@ -367,20 +495,42 @@ local function plan(req,idx,refs)
       for ti,target in ipairs(targets) do
       local bind=copy(target);if sourceIds then bind.pointId=sourceIds[ti] end
       local e=idx.points[key(bind.pointId)];need(e,"missing_point",tostring(bind.pointId));local f=idx.files[bind.page]
+      need(not bind.deviceId or key(bind.deviceId)==key(e.device.deviceId),"point_device_mismatch",tostring(bind.pointId))
       need(f and kind(f.content.widgets)=="array","missing_page",tostring(op.page));local w
-      for _,v in ipairs(f.content.widgets) do if v.widgetId==bind.widgetId then w=v end end;need(w,"missing_widget",tostring(bind.widgetId))
+      for _,v in ipairs(f.content.widgets) do if v.widgetId==bind.widgetId then need(not w,"duplicate_widget",bind.widgetId);w=v end end
+      need(w,"missing_widget",tostring(bind.widgetId))
+      for _,row in ipairs(f.content.bindings or {}) do
+        need(key(row.controlId)~=key(bind.widgetId),"explicit_binding_requires_review",bind.widgetId)
+      end
       need(bind.direction=="read" or bind.direction=="write","invalid_direction","Bind read or write explicitly")
       local caps=req.controlBindings[w.widgetType] or {};need(caps[bind.direction],"unsupported_control_binding","No reviewed "..bind.direction.." binding for "..w.widgetType)
       w.props=w.props or {};local p=w.props;local t=point_tuple(e.device,e.point);validate_point(req,e.device,e.point)
+      local mode=access(req,e.point)
       if bind.direction=="write" then
-        need(e.point.accessMode~="read","readonly_point",e.point.pointId)
+        need(mode~="read","readonly_point",e.point.pointId)
         need(type(bind.useDiffAddress)=="boolean","write_mode_required","Specify write useDiffAddress")
-        if not bind.useDiffAddress then need(same(tuple(p.readDevice),t),"shared_write_mismatch","Shared write must match the actual read address") end
-      else need(e.point.accessMode~="write","write_only_point",e.point.pointId)
+        if not bind.useDiffAddress then
+          need(mode=="readWrite" and same(tuple(p.readDevice),t) and p.readDevice.enabled==true,
+               "shared_write_mismatch","Shared write requires the matching enabled read/write point")
+          local id=binding_id(p.readDevice)
+          need(not id or id==key(e.point.pointId),"shared_write_mismatch","Read and shared write point IDs disagree")
+          explicitWrites[p]=t
+        end
+      else
+        need(mode~="write","write_only_point",e.point.pointId)
+        -- Native shared writes follow the enabled read address. Changing a
+        -- display alone must never move a command to a different device.
+        local write=p.writeDevice
+        if write and write.enabled and not write.useDiffAddress
+           and (not same(tuple(p.readDevice),t) or not p.readDevice.enabled or mode~="readWrite") then
+          redirected[p]=bind.widgetId
+        end
       end
       local b=p[bind.direction.."Device"] or {};need(object(b),"invalid_binding","Binding must be an object")
+      binding_id(b)
       for _,aliasName in ipairs({"dev_id","device_id","area","addressType","addr","dataType"}) do need(b[aliasName]==nil,"legacy_binding_requires_review","Do not mix canonical rebinding with legacy aliases") end
       b.enabled=true;for _,k in ipairs({"deviceId","segment","address","type","length","bitStart"}) do b[k]=t[k] end
+      for _,k in ipairs(point_keys) do if b[k]~=nil then b[k]=e.point.pointId end end
       if bind.direction=="write" then b.useDiffAddress=bind.useDiffAddress;if p.useDiffAddress~=nil then p.useDiffAddress=bind.useDiffAddress end
       elseif object(p.source) then p.source.type=t.type;p.source.length=t.length;p.source.bitStart=t.bitStart end
       p[bind.direction.."Device"]=b;changes[#changes+1]={kind=op.kind,page=bind.page,widgetId=bind.widgetId,pointId=e.point.pointId,direction=bind.direction}
@@ -399,10 +549,17 @@ local function plan(req,idx,refs)
       refresh();changes[#changes+1]={kind=op.kind,deviceId=op.deviceId}
     else fail("unsupported_operation",op.kind) end
   end
+  for props,cid in pairs(redirected) do
+    local write=props.writeDevice
+    if write and write.enabled and not write.useDiffAddress then
+      need(same(explicitWrites[props],tuple(props.readDevice)),"shared_write_requires_review",
+           "Rebind shared read and write explicitly or detach the write: "..cid)
+    end
+  end
   for id,draft in pairs(newDrafts) do local e=idx.devices[id];if e and e.doc.enabled then
     local d=e.doc;need(not draft.readiness.requiresSemanticConfirmation,"metadata_review_required","New enabled device needs verified metadata")
-    connection(d,{port=d.connection and d.connection.port})
-    if (d.interface or {}).mode==2 then need(text((d.connection or {}).ipAddress),"incomplete_device","Enabled Ethernet dev needs its actual IP") end
+    local issue=endpoint_issue(d)
+    need(not issue,"incomplete_device",d.deviceId..": check "..(issue or ""))
     for _,path in ipairs(draft.readiness.requiresUserValues or {}) do local n=d;for part in path:gmatch("[^.]+") do n=type(n)=="table" and n[part] or nil end;need(n~=nil and n~="" and n~=0,"incomplete_device",path) end
   end end
   -- Migrate only unambiguous complete address tuples, never substring matches.
@@ -412,30 +569,56 @@ local function plan(req,idx,refs)
   for _,m in ipairs(migrations) do
     local owners=0;for _,e in pairs(index(originals,req.devicePaths).points) do if same(point_tuple(e.device,e.point),m.old) then owners=owners+1 end end
     local currentRefs=references(files,req.devicePaths,req.scripts)
-    for _,r in ipairs(currentRefs) do if (r.kind=="address" or r.kind=="lua-address") and location(r.target,m.old) then
-      need(same(r.target,m.old) and m.auto and owners==1 and r.kind=="address","address_migration_required","Explicit complete-tuple resolution required: "..r.path)
-      local n=getnode(idx.files[r.path].content,r.jsonPath)
-      need(r.target.keys.deviceId=="deviceId" and r.target.keys.segment=="segment" and r.target.keys.address=="address" and n.dataType==nil,"legacy_binding_requires_review","Review legacy address aliases before migrating: "..r.path)
-      for _,k in ipairs({"deviceId","segment","address"}) do n[r.target.keys[k]]=m.new[k] end
-      n.type=m.new.type;n.length=m.new.length;n.bitStart=m.new.bitStart
-      if r.jsonPath[#r.jsonPath]=="readDevice" then local parent=copy(r.jsonPath);table.remove(parent);local p=getnode(idx.files[r.path].content,parent);if object(p.source) then p.source.type=m.new.type;p.source.length=m.new.length;p.source.bitStart=m.new.bitStart end end
-    elseif r.kind=="lua-dynamic" then fail("unresolved_lua_reference","Dynamic address reference requires review: "..r.path) end end
+    local simulationMoved=false
+    for _,r in ipairs(currentRefs) do
+      if dynamic_hit(r,m.old) then fail("unresolved_lua_reference","Dynamic address reference requires review: "..ref_path(r)) end
+      local simulation=r.path=="simulation.json" and r.kind=="address" and #r.jsonPath==2 and r.jsonPath[1]=="simulations"
+      if simulation and location(r.target,m.new) and not location(r.target,m.old) then
+        fail("simulation_requires_review","Destination already has a simulation record: "..ref_path(r))
+      end
+      if (r.kind=="address" or r.kind=="page-address" or r.kind=="lua-address") and location(r.target,m.old) then
+        need(same(r.target,m.old) and m.auto and owners==1 and r.kind~="lua-address","address_migration_required","Explicit complete-tuple resolution required: "..ref_path(r))
+        local file=idx.files[r.path];local n=getnode(file.content,r.jsonPath)
+        if r.kind=="page-address" then
+          local page=file.pageBindings[tostring(r.jsonPath[2])]
+          n.variableId=page_variable(page.sourceKind,m.new)
+          page.target=copy(m.new)
+        else
+          local id=binding_id(n)
+          need(not id or id==key(m.pointId),"point_id_conflict","Point ID and migrated address disagree: "..r.path)
+          need(r.target.keys.deviceId=="deviceId" and r.target.keys.segment=="segment" and r.target.keys.address=="address" and (simulation or n.dataType==nil),"legacy_binding_requires_review","Review legacy address aliases before migrating: "..r.path)
+          if simulation then
+            -- Native simulation records use dataType and have type-specific ranges.
+            need(not simulationMoved and n.type==nil and text(n.dataType) and m.old.type==m.new.type and m.old.length==m.new.length
+                 and m.old.bitStart==m.new.bitStart,"simulation_requires_review","Review duplicate or changed simulation layout: "..ref_path(r))
+            simulationMoved=true
+          else
+            n.type=m.new.type;n.length=m.new.length;n.bitStart=m.new.bitStart
+          end
+          for _,k in ipairs({"deviceId","segment","address"}) do n[r.target.keys[k]]=m.new[k] end
+          if r.jsonPath[#r.jsonPath]=="readDevice" then local parent=copy(r.jsonPath);table.remove(parent);local p=getnode(file.content,parent);if object(p.source) then p.source.type=m.new.type;p.source.length=m.new.length;p.source.bitStart=m.new.bitStart end end
+        end
+      end
+    end
   end
   local blockers=A()
   for _,r in ipairs(references(files,req.devicePaths,req.scripts)) do
     local hit=(r.id and (((r.kind=="point" or r.kind=="lua-point") and removedPoints[key(r.id)]) or (r.kind=="device" and removedDevices[key(r.id)]))) or (r.target and removedDevices[key(r.target.deviceId)])
     if r.target then for _,p in pairs(removedPoints) do if location(r.target,p.target) then hit=true end end end
-    if r.kind=="lua-dynamic" and (next(removedPoints) or next(removedDevices)) then hit=true end
+    if r.kind=="lua-dynamic" then
+      if next(removedDevices) and not (r.target and r.target.deviceId) then hit=true end
+      for _,p in pairs(removedPoints) do if dynamic_hit(r,p.target) then hit=true end end
+    end
     if hit then blockers[#blockers+1]=r end
   end
   need(#blockers==0,"referenced_object","Deletion has unresolved references: "..core.encode(blockers))
   for id in pairs(restricted) do local e=idx.points[id];if e and e.point.accessMode~="readWrite" then
     for _,r in ipairs(references(files,req.devicePaths,req.scripts)) do
       local hit=(r.id and key(r.id)==id and (r.kind=="point" or r.kind=="lua-point")) or location(r.target,point_tuple(e.device,e.point))
-      if r.kind=="lua-dynamic" then fail("access_reference_requires_review","Dynamic Lua needs access-mode review: "..r.path) end
+      if dynamic_hit(r,point_tuple(e.device,e.point)) then fail("access_reference_requires_review","Dynamic Lua needs access-mode review: "..ref_path(r)) end
       if hit then
         local leaf=r.jsonPath and r.jsonPath[#r.jsonPath]
-        local direction=(r.method=="read" or r.method=="readByID" or leaf=="readDevice") and "read" or (r.method=="write" or r.method=="writeByID" or leaf=="writeDevice") and "write" or nil
+        local direction=(r.kind=="page-address" or r.method=="read" or r.method=="readByID" or leaf=="readDevice") and "read" or (r.method=="executeAction" or r.method=="write" or r.method=="writeByID" or leaf=="writeDevice") and "write" or nil
         need(direction==e.point.accessMode,"access_reference_requires_review","Existing consumer conflicts with restricted point access: "..r.path)
       end
     end

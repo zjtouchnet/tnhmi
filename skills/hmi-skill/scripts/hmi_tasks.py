@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-import uuid
+import time
 from json_delta import _serialize
 
 SKILL = Path(__file__).resolve().parents[1]
@@ -22,6 +22,9 @@ class TaskError(ValueError):
         super().__init__(message); self.code, self.details = code, details
 
 def sha(raw): return hashlib.sha256(raw).hexdigest()
+
+def project_key(manifest):
+    return sha(os.path.normcase(str(manifest.resolve(strict=True))).encode("utf-8"))
 
 def strict_json(raw):
     def pairs(items):
@@ -44,23 +47,30 @@ def regular(path, *, exists=True):
     if exists and not path.is_file(): raise TaskError("missing_file", str(path))
     return path
 
-def read_json(path):
+def _json_bytes(path):
     raw = regular(path).read_bytes()
     if len(raw) > MAX_BYTES: raise TaskError("input_too_large", "Input exceeds 8 MiB")
-    return strict_json(raw)
+    return raw
 
-def source_root(argument):
+def read_json(path):
+    return strict_json(_json_bytes(path))
+
+def manifest_candidates(directory):
+    return [p for p in directory.iterdir() if p.suffix.lower() == ".tnp" and p.is_file()]
+
+def source_root(argument, *, batch_plan=False):
     root = Path(argument).absolute()
     manifest = regular(root) if root.is_file() else None
     if manifest is None:
         regular(root, exists=False)
-        candidates = list(root.glob("*.tnp"))
+        candidates = manifest_candidates(root)
         if len(candidates) != 1: raise TaskError("ambiguous_manifest", "Specify one .tnp file")
         manifest = regular(candidates[0])
     if manifest.suffix.lower() != ".tnp": raise TaskError("invalid_manifest", "Expected .tnp")
     root = manifest.parent
     if root == SKILL or SKILL in root.parents: raise TaskError("skill_read_only", "Do not edit the skill package")
-    data = read_json(manifest)
+    raw = _json_bytes(manifest)
+    data = strict_json(raw)
     if not isinstance(data, dict) or not isinstance(data.get("paths", {}), dict):
         raise TaskError("invalid_manifest", "Manifest and paths must be JSON objects")
     paths = data.get("paths", {})
@@ -70,6 +80,13 @@ def source_root(argument):
             raise TaskError("invalid_project_path", "Native content directories must be relative")
         p = root / value
         if p.resolve() != p.absolute() or not p.resolve().is_relative_to(root): raise TaskError("invalid_project_path", value)
+    if batch_plan:
+        if type(data.get("schemaVersion")) is not int or data["schemaVersion"] != 1:
+            raise TaskError("invalid_manifest", "Unsupported project schemaVersion")
+        if not isinstance(data.get("projectId"), str) or not data["projectId"].strip():
+            raise TaskError("invalid_manifest", "Missing projectId")
+        identity = dict(projectKey=project_key(manifest), projectId=data["projectId"], manifestSha256=sha(raw))
+        return root, manifest, pages, devices, identity
     return root, manifest, pages, devices
 
 def target_path(root, manifest, pages, devices, name, *, exists=True):
@@ -143,8 +160,32 @@ def output_path(path, root=None):
     return path
 
 def write_new(path, data):
-    path = output_path(path)
-    with path.open("xb") as stream: stream.write(data)
+    _publish_record(output_path(path), data)
+
+def _publish_record(path, data):
+    """Only expose complete task records, without replacing another writer's file."""
+    fd, name = tempfile.mkstemp(prefix=".hmi-record-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if stream.write(data) != len(data):
+                raise OSError("Short write while saving task record")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            # On Windows rename fails if the destination already exists.
+            os.rename(name, path)
+            name = None
+        else:
+            os.link(name, path)
+    finally:
+        try:
+            if name is not None:
+                os.unlink(name)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            # A published receipt must never trigger rollback on cleanup failure.
+            print(f"Retained task staging file {name}: {error}", file=sys.stderr)
 
 def ordered_like(value, original):
     if isinstance(value, dict) and isinstance(original, dict):
@@ -160,20 +201,44 @@ def render(entry, old):
     new = entry["content"].encode("utf-8")
     return (b"\xef\xbb\xbf" if old.startswith(b"\xef\xbb\xbf") else b"") + new
 
+def history_plan_warnings(manifest, devices, originals, files):
+    """Compare the approved JSON documents only, never a caller-supplied warning."""
+    from project_monitoring import history_source_warnings
+    for entry in files:
+        name = entry["path"]
+        if Path(name).parent != Path(devices) or not entry.get("content"):
+            continue
+        old = originals.get(name, {}).get("content")
+        if not isinstance(old, dict) or old.get("deviceId") != "0":
+            continue
+        before = originals[manifest.name]["content"] if manifest.name in originals else read_json(manifest)
+        updated = next((f for f in files if f["path"] == manifest.name), None)
+        after = strict_json(updated["content"].encode()) if updated else before
+        return history_source_warnings(before, old, after, strict_json(entry["content"].encode()))
+    return []
+
+
 def apply_plan(args):
-    root, manifest, pages, devices = source_root(args.project)
+    root, manifest, pages, devices, identity = source_root(args.project, batch_plan=True)
     raw = regular(args.plan).read_bytes()
     if len(raw) > MAX_BYTES * 4: raise TaskError("input_too_large", "Plan exceeds 32 MiB")
     if sha(raw) != args.plan_sha256: raise TaskError("plan_changed", "Plan SHA-256 differs")
     plan = strict_json(raw)
     if not isinstance(plan, dict): raise TaskError("invalid_plan", "Plan must be an object")
-    if plan.get("kind") != "hmi-batch-plan-v1" or plan.get("projectRoot") != str(root): raise TaskError("wrong_project", "Plan belongs to another project")
+    if not identity.keys() <= plan.keys():
+        raise TaskError("invalid_plan", "Missing project identity. Generate a new plan")
+    if (plan.get("kind") != "hmi-batch-plan-v1" or Path(plan.get("projectRoot", "")) != root
+            or plan["projectKey"] != identity["projectKey"] or plan["projectId"] != identity["projectId"]):
+        raise TaskError("wrong_project", "Plan belongs to another project. Generate a new plan")
+    if plan["manifestSha256"] != identity["manifestSha256"]:
+        raise TaskError("stale_project", "The .tnp changed. Inspect it and generate a new plan")
     files = plan.get("files", [])
     if not 1 <= len(files) <= 32: raise TaskError("invalid_plan", "Use 1..32 file entries")
     # Recompute Lua semantics against current bytes; a manually altered plan body
     # cannot bypass identity/type/anchor checks just by recomputing its digest.
+    sources = snapshot(root, manifest, pages, devices, [e["path"] for e in files])
     refreshed = run_lua(dict(command="plan", manifest=manifest.name, spec=plan["spec"],
-        files=snapshot(root, manifest, pages, devices, [e["path"] for e in files])), lua_executable(args.lua))
+        files=sources), lua_executable(args.lua))
     if not refreshed.get("ok"): raise TaskError(refreshed["error"]["code"], refreshed["error"]["message"])
     if [e["path"] for e in refreshed["files"]] != [e["path"] for e in files]: raise TaskError("plan_changed", "File list differs from the reviewed spec")
     calculated = {e["path"]:e for e in refreshed["files"]}
@@ -190,60 +255,179 @@ def apply_plan(args):
         if sha(new) != entry["newSha256"]: raise TaskError("plan_changed", "Content digest differs")
         targets.append((p, old, new, entry))
     if sum(len(t[1]) + len(t[2]) for t in targets) > MAX_BYTES * 2: raise TaskError("input_too_large", "Plan exceeds size limit")
-    receipt = output_path(args.receipt, root)
-    lock = root / ".hmi-task.lock"
-    nonce = uuid.uuid4().hex
+    warnings = history_plan_warnings(manifest, devices, {f["path"]:f for f in sources}, files)
+    def verify_inputs():
+        if sha(_json_bytes(manifest)) != identity["manifestSha256"]:
+            raise TaskError("stale_project", "The .tnp changed before saving. Generate a new plan")
+        if regular(args.plan).read_bytes() != raw:
+            raise TaskError("plan_changed", "Plan changed before saving")
+    return commit_files(root, targets, args.receipt, warnings=warnings, manifest_path=manifest, verify_inputs=verify_inputs)
+
+
+def _replace_checked(source, destination, current, expected, staged_bytes):
+    # A Windows reader without FILE_SHARE_DELETE can temporarily reject an
+    # atomic rename. Recheck the live version before every bounded retry.
+    delays = iter((.025, .05, .1, .2))
+    while True:
+        if regular(current).read_bytes() != expected:
+            raise TaskError("stale_source",current.name)
+        try:
+            os.replace(source,destination)
+            return
+        except OSError as error:
+            delay = next(delays,None)
+            if delay is None or getattr(error,"winerror",None) not in (5,32,33):
+                raise
+            time.sleep(delay)
+            staged = destination if source == current else source
+            if regular(staged).read_bytes() != staged_bytes:
+                raise TaskError("stale_stage",current.name)
+
+
+def recover_files(project, receipt_path, *, repair=False):
+    """Inspect a specific interrupted file commit; only an explicit repair can restore it."""
+    import file_recovery
+    return file_recovery.recover(sys.modules[__name__], project, receipt_path, repair is True)
+
+
+def commit_files(root, targets, receipt_path, *, round_result=None, preflight=None, undo_data=None,
+                 warnings=None, manifest_path=None, verify_inputs=None):
+    """Share the project lock, staging and guarded rollback across file editors."""
+    import file_recovery
+    receipt = output_path(receipt_path, root)
+    guard = file_recovery.Guard(sys.modules[__name__], root, receipt, writer=True)
+    cleanup = True
+    publishing = False
+    device_commit = bool(round_result and round_result.get("kind") == "hmi-device-commit")
+    done = []; staged = []; removed = {}
+    inverse = None
     try:
-        with lock.open("x", encoding="ascii") as stream: stream.write(nonce)
-    except FileExistsError: raise TaskError("project_busy", "Existing task lock retained; inspect its owner")
-    done = []; staged = []
-    try:
+        # Match SourceProjectTransaction::transactionStoragePath. The designer
+        # checks our marker while holding its lock. Never break a native lock.
+        guard.verify()
+        if preflight is not None and not device_commit:
+            preflight()
+        for p, old, new, entry in targets:
+            if new is None and (old is None or round_result is None):
+                raise TaskError("invalid_target", entry["path"])
+            if (regular(p, exists=False).exists() if old is None else regular(p).read_bytes() != old):
+                raise TaskError("stale_source", entry["path"])
         # Prepare all bytes before replacing any target. Preserve modes.
         for p, old, new, entry in targets:
             fd, name = tempfile.mkstemp(prefix=".hmi-stage-", dir=p.parent)
             staged.append(Path(name))
-            with os.fdopen(fd, "wb") as stream: stream.write(new)
-            os.chmod(name, stat.S_IMODE(p.stat().st_mode))
-        for (p, old, new, entry), temp in zip(targets, staged):
-            regular(p)
-            if sha(p.read_bytes()) != entry["expectedSha256"]: raise TaskError("stale_source", entry["path"])
-            os.replace(temp, p); done.append((p, old, new))
-        result = dict(ok=True, kind="hmi-batch-commit", projectRoot=str(root),
+            with os.fdopen(fd, "wb") as stream:
+                if new is not None and stream.write(new) != len(new):
+                    raise OSError("Short write staging a project file")
+            if old is not None:
+                os.chmod(name, stat.S_IMODE(p.stat().st_mode))
+        result = round_result or dict(ok=True, kind="hmi-batch-commit", projectRoot=str(root),
                       files=[dict(path=e[3]["path"], sha256=e[3]["newSha256"]) for e in targets], automaticReplay=False)
-        write_new(receipt, (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        if warnings:
+            result["warnings"] = warnings
+        receipt_data = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if undo_data is not None:
+            private = output_path(guard.inverse, root)
+        binding = project_key(manifest_path) if manifest_path is not None else result.get("project")
+        guard.seal(targets, staged, receipt_data, undo_data, binding)
+        cleanup = False
+        if preflight is not None and device_commit:
+            # Device removals also depend on the membership of the page directory.
+            preflight()
+        if verify_inputs is not None:
+            # Recheck read-only inputs after staging, before publishing any edits.
+            verify_inputs()
+        if undo_data is not None:
+            _publish_record(private, undo_data)
+            inverse = private
+        for (p, old, new, entry), temp in zip(targets, staged):
+            guard.verify()
+            regular(p, exists=old is not None)
+            if old is None:
+                # Publish the complete new file without replacing a concurrent creation.
+                os.link(temp, p)
+            else:
+                if sha(old) != entry["expectedSha256"]: raise TaskError("stale_source", entry["path"])
+                if new is None:
+                    # Keep the exact removed file until the receipt is durable.
+                    _replace_checked(p,temp,p,old,b"")
+                    removed[p] = temp
+                else:
+                    _replace_checked(temp,p,p,old,new)
+            done.append((p, old, new))
+            if new is None and temp.read_bytes() != old:
+                raise TaskError("stale_source", entry["path"])
+        for p, old, new, entry in targets:
+            if (regular(p, exists=False).exists() if new is None else regular(p).read_bytes() != new):
+                raise TaskError("readback_conflict", entry["path"])
+        guard.verify()
+        publishing = True
+        write_new(receipt, receipt_data)
+        cleanup = True
         return result
     except Exception as error:
+        if publishing and receipt.exists() and regular(receipt).read_bytes() == receipt_data:
+            # An exception after publication cannot undo an acknowledged commit.
+            cleanup = True
+            return result
         restored, retained = [], []
         for p, old, new in reversed(done):
             temporary = None
             try:
+                if new is None:
+                    temp = removed[p]
+                    staged.remove(temp)
+                    # Never replace an editor's concurrent re-creation.
+                    regular(p, exists=False)
+                    os.link(temp, p)
+                    temp.unlink()
+                    restored.append(str(p))
+                    continue
                 regular(p)
                 if p.read_bytes() != new: retained.append(str(p)); continue
+                if old is None:
+                    p.unlink()
+                    restored.append(str(p))
+                    continue
                 fd, name = tempfile.mkstemp(prefix=".hmi-restore-", dir=p.parent)
                 temporary = Path(name)
                 with os.fdopen(fd, "wb") as stream: stream.write(old)
                 os.chmod(name, stat.S_IMODE(p.stat().st_mode))
-                if p.read_bytes() != new: retained.append(str(p)); continue
-                os.replace(temporary, p); restored.append(str(p))
+                _replace_checked(temporary,p,p,new,old)
+                restored.append(str(p))
             except (TaskError, OSError): retained.append(str(p))
             finally:
                 if temporary is not None and temporary.exists(): temporary.unlink()
         if retained:
             recovery = dict(ok=False, kind="hmi-batch-recovery-v1", error=dict(code="partial_commit", message=str(error)),
                             retained=retained, restored=restored,
-                            originals=[dict(path=str(p), utf8=old.decode("utf-8-sig"), bom=old.startswith(b"\xef\xbb\xbf")) for p, old, _ in done], automaticReplay=False)
+                            preservedFiles={str(p):str(t) for p,t in removed.items() if t.exists() and str(p) in retained},
+                            originals=[] if round_result else [dict(path=str(p), utf8=old.decode("utf-8-sig"), bom=old.startswith(b"\xef\xbb\xbf")) for p, old, _ in done], automaticReplay=False)
+            if device_commit:
+                recovery.update(kind="hmi-device-recovery", retainedDeletionBackups=list(recovery["preservedFiles"].values()))
             try:
                 write_new(receipt, (json.dumps(recovery, ensure_ascii=False, indent=2)+"\n").encode("utf-8"))
             except (TaskError, OSError) as receipt_error:
                 raise TaskError("partial_commit", "Recovery receipt could not be written; inspect retained files, do not replay",
                                 recovery=recovery, receiptError=str(receipt_error)) from error
+            cleanup = True
             raise TaskError("partial_commit", "Inspect preserved recovery receipt; do not replay", receipt=str(receipt))
+        # Only a fully rolled-back round may release its own unused snapshot.
+        # Never remove evidence of partial commits or a changed private file.
+        if inverse is not None and not receipt.exists() and regular(inverse).read_bytes() == undo_data:
+            inverse.unlink()
+        cleanup = True
+        if not done and (round_result is not None or isinstance(error, TaskError)) and not (device_commit and isinstance(error, OSError)):
+            raise
         raise TaskError("commit_rolled_back", "Commit failed; prior writes restored. Inspect cause before a new plan",
                         restored=restored, cause=str(error)) from error
     finally:
-        for p in staged:
-            if p.exists() and not p.is_symlink(): p.unlink()
-        if lock.is_file() and not lock.is_symlink() and lock.read_text(encoding="ascii") == nonce: lock.unlink()
+        try:
+            if cleanup:
+                for p in staged:
+                    if p.exists() and not p.is_symlink(): p.unlink()
+        finally:
+            guard.close(cleanup)
 
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(encoding="utf-8")
@@ -281,8 +465,8 @@ def main(argv=None):
         else:
             request = dict(command=args.command)
             if args.command in ("summary", "plan"):
-                root, manifest, pages, devices = source_root(args.project)
                 if args.command == "plan":
+                    root, manifest, pages, devices, identity = source_root(args.project, batch_plan=True)
                     output_path(args.output, root)
                     spec = read_json(args.spec)
                     if not isinstance(spec, dict) or not isinstance(spec.get("files"), list):
@@ -291,6 +475,7 @@ def main(argv=None):
                     if not 1 <= len(entries) <= 32: raise TaskError("invalid_spec", "Use 1..32 file entries")
                     selected = [e["path"] for e in entries]; request["spec"] = spec
                 else:
+                    root, manifest, pages, devices = source_root(args.project)
                     if not 1 <= args.limit_controls <= 100: raise TaskError("invalid_limit", "limit-controls is 1..100")
                     codes = args.pages or [read_json(manifest).get("homePageId", "home")]
                     if len(codes) > 20: raise TaskError("invalid_limit", "Select at most 20 pages")
@@ -312,7 +497,7 @@ def main(argv=None):
             else: request["receipt"] = read_json(args.receipt)
             result = run_lua(request, lua_executable(args.lua))
             if args.command == "plan" and result.get("ok"):
-                result["projectRoot"] = str(root)
+                result.update(identity, projectRoot=str(root))
                 result["spec"] = request["spec"]
                 originals = {f["path"]:f for f in request["files"]}
                 for entry in result["files"]:
@@ -323,10 +508,15 @@ def main(argv=None):
                     if len(new) > MAX_BYTES: raise TaskError("output_too_large", "A staged source exceeds 8 MiB")
                     entry["content"] = new.decode("utf-8-sig")
                     entry["newSha256"] = sha(new)
+                warnings = history_plan_warnings(manifest, devices, originals, result["files"])
+                if warnings:
+                    result["warnings"] = warnings
                 data = (json.dumps(result, ensure_ascii=False, indent=2)+"\n").encode("utf-8")
                 write_new(args.output, data)
                 result = dict(ok=True, kind="hmi-batch-proposal", path=str(Path(args.output).absolute()), sha256=sha(data),
                               files=[dict(path=e["path"], operations=e["operations"]) for e in result["files"]], automaticExecution=False)
+                if warnings:
+                    result["warnings"] = warnings
         print(json.dumps(result, ensure_ascii=False)); return 0 if result.get("ok") else 2
     except (TaskError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         result = dict(ok=False, error=dict(code=getattr(error,"code","task_host_error"), message=str(error), **getattr(error,"details",{})), automaticReplay=False)

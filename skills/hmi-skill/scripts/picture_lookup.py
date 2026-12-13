@@ -48,7 +48,7 @@ class Lookup:
         self.policy = {"maxBatchRequests": 30}
         self.last_metadata = {}
 
-    def _canonical_native(self, request):
+    def _canonical_native(self, request, *, split_large=False):
         executable = native_helper_path()
         if executable is None:
             raise ValueError("Live hmi_picture_query is unavailable; configure the installed tool. No skill snapshot fallback exists.")
@@ -60,6 +60,23 @@ class Lookup:
         process = subprocess.run(command, input=json.dumps({"requests": requests}, ensure_ascii=False),
                                  capture_output=True, encoding="utf-8", timeout=10)
         payload = json.loads(process.stdout)
+        if (split_large and len(requests) > 1 and process.returncode
+                and str(payload.get("error", "")).startswith("Complete preset output exceeds 256 KiB")):
+            # The native limit protects one response. Split between requests,
+            # never inside a state group, and publish only after both succeed.
+            middle = len(requests) // 2
+            left = self._canonical_native(requests[:middle], split_large=True)
+            meta = self.last_metadata
+            right = self._canonical_native(requests[middle:], split_large=True)
+            for field in ("elapsedMs", "blobReads", "metadataHeaderReads"):
+                self.last_metadata[field] = meta.get(field, 0) + self.last_metadata.get(field, 0)
+            self.last_metadata["batchCount"] = meta.get("batchCount", 1) + self.last_metadata.get("batchCount", 1)
+            # A style chosen from one half isn't an agreement across the page.
+            for row in left + right:
+                row.pop("pageSeries", None)
+                for item in row.get("items", []):
+                    item.pop("pageChoice", None)
+            return left + right
         if process.returncode or not payload.get("success") or not payload.get("readOnly") or payload.get("imagePayloadReads") != 0:
             raise ValueError(payload.get("error", "Native system-picture query failed; no snapshot fallback was used"))
         self.last_metadata = {key: value for key, value in payload.items() if key != "results"}
@@ -73,7 +90,8 @@ class Lookup:
                 item.setdefault("previewImages", [])
                 item.setdefault("contactSheet", None)
                 item.setdefault("previewAccess", "hmi_picture_query")
-                item.setdefault("previewArguments", ["preview", item["picture"], "--output", "<absolute-output.png>"])
+                item.setdefault("previewArguments", ["preview", item.get("matchedSource") or item["picture"],
+                                                    "--output", "<absolute-output.png>"])
                 item.setdefault("selectionScope", "shared-native-cpp")
             result.update(searchSource="bs_file.ai-fields-v1", aiFieldsVersion=1)
         return rows if isinstance(request, list) else rows[0]
@@ -101,6 +119,75 @@ class Lookup:
             request["groupKey"] = group
         return self._canonical_native(request)
 
+def batch_requests(requests):
+    if not isinstance(requests, list) or not 1 <= len(requests) <= 30:
+        raise ValueError("batch requires 1..30 request objects")
+    result = []
+    for index, request in enumerate(requests):
+        if not isinstance(request, dict):
+            raise ValueError("Each batch request must be an object")
+        # Pass the native request through intact. In particular, preserve
+        # stateCount, usageCategory and directory filters on every retry.
+        row = dict(request)
+        row.setdefault("id", str(index))
+        if "group" in row:
+            group = row.pop("group")
+            if "groupKey" in row and row["groupKey"] != group:
+                raise ValueError("Conflicting group and groupKey")
+            row["groupKey"] = group
+        result.append(row)
+    return result
+
+
+def preview_choices(lookup, rows, folder):
+    folder = folder.resolve()
+    if folder.is_relative_to(SKILL):
+        raise ValueError("Previews must be outside the read-only skill directory")
+    executable = native_helper_path()
+    if not executable:
+        raise ValueError("The native gallery tool is unavailable")
+    folder.mkdir(parents=True, exist_ok=False)
+    rendered = {}
+    for index, row in enumerate(rows, 1):
+        items = row.get("items", [])
+        if not items:
+            continue
+        choice = next((item for item in items if item.get("pageChoice")), items[0])
+        name = choice.get("matchedSource") or choice["shortFileName"]
+        if name not in rendered:
+            output = folder / f"{index:02d}.png"
+            command = [str(executable), "preview", name, "--output", str(output)]
+            if lookup.database:
+                command.extend(["--database", str(lookup.database)])
+            process = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=40)
+            receipt = json.loads(process.stdout)
+            if (process.returncode or not receipt.get("success") or receipt.get("shortFileName") != name
+                    or not output.is_file() or Path(receipt["output"]).resolve() != output):
+                raise ValueError(receipt.get("error", f"Missing native preview for {name}"))
+            rendered[name] = str(output)
+        choice["previewImages"] = [rendered[name]]
+
+
+def shortlist(row):
+    if "items" not in row:
+        return row
+    result = {key: row[key] for key in ("id", "query", "status", "widgetTypes", "reference",
+                                       "capabilityRequest", "recommendedProperties", "hasMore",
+                                       "moreCandidates", "broaderQuery", "pageSeries") if key in row}
+    result["items"] = []
+    for item in row["items"]:
+        choice = {key: item[key] for key in ("shortFileName", "title", "matchedSource", "matchedState",
+                  "reviewRequired", "recommendedWidgetType", "aiFeatures", "aiSubject", "aiReviewStatus",
+                  "assetHints", "requiresColorChange", "stateGroupChoices", "pageChoice") if key in item}
+        if item.get("previewImages"):
+            choice["previewImages"] = item["previewImages"]
+        if item.get("stateGroup", {}).get("groupId"):
+            choice["stateGroupId"] = item["stateGroup"]["groupId"]
+        choice["stateCount"] = len(item.get("stateGroup", {}).get("states", []))
+        result["items"].append(choice)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -111,11 +198,14 @@ def main():
     search.add_argument("--limit", type=int, default=3)
     batch = commands.add_parser("batch")
     batch.add_argument("--requests", required=True, help="JSON file containing a requests array, or - for stdin")
+    batch.add_argument("--preview-dir", type=Path, help="Render one matching appearance per request in a NEW folder")
     show = commands.add_parser("show")
     show.add_argument("picture")
     for command in (search, batch, show):
         command.add_argument("--output", type=Path,
                              help="Save complete UTF-8 JSON to a new file outside the skill; existing files are never overwritten")
+    for command in (search, batch):
+        command.add_argument("--brief", action="store_true", help="List candidates only. --output still stores complete presets.")
     args = parser.parse_args()
     lookup = Lookup()
     if args.command == "show":
@@ -123,23 +213,11 @@ def main():
     elif args.command == "search":
         result = lookup.search(args.query, args.kind, args.group, args.limit)
     else:
-        data = json.loads(sys.stdin.read()) if args.requests == "-" else read(Path(args.requests))
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig")) if args.requests == "-" else read(Path(args.requests))
         requests = data.get("requests") if isinstance(data, dict) else data
-        if not isinstance(requests, list) or not 1 <= len(requests) <= lookup.policy["maxBatchRequests"]:
-            raise ValueError("batch requires 1..30 request objects")
-        native_requests = []
-        for number, request in enumerate(requests):
-            if not isinstance(request, dict):
-                raise ValueError("Each batch request must be an object")
-            row = {"id": request.get("id", str(number)), "query": request.get("query"),
-                   "kind": request.get("kind", "any"), "limit": request.get("limit", 1)}
-            if request.get("group"):
-                row["groupKey"] = request["group"]
-            if request.get("shortFileName"):
-                row = {"id": row["id"], "shortFileName": request["shortFileName"]}
-            native_requests.append(row)
-        native = lookup._canonical_native(native_requests)
-        results = native
+        results = lookup._canonical_native(batch_requests(requests), split_large=bool(args.output or args.brief))
+        if args.preview_dir:
+            preview_choices(lookup, results, args.preview_dir)
         result = {**lookup.last_metadata, "results": results}
     if args.output:
         output = args.output.resolve()
@@ -149,10 +227,15 @@ def main():
         with output.open("x", encoding="utf-8") as saved:
             json.dump(result, saved, ensure_ascii=False, separators=(",", ":"))
             saved.write("\n")
-        print(json.dumps({"success": True, "output": str(output),
-                          "instruction": "Read this file once. It contains the complete result, original basenames and typed presets."}, ensure_ascii=False))
-    else:
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    if getattr(args, "brief", False):
+        rows = result["results"] if args.command == "batch" else [result]
+        result = {"success": True, "shortlistOnly": True, "results": [shortlist(r) for r in rows]}
+        if args.output:
+            result["output"] = str(output)
+    elif args.output:
+        result = {"success": True, "output": str(output),
+                  "instruction": "Read this file once. It contains the complete result, original basenames and typed presets."}
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,10 @@ AI 自创动态 SVG 时按[创作与交付流程](dynamic-svg-authoring.md)自�
 
 图库回执推荐 `widgetType:"container"` 时，保留这个原生控件类型并复制整项 `placementSelection`，再用同一 `tempRef` 绑定液位。该原生控件用 `value / maximum` 计算液位高度。百分比点位使用 `maximum:100`，图内 0–1 参数由原生容器换算。容器的图片状态值只用于识别图库素材，液位初值和运行点位使用控件的工程量。
 
+对比实测与目标等多列数据时，优先选择能同时看清各系列的折线图。预览时让实测值分别低于、高于目标并相交，确认两条线都能辨认。重叠面积图可能遮住较低的数值。
+
+验收 `ui:setJsonValue` 和 `ui:setHelpValue` 时，先检查写入返回值，再分别只改一列，对照更新前后的实际绘制。图表图片的 `ui:get(cid)` 可能只返回图库短名，不能用它证明表格已生效。纵轴自动缩放时，保持原值的另一条线也可能移动。保留输入数据和前后截图，复位后再核对一次。
+
 以下是已选两态图的初值差量，保留原生字符串类型及完整预设。单图连续值按当前 schema 和模板尺度填写，例如经过核实的 0–1 行程可设 `0.37`。
 
 ```json
@@ -50,9 +54,38 @@ SVG 根节点只放一个直接子节点 `<metadata id="tn-config">`。内容为
 
 ## SVG 图表多列数据和原生 chart
 
+### 直接编辑工程文件
+
+文件模式可执行 `python scripts/picture_data.py show <原始短名.svg>`。选定一两张系统 SVG 再读原图。按 `svgDataModes` 选择数据入口。单值读取 `svgDataContract.value` 的类型、默认值及可用量程。表格读取 `svgDataContract["json-value"]` 的渲染类型和默认列，按可编辑系列范围组织不同的实测值。SmartArt 只写已声明节点。没有声明该模式时另选素材。普通静态图片跳过此步。
+
+可一次提交 1 到 30 项，命令为 `python scripts/picture_data.py --requests -`，标准输入使用 UTF-8。下面第二项同时检查拟写入的表。文件模式也可直接将这份输入传给安装目录的 `hmi_designer.exe --picture-data`，仅在已确认该版本支持此命令时使用。整个查询无需启动图形界面或 MCP。
+
+```json
+{"requests":[{"shortFileName":"pressure_gauge_single_pointer.svg"},{"shortFileName":"chart_pie_01_light.svg","jsonValue":"{\"columns\":[\"label\",\"value\"],\"rows\":[[\"合格\",83],[\"返工\",17]]}"}]}
+```
+
+`jsonValue` 只用于查询。写入控件仍使用下文的 `json-value`。逐项核对 `valid` 和错误原因，顶层 `success` 只表示查询执行完毕。缺少设计器、原图或未返回验证结论时，保留已知内容，将无法确认的项目一起列出。不要把 `parameters:[]` 当成静态图片的证据。
+
+普通设备图片直接保留图库 preset，无需补绑定。单值仪表用 `props.value` 或已核实的读绑定。只有明确支持图示数据的 SVG 才设置整表。先读当前控件和图库实际预设，按保存结构选择位置。
+
+- 单图预设只有 `props.imageSource` 时，将表格放进 `props.pic_options["json-value"]`。合并已有选项，保留原图名和其他属性。无需补造状态组。
+- 有状态组时，定位目标 `imageStates[i]` 的实际 `value` 和 `imageSource`，合并到该状态的 `pic_options["json-value"]`。保留其他状态，避免运行端选中状态后覆盖根选项。
+- 已有工程若只有一帧且该帧选项为空，运行时会读取根层 `pic_options`。核对该帧图源，沿用现有数据位置。多帧按实际选中的状态分别检查。
+- 键名为 `json-value`，值是序列化一次的 JSON **字符串**。避免 `json_value`、直接写入 `props["json-value"]` 或将表格对象赋给选项。文件编辑只校验新增或变动的数据，完整深检覆盖现有输入。找到本地图库及支持该命令的设计器时，还会按原图检查表格与节点。检查通过后再预览并核对实际运行时的取值和绘制效果。
+
+深检响应中的 `pictureDataNativeChecks` 按实际提交的不同图源与输入组合统计，分别列出通过、拒绝和无法验证的数量。未出现该字段表示没有送交原生读取器的输入。`nativeValidationExecuted` 说明是否完成原生整工程验证，两项证明的范围不同。
+
+以下是已确认支持双系列的单图选项片段，实际编辑时只合并对应键。
+
+```json
+{"pic_options":{"json-value":"{\"columns\":[\"label\",\"实测\",\"目标\"],\"rows\":[[\"08:00\",12,15]]}"}}
+```
+
+### 图种与运行更新
+
 - 图库图表先确认 SVG 根的 `data-tn-json-profile="touchnet.chart.v1"`、`data-tn-chart`（或默认数据的 `_meta.type`）、XML 转义的根 `json-value` 和 `tn-json-binding` 中的 `renderer`。保留所选模板的几何、默认数据、列、单位、系列数限制和专属绘制参数。SmartArt 按模板声明的节点 ID 和字段，流程、文本框、思维导图按其实际 profile。
-- 设计器用「图示数据」编辑并保存对应图片状态的 `pic_options["json-value"]`。使用工具写入前核对属性 schema；如果当前工具不发布该键，使用已登记模板和可用的原生编辑入口，或者按需求在 Lua 更新运行实例。保存的初始表、脚本更新和点位来源分别验证。
-- 运行 Lua 用 `ui:setJsonValue(cid, json)` 或 `ui:setHelpValue(cid, CSelectHelp对象)`。JSON 用 `columns` 和 `rows`。最多 32 列、256 行、64 KiB，图种可能更窄。列名唯一非空，每行与表头等宽，数值用有限数，缺测按模板和业务用 `null` 或保留上一份有效表。非法输入返回 `false` 时保留当前图面。普通 `ui:set` 和标量 `readDevice` 不会替代整表更新。
+- 设计器用「图示数据」编辑并保存对应图片状态的 `pic_options["json-value"]`。AI 为图库 SVG 设置初始表时，先通过 `hmi_workspace_inspect` 读回完整 `imageStates`，再用 `widget.setProperties` 的 `pageId`、`widgetId` 指向现有控件，在 `properties.imageStates` 提交完整数组。保留其他状态和选项，将数据按素材的 `svgDataContract["json-value"]` 编码为 JSON 字符串。设计器按原 SVG 校验新增或更改的数据，列数不一致等错误会在保存前返回对应状态和字段。属性 schema 未发布该选项时，使用可用的原生编辑入口，或者在 Lua 中更新运行实例。分别验证保存回读、脚本更新和点位来源。
+- 运行 Lua 用 `ui:setJsonValue(cid, json)` 或 `ui:setHelpValue(cid, CSelectHelp对象)`。JSON 用 `columns` 和 `rows`。最多 32 列、256 行、64 KiB，图种可能更窄。列名唯一非空，每行与表头等宽，数值用有限数，缺测按模板和业务用 `null` 或保留上一份有效表。非法输入返回 `false` 时保留当前图面。用 `hmi_runtime_verify` 测试故意缺列时，预先在 `expect.pageError` 声明实际图表校验错误，例如 `SVG data row width does not match the columns.`。同时核对回调拒绝反馈和画面，后续合法刷新应恢复为空错误。普通 `ui:set` 和标量 `readDevice` 不会替代整表更新。
 - 先明确每列的真实点位或查询字段、采样时刻、单位、质量和刷新频率。Lua 有已登记点位时用实际 `pointId`，按[点位读写](../logic/lua-action-quick-start.md)确认返回类型和错误，再把同一批观测组成整表。独立变更两列，核对各自图元和单位，覆盖空值和异常行。
 - 原生实时趋势先用 `hmi_capability_query` 查询精确 `chart` 变体。支持实时采样的变体用完整 `chartBindings` 数组，每系列显式保存自己的读绑定，并配置 `realtimeSampleIntervalMs` 与 `realtimeMaxPoints`。静态数据列和历史查询以实际变体为准。
 

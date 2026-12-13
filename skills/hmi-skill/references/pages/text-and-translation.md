@@ -120,6 +120,8 @@ Lua 动态文本可以通过现有 `ui:trs` 使用页翻译表，调用参数以
 
 需要在画面中提供语言切换按钮时，执行 `command.execute`，例如 Lua 调用 `ui:executeAction("command.execute", {commandId="system.switchLanguage", language="en"})`。简体中文的语言 ID 为 `cn`。切换动作刷新页面后，分别读回静态控件文字和 `ui:trs` 更新的动态文字。新工程的页面脚本按 UTF-8 保存，由设计器编译保留编码。
 
+母页包含配置好的 `tab` 时，先用正常入口切到非默认子页，再点击真实语言按钮。语言刷新会重建母页，并按实际页面 ID 恢复仍可见、可访问的直接子页。使用 `hmi_runtime_status` 核对母页、子页和各自译文，必要时检查新页面实例的 token。目标已不存在或无权访问时沿用标签页的默认选择规则。按该次页面实例处理 Lua 初始化和临时界面状态。
+
 ## 检查
 
 - Base64 解码后必须是合法 UTF-8 JSON 对象，version 为正整数，items 为有效条目数组。

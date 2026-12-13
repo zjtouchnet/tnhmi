@@ -40,11 +40,15 @@ Modbus TCP 和 RTU 都把用户给出的站号传给 `connection.stationNumber`�
 
 有明确的物理寄存器变更时使用 `hmi_external_plc_relocate`，传实际 `deviceId`、`pointId`、目标 `address` 和稳定 `operationId`。目标沿用用户原始 `addressNotation`。使用 `previewOnly:true` 核对 `previousCoordinates` 和 `affectedBindings` 中的页面、控件与方向。提交在同一源配置事务中保留 pointId，并迁移源坐标、类型与长度匹配的控件读写绑定。通过登记 ID 访问的 Lua 沿用原点位。遇到未知归属的嵌套地址或 Lua 直接地址引用时，按回执核对来源。当前自动改址支持已验证的通用 Modbus TCP/RTU 坐标。
 
+原地址有与该点匹配的仿真条目时，同一次保存更新条目地址，保留初值、量程和仿真模式。提交后用 `hmi_project_data_query` 的 `device_points` 和 `simulation` 查回点位和仿真配置，按保存地址核对。遇到 `simulation_relocation_conflict` 时，读取原地址和目标地址的仿真条目，由用户确认保留哪条规则后再改址。
+
 ## 删除已保存外部设备
 
 用 `hmi_project_data_query` 的 `devices` 段确定设备 ID，然后调用 `hmi_project_review`，只传 `deviceId`。读取 `device.sourceHash`、`hasSourceReferences` 和 `findings`，还有结果时按 `nextRequest` 续读。结果可定位已保存的配置引用、页面 Lua、工程公共函数和其他设备点位 Lua。脚本中的动态设备 ID 需单独核对。
 
 有引用时按回执定位，只有得到明确要求才移除或迁移对应引用。确认删除后用 `hmi_change_apply` 提交 `device.delete`，用查询返回的 `deviceId` 和 `sourceHash` 填 `deviceId`、`expectedDeviceSourceSha256`。只需预检时用 `hmi_change_prepare`。提交后按同一 ID 查回；撤销使用这次保存返回的 `operationId`，随后确认设备已恢复。
+
+删除外部设备时，同一次保存清掉该设备的仿真条目。删除外部点位时，只清理该点独占的原生地址仿真条目。删除与撤销后都读取 `simulation`，连同设备或点表一起核对。撤销会恢复原有初值、范围和模式。
 
 ## 删除已登记点位
 

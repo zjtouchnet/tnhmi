@@ -2,6 +2,8 @@
 
 存储在 `.tnp.events`，结构为 `schemaVersion:1`、`customEventTypes:[]`、`customSubEventTypes:[]`、`events:[]`、`settings:{}`。不要把它写到控件的 Interaction V2。
 
+文件模式直接编辑工程入口，修改已有规则时按 `eventId` 找到原记录，保留无关属性。点位源要同时核实设备、点位 ID 和[原生读写方向](../devices/device-point-binding-workflow.md#先分清反馈与命令)。按实际测量值的单位填写比较阈值，`monitorDelayMs` 采用毫秒。可用随包的 `python scripts/hmi.py check <工程目录>` 校验规则、点位和通知地址。此检查不会连接设备、写通知或确认真实告警。
+
 下面是一个自定义高温报警的完整 events 对象示例；`deviceId="0"/pointId="1001"` 必须对应现有设备点位：
 
 以实际工程的点位列表为准：当前随包 starter 已有设备 `"0"` 和
@@ -39,7 +41,7 @@
 - `point`：`deviceId/pointId`；编译器解析点位得到段、地址、类型、长度和位偏移。
 - `directAddress`：`deviceId/segment/address/dataType/length`，可带 `bitStart`。例如 `{"sourceKind":"directAddress","deviceId":"1001","segment":"4x","address":"0","dataType":"UINT16","length":1,"bitStart":-1}`；前提是实际存在设备 `1001` 且支持该段、地址和类型，不能凭示例新增目标或证明通信。
 
-注意此处字段叫 `dataType`，不同于交互 deviceAddress 的 `type`。`trigger` 可使用 `valueMode` 和 `source` 引用另一个比较地址，字段也为 `deviceId/segment/address/dataType/length/bitStart`；具体模式取事件 schema/既有模板，不能把 Lua 表达式填进数字比较值假装支持。
+注意此处字段叫 `dataType`，不同于交互 deviceAddress 的 `type`。固定数值比较用 `trigger.valueMode:"fixed"` 和 `value`。动态阈值用 `trigger.valueMode:"dynamic_address"`，在 `trigger.source` 填 `sourceKind:"directAddress"` 和完整的 `deviceId/segment/address/dataType/length/bitStart`。不要把点号或 Lua 表达式直接写进数值阈值。验证时应保持测量值不变，改变独立的阈值，确认比较结果随之改变。
 
 `notification.enabled:true` 表示向设备写通知，必须给完整 `deviceId/segment/address/dataType/length`，并使用实际点位的位偏移。`writeMode:"fixed"` 写入 1，`"eventValue"` 写入触发时的测量值，`"triggerValue"` 写入比较阈值。`resetEnabled:true` 在已经触发的报警恢复时写 0，关闭时保留原通知值。短于监控延时且未触发的条件不应改动通知点。声音 `soundId` 应引用实际资源。
 

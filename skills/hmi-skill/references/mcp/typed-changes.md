@@ -30,13 +30,13 @@
  "offset":{"x":0,"y":180},"count":3}
 ```
 
-这里的equipment、temperature必须由本计划真实widget.add定义；对已存在模板换成sourceWidgetId。复制生成新widgetId和分组/自身事件ID，内部管道peer随整组映射，仍做连接校验；缺少必要peer时不会默默保存断连。不会自动生成页面Lua handler或更换业务点位，页面级变量绑定需要时用binding.set明确配置。原文件名、图片名称与源控件不改；完整ID映射以回执tempRefMap为准。
+这里的 equipment、temperature 必须由本计划真实 widget.add 定义，对已存在模板换成 sourceWidgetId。每份副本分配新的 widgetId、分组和事件 ID，复制组内的管道连接、已发布的控件动作目标、控件属性取值和窗口返回映射跟随新 CID。导航页和跨页入参的目的控件保留原引用，原控件和常量也保持不变。只复制部分成员时，按回执检查外部引用在目标页是否有效。页面 Lua handler 和业务点位需要单独配置。完整 ID 映射以回执 tempRefMap 为准。
 
 ## 支持的 change kind
 
 | kind | 必填参数 | 修改范围 |
 | --- | --- | --- |
-| `widget.add` | `pageId,tempRef,widgetType,geometry{x,y,width,height}`；可选顶层 `displayName` | 查询已注册 control schema；补原生默认 props，生成唯一 ASCII widgetId。本轮已知的初始几何、属性和用户明确要求的友好名称一次给齐，名称放操作顶层 `displayName`，不另开提交改名。名称、实际 ID 与显示文本是三种值；只要求显示文字不顺带改控件名称。圆形/椭圆的中心文字使用 `properties.shapeText`，不额外叠 label。`properties` 只允许 `propertyDefs/optionalPropertyDefs` 中的字段及准确类型。 |
+| `widget.add` | `pageId,tempRef,widgetType,geometry{x,y,width,height}`；可选顶层 `displayName,readOnly`（`readOnly` 为布尔值，省略时为 `false`） | 查询已注册 control schema；补原生默认 props，生成唯一 ASCII widgetId。本轮已知的初始几何、属性和用户明确要求的友好名称一次给齐，名称放操作顶层 `displayName`，不另开提交改名。名称、实际 ID 与显示文本是三种值；只要求显示文字不顺带改控件名称。圆形/椭圆的中心文字使用 `properties.shapeText`，不额外叠 label。`properties` 只允许 `propertyDefs/optionalPropertyDefs` 中的字段及准确类型。 |
 | `widget.setProperties` | `pageId,widgetId 或 tempRef,properties` | 对固定对象作字段差量。支持嵌套字段合并；不重建未请求字段。未知字段、错类型、数组元素契约缺失拒绝。 |
 | `widget.setMetadata` | `pageId,widgetId 或本批 tempRef,metadata` | 修改 `displayName`、布尔 `enabled/visible/readOnly/locked`、组合编号 `group_id` 或原生设计图层 `designLayer`。图层值为 `background/main/other`，视觉堆叠顺序由 `widget.setGeometry.geometry.z` 单独设置。保存后用 `hmi_workspace_inspect` 同时读回 `designLayer` 和 `geometry.z`。 |
 | `widget.setGeometry` | `pageId,widgetId 或 tempRef,geometry` | 几何只能含有限数值 `x/y/z/width/height`；宽高必须为正且在发布的安全范围内。 |
@@ -52,7 +52,7 @@
 | `device.update` | `deviceId,expectedDeviceSourceSha256,selectionId,expectedCatalogVersion,selectedMetaSha256`，以及需要修改的 `deviceCode/displayName/connection/parameters/enabled` | 更新请求的原生字段并保留点位、成员及其他字段。启用状态使用布尔值 `enabled`，服务据此维护 `featureFlags`。部分连接更新仍要校验完整的有效 TCP/COM 连接。 |
 | `device.delete` | `deviceId,expectedDeviceSourceSha256` | 外部设备删除需宿主对精确准备计划批准；项目、页面、Lua或其他设备仍引用时零写拒绝，不级联删除绑定、点位或成员。 |
 | `device.point.create` | `deviceId,expectedDeviceSourceSha256,selectedMetaSha256,tempRef,name,segment,address,dataType,length`；外部设备还需`selectionId,expectedCatalogVersion,accessMode` | 新建本地HMI或已有外部TCP/COM设备点位，服务分配稳定数字pointId。本地使用地址级meta hash，外部使用目录级meta hash并逐点原生验证；一批一个设备。 |
-| `simulation.range.configure` | `pointId,simulationRange` | 按已保存的本地 PLC 点位配置本工程仿真量程。点位源文件不变。 |
+| `simulation.range.configure` | `pointId,simulationRange`，外部点另传实际 `deviceId` | 按已保存标量点位配置本工程仿真量程。本地点可省略 `deviceId`。 |
 | `device.point.update` | 已保存的本地或外部点位用 `deviceId,pointId,expectedDeviceSourceSha256` 和需修改的名称、描述、采集周期、上报或点位 Lua 字段。外部点位可传 `byteOrder`，例如 `"CDAB"`，或传 `"0"` 恢复驱动解码结果。本地还可用本批新建点的 `tempRef`。 | 本地修改段、地址、类型或长度需新目标的地址级 `selectedMetaSha256`。通用 Modbus 改址还需目标显示地址、目录级指纹和预检返回的全部 `binding.set`。外部点位的 ID、段、类型、长度和权限保留。 |
 | `device.point.delete` | `deviceId,pointId,expectedDeviceSourceSha256` 均从保存工程的 `device_points` 查询取得 | 支持本地 HMI 和已验证坐标的通用 Modbus TCP/RTU。删除前检查成员、显式点位 ID、活动地址绑定及 Lua 引用。外部点位须先单独保存解绑或迁移，再用最新设备文件哈希申请删除。外部删除批次只包含同一设备的点位删除。动态 Lua 点位 ID 需要独立核对。 |
 
@@ -90,7 +90,7 @@
 
 需要采集周期等高级字段时，使用 `hmi_change_apply` 提交原生 `device.point.create`，提供 `deviceId:"0"`、唯一 `tempRef`、`name`、`segment`、`address`、`dataType`、`length`。宿主批量解析原生哈希。`displayName` 和 `description` 是可选字段。只填 `displayName` 时也用它作为 `name`。
 
-本地 PLC 仿真点可在 `device.point.create` 内附带 `simulationRange`，随点表原子保存至同工程的 `simulation.json`。已有点位使用 `simulation.range.configure`，提供实际 `pointId` 及同一 `simulationRange`。数组可一次提交多个点位。量程只需要 `min`、`max`、`defaultValue` 十进制字符串，以及浮点可选 `floatSize`。实际地址、数据类型和长度由宿主取自点位。[配置规则与示例](../devices/simulation-and-monitoring.md)
+本地 PLC 仿真点可在 `device.point.create` 内附带 `simulationRange`，随点表保存至同工程的 `simulation.json`。已有点位使用 `simulation.range.configure`，提供实际 `pointId` 及同一 `simulationRange`。外部点还需提供实际 `deviceId`。数组可一次提交多个点位。量程只需要 `min`、`max`、`defaultValue` 十进制字符串，以及浮点可选 `floatSize`。实际地址、数据类型和长度由宿主取自点位。[配置规则与示例](../devices/simulation-and-monitoring.md)
 
 直接使用原生 prepare，或确需查询类型和长度时，用 `hmi_device_meta_query` 一次传入 `queries:[{segment,address}, ...]`。`deviceSourceSha256` 为当前批的设备文件指纹，`results` 按请求顺序返回每个选中地址的 `selectedMetaSha256`。每项 `contractIndex` 引用共享 `contracts` 中的类型和长度规则。查询旧单地址格式时，仍可传 `segment/address` 与已有指纹复核。设备文件由工程清单决定。
 

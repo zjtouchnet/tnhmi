@@ -26,6 +26,9 @@ end
 local definitions={
   ["write-number"]={required=core.array({"buttonId","inputId","feedbackId","deviceId","segment","address","dataType","integer","language"}),
     purpose="Read a numeric input, validate, write once, read back; no automatic retries."},
+  ["command-feedback"]={required=core.array({"buttonId","statusId","commandPointId","commandValue","feedbackPointId","expectedValue","timeoutMs","language"}),
+    optional=core.array({"failureValue","messages"}),
+    purpose="Submit once, then poll independent feedback via the page timer. Verify distinct physical sources before use."},
   ["navigate-page"]={required=core.array({"buttonId","targetPageId","feedbackId","language"}),
     purpose="Request native replace navigation; actual target-page observation is still required."},
   ["refresh-number"]={required=core.array({"functionName","labelId","deviceId","segment","address","dataType"}),
@@ -44,6 +47,75 @@ local definitions={
     optional=core.array({"pageSize","onStateFunction","renderFunction"}),
     purpose="Page a query grid through an engineer-supplied data adapter and return the stable key of the selected row."},
 }
+
+local function command_feedback_source(p,fn,poll,message)
+  for _,field in ipairs({"buttonId","statusId","commandPointId","feedbackPointId","commandValue","expectedValue"}) do
+    if not p[field]:match("%S") or p[field]:match("%c") or p[field]:match("^%s") or p[field]:match("%s$") then
+      core.fail("invalid_parameter","Use an exact nonempty string: "..field)
+    end
+  end
+  if p.commandPointId:lower()==p.feedbackPointId:lower() or p.buttonId:lower()==p.statusId:lower() then
+    core.fail("invalid_parameter","Use distinct command/feedback points and button/status controls")
+  end
+  if not finite(p.timeoutMs) or p.timeoutMs%1~=0 or p.timeoutMs<1 or p.timeoutMs>9007199254740991 then
+    core.fail("invalid_parameter","Supply a positive integer timeoutMs")
+  end
+  local failure="nil"
+  if p.failureValue~=nil then
+    local value=string_param(p,"failureValue")
+    if not value:match("%S") or value==p.expectedValue then core.fail("invalid_parameter","Use distinct success and failure feedback values") end
+    failure=q(value)
+  end
+  local words={}
+  for _,key in ipairs({"unavailable","already","writeFailed","waiting","readFailed","timeout","confirmed","late","clock"}) do
+    words[#words+1]=key.."="..message(key)
+  end
+  if p.failureValue then words[#words+1]="failed="..message("failed") end
+  return string.format([=[do
+  local status, expected, failed = %s, %s, %s
+  local text = {%s}
+  local started, previous
+  function %s()
+    if started then return end
+    local prior = ui:readByID(%s)
+    local err = ui:luaError()
+    if not prior or prior == "" or (err and err ~= "") then ui:set(status, text.unavailable); return end
+    if prior == expected then ui:set(status, text.already); return end
+    local now = tonumber(cutil:getCurrentTimeMillis())
+    if not now then ui:set(status, text.clock); return end
+    started, previous = now, now
+    local accepted = ui:writeByID(%s, %s)
+    local writeError = ui:luaError()
+    if not accepted or (writeError and writeError ~= "") then
+      started = nil
+      ui:set(status, text.writeFailed)
+      return
+    end
+    ui:set(status, text.waiting)
+  end
+  function %s()
+    if not started then return end
+    local actual = ui:readByID(%s)
+    local err = ui:luaError()
+    local now = tonumber(cutil:getCurrentTimeMillis())
+    if not now or now < previous then started = nil; ui:set(status, text.clock); return end
+    previous = now
+    local expired = now - started >= %.0f
+    local valid = actual and actual ~= "" and (not err or err == "")
+    if valid and actual == expected then
+      started = nil
+      ui:set(status, expired and text.late or text.confirmed)
+    elseif valid and actual == failed then
+      started = nil
+      ui:set(status, text.failed)
+    else
+      ui:set(status, expired and text.timeout or (valid and text.waiting or text.readFailed))
+    end
+  end
+end
+]=],q(p.statusId),q(p.expectedValue),failure,table.concat(words,", "),fn,q(p.feedbackPointId),
+    q(p.commandPointId),q(p.commandValue),poll,q(p.feedbackPointId),p.timeoutMs)
+end
 
 local function query_grid_source(p,fn)
   array_param(p.keyFields,1,32,"keyFields requires one or more actual result fields (up to 32)")
@@ -70,11 +142,22 @@ local function query_grid_source(p,fn)
   local pageSize = %d
   local keyFields = %s
   local function bindGrid()
-    grid = grid or CLuaGridUtil()
+    if not grid then grid = CLuaGridUtil() end
     grid:setWnd(ui:getDialogName(), %s)
   end
   local function notify(state, details)
     %s
+  end
+
+  local function clearPage()
+    page, pending = nil, {applying=true}
+    local ok, cleared = pcall(function()
+      bindGrid()
+      grid:deleteAllRow()
+      return grid:rowCount() == 0
+    end)
+    pending = nil
+    return ok and cleared
   end
 
   local function request(filters, start)
@@ -83,16 +166,23 @@ local function query_grid_source(p,fn)
 
     local function finish(rows, hasMore, reason)
       if pending ~= ticket or ticket.applying then return end
+      if reason == "permission_denied" then
+        local cleared = clearPage()
+        notify("error", {reason=reason, start=start, gridCleared=cleared})
+        return
+      end
       ticket.applying = true
       local rowCount
       if reason == nil and rows and type(hasMore) == "boolean" then
         local ok, count, problem = pcall(function()
-          local length = rows:size()
+          local pageRows = CSelectHelp()
+          pageRows:copy(rows)
+          local length = pageRows:size()
           if length > pageSize or (hasMore and length ~= pageSize) then
             return nil, "invalid_query_page_size"
           end
           for _, field in ipairs(keyFields) do
-            if rows:getIndexByName(field) < 0 then return nil, "query_key_field_missing" end
+            if pageRows:getIndexByName(field) < 0 then return nil, "query_key_field_missing" end
           end
           bindGrid()
           if not %s or grid:rowCount() ~= length then
@@ -108,7 +198,7 @@ local function query_grid_source(p,fn)
         notify("error", {reason=reason or "invalid_query_result", start=start})
         return
       end
-      page = {start=start, filters=filters, hasMore=hasMore}
+      page = {start=start, count=rowCount, filters=filters, hasMore=hasMore}
       notify(rowCount == 0 and "empty" or "ready", {start=start, count=rowCount,
         hasPrevious=start > 0, hasMore=hasMore})
     end
@@ -124,7 +214,18 @@ local function query_grid_source(p,fn)
   function %s(operation, filters)
     if pending and pending.applying then return false, "query_grid_updating" end
     if operation == "cancel" then
-      pending = nil
+      if pending then
+        pending = nil
+        notify("cancelled", {start=page and page.start or 0, count=page and page.count or 0,
+          hasPrevious=page and page.start > 0 or false, hasMore=page and page.hasMore or false})
+      end
+      return true
+    elseif operation == "reset" then
+      if not clearPage() then
+        notify("error", {reason="query_grid_clear_failed", gridCleared=false, start=0})
+        return false, "query_grid_clear_failed"
+      end
+      notify("idle", {gridCleared=true})
       return true
     elseif operation == "search" then
       if type(filters) ~= "table" then return false, "query_filters_required" end
@@ -155,7 +256,7 @@ local function query_grid_source(p,fn)
   end
 end
 ]=],size,literal_array(p.keyFields),q(p.gridId),observer and observer.."(state, details)" or "-- No observer configured.",
-    render and render.."(grid, rows)" or "grid:FromSelectHelp(rows)",fetch,fn)
+    render and render.."(grid, rows)" or "grid:FromSelectHelp(pageRows)",fetch,fn)
 end
 
 local function picture_value_source(p,fn)
@@ -255,20 +356,31 @@ end
 return function(req)
   local name,p=req.name,req.params
   local def=definitions[name]
-  if not def then core.fail("unknown_template","Available: write-number, navigate-page, refresh-number, cycle-picture-state, refresh-picture-value, refresh-picture-table, query-grid") end
+  if not def then core.fail("unknown_template","Available: write-number, command-feedback, navigate-page, refresh-number, cycle-picture-state, refresh-picture-value, refresh-picture-table, query-grid") end
   if p==nil or p==core.null then return {ok=true,name=name,definition=def} end
   if core.kind(p)~="object" then core.fail("invalid_parameter","Template parameters must be an object") end
   for _,key in ipairs(def.required) do
-    if key~="integer" and key~="values" and key~="columns" and key~="rows" and key~="keyFields" then string_param(p,key) end
+    if key~="integer" and key~="values" and key~="columns" and key~="rows" and key~="keyFields" and key~="timeoutMs" then string_param(p,key) end
   end
   local source,fn,hooks,callback,requiredApis
   local messages={}
   if p.language then
     if p.language:match("^zh") then
-      messages={invalid="请输入量程内的有效数值",writeFailed="写入未确认，停止重试：",readFailed="写入已发出，读回未确认：",success="应用成功，读回一致",navigationFailed="页面切换未接受：",stateUnknown="当前图片状态不在选定组内",stateFailed="图片状态更新未确认",stateConfirmed="图片状态："}
+      messages={invalid="请输入量程内的有效数值",writeFailed="写入未确认，停止重试：",readFailed="写入已发出，读回未确认：",success="写入值读回一致",navigationFailed="页面切换未接受：",stateUnknown="当前图片状态不在选定组内",stateFailed="图片状态更新未确认",stateConfirmed="图片状态："}
     elseif p.language:match("^en") then
-      messages={invalid="Enter a valid number within range",writeFailed="Write unconfirmed; do not retry: ",readFailed="Write sent; readback unconfirmed: ",success="Applied; readback matches",navigationFailed="Navigation not accepted: ",stateUnknown="Current image state is outside the selected group",stateFailed="Image state update unconfirmed",stateConfirmed="Image state: "}
+      messages={invalid="Enter a valid number within range",writeFailed="Write unconfirmed; do not retry: ",readFailed="Write sent; readback unconfirmed: ",success="Written value matches readback",navigationFailed="Navigation not accepted: ",stateUnknown="Current image state is outside the selected group",stateFailed="Image state update unconfirmed",stateConfirmed="Image state: "}
     elseif not p.messages then core.fail("translated_messages_required","Supply messages for the current designer language") end
+  end
+  if name=="command-feedback" then
+    if p.language:match("^zh") then
+      messages={unavailable="反馈不可用，未下发",already="反馈已是目标值，未下发",writeFailed="命令写入未确认",
+        waiting="命令已提交，等待反馈",readFailed="反馈读取失败，继续等待",timeout="反馈超时，需复核",
+        confirmed="已收到目标反馈",late="超时后收到目标反馈",failed="收到失败反馈",clock="计时异常，需复核"}
+    elseif p.language:match("^en") then
+      messages={unavailable="Feedback unavailable, command withheld",already="Already at target, command withheld",writeFailed="Command write unconfirmed",
+        waiting="Command submitted, awaiting feedback",readFailed="Feedback unavailable, still waiting",timeout="Feedback timeout, review required",
+        confirmed="Target feedback received",late="Target feedback received after timeout",failed="Failure feedback received",clock="Clock error, review required"}
+    end
   end
   if p.messages then
     if type(p.messages)~="table" then core.fail("invalid_parameter","messages must be an object") end
@@ -278,7 +390,14 @@ return function(req)
     end
   end
   local function message(key) return q(string_param(messages,key)) end
-  if name=="write-number" then
+  if name=="command-feedback" then
+    fn=identifier("onClick"..p.buttonId)
+    local poll=identifier("pollFeedback_"..p.buttonId)
+    source=command_feedback_source(p,fn,poll,message)
+    callback=fn
+    hooks={userTimer=poll.."()"}
+    requiredApis=core.array({"CUILuaUtil.readByID","CUILuaUtil.writeByID","CUILuaUtil.luaError","CUILuaUtil.set","cutil.getCurrentTimeMillis"})
+  elseif name=="write-number" then
     if type(p.integer)~="boolean" then core.fail("missing_parameter","integer must explicitly match the point type") end
     for _,key in ipairs({"min","max","tolerance"}) do
       if p[key]~=nil and type(p[key])~="number" then core.fail("invalid_parameter",key.." must be numeric") end
@@ -351,8 +470,8 @@ end
   elseif name=="query-grid" then
     fn=identifier(p.functionName)
     source=query_grid_source(p,fn)
-    requiredApis=core.array({"CUILuaUtil.getDialogName","CSelectHelp.size","CSelectHelp.getIndexByName",
-      "CLuaGridUtil.setWnd","CLuaGridUtil.rowCount","CLuaGridUtil.getSelectedRow","CLuaGridUtil.getValue"})
+    requiredApis=core.array({"CUILuaUtil.getDialogName","CSelectHelp.copy","CSelectHelp.size","CSelectHelp.getIndexByName",
+      "CLuaGridUtil.setWnd","CLuaGridUtil.deleteAllRow","CLuaGridUtil.rowCount","CLuaGridUtil.getSelectedRow","CLuaGridUtil.getValue"})
     if p.renderFunction==nil then requiredApis[#requiredApis+1]="CLuaGridUtil.FromSelectHelp" end
   elseif name=="refresh-picture-value" or name=="refresh-picture-table" then
     fn=identifier(p.functionName)

@@ -121,8 +121,11 @@ function ui:setClickEvent(controlId, functionName, runUI)
     registrations[controlId] = functionName
 end
 function ui:setValueChangeEvent(controlId, functionName, runUI)
-    assert(runUI == ui)
-    registrations[controlId] = functionName
+    error("The pump switch dispatches click, not valueChanged")
+end
+function click(controlId)
+    local callback = assert(registrations[controlId])
+    return assert(_G[callback])()
 end
 ''')
 lua.execute(lua_source)
@@ -133,18 +136,20 @@ assert lua.eval('registrations.pump_switch') == "onPumpSwitchChanged"
 assert lua.eval("type(onRefreshStatus)") == "function"
 assert lua.eval("type(onPumpSwitchChanged)") == "function"
 
-lua.execute("updateRunState()")
-assert "运行中" in lua.eval('writes.run_state_label')
+lua.execute('click("refresh_status")')
+assert "命令回读：启动" in lua.eval('writes.run_state_label')
 assert "85" in lua.eval('writes.run_state_label')
 
-lua.execute('values["LW:0"]="70"; values["LW:2"]="0"; onPumpSwitchChanged()')
-assert "已停止" in lua.eval('writes.run_state_label')
+lua.execute('values["LW:0"]="70"; values["LW:2"]="0"; click("pump_switch")')
+assert "命令回读：停止" in lua.eval('writes.run_state_label')
 assert "70" in lua.eval('writes.run_state_label')
 
+lua.execute('values["LW:2"]="2"; onRefreshStatus()')
+assert "命令回读：未知" in lua.eval('writes.run_state_label')
 lua.execute('values["LW:0"]=nil; values["LW:2"]=nil; onRefreshStatus()')
 assert "未知" in lua.eval('writes.run_state_label')
 assert "--" in lua.eval('writes.run_state_label')
-assert lua.eval("#reads") == 6
+assert lua.eval("#reads") == 8
 
 print(json.dumps({
     "success": True,
@@ -153,7 +158,7 @@ print(json.dumps({
         "recipe_individual_mappings", "local_only_page_bindings", "disabled_pid", "pending_locked_user",
         "disabled_modbus", "local_simulation_and_alarm_history", "no_credentials",
     ],
-    "luaMockChecks": ["syntax", "global_callback_registration", "run_and_stop_status", "missing_values"],
-    "readsMocked": 6,
+    "luaMockChecks": ["syntax", "global_callback_registration", "command_readback", "unrecognized_state", "missing_values"],
+    "readsMocked": 8,
     "nativeRuntimeExecuted": False,
 }, ensure_ascii=False, indent=2))

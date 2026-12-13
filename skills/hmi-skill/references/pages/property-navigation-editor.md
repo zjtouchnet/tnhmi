@@ -14,6 +14,8 @@ showBox 是节点勾选框，不是边框；showSearchRow 是搜索输入行；t
 
 搜索按节点显示文本做不区分大小写的子串过滤，命中子节点时其父节点保留。过滤不等于删除或清除当前节点：实际无匹配、树视图为空时，ui:get仍可能返回先前选中的ID。执行“对当前可见结果操作”前需核对可见结果，不能拿非空ID当成搜索成功。原生展开/折叠按钮在搜索行内；`autoExpand:false` 的初始折叠与按钮展开是不同状态。`showIcons:true` 且未指定图片时可使用原生文件夹/文件图标回退，不代表已经配置图库状态图；自定义图标仍遵循真实资源引用。
 
+Lua 增删节点后，原有搜索文字继续过滤实际可见节点。验收时同时核对 `treeSearchText`、`visibleNodeIds` 和 `treeNodeCount`。保持搜索文字本身不能证明过滤结果仍正确。
+
 错误：给每层使用相同id，以 name 或 row 区分。名称可重复、可翻译，层级关联需唯一ID和真实 children 结构。
 
 不要混淆 Lua `CLuaTreeUtil:setHelp` 的**五列容器** `name,id,parentId,isforder,img` 与上述静态 JSON。五列路径用 parentId 建树并可查询运行生成 row；静态节点加载的 `appendTreeNodes()` 只递归 `children`。两者都要求稳定 id，但输入结构不同。旧节点未知字段保留，不为了规范而删除用户数据。
@@ -29,7 +31,7 @@ showBox 是节点勾选框，不是边框；showSearchRow 是搜索输入行；t
 | 重填 | `setHelp(CSelectHelp,false)`返回void；五列输入后用`getNodeSize()`核对（数量包含文件夹） |
 | 选中 | `setCurrentNode("稳定节点ID")`，再用`getSelectedNode()`回读；未选中返回字符串`"-1"` |
 | 读取勾选集合 | `getSelectedNodes(CSelectHelp)`：`showBox:true`时返回已勾选叶节点数，不含文件夹；关闭勾选模式时改读当前节点。不能把该方法名理解为多行选择 |
-| 增加 | `addNodes(name,id,parentId,isForder,img)`；父ID必须存在，文件夹标志为bool，ID唯一；中文边界见[值与错误](../logic/lua-values-and-errors.md#windows-旧-lua-字符串边界) |
+| 增加 | `addNodes(name,id,parentId,isForder,img)` 返回 void。新 ID 必须非空且唯一，父 ID 为空时添加根节点，非空时必须存在。无效输入保留原树及选择。新增后按原生 ID 和父 ID 回读；中文边界见[值与错误](../logic/lua-values-and-errors.md#windows-旧-lua-字符串边界) |
 | 删除 | `deleteNodes(id)`后回读节点集合/数量；不要顺带改变其它列表的去重状态 |
 | 改名 | `setValue(id,name,img)`返回bool，保留ID/父ID；`getValueByName(id,"name")`回读UTF-8名称，直接显示，不拼本地编码前缀或再次a2u |
 | 展开 | `expandAllNodes()`；不是`expandAll`或`expandNode`。仅展开一个节点用已发布`setNodeExpand(id,bool)` |
@@ -37,6 +39,8 @@ showBox 是节点勾选框，不是边框；showSearchRow 是搜索输入行；t
 在需要让新增节点立即可见的界面，重填/追加后显式展开所需节点；不能把静态autoExpand当成每条Lua更新都会自动沿用的保证。若重填会重建选择，先保存选中ID、更新后检查该ID仍存在再恢复，不以旧row恢复身份。
 
 读取勾选集合时空建 `local selected = CSelectHelp()`，再 `local count = tree:getSelectedNodes(selected)`；方法会先清空输出。`showBox:true`且没有勾选叶节点时返回0、`selected:rows()`为0；有结果时逐行用 `selected:valueString(i,"id")`读取稳定ID，索引从0开始。输出固定列为 `name,id,parentId,isforder,img,row`，其中row只是运行时序号。`showBox:false`读当前节点，无当前项返回-1；`getSelected/getSelectedHelp`是同一实现的别名，不是独立checked API。不要把列表包装器的`get(row,field)`套给CSelectHelp；此容器没有发布`get`，应使用`valueString`，行数可用`rows()/size()`。不要在读取按钮里重新填树或把预期ID直接写进结果。
+
+`getLine` 的输出参数必须是原生 `table_line`，传 Lua 的 `{}` 会在运行时被拒绝。读取树节点 ID 时直接使用 `valueString(i,"id")`，并核对 `getSelectedNodes` 返回的数量与 `rows()` 一致。
 
 **运行器版本边界**：静态showBox与旧Lua getter读取的动态值、原生与旧接口的节点ID角色曾不一致；旧setValue按缓存重建时也会丢掉用户刚勾选的状态。配对运行端源码已同步这些身份/模式，并在改名前按稳定ID保留实时勾选；预加载五列初始化、真实勾选叶/文件夹排除、集合回读、改名保留和取消全勾选已有隔离原生证据。
 
@@ -98,6 +102,10 @@ end
 
 示例中的 `selection_feedback` 换成读回的标签 CID。用户提供了反馈文本时，按原文保留标点和空格。验收时点击两个不同条目，再点回第一项，每次读取标签确认 ID 对应本次点击。对限制权限的项，先以低权限确认该项不可见，再以有权限的账号点击并核对回写。按钮标题仅作显示，`rightLevel` 控制条目访问过滤。
 
+原生互动仿真先用 `hmi_runtime_status` 读工具条的 `toolbar.items`，确认条目真实可见、`enabled:true`，需要图库图标时同时核对 `hasIcon:true`。用 `hmi_runtime_verify` 的 `action:"operate"`、`operation:"toolbar-choose"`，将父工具条 CID 放在 `widgetId`，实际条目 ID 放在 `nodeId`。在同一步断言父工具条的 `toolbar.selectedItemId` 和独立反馈控件。原生运行端会拒绝缺失、重复或禁用的条目。权限测试单独核对受限项未出现且拒绝点击后反馈保持原值。
+
+验收权限切换时，在同一个运行页面实例内登录本地测试账号、点击已授权的工具条项，再退出。用独立控件读取 `session.user.level` 和 `toolbar.items`，对比登录前后实际可用条目。工具条按当前会话级别重新过滤，仍可访问的选中项按 ID 保留。原项无权访问时，选中第一项可用按钮，列表为空时清空选中项。权限刷新自身不会执行条目回调。首次点击新开放的条目时，除选中项外还要核对该条目的实际 Lua 结果。
+
 ## dock：图标布局与悬停标题
 
 当前 dock 使用 buttons，同样过滤 rightLevel；dockIconSize 控制图标大小1..512，dockIconScale 是悬停比例（至少1），dockHoverScaleEnabled 决定悬停缩放，dockIconSpacing 为非负间距。dockJumpIntervalMs 是跳跃动画 tick 毫秒（至少1），dockJumpCount 为非负循环次数。dockMargins.left/top/right/bottom 控制布局预留，不是父页面边距。
@@ -111,6 +119,12 @@ end
 不要把 toolbar 的兼容 `items` 字符串清单用于 dock，dock 只消费 `buttons`；`dockMargins:8` 不是四边8像素，会回退运行器默认留白。`hmi.py check` 对这两个字段及树节点 `isfolder/isFolder` 给出定向 warning，不自动删字段或猜用户意图；修正新生成的错误字段后再验证。无图标按钮只用于文字结构示例，若请求图标必须从真实图库查询并填写已核对的图标来源；名称本身不会自动生成图标或动作。
 
 Dock 采用水平图标布局。`showText:true` 让指针移到图标时显示标题，`dockHoverScaleEnabled:false` 只关闭图标放大。`dockMargins` 的四个边分别填写整数像素。交互仿真先读 `dock.items` 取得当前有权限且可见的项，用 `dock-hover` 或 `dock-choose`，把实际项 ID 放在 `nodeId`。分别核对 `dock.captionItemId` 和 `dock.selectedItemId`。
+
+原生 Dock 的点击回调属于 Dock 控件本身。从事件上下文取得 `onClick<实际Dock CID>`，在回调内用 `ui:getProp(实际Dock CID,"currentButtonId")` 读取本次点击后的条目 ID，再按 ID 执行业务。悬停只更新标题和图标状态，核对选中项和回调反馈都保持原值。系统图库图标先按“首页”“趋势”“报警”等词查实际文件，保存到对应条目的 `image`。运行时从 `dock.items[].hasIcon` 核对图片已加载。
+
+用户只要求悬停时，显式使用 `dock-hover` 和该项实际 `nodeId`，批量验收只放这一次悬停和必要的只读断言。项目有多个 Dock 时先辨认目标控件，避免按重复的项 ID 猜测作用域。
+
+修改已有 Dock 的只读状态用 `widget.setMetadata.metadata.readOnly`。条目权限用 `widget.setProperties.properties.buttons` 提交完整的现有清单，只修改需要调整的 `rightLevel`，保留其余条目的 ID、显示名和图片。访客权限下从 `dock.items` 核对可见清单。只读 Dock 的运行状态发布 `readOnly:true`，仍可悬停显示标题。`dock-choose` 返回只读拒绝，选中项与点击回调保持原值。
 
 ## breadcrumb：选择路径，不自动跳页面
 

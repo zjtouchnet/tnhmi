@@ -23,7 +23,8 @@
 |---|---|---|---|
 | button、专用功能按钮 | `action:click`，pageId/widgetId | 目标页、结果控件的text/value、enabled/visible、真实业务结果 | click成功不是保存成功；不用直接执行函数冒充点击 |
 | combo_button组合按钮 | 互动验收中，已发布 canActivate 的组合按钮使用 `action:click`、pageId 和 widgetId | 支持原生动作链。等待实际读回值满足断言，动作含延时也按业务完成结果验收 | 只读组合按钮和非互动运行不可触发；渲染、图片状态和点击回执不能代替对业务结果的断言 |
-| checkbox/radiobutton/原生开关 | click；前后状态各核对一次 | checked或原生value；按控件实际发布字段 | 不填selectedCellText/currentRow；切换不是幂等set，不确定时不再点击 |
+| 调色按钮 color_button | `action:operate`、`operation:color-palette-select`、`color:"#2168AA"` 点击原生色块。自定义调色盘须有 `colorPickerAvailable:true`，用 `color-picker`、`color:"#1769A4"` 和 `decision:"confirm"` 或 `"cancel"` | 用 `value` 核对实际颜色，存在回调时观察实际反馈控件。取消保留原值和反馈。只读色样核对 `readOnly:true`、`canGesture:false` 和原值 | 色板选色要用实际候选；自定义对话框可输入新的 RGB。`picker.proposedColor` 是对话框内的候选，提交结果看 `value` |
+| checkbox/radiobutton/原生开关 | 单击一次，核对前后状态 | 选中态优先断言布尔字段 `checked`。命令结果另查读回点、数值及质量 | 普通开关的 `value` 在操作前后可能分别是数字和字符串。延迟反馈使用只读 `check` 加 `waitMs`，不要再次点击 |
 | edit普通输入 | `action:input`，text；普通输入按需 replace/commit。已发布 numericSoftKeyboard 的数值输入使用 replace:true 和 commit:true | readOnly、echoMode、textLength；非敏感输入可核对合成值的 textSha256。数值绑定通过独立读回控件检查实际点位值 | 原生软键盘按绑定的整数或浮点规则提交；动作回执只证明操作，范围限制和写入结果要读回断言 |
 | 多行输入 mult_edit | 原生状态 `canInput:true` 时使用 `hmi_runtime_input`。替换多行文本时在各行之间使用 LF。追加新行用 `editOperation:"appendLine"` 和正文。清空用 `editOperation:"clear"`，省略 `text`。用 `commit:true` 结束焦点 | 用 `lineCount`、`textLength` 和 UTF-8 `textSha256` 核对实际内容。用业务控件的实际反馈验证 `valueChanged` 和 `focusOut` | 使用 `editOperation` 时省略 `replace`。这些字段也适用于批量 input 步骤 |
 | 代码编辑器 `sci_edit` | 原生状态 `canInput:true` 时用 `hmi_runtime_input`，按保存的类型识别多行。只读区可观察，不接收输入 | 用 `lineCount`、`textLength` 和 UTF-8 `textSha256` 比对实际文档，程序恢复后再次观察同样字段 | 输入遵循原生缩进选项，编辑器内容不会执行。折行不改变逻辑行数 |
@@ -31,10 +32,11 @@
 | 单选combobox | `action:operate,operation:choose,index`，0基实际项索引 | currentIndex及value（稳定项ID/实际原生值） | 不用click替代choose；不把显示文字当ID，不填selectedCellText |
 | 可编辑单选 combobox | `canInput:true` 时使用 `hmi_runtime_input`，提交 `replace:true`、`commit:true` 和合成文字 | 用 `text`、`currentIndex`、`value`、`optionCount` 核对有无命中、实际 ID 及选项数量 | suggest 对未知文字恢复上次选项，custom 可提交自由文字。两种都不向选项表增加新行 |
 | 单选listbox | operate/choose，0基index | currentRow及value | currentRow是可见行位置，不是持久记录身份；不填selectedCellText |
-| 多选 listbox | `operate/choose` 配合实际 0 基行索引切换一项 | `selectedRows` 和 `checkedRows` 是按显示顺序排列的行号。`value` 是选中的稳定 ID 集合，`currentRow` 独立 | 空数组表示未勾选。列表最多 128 行时返回完整的行号断言字段。只读列表可观察实际值，控件拒绝切换 |
+| 多选 listbox | `operate/choose` 配合实际 0 基行索引切换一项 | 用 `expect.widgets[].selectedIds` 核对完整业务 ID 集合。`selectedRows` 和 `checkedRows` 按显示顺序返回行号，`currentRow` 独立 | `selectedIds:[]` 验证清空。列表最多 128 行时返回完整行号。只读列表可观察实际值 |
 | 模板列表 ui_list、list_view | operate/list-next-page 或 list-previous-page | listPage.pageNumber、listPage.rowIndices | 操作控件自带箭头。页码从 1 开始，当页行索引从 0 开始。 |
 | breadcrumb 路径选择 | operate/choose，nodeId 为已启用的祖先项 ID | 实际 value、currentNodeId、visibleNodeIds | 读取 breadcrumbItems 确认可点项。点击祖先后检查后代从可见路径消失，页面仍为原页。 |
-| 多选 combobox | `operate/choose` 和实际 0 基行索引，单次点击切换该项 | 以运行时 `value` 的 ID 数组核对选择增减和清空 | 多选框的行编辑器用于显示。验收以原生弹出列表和已选 ID 集合为准 |
+| toolbar 原生工具条 | operate/toolbar-choose，widgetId 为父工具条 CID，nodeId 为 `toolbar.items` 中已启用条目的 ID | 每次点击断言 `toolbar.selectedItemId` 与独立 Lua 反馈。用 `items` 核对访客可见项与实际图标 | 受限、重名或禁用条目不会派发点击。操作条目使用 ID，父控件中心和文字索引不作为操作目标 |
+| 多选 combobox | `operate/choose` 和实际 0 基行索引，单次点击切换该项 | 用 `expect.widgets[].selectedIds` 核对实际选择增减和清空 | 多选框的行编辑器用于显示。选择操作走原生弹出列表 |
 | tree选中 | operate/choose，稳定nodeId | currentNodeId | 不用数组下标代nodeId；不填currentIndex/currentRow/textLength/value，保存字段不等于运行观察 |
 | tree展开/折叠 | operate/expand或collapse，nodeId | 原生状态、可见节点及必要PNG | 只操作真实可见/启用节点，不强设展开属性 |
 | tree搜索 | schema明确支持时operate/tree-search，显式text；空串清空 | treeSearchText、visibleNodeIds、treeNodeCount | 无匹配是visibleNodeIds:[]；不是currentRow:0，过滤不应删节点 |
@@ -52,6 +54,8 @@
 
 - 左右分隔按 `左窗格.width += delta`、`右窗格.x += delta`、`右窗格.width -= delta` 核对。例如分隔条 `x=400、width=12`，父页宽 `1920`，`toX=0.242314` 对应 `465`，起点为 `405`，右移 `60`。左右窗格原宽都是 `280`，拖动后分别为 `340` 和 `220`。
 - 上下分隔按 `上窗格.height += delta`、`下窗格.y += delta`、`下窗格.height -= delta` 核对。例如向下拖 `45`，上下窗格原高度都是 `125`，拖动后分别为 `170` 和 `80`。下窗格原 `y=637`，拖动后为 `682`，远端下边沿仍为 `762`。在同一个 `expect.widgets` 里断言下窗格的 `y` 和 `height`，避免沿用原高度。
+
+拖到边界时，按所有目标允许的尺寸区间计算共同实际位移。未另设最小尺寸时，控件在拖动轴上的尺寸至少为 1 逻辑像素。任何目标到达尺寸限制时，分隔条及配对控件一起停住，窗格的外边界保持。再反向拖回起点并对照原始尺寸，核对边缘没有累计偏移。
 
 当前树不发布currentRow/currentColumn/currentIndex/rowCount/columnCount/selectedCellText。页面容器、仪表或其它控件没有统一value类型：按实际观察保留字符串/数字/数组类型，不把`"35"`强行断言为35。字段未出现不能当false/0/空集合。
 
@@ -75,6 +79,12 @@
 ```
 
 若value实际发布为其它类型或选项使用其它ID，先按真实配置确定业务预期；不要从失败观察抄答案，也不带其它控件字段。请求里的expect描述操作后状态，不补足缺失的动作目标。
+
+## 三维仿真布局
+
+- 项目控件的 `scene3d.runtimeEditMode` 为 `layout` 时，在隔离交互仿真使用 `hmi_runtime_operate`。传入原生控件 ID 及 `operation:"scene3d-layout"`，依次使用 `layoutAction:"open"`、`"add"`、`"save"`。新增时提供设备编号 `deviceNumber` 和原模型目录中的 `modelReference`。
+- 编辑已有设备时，可用 `scene3d-click-instance` 点选实际可见的设备标签。用 `scene3d.layoutSelection` 核对选中的 `instanceId`、模型和位置。`layoutAction:"move"` 对该实例提交绝对 `placement:{x,z,yaw}`，其中 `yaw` 是 Y 轴旋转角度。`"replace"` 对同一实例传入真实目录 `modelReference`。`"undo"` 和 `"redo"` 通过布局历史回退或恢复一步，每步读回位置与模型。
+- 通过 `hmi_runtime_status` 核对 `scene3d.layoutEditing`、`layoutDirty`、`frameReady`、`loadedInstanceCount`。保存后正常退出，检查检查点可用，再用 `stateMode:"resume"` 核对新增模型。用 `stateMode:"fresh"` 启动时核对工程原有模型数量。布局保存在仿真数据中，工程 `.tui` 与 GLB 保留原内容。
 
 ## 前后证据与失败处理
 

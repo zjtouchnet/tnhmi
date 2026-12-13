@@ -4,7 +4,7 @@
 
 不安装设计器也能交付完整可编辑源工程。交付根目录保留 `.tnp`、pages 指定目录内全部 `.tui`/同名 `.lua`/公共脚本、devices 指定目录内设备 JSON、存在时的 `simulation.json`，以及实际引用的图片/SVG/其他资源。保持相对目录和引用稳定；不可把当前机器的源码目录、临时目录或盘符当作工程依赖。
 
-Windows 设计器内需要导出 ZIP 时，先读取 `hmi_project_check` 或 `hmi_workspace_inspect` 的当前 `workspaceRevision`，再调用 `hmi_project_transfer`，传 `operationId`、`scope:"project"` 和准确的 `expectedWorkspaceRevision`。工具从该已保存版本捕获源文件和项目资源，在本机生成 `project/` 为顶层的可编辑 ZIP。用成功回执的 `artifact.localPath` 交付实际文件，并列出 `bytes` 和 `sha256`。若用户还需要编译包，另调用 `hmi_project_build` 并分别核对输出。ZIP 导出只处理本地文件，部署与云端发布需要各自的流程和授权。
+Windows 设计器内需要导出 ZIP 时，先读取 `hmi_project_check` 或 `hmi_workspace_inspect` 的当前 `workspaceRevision`，再调用 `hmi_project_transfer`，传 `operationId`、`scope:"project"` 和准确的 `expectedWorkspaceRevision`。工具从该已保存版本捕获源文件、项目资源和编译器识别的项目内依赖文件，在本机生成 `project/` 为顶层的可编辑 ZIP。PDF、CAD 等按工程相对路径引用的资料保留原路径。用成功回执的 `artifact.localPath` 交付实际文件，并列出 `bytes` 和 `sha256`。若用户还需要编译包，另调用 `hmi_project_build` 并分别核对输出。ZIP 导出只处理本地文件，部署与云端发布需要各自的流程和授权。
 
 交付云端例子时使用同名的首页预览 PNG 和可编辑 ZIP。云端例子下载入口支持 ZIP 内唯一的 `project/` 目录，或唯一的与 ZIP 文件同名的目录。AI 导出的 ZIP 可以保留内部 `project/` 并改用用户指定的 ZIP 文件名。按云端例子下载入口复验时，重新打开下载目录的 `.tnp`，从这份副本构建并运行。
 

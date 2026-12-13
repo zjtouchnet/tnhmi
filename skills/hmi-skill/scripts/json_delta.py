@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply guarded scalar JSON changes to one native TN HMI project document."""
+"""Apply guarded scalar JSON changes or exact text edits to one TN HMI page script."""
 
 from __future__ import annotations
 
@@ -165,7 +165,7 @@ def _lookup(root: Any, components: tuple[str | int, ...]) -> tuple[Any, str | in
     raise DeltaError("the final path component must address an object key or array item")
 
 
-def _validated_changes(document: Any, changes: Any) -> list[dict[str, Any]]:
+def _validated_changes(document: Any, changes: Any, *, allow_page_references=False) -> list[dict[str, Any]]:
     if not isinstance(changes, list) or not changes:
         raise DeltaError("changes must be a non-empty JSON array")
     validated: list[dict[str, Any]] = []
@@ -177,18 +177,28 @@ def _validated_changes(document: Any, changes: Any) -> list[dict[str, Any]]:
         operation = change["op"]
         if type(operation) is not str or operation not in {"replace", "add"}:
             raise DeltaError(f"change {index} uses unsupported operation {operation!r}; delete is not supported")
-        components = _validate_path_components(change["pathComponents"])
+        # Only a project round can resolve both ends of this page reference.
+        if allow_page_references and operation == "replace" and change["pathComponents"] == ["homePageId"]:
+            components = ("homePageId",)
+        else:
+            components = _validate_path_components(change["pathComponents"])
         if any(_paths_overlap(components, prior) for prior in seen_paths):
             raise DeltaError(f"change {index} conflicts with another path in this change set")
         seen_paths.append(components)
 
         new_value = change["newValue"]
-        if not _is_scalar(new_value):
+        order = allow_page_references and components == ("settings", "pageOrder")
+        if order:
+            values = (change["oldValue"], new_value) if operation == "replace" else (new_value,)
+            if not all(isinstance(value, list) and all(isinstance(item, str) for item in value)
+                       for value in values):
+                raise DeltaError("settings.pageOrder requires arrays of relative .tui paths")
+        elif not _is_scalar(new_value):
             raise DeltaError(f"change {index} newValue must be a finite JSON scalar; subtree replacement is not allowed")
 
         parent, leaf, exists, current = _lookup(document, components)
         if operation == "replace":
-            if isinstance(change["oldValue"], (dict, list)) or not _is_scalar(change["oldValue"]):
+            if not order and not _is_scalar(change["oldValue"]):
                 raise DeltaError(f"change {index} oldValue must be a JSON scalar")
             if not exists:
                 raise DeltaError(f"change {index} replace target does not exist")
@@ -243,12 +253,48 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _edit_lua(raw: bytes, changes: Any) -> bytes:
+    if not isinstance(changes, list) or not changes:
+        raise DeltaError("Lua changes must be a non-empty array")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise DeltaError("page script must be UTF-8") from error
+    eols = set(re.findall(r"\r\n|\r|\n", text))
+    if len(eols) > 1 or "\x00" in text:
+        raise DeltaError("page script has mixed line endings or binary content")
+    eol = next(iter(eols), "\n")
+    edits = []
+    for change in changes:
+        if (not isinstance(change, dict) or set(change) != {"op", "oldText", "newText"}
+                or change["op"] != "replaceText"
+                or any(not isinstance(change[key], str) or "\x00" in change[key]
+                       for key in ("oldText", "newText"))):
+            raise DeltaError("Lua requires replaceText with oldText and newText strings")
+        old, new = (re.sub(r"\r\n|\r|\n", eol, change[key]) for key in ("oldText", "newText"))
+        start = text.find(old)
+        if not old.strip() or start < 0 or text.find(old, start + 1) >= 0:
+            raise DeltaError("oldText must identify exactly one nonempty fragment in the original Lua")
+        edits.append((start, start + len(old), new))
+    # Every anchor is relative to the same read. Never re-match generated code.
+    boundary = len(text)
+    for start, end, new in sorted(edits, reverse=True):
+        if end > boundary:
+            raise DeltaError("Lua changes overlap")
+        text = text[:start] + new + text[end:]
+        boundary = start
+    return text.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
+
+
 def apply_delta(target_argument: Path, expected_sha256: str, changes: Any) -> dict[str, Any]:
     if re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256) is None:
         raise DeltaError("--expected-sha256 must be exactly 64 hexadecimal characters")
     target = _resolve_existing_file(target_argument, "target document")
-    if target.suffix.casefold() not in NATIVE_SUFFIXES:
-        raise DeltaError("target must be one native .tnp, .tui, or .json document")
+    lua = target.suffix.casefold() == ".lua"
+    if lua:
+        _resolve_existing_file(target.with_suffix(".tui"), "paired page")
+    elif target.suffix.casefold() not in NATIVE_SUFFIXES:
+        raise DeltaError("target must be one native .tnp, .tui, .json or paired .lua document")
 
     try:
         original_bytes = target.read_bytes()
@@ -258,17 +304,18 @@ def apply_delta(target_argument: Path, expected_sha256: str, changes: Any) -> di
     if before_hash.casefold() != expected_sha256.casefold():
         raise DeltaError("target SHA-256 changed since it was read; no file was written")
 
-    document, original_text, has_bom = _load_json_bytes(original_bytes, "target document")
-    if not isinstance(document, (dict, list)):
-        raise DeltaError("target JSON root must be an object or array")
-    validated = _validated_changes(document, changes)
-    updated = copy.deepcopy(document)
-
-    for change in validated:
-        parent, leaf = _resolve_parent(updated, change["pathComponents"])
-        parent[leaf] = change["newValue"]
-
-    output_bytes = _serialize(updated, original_text, has_bom)
+    if lua:
+        output_bytes = _edit_lua(original_bytes, changes)
+    else:
+        document, original_text, has_bom = _load_json_bytes(original_bytes, "target document")
+        if not isinstance(document, (dict, list)):
+            raise DeltaError("target JSON root must be an object or array")
+        validated = _validated_changes(document, changes)
+        updated = copy.deepcopy(document)
+        for change in validated:
+            parent, leaf = _resolve_parent(updated, change["pathComponents"])
+            parent[leaf] = change["newValue"]
+        output_bytes = _serialize(updated, original_text, has_bom)
     temp_path: Path | None = None
     try:
         fd, temp_name = tempfile.mkstemp(
@@ -299,7 +346,7 @@ def apply_delta(target_argument: Path, expected_sha256: str, changes: Any) -> di
     return {
         "success": True,
         "target": str(target),
-        "changesApplied": len(validated),
+        "changesApplied": len(changes),
         "sha256Before": before_hash,
         "sha256After": hashlib.sha256(output_bytes).hexdigest(),
     }
@@ -317,10 +364,10 @@ def _load_changes_file(path_argument: Path) -> list[dict[str, Any]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", type=Path, help="one already-read .tnp, .tui, or .json document")
+    parser.add_argument("target", type=Path, help="one already-read .tnp, .tui, .json or paired .lua document")
     parser.add_argument("--expected-sha256", required=True, help="SHA-256 observed when the target was read")
     parser.add_argument("--changes-file", required=True, type=Path,
-                        help="external JSON file containing typed scalar changes")
+                        help="external JSON file containing scalar changes or Lua replaceText edits")
     args = parser.parse_args(argv)
     try:
         target = _resolve_existing_file(args.target, "target document")

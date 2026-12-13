@@ -23,7 +23,9 @@ TouchNet（ICE）中心 MES 用户属于独立的账号、角色和认证体系�
 }
 ```
 
-数值权限 `rightLevel` 为 0–9；role ID 唯一，userName 不区分大小写唯一。带 `roleId` 的用户/权限必须引用存在角色且 rightLevel 与角色一致。权限 ID 唯一；`targetKind` 为 `page/control`，必须有 pageId，control 类型还必须有 controlId。
+数值权限 `rightLevel` 为 0–9 的整数。`roleId` 和 `permissionId` 分别区分大小写且唯一，`userName` 不区分大小写唯一。带 `roleId` 的用户和权限必须引用存在的角色且 `rightLevel` 与角色一致。每个用户都需要布尔值 `deliveryRequired`。保留设计器已有的内置账号声明，新用户不得复制 `initialAccountPreset`。`targetKind` 取 `page` 或 `control`，必须有 `pageId`，控件权限还要有 `controlId`。
+
+独立编辑文件后，在技能目录执行 `python scripts/hmi.py check <工程目录>`。先按 `security.users[i]`、`security.roles[i]`、`security.permissions[i]` 定位声明错误。页面或控件不存在、实际权限与声明不一致会另列为警告。按用户要求核对对应 `.tui`，不能为消除警告自动降低权限。检查只读取工程文件，不验证运行端账号或中心会话。
 
 **同步工程字段**。页面权限设在 `.tui` 根级 `rightLevel`，控件权限设在 `widgets[].props.rightLevel`。`security.permissions` 中的权限声明需要与工程实际字段分别保存。生成上述手动启动权限时，将 `manual` 页的 `start` 控件 `props.rightLevel` 设为 3。用户要求整个页面受限时，同时设置该页根级 `rightLevel`。引用 pageId 使用真实 uiCode，controlId 使用实际控件 ID。
 

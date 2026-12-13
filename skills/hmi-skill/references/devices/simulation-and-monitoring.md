@@ -2,13 +2,17 @@
 
 ## 设计器工具配置量程
 
-设计器内新增本地 PLC 标量仿真点，在一次 `hmi_local_plc_apply` 的 `points` 中传齐地址、类型和各自的 `simulationRange`。连接工具会批量解析地址并保存，原生 `device.point.create` 也接受同一量程字段。已有点位按实际保存的 `pointId` 更新，可在同一个 `hmi_change_apply.changes` 传多个变更。
+设计器内新增本地 PLC 标量仿真点，在一次 `hmi_local_plc_apply` 的 `points` 中传齐地址、类型和各自的 `simulationRange`。原生本地点 `device.point.create` 也接受同一量程字段。外部设备先保存点位，再按回执中的真实 `deviceId` 和 `pointId` 配置。多条量程可放在同一个 `hmi_change_apply.changes` 中。
 
 ```json
 {"kind":"simulation.range.configure","pointId":"37","simulationRange":{"min":"0","max":"2500","defaultValue":"600"}}
 ```
 
-`37` 仅作示例，实际值来自上次提交的 `tempRefMap[tempRef].pointId` 或已保存点表。宿主从点位取得段、地址、类型和长度。三个值传十进制字符串，默认值必须在量程内。BOOL 只接受 0/1，整数受真实位宽和符号限制，模拟器的整数上界为有符号 64 位最大值。浮点可传 `floatSize`（0–6，默认 3）。新记录为 `static`，已有记录保留原更新模式和周期。
+```json
+{"kind":"simulation.range.configure","deviceId":"1001","pointId":"1002","simulationRange":{"min":"0","max":"3000","defaultValue":"0"}}
+```
+
+两个例子的 ID 均来自保存回执 `tempRefMap` 或点表。宿主按已保存标量取段、协议偏移、类型、位偏移和长度。仿真配置只写 `simulation.json`，原设备点位和页面绑定沿用。三个量程值传十进制字符串，默认值必须在范围内。BOOL 和单个位只接受 0/1，整数受真实位宽和符号限制，模拟器的整数上界为有符号 64 位最大值。浮点可传 `floatSize`（0–6，默认 3）。新记录为 `static`，已有记录保留更新模式和周期。
 
 例如用 UINT16 保存溶解氧的百分之一 mg/L 时，正常值 6.00 对应 `600`，演示最大值 25.00 对应 `2500`。模拟超限和恢复用到的数值都应落在量程内。布尔告警状态可用 0–1。组合高低字的寄存器负责存储原始字，按字的完整取值范围配置，组合后的工程值由 Lua 校验。通过一次提交回执确认保存，再在运行端检查实际的正常、超限和恢复读回。
 
@@ -86,13 +90,17 @@ simType 是 `integer`、`float` 或 `string`，与数据类型兼容。String �
 
 仿真配置证明的是地址数据可以由仿真提供，不证明目标 PLC 在线。保存 simulation.json 后仍需在设计器/运行器的对应仿真执行环境验收；不要自动启动真实设备或网络扫描。为外部设备示例保持禁用时，仿真与其真实启用状态要分别说明。
 
+用 `stateMode:"fresh"` 检查本地保持区 `RW`、`RW_Bit` 的工程初值。验证保持性时，通过实际控件写入，再调用 `hmi_stop_project` 确认正常退出且 `dataCheckpoint.available` 为 `true`。用 `stateMode:"resume"` 恢复并读回原操作值。本次仿真的保持数据随检查点保存。文件缺失、哈希变化或检查点格式过旧时，报告恢复错误并保留现有数据。只有明确要按工程初值重新开始时才用 `fresh`。
+
+本地 `BOOL` 点的运行时断言使用布尔 `true` 或 `false`。设置仿真初值和量程时仍使用字符串 `"0"`、`"1"`。
+
 采集信息窗口显示缓存地址、实时值、错误状态和仿真标志；其“仅显示仿真”筛选、刷新动作、当前选中行是操作状态，不是当前 SourceDeviceStorage 支持的工程配置字段。不要往设备 JSON 发明 monitor/search/filter/status 为永久配置。
 
 设备发现扫描范围、网卡、端口探测以及身份置信度是在线发现流程。最终添加设备后应保存 drivers-and-connections 所列连接/型号/属性；扫描是否成功不能由静态技能包证明。离线用户已经提供设备信息时可直接完成相同配置，不要求调用发现功能。
 
 ## 修改和移除
 
-按 deviceId/segment/address/bitStart/length 找记录并更新，保持 JSON 其他记录。移除一条仿真仅删除该 simulations 元素，不删除点位本身。旧验证器对 deviceId/segment/address 三元组重复判定较严格，因此不要默认同基础地址多个位域能通过全部历史路径；需要这种配置时交当前原生校验确认。
+按 `deviceId`、`segment`、`address`、`bitStart`、`length` 查找仿真记录并更新，保留该记录的其他属性以及其他记录。`bitStart:-1` 表示整字或独立地址。同一寄存器的位域逐条按实际 `pointId` 配置。设计器「采集仿真」用位起点（Bit Start）区分各行，手工应用后继续按上述字段读回，然后启动全新仿真分别验证各位控件。单独移除仿真记录时，点位仍保留。
 
 ## 源码依据
 

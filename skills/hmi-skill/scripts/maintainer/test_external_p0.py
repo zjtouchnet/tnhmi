@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,33 @@ import hmi
 
 
 class ExternalP0Test(unittest.TestCase):
+    def test_manifest_selection_never_prefers_project_tnp_in_a_shared_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "workspace"
+            shutil.copytree(SKILL / "assets/starter", root)
+            entry, other = root / "project.tnp", root / "Other.TnP"
+            def cli(command, target, *extra):
+                process = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(SKILL / "scripts/hmi.py"),
+                                          command, str(target), *map(str, extra)], cwd=root / "pages",
+                                         capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(process.stderr, "")
+                return json.loads(process.stdout)
+            initial = cli("inspect", "..")
+            self.assertTrue(initial["success"])
+            other.write_bytes(entry.read_bytes())
+            for command in ("inspect", "check", "verify"):
+                # A nonexistent executable makes even an unexpected fall-through offline.
+                extra = ("--designer", root / "missing.exe", "--output", root / "unused") if command == "verify" else ()
+                result = cli(command, "..", *extra)
+                self.assertFalse(result["success"])
+                self.assertIn("exactly one .tnp", result["error"])
+            self.assertEqual(cli("inspect", entry)["manifest"], initial["manifest"])
+            self.assertTrue(cli("check", other)["success"])
+            self.assertNotEqual(cli("inspect", other)["manifest"]["projectKey"], initial["manifest"]["projectKey"])
+            entry.unlink()
+            self.assertEqual(cli("inspect", "..")["manifest"]["path"], other.name)
+            self.assertTrue(cli("check", "..")["success"])
+
     def test_function_key_file_mode_warns_without_mutating_and_respects_trigger(self):
         props = {"functionKey": {"actionType": "executeScript",
                  "executeScript": {"functionName": "increase_total"}},

@@ -19,6 +19,8 @@ from urllib.parse import unquote, urlsplit
 
 
 SKILL = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SKILL / "scripts"))
+from maintainer.package import consumer_files
 
 
 def digest(path):
@@ -217,10 +219,8 @@ def package_checks(skill, skip_hashes):
         if not isinstance(expected, dict) or not expected:
             errors.append("Missing nonempty catalogs/package.json filesSha256")
             expected = {}
-        actual = {p.relative_to(skill).as_posix() for p in skill.rglob("*")
-                  if p.is_file() and p != manifest_file and "__pycache__" not in p.parts
-                  and not p.is_relative_to(skill / "catalogs/pictures")
-                  and not p.is_relative_to(skill / "assets/picture-previews")}
+        actual = {p.relative_to(skill).as_posix() for p in consumer_files(skill)
+                  if p != manifest_file}
         for relative, wanted in expected.items():
             file = (skill / relative).resolve()
             if not file.is_relative_to(skill) or not file.is_file():
@@ -232,9 +232,23 @@ def package_checks(skill, skip_hashes):
     return results
 
 
+def standalone_environment(workspace):
+    # Python -I still inherits application paths and the caller's profile.
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("TN_HMI_", "DSH_"))}
+    home = workspace / "empty-profile"
+    home.mkdir()
+    env.update(PYTHONDONTWRITEBYTECODE="1", USERPROFILE=str(home), HOME=str(home))
+    for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        folder = home / key.lower()
+        folder.mkdir()
+        env[key] = str(folder)
+    return env
+
+
 def exercise(skill, workspace):
     script = skill / "scripts/hmi.py"
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env = standalone_environment(workspace)
     # Execute from a directory with no source repository. -I also excludes
     # PYTHONPATH/user site packages; only the copied skill is used.
     def run(*args):
@@ -446,19 +460,15 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     workspace = Path(tempfile.mkdtemp(prefix="tn-hmi-skill-standalone-"))
     copied = workspace / "hmi-skill"
-    def consumer_ignore(directory, names):
-        ignored = {name for name in names if name == "__pycache__" or name.endswith(".pyc")}
-        if Path(directory).resolve() == (SKILL / "catalogs").resolve():
-            ignored.add("pictures")
-        if Path(directory).resolve() == (SKILL / "assets").resolve():
-            ignored.add("picture-previews")
-        return ignored
     report = {"level": "isolated-offline-package", "nativeValidationExecuted": False,
               "networkUsed": False, "fullMaintainerPreviewCacheIncluded": False, "python": sys.version.split()[0],
               "workspace": str(workspace), "copiedSkill": str(copied),
               "workspaceKeepRequested": args.keep_workspace, "checks": []}
     try:
-        shutil.copytree(SKILL, copied, ignore=consumer_ignore)
+        for source in consumer_files(SKILL):
+            target = copied / source.relative_to(SKILL)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
         report["checks"] += package_checks(copied, args.skip_hashes)
         report["checks"] += exercise(copied, workspace)
     except Exception as error:

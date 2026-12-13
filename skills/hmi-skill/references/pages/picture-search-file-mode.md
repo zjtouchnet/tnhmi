@@ -2,6 +2,31 @@
 
 ## 外部文件模式：静态 C++ 工具
 
+### 接手已有工程
+
+先运行工程检查。短名前的 `@` 不指定图库，保留工程中的原写法。优先核对工程 `resources/hmi_picture_custom.db`，再查实际安装的系统库和用户库。文件检查的 `pictureReferenceCounts` 汇总来源，`pictureReferencesPortable` 表示引用是否都能由工程随附库或目标机的同版系统库提供。
+
+- `userOnly` 表示当前机器可用，移交前需让设计器保存并随工程携带资源库。在没有源机器用户库的环境中复查，并重开页面确认显示。不要复制整个用户库或把绝对路径写进页面。
+- `missing` 和 `conflict` 分别表示缺图、系统库与用户库同名异图。`caseMismatch` 表示文件名大小写不符合打包要求。按错误给出的页面和属性修正，保留图库登记的原始拼写。未安装图库时，`unverified` 表示仍需核对，不可声称已通过。对自定义图表，使用实际命中的库与去掉 `@` 的短名核验数据声明。
+
+### 查找新素材
+
+遇到 `not-found` 且有 `broaderQuery` 时，可沿用原筛选参数，把 `query` 换成建议的主体词再查一次。第二次的结果只说明找到了相近主体。逐项复核原需求里的外观和用途，未证实的条件留在待确认项。例如“有刻度的玻璃转子流量计”可按“转子流量计”查找，再确认介质、刻度和材质。按钮和旋钮要对照实际状态帧，名称与画面冲突时以画面核实外观，按工程点表核实动作。
+
+先按设备或图形主体查找。可以保留颜色、方向和档数，例如“蓝色指示灯”“卧式储罐”。查询结果中的 `needs-review` 表示要复核外观。颜色、方向或状态数没有证据时不要自动换成其他款式。没有精确结果时，将设备主体和业务用途分别查找，保留未确认的条件。液位容器和液位计分别对应容器和仪表，数值显示优先使用原生 LCD。
+
+第三方工具可以通过环境变量 `TN_HMI_DESIGNER_PATH` 指向本地设计器，或分别指定 `TN_HMI_PICTURE_QUERY_PATH` 和 `TN_HMI_PICTURE_DATABASE`。需要多种素材且上下文有限时，可以运行 `python scripts/picture_lookup.py batch --requests - --brief --output <工程外的新文件.json>`，标准输入使用 UTF-8，例如
+
+```json
+{"requests":[{"id":"selector","query":"四档钥匙选择开关","stateCount":4,"kind":"picture"},{"id":"graph","query":"产量柱状图","limit":2}]}
+```
+
+标准输出仅用于挑选。按请求 ID 从输出文件读取选中的完整 `preset`。整批预设过大时脚本按请求拆分，保留每组全部帧。只有 `--brief` 时，候选带 `stateGroupId` 就把它和 `shortFileName` 一起交给 `batch` 精确重取。若有多个 `stateGroupChoices`，先核对所选组，单用 `show` 可能返回另一组。无分组歧义的短名可以直接用 `show`。
+
+同一页可在 `picture_lookup.py batch` 后指定 `--requests requests.json --brief --output picks.json --preview-dir previews`。输出文件和预览目录均须是技能目录之外的新路径。只查元数据时省略 `--preview-dir`。显式预览时，每项用 `pageChoice` 或首个候选的命中帧，重复帧共用同一张 PNG。查看 `previewImages`，按请求 ID 从完整结果取预设。预览优先使用设计器，缺少时尝试独立预览器，需复核文字和单位。分批重试时不合并各批次的系列建议。参见[同一页的设备选图](picture-search-fast-path.md#同一页的设备选图)。
+
+也可单独传 `{"usageCategories":true}` 浏览用途，或传 `{"directoryQuery":"仪表"}` 查实际目录。按关键词继续检索时保留用途、目录和状态数筛选条件。精确重取时不传仅供关键词使用的 `usageCategory` 和 `stateCount`。要绑定数据时，按[实际 SVG 声明](picture-data-binding.md#直接编辑工程文件)查询选中图的原始短名。
+
 默认调用 `resources/tools/hmi_picture_query.exe`，与 `resources/hmi-skill` 同级。**search、show、batch一次返回完整typed preset、注册参数和整组状态，不再调用Python读取preset。**查询不依赖Python、Qt DLL、VC运行库或模型服务；已有安装目录的查看器仅用于按需导出PNG。
 
 技能与随包目录不包含预生成的图库单图、缩略图或合页，索引不提供本地图库PNG路径。先查数据库，再只导出选中的原短文件名；`assets/examples`中的案例效果图继续保留，仅用于学习界面布局和配色，不充当图库资源或搜索结果。独立复制技能时仍可编辑工程；图库查询需要实际数据库与C++工具，预览另需安装包已有查看器，缺少时明确报告，不静默转用Python或编造图像。
@@ -27,7 +52,8 @@ $picTool = Join-Path (Split-Path $env:TN_HMI_DESIGNER_PATH) 'AI/resources/tools/
 - 用途检索只匹配bs_file的独立AI字段：ai_name、ai_subject、ai_aliases、ai_features、ai_main_color、ai_style、ai_description、ai_review_status；主体和外观条件优先，说明作为低权重细节。不要靠文件名推断含义，也不搜索旧search_info JSON。可直接描述“我要一台带支架的离心泵图片”，不用手工拆成空格关键词。缺少特征说明不能证明“没有该特征”。
 - 先匹配各状态外观，再按原有family合并候选，不让五态泵占五个名额；整组状态始终返回。moreCandidates=true表示还有其它匹配，可收敛用途/分类，不枚举全库。
 - 精确短名只证明资源存在，不证明它符合用途。若用途检索未命中，不能拿文档中的示例文件名反向认定设备种类；先看 ai_subject/ai_features 和 reviewRequired。描述写明“具体类型待核实”的图不能被宣称为已确认的离心泵或其它具体设备。保留原未命中结果，不修改图库含义或放宽用户硬条件来制造通过；泛化示意需求可如实标注“泵示意/类型待核实”，并把资源完整性与主体匹配分别验收。
-- 仅泛称开关/管道控件时返回status=native-control和widgetTypes，继续查原生控件schema，不能把空items当错误：开关用switch-gauge；管道用pipe，禁止创建pipeh/pipev。明确图片、外观颜色、档位等需求及旧图片精确查询不被此路由替换。
+- 普通开关和管道可能返回 `status=native-control` 和 `widgetTypes`，空 `items` 表示应继续查控件属性。普通开关用 `switch-gauge`。
+- 管道优先使用原生 `pipe`，包括静态管网和带流动效果的管段。默认使用 `kind:"any"`。用 `recommendedProperties` 选择直管、弯头、三通或四通，再按 [管网规则](pipes.md) 校准方向、外框和端点。弯头的默认方向仅是起点。禁止新建 `pipeh`、`pipev`。只有明确要图片时才指定 `kind:"picture"`，历史文件名按原引用精确查询。管道泵、三通阀等仍按设备查找。
 - 在 any 且未限定目录时，“液位容器”或“tank liquid level”可返回 component.container 的原生控件配置。找静态罐图时使用 picture 和罐体主体词。
 
 查询数量上限不是性能保证。新界面先查少数实际用途，每项默认1个候选；未命中表示这个检索词没有结果，不等于工具故障。可针对同一用途补一个准确英文关键词或已知分类，不扩散成十几个近义词反复搜索。已有完整preset直接复用；没有合适专用图时说明缺口，使用语义正确的原生控件，不用泵等无关素材代替充电桩。`success:false/error:interrupted` 是本次查询被中断，不能读取缺失的results当成功；先减少本次批次/候选或改用已知原名精确查询，不增加超时、不绕过边界。工具确实不可用与正常not-found分别报告。
@@ -54,15 +80,35 @@ $item = $result.results[0].items[0]
 
 无需保存时省略cachePath和WriteAllText两行。需要复用时，先在当前工程已有`.tn-ai`目录按UTF-8保存本次原始JSON，再解析同一个$json；不要先show显示结果、随后为了保存又执行第二次show。不另存到宿主TEMP或技能目录；读取时兼容是否带BOM。解析错误先保留原始输出并区分编码、混入stderr、工具失败，不因JSON未解析就重复扩大图库搜索。原短文件名、typed preset及全部状态仍原样保留。
 
+### 同一帧属于多个状态组
+
+下面演示只有原短名时如何选择两态组。沿用上面的 `$picTool` 和 UTF-8 设置。已有候选时直接取其短名和选中的组 ID，跳过 `show`。完整结果的组 ID 在 `stateGroup.groupId`，简表在 `stateGroupId`。同一帧在不同组中的值可能不同，按组内实际值核对。
+
+```powershell
+$name = 'start_button_wide_flat_outline_state_2.svg'
+$first = & $picTool show $name | ConvertFrom-Json
+if (-not $first.success -or $first.results[0].status -ne 'matched') { throw '原图未命中' }
+$choices = @($first.results[0].items[0].stateGroupChoices | Where-Object { $_.stateCount -eq 2 })
+if ($choices.Count -ne 1) { throw '请先核实所需的状态组' }
+$request = @{shortFileName=$name; stateGroupId=$choices[0].stateGroupId}
+$result = @{requests=@($request)} | ConvertTo-Json -Compress -Depth 4 | & $picTool batch --requests - | ConvertFrom-Json
+if (-not $result.success -or $result.results[0].status -ne 'matched') { throw '状态组未命中' }
+$item = $result.results[0].items[0]
+if ($item.stateGroup.groupId -cne $request.stateGroupId -or $item.preset.imageStates.Count -ne 2) { throw '状态组不一致' }
+$item.preset.imageStates | Where-Object { $_.imageSource -ceq $name } | Select-Object value,imageSource
+```
+
+本例输出用于核对该帧的值，放置时保留完整的 `$item.preset`。指定组未命中时保留为待确认项，不去掉组 ID 重试。
+
 ## 返回键与直接应用
 
-三个查询命令都使用 `results[].items[]`，没有第二次show/preset查询：
+C++ 工具的三个查询命令都使用 `results[].items[]`。已取得选中组的完整预设时直接复用。Python 转发脚本的完整输出按命令区分，`batch` 返回整批，`search` 返回单项结果行，`show` 直接返回图片对象。
 
 | 字段 | 用途 |
 | --- | --- |
 | shortFileName | 命中的原始短文件名，精确查询非默认状态时仍保留该状态原名 |
 | picture | 资源的原始family名，通常为默认状态文件，不是AI改名 |
-| matchedSource / matchedState | 命中的具体状态文件与原状态值；MCP的matchedState为包含value/imageSource的原状态对象，CLI为原状态值。preset仍保留整组和原默认值 |
+| matchedSource / matchedState | CLI 关键词检索命中的具体状态文件与原状态值。精确短名查询没有这两个字段，多态图在所选组的 `preset.imageStates` 中按 `imageSource == shortFileName` 找对应 `value`，保留原类型。MCP 的 matchedState 为原状态对象 |
 | matchReasons / aiReviewStatus | 实际命中的主体/特征和外观核实状态；needs-confirmation不能当作已核实的工艺含义 |
 | recommendedWidgetType | picture/button/container等实际控件类型 |
 | preset | 完整合并到控件props的原生配置，不包含控件ID、几何、动作或绑定 |
@@ -71,7 +117,7 @@ $item = $result.results[0].items[0]
 | parameters | 参数名、注册类型、原始默认值及完整枚举/范围信息 |
 | preferredSize | 参考插入尺寸，实际几何仍写控件顶层 |
 | presetComplete / presetReadRequired | 正常图片结果分别true/false，不需再次检索 |
-| presetSource | hmi_picture.resource_metadata；未包装单图使用原生单图回退规则 |
+| presetSource | 登记状态组为 `hmi_picture.registered_state_group`，其他资源为 `hmi_picture.resource_metadata`，未包装单图使用原生单图回退规则 |
 | previewArguments | 本工具导出选中原名PNG的参数，替换绝对输出路径占位符 |
 
 matched表示找到完整登记配置，不证明外观符合意图或编号等于PLC状态；reviewRequired=true时核对用途/必要预览。not-found不得编造资源名。状态文件缺失、值重复、损坏/超大头信息或参数非法时返回success=false/error、退出码1，不能把半组配置当成功。已有工程引用不要因搜索未命中就擅自删除或改名。
@@ -98,7 +144,7 @@ matched表示找到完整登记配置，不证明外观符合意图或编号等�
 
 容器外层phase是数字、showTop/showAccessories是布尔；value/wallThickness按原生规则从0..1转换为百分数。内层pic_options仍保留注册字符串，不机械全部改为数字/布尔。两态图片保留原生hoverDarken=true。状态号/颜色不证明运行、停止、故障含义；formalStateBindingAllowed也不表示已确认PLC语义。
 
-没有状态登记的普通用户图片只返回原生单图preset和单图状态说明，不按文件名后缀猜多态组。AI用途排序只读bs_file的8个ai_*字段；显示名和用途分别读picture_display_name及换行分隔的picture_usages，不再解析旧search_info。普通名称搜索和界面交互保持原有行为。技能不复制图库内容索引，匹配规则和数据均以当前 C++ 工具及实际库为准。用户明确要求初始显示命中外观时，只采用matchedState对应的value，保留整组imageStates；不要据此猜PLC地址或运行/故障定义。
+没有状态登记的普通用户图片只返回原生单图preset和单图状态说明，不按文件名后缀猜多态组。AI用途排序只读bs_file的8个ai_*字段；显示名和用途分别读picture_display_name及换行分隔的picture_usages，不再解析旧search_info。普通名称搜索和界面交互保持原有行为。技能不复制图库内容索引，匹配规则和数据均以当前 C++ 工具及实际库为准。用户明确要求多态图片初始显示命中外观时，用所选组中核实过的帧值设置初值，保留整组 imageStates。不要据此猜 PLC 地址或运行、故障定义。
 
 ## 只导出本次需要看的PNG
 
@@ -106,7 +152,11 @@ matched表示找到完整登记配置，不证明外观符合意图或编号等�
 & $picTool preview '000_centrifugal_pump_4.svg' --output '<工程内已有目录的绝对路径>/pump-state4.png' --width 256 --height 192
 ```
 
-preview只调用安装包已有common_picture_viewer.exe的命令行导图入口。可传`--viewer <已有查看器.exe>`；图库路径经子进程专属环境传递，不改系统环境，不打开设计器窗口或加载工程服务。32..2048像素，默认256×192，成功导出单张PNG后退出。目录须存在，已有PNG拒绝覆盖，output返回可直接读图的绝对路径。缺查看器不影响查询/完整preset读取，不新增DLL、插件或渲染库。
+默认预览使用安装目录的 `common_picture_viewer.exe`。旧查看器读取资源失败（退出码 3）且还没有创建输出时，工具会用同目录 `hmi_designer.exe` 的离屏导图入口重试一次，继续使用同一个数据库和原始短名。显式指定 `--viewer` 时只用指定程序。可请求 32..2048 像素的 PNG，默认 256×192。设计器回退按原比例适配，长边最多 1024 像素，以回执中的实际宽高为准。使用已有目录下新的绝对路径，已有文件不会覆盖。预览失败不代表可以替换旧工程的图片引用。
+
+批量检索先用 `--brief` 查看 `assetHints`、`reviewRequired` 和 `stateGroupChoices`。这些是选型提示，不写入工程，不把默认配色或量程当作 PLC 定义。需要放置时读取完整 preset。同一帧存在多个组时，使用选中的 `stateGroupId` 和 `shortFileName` 在 batch 中精确复查。旧版工具没有这些提示时，继续核对原生预设与实际 SVG。
+
+对动态素材，核对 `assetHints.renderChecked`、`noPixelChange`、`invalidJsonDefault` 及 `sameFrameAppearance`。未验证的参数、数据契约或无法区分的帧不能直接承诺可用。若存在 `requiresColorChange`，说明需要另行改色并预览各状态。字段含义见[快速查图](picture-search-fast-path.md)。
 
 搜索只查有界元数据；完整preset仅按候选原名读各状态的12字节前缀和最多64 KiB登记JSON，不读/解压图像载荷、不导出全库、不修改数据库。整批共用只读SQLite快照和状态头缓存，最多5秒；完整JSON最多256 KiB，超限报错并提示减少候选/批次，**不截断状态或配置**。metadataHeaderReads/blobReads统计头信息读取，imagePayloadReads=0区分其与图像解压。
 

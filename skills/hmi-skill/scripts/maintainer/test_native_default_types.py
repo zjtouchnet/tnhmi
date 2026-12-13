@@ -77,6 +77,23 @@ class NativeDefaultTypesTest(unittest.TestCase):
         self.assertEqual(numeric["type"], "number")
         self.assertIn("doubleProp", numeric["typeEvidence"])
 
+    def test_container_phase_accepts_fractional_presets_without_widening_other_fields(self):
+        controls = SCRIPT.parents[2] / "catalogs/controls"
+        native = REFRESH.load(controls / "authoritative/container.json")
+        phase = field_map(native)[("props", "phase")]
+        packaged = REFRESH.load(controls / "fields/container.json")["fields"]
+        self.assertEqual(phase, next(f for f in packaged if f["pathComponents"] == ["props", "phase"]))
+        self.assertEqual((phase["type"], phase["default"], phase["qtType"]), ("number", 0, "qlonglong"))
+        self.assertEqual(field_map(dict(native, requestedType="other"))[("props", "phase")]["type"], "integer")
+
+        spec = importlib.util.spec_from_file_location("phase_hmi", SCRIPT.parents[1] / "hmi.py")
+        hmi = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hmi)
+        for value in (0, 0.0, 0.25, 1.0):
+            self.assertTrue(hmi.matches_catalog_type(value, phase["type"]))
+        for invalid in (False, "0.25", None, float("inf")):
+            self.assertFalse(hmi.matches_catalog_type(invalid, phase["type"]))
+
     def test_older_snapshots_keep_lexical_fallback(self):
         fields = field_map({
             "requestedType": "legacy",

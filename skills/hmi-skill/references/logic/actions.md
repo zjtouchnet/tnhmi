@@ -70,6 +70,8 @@
 | HTTP/远端数据库 | `remote.http.call`、`remote.database.*`，详见 [外部接口](external-services.md) |
 | 其他系统操作 | [系统动作目录与参数](system-and-hmi.md#系统动作) |
 
+主页面跳转或打开用户窗口时，先读调用页和目标页的实际 CID。`arguments[].value` 在调用页取值，`targetControlId/targetProperty` 写入目标页对应控件。以 `inputName` 传入命名值，目标页初始化可用 `ui:getDialogVar(name)` 读取。模态窗需要回传时，在 `window.open` 设置 `waitForClose:true`，由 `window.close.results` 提供 `name/value`，用打开侧的 `resultMapping[].output` 对应名称，并绑定调用页真实控件及属性。点击后核对目标页的初始化、属性、关闭结果及调用页继续动作。
+
 配置工程按钮打开系统窗口时，调用 `hmi_capability_query {"actionIds":["window.open"]}`，从 `runtimeContracts.interactions.registry.systemInterfaces` 按名称选取 `id`。离线可查同一动作目录的 `systemInterfaces`。例如事件中心使用 `{"targetKind":"system","target":"system.event.center","openMode":"modal"}`，允许继续操作主画面时使用 `modeless`。保存后按实际 CID 读回 `interactions`，运行时点击该 CID 验证窗口的打开方式。
 
 按钮弹出整数输入并把结果写回同页输入框时，查询 `input.user`，使用 `inputType:"integer"`、`outputToControl:true`、`outputControl` 为目标输入框的已保存 CID。只写控件时设 `outputToAddress:false`。目标和按钮同时新建时，先保存两个控件，再从 `tempRefMap` 读出正式 CID，用 `widget.setProperties` 挂接交互。确认输入应更新目标，取消应保留原值。
@@ -78,13 +80,21 @@
 
 在获准的本机仿真中，给 `hmi_runtime_click` 或 `hmi_runtime_verify` 的 `click` 步骤提供 `calculatorKeys`，验证一个单独的 `calculator.open` 点击动作。使用 1–24 个真实按键，以 `enter` 或 `cancel` 结束。例如 `["6","+","7","enter"]` 确认 13，`["9","/","0","enter","cancel"]` 显示错误后退出。连续模式可用 `["6","+","7","enter","4","*","5","enter","cancel"]` 在同一弹窗确认两次。控件回显验收应指定同页明确且非敏感的目标。按键回执提供实际显示和窗口状态，再对照独立绑定的 LCD，或使用编辑框公开的长度及文本哈希核对写回。
 
+按键保存窗口截图时，定向查动作 `capture.screen`。使用 `cropWindow:true` 可只截当前运行窗口，`grayscale:true` 可生成灰度图，`rotation:true` 可顺时针旋转 90°。这三个字段都是布尔值。保存到本机使用 `destination:"local"`，在 `fileName` 指定 PNG 文件名，运行端写入其 `ScreenHardcopy` 目录。验收时在隔离仿真中点击已保存的按钮，检查实际 PNG 的内容、像素尺寸和颜色。
+
 工程按钮需要退出确认时，查询 `command.execute`，传 `{"commandId":"runtime.exit","confirmExit":true}`。分别验证点击「否」后原页面还能操作，以及点击「是」后本次运行关闭。Windows 上原生标题栏关闭和工程按钮各走自己的入口。
 
 `ui.confirm` 是一个真实步骤；放在设备写入前并配置失败停止，才能使取消阻止后续操作。文字中的“请确认”不会产生此行为。对现有工程做样式修改时保留这些步骤。
 
+组态按钮模拟按键时查询 `keyboard.send`，指定实际编辑框 CID 为 `target`。普通 `edit` 输入文字或编号时显式设置 `dataFormat:"string"`。原生默认 UINT16 会校验字符，`contentType:"text"` 只表示普通内容。用 `key:"text"` 传实际字符，用 `clear`、`left`、`backspace` 或 `enter` 传控制键。多行用 `mult_edit`，换行使用 `lineFeed`。在仿真中按已保存的源按钮，核对目标内容；只读目标要验证原值保持以及进入错误分支。
+
+配置长操作提示时定向查 `ui.loading`。同一操作的 `show`、`update`、`close` 使用同一个 `loadingId`。在 `show` 设置进度模式、是否可取消、是否模态和超时，`update` 刷新文案或 `progress` 完成条件。例如 `progress` 使用 `{source: <valueSource>, condition: {type: ">=", value: "100"}}` 的结构。用真实点位或控件属性做来源。任务成功和失败都应关闭提示，超时可用于流程异常时回收。验收时实际显示、更新并关闭提示，再用相同 ID 开启下一次，确认上一轮的超时不会影响新提示。
+
 `parameters` 内嵌字典/数组保留 JSON 类型；不要将 `valueSource`、`resultMapping`、`arguments`、表格数据整体编码为 JSON 字符串，除非该字段目录明确要求 string/json 文本。
 
 ## 记录 CSV 的真实结构
+
+图表导出定向查 `chart.export_csv`。`target` 取同页已保存的图表 CID，`destinationPath` 使用 valueSource。相对路径以运行端程序目录为基准。本机验证用独立输出目录，点击后读回实际 UTF-8 CSV，核对行数、类别文本及 `y`、`y2` 等数据列。图例名称来自 `chart.series`，CSV 表头使用实际行字段。中文、逗号及引号也应在解码后的字段中逐个匹配。
 
 `records.export_csv` 的 `headers` 是字符串数组；`rows` 是对象数组，每个对象的 `values` 是与列数一致的 valueSource 数组。`recordExportHeaders/recordExportRows` 是设计器参数编辑器类型，不是写入工程的新字段或 JSON 字符串。只读静态演示可以用常量来源；真实报警/历史字段必须先查其已发布 source ID，不凭列名猜系统变量。
 

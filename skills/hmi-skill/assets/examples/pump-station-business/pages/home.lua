@@ -1,6 +1,6 @@
 -- 循环泵站监控 · 页面脚本
 -- 约定：只访问本地 HMI（deviceId "0"），不进行真实 PLC 或网络读写。
--- 事件采用显式注册：ui:setClickEvent / ui:setValueChangeEvent 传全局函数名字符串。
+-- 普通开关和刷新按钮均显式注册 click，传全局函数名字符串。
 
 local DEVICE_ID = "0"
 
@@ -13,16 +13,16 @@ local function readUint16(address)
     return tonumber(raw)
 end
 
--- 刷新运行状态文本：ui:read 两个本地地址，ui:set 更新一个控件
+-- LW2 只能回读本地命令。设备是否运行须另接独立反馈点。
 function updateRunState()
     local runValue = readUint16("2")
     local pressureValue = readUint16("0")
 
-    local stateText = "已停止"
+    local stateText = "未知"
     if runValue == 1 then
-        stateText = "运行中"
-    elseif runValue == nil then
-        stateText = "未知"
+        stateText = "启动"
+    elseif runValue == 0 then
+        stateText = "停止"
     end
 
     local pressureText = "--"
@@ -30,7 +30,7 @@ function updateRunState()
         pressureText = tostring(pressureValue)
     end
 
-    ui:set("run_state_label", "状态：" .. stateText .. " · 压力 " .. pressureText)
+    ui:set("run_state_label", "命令回读：" .. stateText .. " · 压力 " .. pressureText)
 end
 
 -- 显式注册的点击回调（无自动位置参数）
@@ -38,11 +38,11 @@ function onRefreshStatus()
     updateRunState()
 end
 
--- 开关值变化回调：切换后回读本地 LW2
+-- 开关点击回调，写入尝试后回读本地 LW2。被动刷新不会触发此回调。
 function onPumpSwitchChanged()
     updateRunState()
 end
 
 -- 事件注册：controlId 必须是本页真实 widgetId，函数必须是全局函数
 ui:setClickEvent("refresh_status", "onRefreshStatus", ui)
-ui:setValueChangeEvent("pump_switch", "onPumpSwitchChanged", ui)
+ui:setClickEvent("pump_switch", "onPumpSwitchChanged", ui)

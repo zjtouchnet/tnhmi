@@ -8,6 +8,8 @@
 
 在设计器的工程会话中，启动、恢复检查点、读状态、运行截图和停止工具可以直接调用。收到“跑一下看看”或“给我仿真截图”这样的实际运行请求时，使用 `hmi_run_project` 启动后取运行状态或窗口截图。静态布局检查使用 `hmi_ui_preview`。需要原生点击、输入或批量验收时，再用 `hmi_tool_scope` 切换到 `runtime`。启动失败时，按实际的构建或启动回执汇报结果。
 
+用户要求“只操作当前实际运行中的本地仿真，不修改工程”时，先查询本会话现有的 `runId`，再对该运行实例执行用户明确要求的点击或输入。保留工程源文件。用户只要求观察状态或明确禁止交互时，只读回实际状态。同轮允许点击一个按钮并排除另一个按钮时，按用户明确给出的页面 ID 和唯一按钮标题定向点击。例如 `点击 qa_timer_idle 的“返回看板”一次，不要点击刷新`。先读实际页面和 CID，验收批次只含这一次点击及所需状态检查。
+
 绑定 LCD 等数值控件时，运行端返回 `quality`（0 为无效，1 为不确定，2 为良好）。无有效采样时保留质量信息并省略 `value`。验证真实零值可同时断言 `quality: 2` 和 `value: 0`。纯监视页面可用预期的有效读数签收。交互页面需实际操作目标按钮或输入控件，并断言计数、文本或选项等发生预期变化。单查标题只证明标题存在。
 
 构造操作/断言前先按[控件操作矩阵](../verification/runtime-operation-matrix.md)选目标类型；只用本轮schema与状态实际发布的字段，不把grid断言套到树/列表。已有成功步骤不为补齐例子重复派发。
@@ -26,7 +28,7 @@
 | 批量自动验收 | `hmi_runtime_verify` | 1–8 个有明确预期的 click/input/operate/check 步骤；失败或结果不确定立即停止 |
 | 查看状态或结束 | `hmi_runtime_status({})` / `hmi_stop_project({})` | 仅本会话、插件自己启动的实例 |
 
-分页模板列表使用 `hmi_runtime_operate` 的 `list-next-page` 和 `list-previous-page`，目标为 `ui_list` 或 `list_view` 的实际 CID。它们点击控件自带的箭头。用 `state.widgets[].listPage` 核对实际分页和箭头状态。页码从 1 开始，空列表为 0，`rowIndices` 是当页已实例化的零基行号。验证下一页可以同时断言 `expect.widgets:[{"widgetId":"ul1","listPage":{"pageNumber":2,"rowIndices":[3,4]}}]`，其中 CID 和行号以当前工程为准。同样可用 `hmi_runtime_verify` 的 `operate` 步骤批验。箭头隐藏或禁用时，工具拒绝派发。先核对 `pagerVisible`、`nextEnabled` 或 `previousEnabled`。
+分页模板列表使用 `hmi_runtime_operate` 的 `list-next-page` 和 `list-previous-page`，目标为 `ui_list` 或 `list_view` 的实际 CID。它们点击控件自带的箭头。用 `state.widgets[].listPage` 核对实际分页和箭头状态。页码从 1 开始，空列表为 0，`rowIndices` 是当页已实例化的零基行号。验证下一页可以同时断言 `expect.widgets:[{"widgetId":"ul1","listPage":{"pageNumber":2,"rowIndices":[3,4],"nextEnabled":false}}]`，其中 CID 和行号以当前工程为准。同样可用 `hmi_runtime_verify` 的 `operate` 步骤批验。箭头隐藏或禁用时，工具拒绝派发。先核对 `pagerVisible`、`nextEnabled` 或 `previousEnabled`。
 
 面包屑 breadcrumb 使用 `operate/choose` 和 `nodeId` 直接点击控件上已启用的祖先项，目标 CID 为面包屑控件。先从 `breadcrumbItems` 取得实际可点项，再用 `value` 和 `visibleNodeIds` 核对点击后的路径。复杂路径可能截断观察项，`breadcrumbItemsTruncated:true` 时不要使用返回的部分项断言完整路径。
 
@@ -91,12 +93,7 @@ host token、任意写方法或提交参数。不直接调用旧 `--compile`：�
 
 ## 运行数据的重新打开
 
-默认 `stateMode:"fresh"` 从构建新建独立工作库，适合首次验收；它不是读取上次运行记录。
-事件库同样放在本次运行自己的 `data/event_log.db`，不再沿用运行器目录下的旧共享事件库；
-真实新错误仍须报出。v2检查点同时核对该事件库及其sidecar；旧v1收据会明确报
-`runtime_resume_storage_changed` 并保留原数据，不自动搬入共享旧事件或改为fresh。
-这一范围不是所有文件的自动持久化：脚本自定义文件和原生RW内存文件需要另行确认，
-不能从工作库/事件库恢复成功推定它们也已隔离或恢复。
+默认 `stateMode:"fresh"` 从构建创建独立工作目录并采用工程初值。当前检查点保存本次运行的 XDP、事件库、已生成的历史库和三维布局库，以及 `data/rw_memory.dat` 中的本地保持区。脚本生成的自定义文件需独立核对。旧格式检查点会返回 `runtime_resume_storage_changed`，原数据保留。
 需要核对配方/本地记录重开保持时，先 `hmi_stop_project` 并确认 `dataCheckpoint.available:true`，
 然后用同一工程、未变源码的真实 buildId 调用 `hmi_run_project({"buildId":"实际ID","stateMode":"resume"})`。需要实际交互时再加 `interactive:true`。
 若当前实例仍在运行，切换数据模式会返回 `runtime_state_mode_conflict`。先结束当前实例，再核对新回执的 `stateMode:"resume"`、新 `runId` 和旧数据的实际读回。
@@ -104,12 +101,14 @@ host token、任意写方法或提交参数。不直接调用旧 `--compile`：�
 
 用户明确要求继续操作正在运行的本地交互仿真并保留工程文件时，沿用本会话实际运行的 `runId`，直接调用对应交互工具。先确认状态显示 `interactive:true`，再核对控件 CID 和当前页。只看画面或分析方案时使用状态或截图工具。原生只读权限会拦截交互执行。
 插件重载后先重建相同源码取得新 buildId，再 resume。每次都是新进程，不复用磁盘中的 PID。
-恢复校验工程路径、源码版本、配对运行器 SHA 和工作库/SQLite sidecar 哈希；拒绝时保留旧库，
+恢复校验工程路径、源码版本、配对运行器 SHA 和检查点各持久文件的哈希；拒绝时保留原数据，
 SHM读标记/索引和零字节WAL属于可再生缓存，不作为已提交数据改动；主库、非空WAL和事务
 日志仍须一致，路径与文件所有权仍逐项检查。不要删除/截断WAL来通过恢复检查。
 不自动切成 fresh、不手改 receipt、不把源预置记录当运行记录。源码或运行器升级后的数据迁移
 尚未由此支持。非正常退出、未完成/不确定操作不生成新恢复点。界面重新显示、实际 SQL 行、
 原配方其它记录不变仍须分别核对；恢复点文件存在本身不是业务持久化证明。
+
+`hmi_run_project` 和 `hmi_resume_project` 在拒绝恢复时返回 `errorCode` 和 `recovery`。当 `stage:"checkpoint"` 且 `launchDispatched:false` 时，恢复校验阶段已经结束。`runtime_checkpoint_missing` 表示尚无干净退出的检查点，`runtime_checkpoint_missing_file` 或 `runtime_checkpoint_changed` 要先恢复对应原文件。`runtime_resume_source_changed` 要核对检查点对应的保存版本，待授权的工程调整解决后再用匹配源码构建和恢复。用户决定从工程初值重新开始时才使用 `fresh`。
 
 `hmi_runtime_operate` 只在 interactive 构建范围内使用：`choose` 用 combo/listbox 的0基
 `index`，tree 用稳定 `nodeId`；`expand/collapse` 仍需当前可见节点；grid 的 `cell/edit-cell`
@@ -133,11 +132,12 @@ SHM读标记/索引和零字节WAL属于可再生缓存，不作为已提交数�
 
 树不发布currentRow/currentColumn/currentIndex/rowCount/columnCount/selectedCellText。无匹配是visibleNodeIds为空，不是currentRow为0；误带这些字段时新版插件以unsupported_tree_expectation在整批任何动作前拒绝。原始模型服务输出中已经出现过这种多余字段，不能归咎于DSH事后改写。若旧包已派发且真实搜索结果正确、仅附加断言失败，保留原失败与实际观察，不为改绿重发相同查询；只继续未执行步骤，必要前置明确单列。
 
-这些观察字段不是每种控件都具备。checkbox/radiobutton 的选中态检查 `checked`，
+这些观察字段取决于控件。checkbox、radiobutton、switch、toggle_switch 发布 `checked` 时，选中态优先检查这个布尔字段，
 不要给它填 `selectedCellText/currentRow` 等表格字段，更不能填 `"x"` 一类占位预期。
 初次状态观察已经返回的字段和类型可作为协议依据，业务期望仍从需求及运算独立计算。
 控件 props 中的数值类型不等于运行观察 `value` 的 JSON 类型：例如 container 的
 动态主值可返回字符串 `"35"`，不能直接以数字 `35` 做严格相等断言。
+普通开关的 `value` 在刷新与用户操作后还可能分别返回数字和字符串。检查一次点击时，先断言 `checked`，若有独立反馈控件，再用只读 `check` 和有限的 `waitMs` 观察它的实际数值与质量。脚本标签已更新时，设备绑定的 LCD 可能仍等待下一次采样。检查显示绑定时先排查[页面显式绑定覆盖](../devices/bindings-and-value-sources.md#判断运行时实际读取哪个来源)。
 不要改工程值或放宽业务结果去迁就测试。若失败仅因字段不适用/序列化类型不符，
 保留原失败并解释原因；先核对每步回执，纯 `check` 失败且后续未派发时才修正请求继续。
 已经点击并得到业务结果的步骤不要为了重做断言再次点击；继续剩余未执行步骤，
@@ -187,13 +187,17 @@ SHM读标记/索引和零字节WAL属于可再生缓存，不作为已提交数�
 `check`只观察，不会选中行或切页，也不继承上一步的观察页；未写`expect.pageId`时默认根页，
 检查子页须显式指定它。重填表格后不假定已有选中项，先执行真实`operate/cell`再验证；
 不能拿“期待已选中”的check替代尚未做的选择。
+PID、周期脚本和异步采集反馈可在操作后追加独立的 `check`，在该步骤顶层设置 `waitMs`（1–5000 毫秒）。
+例如周期 500 毫秒时，用 `{"action":"check","waitMs":2000,"expect":{"pageId":"home","widgets":[{"widgetId":"lc3","value":39,"quality":2}]}}`。
+工具先检查一帧，再有界轮询同一运行实例。匹配即返回，超时保留最后观测并判失败；回执 `samples` 为观测次数。
+未预期的页面错误或运行异常立即判失败。只在 `check` 使用 `waitMs`，前面的输入、点击和手势各派发一次。
 工具回执/序列化错误不等于操作未执行：不得再次派发同一输入/点击来重试，应先只读状态。
 原生操作结果不确定时，本实例会阻止继续写控件，必要时结束该自有实例再重新验证。
 
 正常验收默认还要求 `runtimeException:false` 且 `pageError:""`，不能只因页码/标签相同就接受
 初始化或回调异常。明确测试原生错误分支时，可以在 `expect` 中写准确的 `pageError` 和
 `runtimeException`；这是事先声明的负向预期，不是在失败后照抄异常凑通过。工程报警状态位、
-业务拒绝提示与 Lua/宿主运行异常是不同对象，仍须分别检查。
+业务拒绝提示与 Lua/宿主运行异常是不同对象，仍须分别检查。关闭脚本拒绝离开时，从 `hmi_runtime_status` 取得当前页面的 `closeScriptRejections`，再在 `expect.closeScriptRejections` 写入下一次预期计数。该字段记录本页面实例的关闭拒绝，计数不随周期回调更新 `pageError` 而消失。
 
 这两个状态字段是必要检查，不是所有周期脚本均健康的充分证明。已观察到子页`user_timer`持续报Lua格式化错误时，状态仍为`runtimeException:false/pageError:""`且回读标签停在占位值。此类显示/回调异常先有界读取**本run**的`runtime.log`尾部，按`ui/phase/行号`定位配对Lua，不因空状态便判断服务正常或先扫描驱动/数据库。日志位于本次回执`state.projectPath`所指隔离XDP的同目录；使用真实回执路径，不猜其它实例的日志，也不清空日志消除错误。修后只复测受影响回调及其运行日志，不把静态check/编译代替实际执行。
 

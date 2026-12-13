@@ -22,7 +22,7 @@ build/
   Demo.xdp
 ```
 
-工程清单必须以 `.tnp` 结尾。`paths.pages/devices/buildOutput` 是相对清单目录的路径，buildOutput 必须是 `.xdp`。不加入其他路径字段；历史 `paths.resources` 仅兼容读取，保存会移除。页面文件基名对应 `ui_code`，磁盘子目录决定页面分类，source `.tui` 不写 `pageFolderId`。首页 `homePageId` 指向存在的页面，跨子目录的页面 ID 也不能重复。
+工程清单必须以 `.tnp` 结尾。`paths.pages/devices/buildOutput` 是相对清单目录的路径，buildOutput 必须是 `.xdp`。`build.buildOutput` 不生效，设计器保存时可能移除它。遇到两处同时填写，读回 `paths.buildOutput` 并报告差异，未经确认不要改写实际输出位置。不加入其他路径字段；历史 `paths.resources` 仅兼容读取，保存会移除。页面文件基名对应 `ui_code`，磁盘子目录决定页面分类，source `.tui` 不写 `pageFolderId`。首页 `homePageId` 指向存在的页面，跨子目录的页面 ID 也不能重复。
 
 ## 清单字段
 

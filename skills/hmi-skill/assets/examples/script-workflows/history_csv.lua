@@ -252,6 +252,7 @@ function hmiHistoryPlot(chartId, path, options, valueColumn)
     local rows, header, err = hmiHistoryQuery(path, options)
     if not rows then return nil, err end
     local points, total, low, high = {}, 0, nil, nil
+    local hasMillis = false
     if #header > 0 then
         local timeIndex = resolveColumn(header, options.timeColumn or 1)
         local valueIndex = resolveColumn(header, valueColumn or 'value')
@@ -259,9 +260,13 @@ function hmiHistoryPlot(chartId, path, options, valueColumn)
         for index, row in ipairs(rows) do
             local timestamp = row[timeIndex]
             local value = tonumber(row[valueIndex])
-            if string.match(timestamp, '^%d%d%d%d%-%d%d%-%d%d[ T]%d%d:%d%d:%d%d$')
+            local seconds, fraction = string.match(timestamp, '^(%d%d%d%d%-%d%d%-%d%d[ T]%d%d:%d%d:%d%d)(.*)$')
+            if seconds and (fraction == '' or string.match(fraction, '^%.%d%d%d$'))
                 and value and value == value and math.abs(value) < math.huge then
-                points[#points + 1] = {time = string.gsub(timestamp, 'T', ' ', 1), value = value, index = index}
+                -- Native history exports milliseconds. Use a common sort key even for mixed files.
+                hasMillis = hasMillis or fraction ~= ''
+                local time = string.gsub(seconds, 'T', ' ', 1) .. (fraction == '' and '.000' or fraction)
+                points[#points + 1] = {time = time, value = value, index = index}
                 total = total + value
                 low = low and math.min(low, value) or value
                 high = high and math.max(high, value) or value
@@ -276,12 +281,14 @@ function hmiHistoryPlot(chartId, path, options, valueColumn)
     samples:addFieldMult('time,value')
     for index = math.max(1, #points - 299), #points do
         local point = points[index]
-        samples:addStringLine2(point.time, string.format('%.17g', point.value))
+        local time = hasMillis and point.time or string.sub(point.time, 1, 19)
+        samples:addStringLine2(time, string.format('%.17g', point.value))
     end
     local chart = CLuaChartUtil()
     if not chart:setWnd(ui:getDialogCode(), chartId) then return nil, chart:lastError() end
+    local timeFormat = hasMillis and 'yyyy-MM-dd HH:mm:ss.zzz' or 'yyyy-MM-dd HH:mm:ss'
     if not chart:setHelpTime(samples, options.seriesName or 'Samples', 'time', 'value',
-        'historical-line-chart', 'yyyy-MM-dd HH:mm:ss', true) then return nil, chart:lastError() end
+        'historical-line-chart', timeFormat, true) then return nil, chart:lastError() end
     chart:redraw()
     local count = #points
     return {count = count, plotted = math.min(count, 300), min = low, max = high,

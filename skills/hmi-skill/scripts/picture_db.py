@@ -40,13 +40,13 @@ def query(path, requests):
     return {**lookup.last_metadata, "results": results}
 
 
-def registered_names(references):
+def registered_names(references, path=None, *, exact_names=None):
     """Validate only referenced system basenames, including legacy resources.
 
     This is existence checking, not AI purpose-search: a Material image already
     used by a project must not become 'missing' because AI excludes it.
     """
-    path = database_path()
+    path = path or database_path()
     if path is None:
         return None
     names = sorted({name for name in references if isinstance(name, str) and name
@@ -58,13 +58,17 @@ def registered_names(references):
             if isinstance(value, bytes):
                 for encoding in ("utf-8", "gbk"):
                     try:
-                        candidate = value.decode(encoding).casefold()
+                        stored = value.decode(encoding)
                     except UnicodeDecodeError:
                         continue
-                    if candidate in requested:
-                        matched.add(candidate)
+                    if stored.casefold() in requested:
+                        matched.add(stored.casefold())
+                        if exact_names is not None:
+                            exact_names.add(stored)
             elif value.casefold() in requested:
                 matched.add(value.casefold())
+                if exact_names is not None:
+                    exact_names.add(value)
         return matched
     found = set()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
@@ -102,6 +106,61 @@ def registered_names(references):
                 # reference requested by the caller; never invent a name.
                 found.update(matched_names(rows))
     return found
+
+
+def _stored_image(path, name):
+    """Compare content only for actual system/user collisions, never for searches."""
+    names = [name.encode("utf-8")]
+    try:
+        names.append(name.encode("gbk"))
+    except UnicodeEncodeError:
+        pass
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.text_factory = bytes
+        marks = ",".join("CAST(? AS TEXT)" for _ in names)
+        return db.execute("SELECT file_ext, file_cont FROM bs_file WHERE "
+                          "CAST(file_name AS TEXT) COLLATE NOCASE IN (" + marks + ") LIMIT 1", names).fetchone()
+
+
+def resolve_references(root, references):
+    """Match the designer's project-first picture lookup. '@' does not select a library."""
+    names = {s.strip().lstrip("@").strip() for s in references}
+    names = {s for s in names if s and not any(c in s for c in "/\\:")}
+    if not names:
+        return {}
+    project = database_path(root / "resources/hmi_picture_custom.db")
+    # Lookup is case-insensitive but the build packs the exact stored bytes.
+    project_names = set()
+    local = registered_names(names, project, exact_names=project_names) if project else set()
+    result = {name: ("project", project) for name in names & project_names}
+    for name in names - project_names:
+        if name.casefold() in local:
+            result[name] = ("caseMismatch", None)
+    names = {s for s in names if s.casefold() not in local}
+    if not names:
+        return result
+    system = database_path()
+    if not system:
+        result.update((s, ("unverified", None)) for s in names)
+        return result
+    user = database_path(os.environ.get("TN_HMI_USER_PICTURE_DATABASE")
+                         or system.with_name("hmi_picture_user.db"))
+    stock_names, user_names = set(), set()
+    stock = registered_names(names, system, exact_names=stock_names)
+    personal = registered_names(names, user, exact_names=user_names) if user else set()
+    for name in sorted(names):
+        key = name.casefold()
+        if key in stock and key in personal and _stored_image(system, name) != _stored_image(user, name):
+            result[name] = ("conflict", None)
+        elif (key in stock or key in personal) and name not in (user_names if key in personal else stock_names):
+            result[name] = ("caseMismatch", None)
+        elif name in stock_names:
+            result[name] = ("system", system)
+        elif key in personal:
+            result[name] = ("userOnly", user)
+        else:
+            result[name] = ("missing", None)
+    return result
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -25,7 +25,7 @@ AI直接编辑本页的`.tui`配置即可使用已有原生动作，不需要打
 
 `target` 使用实际存在的页面 `uiCode`；上例仅在工程确有 `details` 页面时成立。`navigationMode` 的支持值以 [动作目录](../../catalogs/config/interaction_actions_v2.json) 为准；修改已有导航时保留其容器/标签页语义。
 
-每个事件须有稳定 `id/trigger/enabled/steps`；步骤须有稳定 `id/actionType/parameters/execution`。增量编辑按 ID 修改，不能每次追加相同事件。输入/输出契约可附加 `callable`、`inputs`、`outputs`；字段含 `name/dataType/required/default`。被调用事件使用 `event.invoke`，不要把页面名当事件 ID。
+每个事件须有稳定 `id/trigger/enabled/steps`；步骤须有稳定 `id/actionType/parameters/execution`。增量编辑按 ID 修改，不能每次追加相同事件。输入/输出契约可附加 `callable`、`inputs`、`outputs`；字段含 `name/dataType/required/default`。被调用事件必须显式设置 `callable:true`。先保存目标，再从原生回读取得同页事件 ID，使用 `hmi_capability_query` 按 `actionIds:["event.invoke"]` 查看调用契约。`arguments[].inputName` 对应已声明输入，`arguments[].value` 使用完整的 valueSource。未传入的有默认值字段使用 `default`。目标事件可以用 `ui:getDialogVar(name)` 读取入参，用 `ui:setIt(name, value)` 写出结果。调用端使用 `resultMapping` 把已声明的 `output` 写到真实 `targetControlId` 的 `targetProperty`。没有输入输出的目标事件也要显式允许调用。
 
 设计器触发器名称：`click`、`doubleClick`、`press`、`release`、`focusIn`、`focusOut`、`valueChanged`、`selectionChanged`、`cellChanged`、`rowSelectionChanged`、`rightClick`。仅给控件支持的事件配置动作：例如表格单元格改变对应 grid；选择事件对应实际支持选择的控件。Lua 注册事件名采用另一组 snake_case 名称，见 Lua 文档。
 

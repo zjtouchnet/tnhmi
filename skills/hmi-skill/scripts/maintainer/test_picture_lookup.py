@@ -6,6 +6,7 @@ import unittest
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 FILE = Path(__file__).resolve().parents[1] / "picture_lookup.py"
 SPEC = importlib.util.spec_from_file_location("picture_lookup", FILE)
@@ -17,6 +18,99 @@ class PictureLookupTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.lookup = MODULE.Lookup()
+
+    def test_native_batch_filters_and_directory_requests_survive(self):
+        requests = [{"usageCategories": True}, {"directoryQuery": "设备"},
+                    {"browse": True, "directoryId": "12", "sampleLimit": 2},
+                    {"query": "按钮", "usageCategory": "control", "stateCount": 2,
+                     "directoryId": "12", "includeDescendants": True},
+                    {"shortFileName": "part.svg", "stateGroupId": "hardware"}]
+        self.assertEqual(MODULE.batch_requests(requests),
+                         [dict(row, id=str(i)) for i, row in enumerate(requests)])
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            MODULE.batch_requests([dict(query="泵", group="pump", groupKey="switch")])
+
+    def test_oversize_batch_splits_at_group_boundaries_and_preserves_order(self):
+        def native(command, **kwargs):
+            entries = json.loads(kwargs["input"])["requests"]
+            if len(entries) > 1:
+                return subprocess.CompletedProcess(command, 1, json.dumps(
+                    {"success": False, "error": "Complete preset output exceeds 256 KiB; reduce the batch"}))
+            return subprocess.CompletedProcess(command, 0, json.dumps(dict(
+                success=True, readOnly=True, imagePayloadReads=0, metadataHeaderReads=2,
+                results=[dict(id=entries[0]["id"], items=[dict(picture="pump.svg",
+                    stateGroup={"states": [1,2]}, preset={"value": 0})])])))
+        lookup = MODULE.Lookup()
+        requests = MODULE.batch_requests([dict(query="泵")] * 3)
+        with patch.object(MODULE, "native_helper_path", return_value=FILE), \
+             patch.object(MODULE.subprocess, "run", side_effect=native):
+            rows = lookup._canonical_native(requests, split_large=True)
+        self.assertEqual([row["id"] for row in rows], ["0","1","2"])
+        self.assertEqual(lookup.last_metadata["metadataHeaderReads"], 6)
+        self.assertEqual(lookup.last_metadata["batchCount"], 3)
+        self.assertEqual(MODULE.shortlist(rows[1])["items"][0]["stateCount"], 2)
+        self.assertEqual(rows[1]["items"][0]["preset"], {"value": 0})
+
+    def test_cli_brief_keeps_full_typed_data_in_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "完整预设.json"
+            command = [sys.executable, "-B", str(FILE), "batch", "--requests", "-",
+                       "--brief", "--output", str(path)]
+            requests = [dict(query="四档钥匙选择开关", stateCount=4, kind="picture"), dict(usageCategories=True)]
+            proc = subprocess.run(command, input=json.dumps(dict(requests=requests),
+                                  ensure_ascii=False).encode("utf-8"), capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout[:300])
+            brief = json.loads(proc.stdout)
+            self.assertTrue(brief["shortlistOnly"])
+            item = brief["results"][0]["items"][0]
+            self.assertNotIn("preset", item)
+            self.assertEqual(item["stateCount"], 4)
+            full = json.loads(path.read_bytes())
+            self.assertEqual(full["imagePayloadReads"], 0)
+            self.assertEqual(len(full["results"][0]["items"][0]["preset"]["imageStates"]), 4)
+            self.assertEqual(full["results"][1]["status"], "usage-categories")
+
+    def test_brief_keeps_native_pipe_geometry_in_mixed_batch(self):
+        requests = [{"query": "向上流动的管道"}, {"query": "三通"}, {"query": "三通阀", "limit": 1},
+                    {"query": "垂直管道", "kind": "picture", "limit": 1}]
+        output = subprocess.run([sys.executable, "-B", str(FILE), "batch", "--requests", "-", "--brief"],
+                                input=json.dumps({"requests": requests}).encode(), capture_output=True, check=True)
+        pipe, branch, valve, picture = json.loads(output.stdout)["results"]
+        self.assertEqual(pipe["status"], "native-control")
+        self.assertEqual(pipe["items"], [])
+        self.assertEqual(pipe["capabilityRequest"], {"widgetType": "pipe"})
+        self.assertEqual(pipe["reference"], "references/pages/pipes.md")
+        self.assertEqual(pipe["recommendedProperties"], {"pipe.type": "straight", "pipe.rotation.orientation": 1,
+                                                        "pipe.rotation.angle_degrees": 0, "pipe.flow_direction": -1})
+        self.assertEqual(branch["recommendedProperties"]["pipe.type"], "tee")
+        self.assertIn("阀", valve["items"][0]["aiSubject"])
+        self.assertEqual(picture["items"][0]["matchedSource"], "pipe_straight_vertical_base_soft_modelled.svg")
+
+    def test_page_previews_keep_selected_frame_and_preset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page"
+            rows = self.lookup._canonical_native(
+                [dict(query=term, limit=2) for term in
+                 ("电动蝶阀开启", "黄色报警灯", "实时趋势图", "电动蝶阀开启")])
+            self.assertEqual(rows[0]["pageSeries"], "process_line")
+            item = next(i for i in rows[0]["items"] if i.get("pageChoice"))
+            self.assertNotEqual(item["matchedSource"], item["picture"])
+            original = json.dumps(item["preset"])
+            MODULE.preview_choices(self.lookup, rows, path)
+            self.assertEqual(len(list(path.glob("*.png"))), 2)
+            self.assertEqual(item["previewImages"], rows[3]["items"][0]["previewImages"])
+            self.assertEqual(original, json.dumps(item["preset"]))
+            brief = MODULE.shortlist(rows[0])
+            self.assertTrue(brief["items"][0]["pageChoice"])
+            self.assertEqual(brief["items"][0]["previewImages"], item["previewImages"])
+            self.assertTrue(Path(item["previewImages"][0]).read_bytes().startswith(b"\x89PNG"))
+            with self.assertRaises(FileExistsError):
+                MODULE.preview_choices(self.lookup, rows, path)
+
+    def test_subject_suggestion_preserves_not_found_in_brief(self):
+        row = dict(query="带刻度的玻璃转子流量计", status="not-found", items=[],
+                   broaderQuery="转子流量计", moreCandidates=False)
+        self.assertEqual(MODULE.shortlist(row), row)
 
     def test_add_does_not_match_address(self):
         result = self.lookup.search("新增图标", "icon", limit=1)

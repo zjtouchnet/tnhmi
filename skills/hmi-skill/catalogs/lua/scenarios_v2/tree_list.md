@@ -53,6 +53,8 @@ tree1 显示根节点和两个子节点；用 A001 查询 parentId 返回 root�
 
 ## 常见错误与排查
 
+读取勾选叶节点时，空建 CSelectHelp 并传给 getSelectedNodes，再用 selected:valueString(i, "id") 逐行读取真实 ID，行号从 0 开始。不要给输出容器预填字段和样例行。getLine 的输出参数需要原生 table_line，Lua 的普通表无法作为输出参数。
+
 setHelp 返回 void；字段少于五列时运行端不会加载数据，不能用返回值判断。加载后用 getNodeSize 与 getValueByName(id, field) 检查；重复 id、无效父 id 和列表模板字段不匹配都需修正。
 
 ## 相关 API

@@ -69,6 +69,8 @@ tab的props.value必须是条目数组；`{"value":[条目...],"Count":2}` 不�
 
 父页自定义导航按钮用 `ui:set("page_host", "overview")` 选择 tab 中已配置的页面；`page_host` 必须是当前页的 tab 控件 ID。它不替换父页，可与 `showTabBar:false` 配合避免重复导航栏。`lazyLoadPages:true,singleActivePage:false` 表示首次访问才创建、之后保留，并非每次返回都重建；`singleActivePage:true` 则按单活动页策略释放非当前页。
 
+原生 `page.tabSwitch` 的 `tabControlId` 使用 tab 控件的真实永久 CID，`targetTabId` 使用子页的实际 `ui_code`。需要先创建 tab 时，先保存并从回执取得永久 CID，再保存引用它的动作。`dependsOn` 填批次内的变更 `changeId`，用于确定执行顺序。
+
 `lazyLoadPages` 是原生布尔属性，默认 `true`。需要预载全部可访问的配置页时，设置 `props.lazyLoadPages:false` 和 `props.singleActivePage:false`。通过 `hmi_capability_query` 查询 `tab` 的这两个字段，并从保存后的控件属性读回实际布尔值。
 
 配置页使用目标页面的 `rightLevel`。权限不足时隐藏该标签，并保持其余标签的配置顺序。降权会关闭受限子页，保留预载或延迟加载模式中其他已加载的可访问实例。重新授权会恢复标签，子页按当前加载策略重新创建。验收时在同一父页完成低权限登录、尝试打开、授权后操作、退出和重新授权，并实际验证子页可见性及动作回执。
@@ -106,6 +108,10 @@ local ok = ui:executeAction("page.navigate", {
 
 ## ui_list：一行一个模板页面
 
+新建 `ui_list` 或 `list_view` 时，若 `props.backgroundColor` 和 `props.textStyle.backgroundColor` 均未指定，在 `.tui` 的 `props` 中显式写入 `"backgroundColor": "#00000000"`。保留指定的底色和文字样式。复制、同步或修改已有控件时不批量补色。
+
+运行预览分别检查空列表和只有一行的列表。透明区域应露出父页背景，尤其留意行模板右侧和底部。只看到设计器里的模板名时，还需要看运行端的行内容和余白。
+
 运行时操作先区分包装类：`ui_list` 用 `local rows = CLuaUIListUtil(); rows:setWnd(ui:getDialogCode(), "实际ui_list控件ID")`；`list_view` 用 `ui:getListView("实际list_view控件ID")` 或 `CLuaListViewUtil()+setWnd`。`getListView`不会接受ui_list，类型不匹配返回nil；两类setWnd都返回void。`getDialogName()`是显示名，重复“首页”等名称会产生绑定歧义；构造包装时优先当前稳定页面代码。父页与行模板使用明确显示名，但不能用显示名代替身份。对象每页取得一次复用，不在循环中反复创建。
 
 `setHelp/addHelp`填入的列名须匹配真实模板控件ID；附加稳定ASCII `row_id`等业务键可以只存数据，不要求模板中出现同名控件。判重和定位更新用`get(row,"row_id")`读取各列表实际数据，不以中文显示名、行号或两列表共享的布尔标记判断身份；一个列表失败时也不能阻止另一个缺失项的正常补齐。`getProp(row,"模板控件ID","text")`用于核对真实实例，不是业务主键。逐字段检查名称/状态非空，再组合反馈；空字段拼成`"/"`不等于成功读回。需要同时检查setHelp/addHelp的bool、真实size和实际PNG，不只查看输入数组。Windows旧Lua字符串边界见[值与错误](../logic/lua-values-and-errors.md#windows-旧-lua-字符串边界)。
@@ -131,6 +137,7 @@ local ok = ui:executeAction("page.navigate", {
 ```json
 {
   "templateUiCode": "row_card",
+  "backgroundColor": "#00000000",
   "rows": [{"id":"pump_a","title":"一号泵"},{"id":"pump_b","title":"二号泵"}],
   "pageSize": 4,
   "minRowHeight": 56,
@@ -139,6 +146,8 @@ local ok = ui:executeAction("page.navigate", {
 ```
 
 rows 传给模板实例，同时 `createRowPage()` 会对每个行字段按**精确控件 ID**查找模板控件，并将该字段值设置到控件的运行属性 `value`。例如模板真实 `widgetId:"title"` 的普通 label 可随 `rows.title` 更新显示；名称相似但 ID 不相同不会匹配。未知行字段仍作为页面/行数据，不会自动创建控件。是否显示及格式取决于目标控件如何消费 value，绑定刷新也可能覆盖它；不要把该映射当作任意 props/文本插值或 PLC 写入。需要额外计算时再用本产品的行数据/页面参数接口，不必为已有的 ID→value 路径重复编写 Lua。
+
+模板初始化和关闭脚本用 `ui:getLocal("rowIndex")` 读取当前实例在整份列表中的零基行号，返回字符串。标题模板实例的值为 `"-1"`。`ui:getDialogVar` 读取窗口参数。用 `local row = CSelectHelp()` 建表，再调用 `ui:getLocalHelp("row", row)`。检查 `row:rows() == 1` 后从第 0 行读取实际字段，例如 `row:valueString(0, "row_id", true)`。当前可见的任意一行拒绝关闭时，列表保留原页码和行实例。用实际 `listPage.pageNumber` 和 `rowIndices` 核对是否换页。
 
 整表恢复/替换优先一次构造CSelectHelp再 `setHelp`，不要先逐行删除再逐行追加，造成多次模板重建。CSelectHelp是行列表，不是CIntent式字典；没有 `help:set("field",value)` 这一公开方法。字段与行按真实签名建立：
 
@@ -168,6 +177,7 @@ ui:set("actual_status", tostring(list:size()))
 ```json
 {
   "templateUiCode": "device_card",
+  "backgroundColor": "#00000000",
   "layoutMode": "fixed",
   "columnCount": 3,
   "itemWidth": 180,

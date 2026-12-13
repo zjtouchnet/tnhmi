@@ -140,6 +140,7 @@ def compact_runtime_rules(controls):
         "button": ("button、", "页面导航"),
         "function_key": ("button、", "页面导航"),
         "combo_button": ("combo_button组合按钮",),
+        "color_button": ("调色按钮 color_button",),
         "set_bit": ("button、",), "set_word": ("button、",),
         "checkbox": ("checkbox/",), "radiobutton": ("checkbox/",),
         "switch-gauge": ("checkbox/",),
@@ -211,6 +212,26 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
     device_tasks = {"add-device-and-points", "modify-device-and-points", "manage-device-point-bindings",
                     "batch-edit-points", "delete-device-or-points", "bind-control"}
     selected_tasks = set(tasks)
+    existing_tasks = {"continue-project-task", "modify-existing-project", "modify-control",
+                      "modify-control-structure", "modify-page-structure", "bind-control",
+                      "modify-device-and-points", "manage-device-point-bindings", "batch-edit-points",
+                      "delete-device-or-points", "configure-button-interaction", "write-lua"}
+    if selected_tasks & existing_tasks and "create-basic-project" not in selected_tasks:
+        result["projectLookup"] = {
+            "inspect": "python scripts/hmi.py inspect <project>",
+            "trace": "python scripts/hmi.py trace <project> --page <ui_code> --widget <widgetId>",
+            "widgetRefs": "python scripts/hmi.py refs <project> --page <ui_code> --widget <widgetId>",
+            "pageRefs": "python scripts/hmi.py refs <project> --page <ui_code>",
+            "pointRefs": "python scripts/hmi.py refs <project> --point <pointId>",
+            "scope": "Use the needed read-only queries on current files. Match ui_code and exact widgetId together. "
+                     "Trace follows outgoing actions and Lua on one page. Use refs for incoming or cross-page dependencies. "
+                     "Continue with --offset nextOffset while present. Resolve needsReview before changing a target. "
+                     "Keep manual overrides and re-read changed hashes."
+        }
+        if detail == "full":
+            result["policy"] = ("Use the included documents and projectLookup for the requested edits. "
+                                "Read the affected files and preserve unrelated fields, IDs, scripts and individual overrides. "
+                                "Verify the affected scope after editing.")
     verification_only = selected_tasks == {"verify-runtime-interaction"}
     if "verify-runtime-interaction" in selected_tasks and detail == "compact":
         result["runtimeVerification"] = compact_runtime_rules(controls)
@@ -237,9 +258,9 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
         result["structuralFileEditing"] = {
             "mode": "direct-native-file-edit",
             "contract": "references/pages/structural-file-editing.md",
-            "files": [".tui", "existing paired .lua when affected", ".tnp when home/order/references change"],
+            "files": [".tui", "paired .lua when affected", ".tnp when home/order/references change"],
             "workflow": "Read actual targets and references once; make one coherent edit per file with existing read/edit/write tools; re-read conflicts and verify only affected scope.",
-            "existingHelpers": "page_builder handles supported additions/property edits; it has no delete/clone/rename mode. Identity/array structures are edited directly, not through scalar plan/apply.",
+            "existingHelpers": "With Python, hmi.py apply/undo supports addWidget, copyWidgets and removeWidget on existing pages plus paired Lua replaceText and appendText in one round. Use tempRef for allocated CIDs. For page creation/renaming or other unsupported structures use direct file edits. No MCP required.",
             "preserve": "Unknown fields, typed presets, original IDs, unrelated scripts/actions and source encoding. Remap only real copied/deleted/renamed references. Do not add runtime Lua or a new batch executor for design structure."
         }
         if selected_tasks <= structure_tasks:
@@ -292,7 +313,7 @@ def save_parts(result, directory):
                 "policy": result["policy"], "routes": result["routes"]}]
     records += [{"kind": "document", **doc} for doc in result["documents"]]
     for key, value in result.items():
-        if key in ("deviceCommands", "editCommands", "structuralFileEditing", "runtimeVerification"):
+        if key in ("deviceCommands", "editCommands", "structuralFileEditing", "runtimeVerification", "projectLookup"):
             records.append({"kind": key, "data": value})
         elif key == "controls" and "results" in value["data"]:
             records += [{"kind": "control", "data": item} for item in value["data"]["results"]]

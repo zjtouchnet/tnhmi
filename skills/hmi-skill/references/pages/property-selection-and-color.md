@@ -84,6 +84,8 @@ combo通常发布 `currentIndex`，listbox当前行是 `currentRow`；`selectedC
 
 单选 combo 应用 `value` 的顺序是：先精确匹配 item 的保存值，再把可解析整数当索引，再匹配显示文字，最后才写入可编辑文字。数字字符串因此可能被解释为索引；业务值本身为数字文本时必须用明确 item ID 并验证实际选择。`selectedIndex` 为0基，`-1` 表示无选择。
 
+在设计器原生保存中，静态单选 `combobox` 只写 `value` 且命中明确选项 ID 时，保存会同步该选项的 `selectedIndex` 和 `currentText`。只写空字符串会清空初始选择。显式填写 `selectedIndex` 或 `currentText` 的请求保留其指定状态。连接模式保存后，用 `hmi_workspace_inspect` 传目标 `pageIds`、`widgetIds` 和 `fields:["value","selectedIndex","currentText"]`，从 `pages[].widgets[].properties` 读回三项。实际运行时核对 `currentIndex`、`text` 和 `value`。
+
 单选 `combobox`、`listbox` 可以用布尔属性 `strictValueMatch:true` 按选项保存值匹配。绑定传入未知值或空值时会清除当前选择，重复 ID 取首个匹配项。显式设置 `selectedIndex` 仍按行操作。默认值为 `false`。例如选项 ID 为 `1`、`2` 时，严格模式下写入 `"1"` 选中第一项，写入 `"0"` 后为 `-1`。可用 `hmi_capability_query` 的 `fieldPaths:["strictValueMatch"]` 查验类型和默认值。
 
 ### 可编辑单选：建议值与自由输入
@@ -115,13 +117,15 @@ ui:set("status_label", "当前泵ID: " .. actualId)
 
 **combobox 多选**初始状态与选项定义分开：`items` 对象的 `selected:true` 可声明初选；非空的纯ID `value` 列表是当前初选集合，而含id/name的对象数组仍走兼容定义路径。运行端曾在重载选项时丢失勾选标记、又没有应用初始ID列表；现有combo源码在初始化派发启用前恢复两条路径，非空ID列表优先。当前空初选不要留下相互矛盾的selected标记；不能把索引0当“第一项必勾选”。这不是listbox初选优先级的承诺，完整旧工程和全部动态/绑定组合也未因此验收。
 
-**多选 `ui:get` 不是JSON数组。** 原生返回CSelectHelp字符串，字符值为 **0x01** 的控制字符分列、**0x02** 分行；不是字符串的第1、第2个字符。控件内部 `value` 才是typed ID集合。不要直接 `json.decode(ui:get(...))`、按逗号猜分隔，或用 `sub(3)` 删除开头；单选ID `p01` 必须完整保留。仅展示时逐个替换实际出现的控制分隔符，不改真实选择或把展示文本写回地址：
+多选 `ui:get` 返回 CSelectHelp 字符串。选中时第一行是 `id`、`name` 两列的表头，后续每行对应一项。列分隔符是字符 `string.char(1)`，行分隔符是 `string.char(2)`。清空后返回空字符串。使用 UTF-8 脚本可保留实际原生 ID 和显示文字。控件的运行属性 `value` 是带类型的 ID 集合。仅作展示时，可替换分隔符并将结果写给反馈标签：
 
 ```lua
 local raw = ui:get("actual_multi_id")
 local shown = raw:gsub(string.char(1), "="):gsub(string.char(2), ";")
 ui:set("actual_status_id", shown)
 ```
+
+多选下拉框和列表的操作回调均使用 `hmi_lua_edit_context` 和 `hmi_lua_apply` 的 `eventType:"selection_change"`。每次原生切换后，从对应控件读取已提交的选择。下拉框关闭时的当前行变化和列表的焦点移动属于导航状态。验收可让回调更新独立标签，同时核对 `selectedIds` 与标签中的实际 ID 和执行次数。
 
 `showArrow=false` 只隐藏 combo 下拉箭头，不使其只读。`readOnly`、`editable` 和 `multiSelect` 共同决定编辑能力；多选模式的行编辑框不是自由文本入口。
 
@@ -139,7 +143,7 @@ listbox 的 `selectedIndex` 是从 0 开始的当前行。新建多选列表时�
 
 原生多选行点击可增选及取消，取消最后一项后 `value` 为真正的空集合、`currentText` 为空，**selectedIndex仍可能保留最后当前行**。不能以 `selectedIndex>=0` 判断“还有选中项”，更不能把当前行当成已勾选的业务ID；用实际选中ID集合，脚本通过本页已说明的CSelectHelp格式读取。空 `ui:get` 的 `N/A` 若来自示例显示helper，只是展示回退，不是设备值或选项ID。
 
-多选返回的条目顺序不保证与显示行顺序相同；按稳定ID关联数据，不将返回数组位置当行号。需要有序展示时先明确排序规则，不改变真实选中集合。`itemHeight` 控制行高；修改后要核对列表视口内的真实行及点击结果，不能用按钮脚本set行代替原生选择。当前行中心点击的证据不自动覆盖复选框命中区、滚动/键盘、多选修饰键或读写绑定失败回滚。
+多选以稳定 ID 关联业务数据。多选下拉框和列表均可用 `hmi_runtime_verify` 的 `expect.widgets[].selectedIds` 核对完整集合，忽略顺序、保留 ID 类型。用 `selectedIds:[]` 验证清空。若业务要求精确顺序，使用 `value` 比较实际数组。`itemHeight` 控制行高，改动后核对列表视口内的实际行和原生点击效果。复选框命中区、滚动、键盘、修饰键和绑定失败回滚各自验收。
 
 多选列表中，Ctrl+方向键/Home可只移动键盘当前行，不改变选中ID集合；因此当前行的 `selectedIndex` 更新不应被当成业务选择变化。空格/Ctrl+空格和复选框命中区会切换对应项的勾选与选择，实际选中集合、勾选集合和typed `value`应一致，选择变化回调每次提交只执行一次。滚轮只滚动视口，不应写入新的选择值。
 
@@ -163,7 +167,7 @@ listbox 的 `selectedIndex` 是从 0 开始的当前行。新建多选列表时�
 
 ## color_button
 
-`colors` 是补充颜色字符串数组：运行端先保留固定内置色板，再追加有效且不重复的配置颜色；它不是替换整个色板，也不能用空数组表示不显示任何颜色。非法颜色会被跳过；`defaultColor` 是未提供有效当前值时的回退。用户选色后 `value` 与运行属性 `selectedColor` 更新，并触发 `valueChanged`。
+`colors` 是补充颜色字符串数组：运行端先保留固定内置色板，再追加有效且不重复的配置颜色；它不是替换整个色板，也不能用空数组表示不显示任何颜色。非法颜色会被跳过；`defaultColor` 是未提供有效当前值时的回退。用户提交选色后 `value` 与运行属性 `selectedColor` 更新，并触发 `valueChanged`。保存 Lua 回调时给 `hmi_lua_edit_context` 和 `hmi_lua_apply` 使用 `eventType:"value_change"`，在回调中用 `ui:get` 读实际颜色。
 
 只读色样仍用 `color_button`。保存初始 `value`，并通过 `widget.setMetadata` 的 `metadata.readOnly:true` 锁定操作。仿真应能看到当前颜色，点击只读色样时调色盘保持关闭，颜色保持原值。
 
@@ -178,7 +182,7 @@ local selected = ui:get("status_color")
 
 不需要系统取色的页面须同时明确`enableCustomColor:false`、`allowPalette:false`。按钮更新颜色、追加候选、用户从弹出菜单选色、系统自定义取色是不同验收项；前者的真实色块/回读通过，不等于后两个弹窗路径已测。
 
-两个自定义开关都false仍能选择内置/补充色板，只是没有More Colors与特殊无透明色入口。自定义颜色对话框中修改候选后点取消，应保留进入前颜色；不能把对话框当前预览色直接当成已经提交。隔离Qt对话框的十六进制键入、确认及取消已取得原生证据，不等于Windows系统原生对话框、屏幕吸色或PLC颜色编码已验收。
+两个自定义开关都为 false 时仍能从内置和补充色板选色。互动运行的 `color_button` 发布 `canGesture:true` 时，用 `hmi_runtime_operate` 的 `color-palette-select` 选择实际色块，`color` 传 `#RRGGBB`，在 `expect.widgets` 核对原生 `value`。发布 `colorPickerAvailable:true` 时，用 `color-picker` 打开自定义颜色对话框，带 `color:"#RRGGBB"` 和 `decision:"confirm"` 或 `"cancel"`。确认时核对实际 `value` 和回调反馈，取消后核对进入前的值和反馈均保持。这个自动验收走隔离运行实例的 Qt 色彩对话框，系统吸色和 PLC 编码分别验收。只读色样核对 `readOnly:true`、`canGesture:false` 和不变的值。
 
 ## 证据和验证边界
 

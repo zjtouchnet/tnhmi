@@ -193,6 +193,40 @@ class AuthoringContextTest(unittest.TestCase):
         self.assertEqual(helper["content"],
                          (SKILL / helper["path"]).read_text(encoding="utf-8-sig"))
 
+    def test_existing_project_commands_follow_page_script_and_point_without_edits(self):
+        import shutil
+        result = MODULE.build(["continue-project-task", "modify-existing-project", "modify-control"],
+                              detail="compact")
+        lookup = result["projectLookup"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "existing project"
+            shutil.copytree(SKILL / "assets/examples/pump-station-business", project)
+            def snapshot():
+                return {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
+            original = snapshot()
+            values = {"<project>": str(project), "<ui_code>": "home",
+                      "<widgetId>": "refresh_status", "<pointId>": "1002"}
+            replies = {}
+            for query in ("inspect", "trace", "widgetRefs", "pageRefs", "pointRefs"):
+                args = [values.get(arg, arg) for arg in lookup[query].split()[1:]]
+                proc = subprocess.run([sys.executable, "-B", "-X", "utf8", *args], cwd=SKILL,
+                                      capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                replies[query] = json.loads(proc.stdout)
+                self.assertTrue(replies[query]["success"])
+            self.assertEqual(original, snapshot())
+            self.assertEqual(replies["trace"]["widgetId"], "refresh_status")
+            self.assertIn("pages/home.lua", replies["trace"]["sources"])
+            self.assertTrue(any(r.get("method") == "setClickEvent"
+                                for r in replies["widgetRefs"]["matches"]))
+            self.assertTrue(any(r["kind"] == "definition" for r in replies["pointRefs"]["matches"]))
+            parts = MODULE.save_parts(result, root / "output")
+            saved = "".join(Path(item["path"]).read_text(encoding="utf-8") for item in parts["mustReadParts"])
+            self.assertIn(lookup["trace"], saved)
+            self.assertIn(lookup["pageRefs"], saved)
+        self.assertNotIn("projectLookup", MODULE.build(["create-basic-project"], detail="compact"))
+
     def test_single_bundle_has_complete_docs_defaults_presets_and_signatures(self):
         result = MODULE.build(["create-basic-project", "add-control", "choose-or-replace-picture"],
                               ["label", "pipe", "picture"],

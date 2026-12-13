@@ -32,7 +32,7 @@
 
 原生关闭入口是 `enable_end_script:true` 配合 `closeScriptBase64`。片段可以写 `return can_close_page()`，对应函数必须在本页Lua中真实定义；不要漏掉 `return`，否则函数虽执行，结果未必传回关闭判断。通过 `page_builder` 时用根级 `lifecycleScripts.close` 提供该纯文本，工具负责编码。
 
-当前运行端把关闭返回值规范化后，精确的 `false` 或 `0` 表示拒绝，错误为 `close_rejected_by_end_script`；拒绝时不应销毁子页或重建其草稿。返回其它内容不能自动当作同等拒绝；也不要用 `ui:setVisible`、切换tab或标签文字“已阻止”模拟关闭结果。
+当前运行端把关闭返回值规范化后，精确的 `false` 或 `0` 表示拒绝，错误为 `close_rejected_by_end_script`；拒绝时不应销毁子页或重建其草稿。返回其它内容不能自动当作同等拒绝；也不要用 `ui:setVisible`、切换tab或标签文字“已阻止”模拟关闭结果。测试关闭保护时，在运行状态中读取页面 `pageToken` 和 `closeScriptRejections`。操作后断言旧实例仍在、拒绝次数比操作前多 1。如果还有页面周期脚本，另查实际周期次数继续增长。真正重开后，新页面的拒绝次数从 0 开始。
 
 在已有owner的tab子页中，公开 `ui:executeAction("page.back")` 会尝试关闭这个子页，不是保证返回工程上一张主页面；它同步返回boolean，关闭失败时保留宿主诊断。需要稍后展示结果时先缓存boolean，再由另一操作读取实际页面状态；不要靠紧接着一个成功的UI调用把失败诊断清掉。无owner的根页返回路径另受运行内核导航影响，不能从子页结果外推。
 

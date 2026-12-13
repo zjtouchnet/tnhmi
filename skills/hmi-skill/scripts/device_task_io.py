@@ -1,13 +1,7 @@
 """File/JSON/hash adapter for the pure-Lua device planner. No application/network execution."""
 import base64
-import copy
-import hashlib
 import json
-import os
 from pathlib import Path
-import stat
-import tempfile
-import uuid
 
 
 def snapshot(args, h):
@@ -75,13 +69,26 @@ def capability(device, h):
 
 
 def prepare(args, h, spec=None):
+    from project_bindings import page_reads
+    from project_references import POINT_ACCESS, action_write_targets
     root, manifest, pages, devices, req = snapshot(args, h)
+    req['accessModes'] = POINT_ACCESS
     req['command'] = 'device-plan' if spec is not None else 'device-inspect'
     req['capabilities'], req['drafts'], req['draftCapabilities'] = {}, {}, {}
     for f in req['files']:
         if req['devicePaths'].get(f['path']):
             c = capability(f['content'], h)
             if c: req['capabilities'][str(f['content'].get('deviceId', '')).casefold()] = c
+        elif f['path'].endswith('.tui') and f['content'].get('bindings'):
+            # Use the same alias/descriptor resolution as refs and trace. Keep
+            # these derived fields outside the serialized page document.
+            f['pageBindings'] = {
+                str(row['pathComponents'][1]): dict(target=row['node'], sourceKind=row['sourceKind'])
+                for row in page_reads(f['content']) if row['pathComponents'][0] == 'bindings'
+                and row['node'] and 'deviceId' in row['node']}
+    for script in req['scripts']:
+        script['actionWrites'] = [dict(line=line, target=target)
+                                  for line, target in action_write_targets(script['content'])]
     if spec is not None:
         from device_defaults import create_defaults
         if not isinstance(spec, dict) or not isinstance(spec.get('operations'), list): raise h.TaskError('invalid_spec', 'Expected operations array')
@@ -95,7 +102,8 @@ def prepare(args, h, spec=None):
                 if c: req['draftCapabilities'][str(i)] = c
     else:
         if not 0 <= args.offset or not 0 <= args.reference_offset or not 1 <= args.limit <= 200: raise h.TaskError('invalid_limit', 'offsets >= 0; limit 1..200')
-        allowed={'name','displayName','segment','address','dataType','length','accessMode','bitStart','sampling','reporting','hasPointScript'}
+        allowed={'name','displayName','segment','address','dataType','length','accessMode','bitStart','sampling','reporting','hasPointScript',
+                 'nativeAccess','readable','writable','change','cycleMs'}
         if set(args.fields)-allowed: raise h.TaskError('invalid_fields','Use published point summary fields; identities are always retained')
         req.update(deviceIds=args.device_ids, pointIds=args.point_ids, offset=args.offset, referenceOffset=args.reference_offset, limit=args.limit,fields=args.fields)
     # Derive only actual default binding containers; writes require an interactive type.
@@ -119,7 +127,8 @@ def prepare(args, h, spec=None):
         c['read'] |= isinstance(d.get('readDevice'), dict)
         c['write'] |= typ in writable and isinstance(d.get('writeDevice'), dict)
     # Metadata changes invalidate a stored plan, including selected defaults/types.
-    stamp = dict(capabilities=req['capabilities'], drafts=req['drafts'], controlBindings=req['controlBindings'])
+    stamp = dict(capabilities=req['capabilities'], drafts=req['drafts'], controlBindings=req['controlBindings'],
+                 accessModes=req['accessModes'])
     req['capabilityStamp'] = h.sha(json.dumps(stamp, sort_keys=True, ensure_ascii=False).encode('utf8'))
     return root, manifest, pages, devices, req
 
@@ -145,75 +154,11 @@ def compute(args, h, spec):
         entry['content'] = new.decode('utf-8-sig') if new is not None else None
         entry['bom'] = new is not None and new.startswith(b'\xef\xbb\xbf')
         entry['newSha256'] = h.sha(new) if new is not None else None
+    warnings = h.history_plan_warnings(manifest,devices,originals,result['files'])
+    if warnings:
+        result['warnings'] = warnings
     result.update(projectRoot=str(root), spec=spec, capabilityStamp=req['capabilityStamp'])
     return result, (root, manifest, pages, devices), req
-
-
-def current_bytes(p, h):
-    h.regular(p, exists=False)
-    return p.read_bytes() if p.exists() else None
-
-
-def commit(args, h, plan, targets, verify_inputs):
-    """Optimistic source commit. New files are exclusive; deletions retain recoverable bytes."""
-    root = Path(plan['projectRoot']); receipt = h.output_path(args.receipt, root)
-    lock = root / '.hmi-task.lock'; nonce = uuid.uuid4().hex
-    try:
-        with lock.open('x', encoding='ascii') as f: f.write(nonce)
-    except FileExistsError: raise h.TaskError('project_busy', 'Existing task lock retained')
-    staged, done, retained_backups = [], [], []
-    try:
-        for p, old, new, entry in targets:
-            fd, name = tempfile.mkstemp(prefix='.hmi-device-stage-', dir=p.parent)
-            temp = Path(name); staged.append(temp)
-            with os.fdopen(fd, 'wb') as f: f.write(new if new is not None else b'')
-            if old is not None: os.chmod(temp, stat.S_IMODE(p.stat().st_mode))
-        verify_inputs()
-        for (p, old, new, entry), temp in zip(targets, staged):
-            if current_bytes(p, h) != old: raise h.TaskError('stale_source', entry['path'])
-            if old is None:
-                os.link(temp, p) # Exclusive creation, never replace a concurrent file.
-                done.append((p, old, new, temp)); temp.unlink()
-            elif new is None:
-                os.replace(p, temp); done.append((p, old, new, temp))
-                if temp.read_bytes() != old: raise h.TaskError('stale_source', entry['path'])
-            else:
-                os.replace(temp, p); done.append((p, old, new, temp))
-        result = dict(ok=True, kind='hmi-device-commit', files=[dict(path=e['path'], operation=e['operation'], sha256=e['newSha256']) for _,_,_,e in targets], automaticReplay=False)
-        h.write_new(receipt, (json.dumps(result, ensure_ascii=False, indent=2)+'\n').encode('utf8'))
-        return result
-    except Exception as error:
-        restored, retained = [], []
-        for p, old, new, backup in reversed(done):
-            temp = None
-            try:
-                if new is None:
-                    if p.exists(): retained.append(str(p)); retained_backups.append(backup); continue
-                    os.link(backup, p); backup.unlink(); restored.append(str(p))
-                elif current_bytes(p, h) != new: retained.append(str(p))
-                elif old is None: p.unlink(); restored.append(str(p))
-                else:
-                    fd, name = tempfile.mkstemp(prefix='.hmi-device-restore-', dir=p.parent); temp = Path(name)
-                    with os.fdopen(fd,'wb') as f: f.write(old)
-                    os.chmod(temp, stat.S_IMODE(p.stat().st_mode))
-                    if current_bytes(p,h) != new: retained.append(str(p));continue
-                    os.replace(temp,p);restored.append(str(p))
-            except (OSError, ValueError):
-                retained.append(str(p))
-                if new is None: retained_backups.append(backup)
-            finally:
-                if temp is not None and temp.exists(): temp.unlink()
-        if retained:
-            recovery=dict(ok=False,kind='hmi-device-recovery',error=dict(code='partial_commit',message=str(error)),restored=restored,retained=retained,
-                retainedDeletionBackups=[str(p) for p in retained_backups],automaticReplay=False)
-            try: h.write_new(receipt,(json.dumps(recovery,ensure_ascii=False,indent=2)+'\n').encode('utf8'))
-            except Exception as receipt_error: raise h.TaskError('partial_commit','Recovery receipt failed; retained backups must not be removed',recovery=recovery,receiptError=str(receipt_error)) from error
-            raise h.TaskError('partial_commit','Concurrent data retained; inspect recovery receipt',receipt=str(receipt)) from error
-        raise h.TaskError('commit_rolled_back','No committed edits retained; inspect cause',cause=str(error),restored=restored) from error
-    finally:
-        for p in staged:
-            if p not in retained_backups and p.exists() and not p.is_symlink(): p.unlink()
-        if lock.is_file() and not lock.is_symlink() and lock.read_text(encoding='ascii') == nonce: lock.unlink()
 
 
 def invoke(args, h):
@@ -226,8 +171,11 @@ def invoke(args, h):
         raw=(json.dumps(result,ensure_ascii=False,indent=2)+'\n').encode('utf8')
         if len(raw)>h.MAX_BYTES*4: raise h.TaskError('output_too_large','Plan exceeds 32 MiB')
         h.write_new(args.output,raw)
-        return dict(ok=True,kind='hmi-device-proposal',path=str(Path(args.output).absolute()),sha256=h.sha(raw),changeCount=len(result['changes']),changes=result['changes'][:100],changesComplete=len(result['changes'])<=100,
-                    files=[{k:e[k] for k in ['path','operation','expectedSha256','newSha256']} for e in result['files']],automaticExecution=False)
+        proposal = dict(ok=True,kind='hmi-device-proposal',path=str(Path(args.output).absolute()),sha256=h.sha(raw),changeCount=len(result['changes']),changes=result['changes'][:100],changesComplete=len(result['changes'])<=100,
+                        files=[{k:e[k] for k in ['path','operation','expectedSha256','newSha256']} for e in result['files']],automaticExecution=False)
+        if result.get('warnings'):
+            proposal['warnings'] = result['warnings']
+        return proposal
     raw=h.regular(args.plan).read_bytes()
     if len(raw)>h.MAX_BYTES*4 or h.sha(raw)!=args.plan_sha256: raise h.TaskError('plan_changed','Plan digest/size differs')
     plan=h.strict_json(raw)
@@ -243,4 +191,8 @@ def invoke(args, h):
     def verify():
         *_,current=snapshot(args,h)
         if current['sourceSnapshotSha256']!=plan['sourceSnapshotSha256']: raise h.TaskError('stale_project','A source file or directory membership changed')
-    return commit(args,h,plan,targets,verify)
+    result = dict(ok=True, kind='hmi-device-commit', automaticReplay=False,
+                  files=[dict(path=e['path'], operation=e['operation'], sha256=e['newSha256'])
+                         for e in plan['files']])
+    return h.commit_files(root, targets, args.receipt, round_result=result, preflight=verify,
+                          manifest_path=manifest, warnings=plan.get('warnings'))

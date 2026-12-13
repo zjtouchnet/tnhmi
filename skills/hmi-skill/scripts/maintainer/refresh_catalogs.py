@@ -7,8 +7,12 @@ import math
 from pathlib import Path
 import re
 import shutil
+import sys
 
 SKILL = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SKILL / "scripts"))
+from maintainer.package import consumer_files
+
 FORBIDDEN_CONTROL_TYPES = {"pipeh", "pipev"}
 SHARED_BINDING_CAPABILITIES = (
     ("supportsReadBinding", "readDevice", "designer-read-binding"),
@@ -214,6 +218,9 @@ def default_property_fields(data):
         field = {"pathComponents": path, "type": kind, "default": value}
         if record and isinstance(record.get("qtType"), str):
             field["qtType"] = record["qtType"]
+        if requested_type == "container" and path == ["props", "phase"] and kind == "integer":
+            field["type"] = "number"
+            field["typeEvidence"] = "src/editor/ContainerControlUtils.h and runtime/src/runtime/runtime_container_picture_utils.h pass phase as a double. The renderer normalizes it to [0, 1]."
         if requested_type == "numeric-indicator" and path == ["props", "value"]:
             field["type"] = "number"  # configureNumeric uses doubleProp/SetValue, not an integer-only value.
             field["typeEvidence"] = "runtime/src/widget_factory/controls/gauge_control.cpp::configureNumeric uses doubleProp and SetValue(double); an integer default does not restrict fractional values."
@@ -895,6 +902,34 @@ def synchronize_shared_binding_schemas(catalogs, schema_source, schema_output,
             "addedNonAuthoritativeDedicatedPaths": added_non_authoritative_paths}
 
 
+def export_widget_prefixes(defaults, catalogs):
+    """Keep portable allocation aligned with widgetIdPrefix in WidgetDefaults.cpp."""
+    function = defaults.split("QString widgetIdPrefix(", 1)[1].split("\n}", 1)[0]
+    table = function.split("prefixes = {", 1)[1].split("};", 1)[0]
+    pairs = re.findall(r'\{QStringLiteral\("([^"]+)"\),\s*QStringLiteral\("([a-z_0-9]+)"\)\}', table)
+    fallback = re.search(r'prefixes\.value\(normalizedType, QStringLiteral\("([a-z_0-9]+)"\)\)', function)
+    if not fallback or not pairs or len(dict(pairs)) != len(pairs) or len(pairs) != table.count("{"):
+        raise ValueError("Designer widgetIdPrefix structure changed. Review the exporter")
+    save(catalogs / "controls/widget-id-prefixes.json",
+         {"default": fallback[1], "prefixes": dict(pairs)})
+
+
+def export_binding_properties(runtime, catalogs):
+    """Read exactly the default readDevice properties selected by the paired loader."""
+    text = (runtime/"src/database/project_db.cpp").read_text(encoding="utf-8-sig")
+    body = text.split("QString bindingPropertyForWidgetType(",1)[1].split("\n}",1)[0]
+    mapping = {}
+    for tests, prop in re.findall(r'if\s*\(([^{}]+)\)\s*\{\s*return QStringLiteral\("([^"]+)"\);',body):
+        for kind in re.findall(r'type\s*==\s*QStringLiteral\("([^"]+)"\)',tests):
+            if kind in mapping:
+                raise ValueError("Duplicate runtime binding property rule: "+kind)
+            mapping[kind] = prop
+    if (not mapping or body.count("QStringLiteral(")!=len(mapping)+body.count("return QStringLiteral(")
+            or not body.rstrip().endswith("return QString();")):
+        raise ValueError("Review the updated bindingPropertyForWidgetType contract")
+    save(catalogs/"controls/runtime-binding-properties.json",dict(sorted(mapping.items())))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -946,6 +981,8 @@ def main():
                 source_hashes[file.relative_to(repo).as_posix()] = digest(file)
     defaults_source = repo / "src/editor/WidgetDefaults.cpp"
     defaults = defaults_source.read_text(encoding="utf-8-sig")
+    export_widget_prefixes(defaults, catalogs)
+    export_binding_properties(runtime, catalogs)
     name_table = defaults.split("static const QHash<QString, const char *> names = {", 1)[1].split("};", 1)[0]
     names = re.findall(r'\{QStringLiteral\("([^"]+)"\),\s*"([^"]+)"\}', name_table)
     bcg_source = repo / "src/editor/bcg_chart_gauge/BCGChartGaugeCatalog.cpp"
@@ -1074,10 +1111,8 @@ def main():
     # Gallery inventory is queried live, never regenerated into the skill.
     version_text = (repo / "src/app/designer_version.h").read_text(encoding="utf-8-sig")
     version = re.search(r'#define\s+TN_HMI_DESIGNER_VERSION\s+"([^"]+)"', version_text)
-    hashes = {p.relative_to(SKILL).as_posix(): digest(p) for p in sorted(SKILL.rglob("*"))
-              if p.is_file() and p != catalogs / "package.json" and "__pycache__" not in p.parts
-              and not p.is_relative_to(catalogs / "pictures")
-              and not p.is_relative_to(SKILL / "assets/picture-previews")}
+    hashes = {p.relative_to(SKILL).as_posix(): digest(p) for p in consumer_files(SKILL)
+              if p != catalogs / "package.json"}
     existing_package = load(catalogs / "package.json") if (catalogs / "package.json").is_file() else {}
     skill_version = args.skill_version if args.skill_version is not None else existing_package.get("skillVersion", 1)
     if type(skill_version) is not int or skill_version < 1:

@@ -1,5 +1,7 @@
 """Knowledge metadata paths must not masquerade as native plugin filenames."""
 import importlib.util
+import json
+import shutil
 from copy import deepcopy
 from pathlib import Path
 import tempfile
@@ -16,6 +18,42 @@ check_spec.loader.exec_module(hmi)
 
 
 class DeviceFileMappingTest(unittest.TestCase):
+    def test_offline_ethernet_check_follows_native_enable_and_connection_precedence(self):
+        from device_defaults import create_defaults
+        defaults=create_defaults(hmi.SKILL,'modbus_tcp','Modbus TCP','Ethernet','metadataPreset')['deviceDefaults']
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)/'source'
+            shutil.copytree(hmi.SKILL/'assets/starter',root)
+            path=root/'device/1001.json'
+            def check(state,connection,extension=None):
+                device=deepcopy(defaults)
+                device.update(deviceId='1001',deviceCode='PLC',displayName='Offline test',members=[],points=[])
+                device.pop('enabled',None);device.pop('featureFlags',None)
+                device.update(state);device['connection']=dict(stationNumber=0,**connection)
+                if extension:
+                    device['driverProperties']['extProperties'].update(extension)
+                path.write_text(json.dumps(device),encoding='utf-8')
+                before=path.read_bytes()
+                result=hmi.check(root/'project.tnp')
+                self.assertEqual(path.read_bytes(),before)
+                self.assertEqual(result['level'],'offline-deep')
+                self.assertFalse(result['nativeValidationExecuted'])
+                return result
+            for state in ({},{'featureFlags':9},{'enabled':False,'featureFlags':9}):
+                report=check(state,dict(port=502))
+                self.assertTrue(any('requires connection.ipAddress' in e for e in report['errors']),report)
+            for state in ({'enabled':False},{'featureFlags':0}):
+                report=check(state,dict(port=502))
+                self.assertTrue(report['success'],report)
+                self.assertTrue(any('device_endpoint_pending' in w for w in report['warnings']),report)
+            # QJsonValue::toString(fallback) only uses host when the canonical value is not a string.
+            self.assertTrue(check({},dict(port=502,host='192.0.2.15'))['success'])
+            self.assertFalse(check({},dict(port=502,ipAddress='',host='192.0.2.15'))['success'])
+            canonical=dict(port=502,ipAddress='192.0.2.17',host='192.0.2.15')
+            self.assertTrue(check({},canonical,dict(tcp_ip='192.0.2.17',tcp_port='502'))['success'])
+            self.assertTrue(any('extProperties.tcp_ip' in e for e in check({},canonical,dict(tcp_ip='192.0.2.15'))['errors']))
+            self.assertTrue(any('TCP port' in e for e in check({},dict(ipAddress='192.0.2.17'))['errors']))
+
     def test_device_enable_state_consistency_keeps_native_legacy_fallback(self):
         for state in ({"enabled": True, "featureFlags": 0},
                       {"enabled": False, "featureFlags": 1}):

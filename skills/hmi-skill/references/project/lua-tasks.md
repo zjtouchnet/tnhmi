@@ -14,7 +14,8 @@
 | 多页、脚本和设备共同修改 | 选定页面的 `summary` → 按需读取目标旧值 → 一份 `plan` → 一次 `apply` |
 | 设备结构、批量点位、控件读写绑定 | [设备联动流程](../devices/device-point-binding-workflow.md)：`device-inspect → device-plan → device-apply`；专用 Lua 负责 ID/地址/引用，不拆成标量 set |
 | 新增按钮行为 | 先按[按钮与脚本分工](../logic/script-and-button-workflow.md)直接配置原生功能；确需Lua且已有模板适用时才取template，合并现有入口 |
-| 失败或运行结果不完整 | `recovery` 整理已有回执，再读当前状态；只继续未执行部分 |
+| 文件保存或撤销中断 | 用 `hmi.py recover` 检查实际输出回执对应的记录，按[中断处理步骤](external-file-mode.md#保存或撤销中断)核对后再决定是否修复 |
+| 普通批次或运行结果不完整 | `hmi_tasks.py recovery` 整理已有回执，重读当前状态，只继续未执行部分 |
 
 摘要不是全工程扫描，也不是设计器语义校验；任务输入/计划均不是新工程格式。
 普通静态文字、导航和原生actions能表达的行为不增添Lua；持续采集用绑定，设备/点位仍用原生配置，不能生成Lua协议客户端替代。Lua模板是可选的代码起点，不是按钮编写的前置工具；AI可以直接增量编辑实际`.lua`。
@@ -46,7 +47,8 @@ python scripts/hmi_tasks.py template --name write-number --params <参数.json>
 
 | 名称 | 参数与行为 |
 |---|---|
-| `write-number` | buttonId/inputId/feedbackId/deviceId/segment/address/dataType/integer/language；可选 min/max/tolerance。校验输入 → 写一次 → 读回核对；失败不重试 |
+| `write-number` | buttonId/inputId/feedbackId/deviceId/segment/address/dataType/integer/language；可选 min/max/tolerance。校验参数、写一次、回读同一地址。只能确认参数读回一致。 |
+| `command-feedback` | 设备操作用[命令与独立反馈](#命令与独立反馈)。按已登记点 ID 写一次，页面定时器检查另一个反馈点，区分未下发、等待、失败、超时和迟到。 |
 | `navigate-page` | buttonId/targetPageId/feedbackId/language；原生 replace 导航，返回接受不代表页面已抵达 |
 | `refresh-number` | functionName/labelId/deviceId/segment/address/dataType；可选 precision(0–9)/unit；失败显示 `--`，不把错误变成0 |
 | `cycle-picture-state` | buttonId/pictureId/feedbackId/values/language；values为完整preset的真实状态值字符串列表（2–32条），用现有ui:get/ui:set切换并读回，不改图片配置 |
@@ -70,6 +72,28 @@ cycle-picture-state 使用 stateUnknown/stateFailed/stateConfirmed。完整状�
 模板只做 Lua 语法检查，调用的是实际 `ui:` 实例接口；读值为字符串，写值为 bool，紧接着取得 `ui:luaError()`。
 模板最后参数 `length=1` 表示单元素读取/写入，不普遍解释为字节/寄存器数。
 大于 Lua 数字精度的完整标识/64位整数不要套 numeric 模板，沿用准确字符串和专用类型接口。
+
+### 命令与独立反馈
+
+用户要求发命令后确认动作，先用 `hmi.py refs <工程> --point <点位ID>` 分别查两点。确认命令可写、反馈可读，核对设备、段、地址、类型、长度和位范围，排除同一地址的别名。缺独立反馈时只报告命令提交或参数回读，集中确认缺失项。不要从按钮状态、同地址回显或写入返回值推断设备已动作。
+
+```text
+python scripts/hmi_tasks.py template --name command-feedback
+python scripts/hmi_tasks.py template --name command-feedback --params <参数.json>
+```
+
+| 参数 | 取值依据 |
+|---|---|
+| `buttonId`、`statusId` | 同一页面的命令按钮及独立状态文本控件。状态文本显示本次请求结果，当前设备状态另绑反馈点。 |
+| `commandPointId`、`feedbackPointId` | 两个不同的工程登记 ID。生成器无法验证不同 ID 是否使用了相同物理地址，须提前核实。 |
+| `commandValue`、`expectedValue` | 已核实的命令写入字符串、独立反馈目标字符串。按原始读值精确匹配，不能猜测 0、1 或布尔值的含义。 |
+| `failureValue` | 可选。仅在设备明确提供独立失败码时填写。普通非目标值继续等待。 |
+| `timeoutMs` | 根据实际节拍、采样周期和设备约定指定正整数毫秒。缺失时先确认。 |
+| `language`、`messages` | 内置 zh、en。其他语言提供 unavailable、already、writeFailed、waiting、readFailed、timeout、confirmed、late、clock 文案，有失败码时另给 failed。 |
+
+把生成的 Lua 合入配对页面。按钮使用返回的 `buttonCallback`，避免现有动作或其他脚本二次写入。把 `lifecycleCalls.userTimer` 合入[页面生命周期](../pages/lifecycle.md)，启用页面定时器，轮询间隔小于超时且与采样节拍匹配。不要把轮询调用放到点击函数里循环执行。
+
+下发前先读反馈。不可用或已在目标值时不写入。提交后只读独立反馈，等待中重复点击不会重复下发。首次观察到目标值时若已到超时边界，单列迟到。超时后继续观察，禁止自动重发。页面关闭后内存中的等待状态不会保留，重开先核对设备记录。没有回执序号和质量时，读值匹配无法证明因果关系或采样新鲜度。轮询结果也不能代替原生报警确认和历史记录。
 
 自动按钮函数名精确为 `onClick`+widgetId，必须是合法 Lua 标识符。
 先检查已有显式事件和回调；有事件时合并它实际调用的函数，不再注册第二条执行链。
@@ -113,14 +137,17 @@ Lua 语法不合法则整份计划失败，代码不执行。
 
 ```text
 python scripts/hmi_tasks.py plan --project <工程> --spec <差量.json> --output <新计划.json>
-python scripts/hmi_tasks.py apply --project <同一工程> --plan <计划.json> --plan-sha256 <plan返回SHA256> --receipt <新回执.json>
+python scripts/hmi_tasks.py apply --project <同一工程> --plan <计划.json> --plan-sha256 <plan返回SHA256> --receipt <工程外私有目录>/batch.receipt.json
 ```
 
-计划只输出变更摘要与计划 hash；完整新内容在指定文件，按本轮授权核对差异后再 apply，
-不要求重复向用户确认已授权修改。输出必须在工程外或工程 `.tn-ai/` 下，父目录须已存在，已有输出不覆盖。
-apply 重新运行 Lua 语义检查，核对工程、计划 hash、每个源文件 hash 和生成内容；先暂存全部字节再逐文件替换。
-`.hmi-task.lock` 只协调此助手，不锁住设计器/其它编辑器；冲突时不能强删锁或重放旧计划。
-多文件替换不是文件系统事务，不承诺进程崩溃/断电原子性。使用者仍应保存编辑器未保存内容并检查冲突。
+计划命令返回变更摘要与计划 hash，完整新内容在指定文件。按本轮授权核对差异后再 apply，不要求重复确认已授权修改。
+
+- 普通 `plan` 自动记录 `projectKey`、`projectId` 和 `manifestSha256`。`apply` 要指向原来的 `.tnp`，多入口目录须明确文件名。旧计划缺少标识、切换工程副本或入口内容发生变化时，重新读取工程并生成计划，勿手工补标识或替换哈希。
+- `plan` 和 `device-plan` 的 `--output` 可以放在工程外或工程内已有的 `.tn-ai/`。计划可能包含完整源文件，优先使用工程外的私有目录。
+- `apply` 和 `device-apply` 的 `--receipt` 必须位于工程和技能目录之外。禁止写入工程内的 `.tn-ai/`。记录实际输出路径，回执旁的临时恢复记录可能含原文，应一并保护。
+- 计划和回执均要求父目录已存在，使用新文件名，禁止覆盖已有输出或写进技能包。
+
+提交前重新核对计划、源文件和生成内容，先暂存，再逐个写入并读回。助手和设计器保存时互查写入锁，其他编辑器仍可能并发修改文件。遇到冲突不要删除锁或重放旧计划。
 
 ## 错误处理与继续工作
 
@@ -132,14 +159,26 @@ apply 重新运行 Lua 语义检查，核对工程、计划 hash、每个源文�
 | identity_protected / type_change_blocked / container_replacement_blocked | 保留原类型/身份，选择适用原生助手，不能关闭保护 |
 | callback_exists / ambiguous_lua_patch | 读已有处理函数，按唯一上下文合并，不重复追加 |
 | commit_rolled_back | 已写文件恢复原字节；先检查 cause，再按当前状态拟新计划 |
-| partial_commit | 保留并发修改；回执留存 retained/restored 与恢复原文，人工核对后决定如何继续，不自动覆盖 |
+| partial_commit | 保留并发修改。核对回执的 retained、restored 和恢复资料，设备删除还要保留 retainedDeletionBackups。回执写入失败时查看错误中的 recovery |
 | project_busy / lua_host_missing / encoding_required | 检查锁所属任务、随包宿主或明确原编码；不下载依赖、不猜编码 |
 
+### 检查中断的写入
+
+确认原进程已退出，先执行只读检查。传入当时指定的实际输出回执路径，即使它尚未生成也使用同一路径。不要传计划文件或旁边的 `.recovery.json`。
+
 ```text
-python scripts/hmi_tasks.py recovery --receipt <提交或运行验证回执.json>
+python scripts/hmi.py recover <工程> --receipt <实际输出回执>
 ```
 
-只整理回执已有证据，不驱动模型、运行端或PLC。文件恢复摘要不把原文/凭据再次输出；原回执应按工程数据保护。
+核对工程与文件状态且 `repairable=true` 后，才可在同一命令末尾加 `--repair`。`pendingRollback` 会恢复中断前的文件，`committed` 会保留已确认的写入并完成清理。`blocked` 时保留现场并核对原因。详见[保存或撤销中断](external-file-mode.md#保存或撤销中断)。
+
+### 查看已有回执摘要
+
+```text
+python scripts/hmi_tasks.py recovery --receipt <普通批次或运行验证回执.json>
+```
+
+该命令只整理已有证据，不检查中断日志、不回滚文件。设备任务直接查阅 `hmi-device-commit` 或 `hmi-device-recovery` 原回执。保护原回执，不在对话中复制源文件或凭据。
 运行步骤区分已观察通过、已派发、派发前拒绝和未知；已派发/未知不能自动重放。
 文件提交成功不等于按钮、通信或持久化成功；按用户本轮范围使用
 [DSH 运行工具](dsh-runtime.md)继续验收。用户暂停案例时只交付工具/结构校验结果。
