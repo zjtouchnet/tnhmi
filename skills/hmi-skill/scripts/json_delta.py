@@ -165,7 +165,7 @@ def _lookup(root: Any, components: tuple[str | int, ...]) -> tuple[Any, str | in
     raise DeltaError("the final path component must address an object key or array item")
 
 
-def _validated_changes(document: Any, changes: Any, *, allow_page_references=False) -> list[dict[str, Any]]:
+def _validated_changes(document: Any, changes: Any, *, allow_page_references=False, relink=False) -> list[dict[str, Any]]:
     if not isinstance(changes, list) or not changes:
         raise DeltaError("changes must be a non-empty JSON array")
     validated: list[dict[str, Any]] = []
@@ -180,6 +180,12 @@ def _validated_changes(document: Any, changes: Any, *, allow_page_references=Fal
         # Only a project round can resolve both ends of this page reference.
         if allow_page_references and operation == "replace" and change["pathComponents"] == ["homePageId"]:
             components = ("homePageId",)
+        elif (relink and operation == "replace" and isinstance(change["pathComponents"], list)
+              and len(change["pathComponents"]) > 1
+              and change["pathComponents"][-1] in ("pointId", "point_id", "deviceId", "variableId")):
+            # File rounds regenerate the entire mapping before committing. Definitions
+            # and generic JSON edits never receive this exception.
+            components = _validate_path_components(change["pathComponents"][:-1]) + (change["pathComponents"][-1],)
         else:
             components = _validate_path_components(change["pathComponents"])
         if any(_paths_overlap(components, prior) for prior in seen_paths):

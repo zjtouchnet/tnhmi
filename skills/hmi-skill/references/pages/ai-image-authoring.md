@@ -64,3 +64,7 @@
 导入回执同时提供裸 `fileName`、控件 `widgetImageSource`（一个@）和可直接复用的 `previewRequest`；组提供带 `groupId/stateValue` 的 `previewRequests[]`，stateValue就是该组的业务值，可批量预览；省略时选默认态。无需重新搜索，不要把groupId和shortFileName放在同一个请求。单帧资源按自己的previewRequest预览，不给它套用所属组的业务值。GIF仍是 `picture` 控件，直接用回执含 `legacyGif/legacyGifAutoPlay/gifPlayCount:0` 的preset，0表示遵循原文件循环；不要虚构 `widgetType:"gif"`，也不要用状态定时动画代替GIF内部帧。
 
 保存实际页面，再验证设计器静态预览、工程打包bs_file字节和本机运行显示；GIF需看实际多帧推进、延时及循环，多状态需切换每个业务值。入库成功不代表页面已保存或运行验收。当前图库字节/组被用户后来删除只影响当前可用性，不改写历史操作回执。
+
+## 静态素材交付
+
+- AI 新制的静态位图默认按图库规格输出 256 色索引 PNG（PNG-8），按实际显示像素制作，确认调色板后再入库或随工程交付。详见[静态位图制作规格](ai-image-authoring.md#静态位图制作规格)。

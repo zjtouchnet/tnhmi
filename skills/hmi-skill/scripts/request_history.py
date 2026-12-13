@@ -243,4 +243,5 @@ def undo_request(journal,validate):
                   head=journal.head,batchCount=len(journal.batches),files=files,
                   utc=datetime.now(timezone.utc).isoformat(),automaticReplay=False)
     return io.commit_files(journal.root,targets,journal.output,round_result=result,preflight=preflight,
-                           verify_inputs=verify_inputs)
+                           verify_inputs=verify_inputs, manifest_path=journal.manifest,
+                           expected_revision=getattr(batch, "relink_revision", None))

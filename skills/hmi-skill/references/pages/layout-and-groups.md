@@ -68,3 +68,13 @@
 - `src/document/ProjectStorage.cpp`：`widgetRecordToJson` 的平面记录。
 - `src/editor/WidgetDefaults.cpp`：`isContainerType` 与具体 `container` 工业类型的差异。
 - `tn_ai_app/src/widget_factory/controls/container_controls.cpp`：`hostedPageWouldReenter`、`ScopedHostedPageBuild`、`createRowPage`。
+
+## 连接模式的页面布局与分批
+
+- 界面用 `hmi_ui_context` 取目标页及需要的控件字段。调整局部布局时，用 `useSelection` 取当前选择，也可用 `region`、`containerId` 或 `groupId` 指定范围，按实际几何和已有控件 ID 提交差量。规则重复区域用 `hmi_layout_repeat` 的 `prototype` 和 `grid`，编号用 `grid.numberedLabel`。不规则布局继续使用 `instances` 和少量 `overrides`。整页创建或复制使用 `ui` 作用域下的 `hmi_change_apply`。
+
+- 大页面按可独立保存的区域分批生成，先保存骨架，再提交下一个区域的控件、图片和绑定。每批使用独立 `operationId`，按回执定向读回，全部保存后才标记页面完成。单轮输出截断后丢弃半截参数，从最后确认的回执继续，用更小的完整调用保存下一批。[布局分批与续做](layout-and-groups.md)
+
+- 复制现有整页用 `page.create` 的 `sourcePageId`、新 `pageId/displayName`，由宿主复制，不重画控件和素材。普通修改只传请求字段差量；新参考图才设计新布局。
+
+- 截图复刻或“只要界面”：按[复刻快路径](screenshot-replication.md)选图、规划和批量执行。复用同种设备素材，保留可操作控件、数值和管道的原生行为。

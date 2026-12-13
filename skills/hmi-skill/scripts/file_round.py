@@ -151,7 +151,7 @@ def _page_set(manifest, targets):
     return None
 
 
-def _json_patch(raw, edits, undo, previous, *, manifest=False):
+def _json_patch(raw, edits, undo, previous, *, manifest=False, relink=False):
     document = io.strict_json(raw)
     if not isinstance(edits, list) or not edits or len(edits) > 256:
         raise ValueError("Use 1..256 scalar replacements per file")
@@ -172,7 +172,7 @@ def _json_patch(raw, edits, undo, previous, *, manifest=False):
             changes.append(dict(e, oldValue=e["newValue"], newValue=e["oldValue"]) if undo else e)
         else:
             raise ValueError("Reversible rounds require JSON replace, pageOrder add or Lua replaceText")
-    validated = _validated_changes(document, changes, allow_page_references=manifest)
+    validated = _validated_changes(document, changes, allow_page_references=manifest, relink=relink)
     paths = [e["pathComponents"] for e in validated]
     anchor = _identity(document, paths) if undo else None
     if undo and previous["after"] != io.sha(raw) and (anchor is None or anchor != previous["identity"]):
@@ -361,7 +361,7 @@ def _move_page(entry, root, manifest, pages, devices, read, undo, original, snap
     return targets, evidence, files
 
 
-def edit_round(args, validate, *, batch=None):
+def edit_round(args, validate, *, batch=None, preview_only=False, verify_external=None, verify_saved=None):
     root, manifest, pages, devices = io.source_root(args.project)
     manifest_bytes = manifest.read_bytes()
     project = io.strict_json(manifest_bytes)
@@ -377,8 +377,13 @@ def edit_round(args, validate, *, batch=None):
     if (not project.get("projectId") or plan.get("projectId") != project["projectId"]
             or project.get("schemaVersion") != 1):
         raise ValueError("Wrong project or unsupported schema")
-    if not isinstance(files, list) or not 1 <= len(files) <= 32:
-        raise ValueError("Use 1..32 files per round")
+    relink = "pointRelink" in plan
+    maximum = 256 if relink else 32
+    if not isinstance(files, list) or not 1 <= len(files) <= maximum:
+        raise ValueError(f"Use 1..{maximum} files per round")
+    if relink and any(change.get("op") not in ("replace", "replaceText")
+                      for item in files for change in item["changes"]):
+        raise ValueError("Point relinking accepts only generated scalar or Lua replacements")
     created = _created_pages(files)
     move = any(isinstance(c, dict) and c.get("op") == "movePage" for e in files for c in e["changes"])
     if move and (len(files) != 1 or len(files[0]["changes"]) != 1):
@@ -387,6 +392,28 @@ def edit_round(args, validate, *, batch=None):
                          "Inspect the new paths after the move, then edit in a separate batch "
                          "using the same --request-dir.")
     undo = args.command == "undo"
+    if "workflow" in plan and not undo and verify_saved is None:
+        raise ValueError("Use workflow apply for a merged workflow plan")
+    # Recompute native edits from the pinned project, never from an opaque replacement.
+    kinds = {c.get("op") for e in files for c in e["changes"] if isinstance(c, dict)}
+    device_plan = "devicePlan" in kinds
+    if device_plan or "bindRead" in kinds:
+        if batch is not None or "workflow" not in plan or (device_plan and kinds != {"devicePlan"}):
+            raise ValueError("Keep device changes in a dedicated workflow")
+        if not undo:
+            from project_changes import Snapshot
+            semantic_snapshot = Snapshot(manifest)
+            if semantic_snapshot.revision != plan.get("revision"):
+                raise ValueError("Refresh object operations on the current project")
+            if device_plan:
+                from object_device import verify_device_plan
+                rendered = verify_device_plan(semantic_snapshot, files)
+                if set(rendered) != {entry["path"] for entry in files}:
+                    raise ValueError("Device plan files changed")
+            else:
+                from object_binding import render_bindings
+                from object_catalog import Catalog
+                catalog = Catalog(semantic_snapshot)
     binding = io.project_key(manifest)
     if plan.get("projectKey") != binding:
         raise ValueError("Wrong project location. Inspect the selected manifest again")
@@ -461,7 +488,14 @@ def edit_round(args, validate, *, batch=None):
         create = (script_edit and not undo and entry["expectedSha256"] is None
                   and all(e.get("op") == "appendText" for e in changes))
         new_page = name in created
-        path = io.target_path(root, manifest, pages, devices, name,exists=not (create or new_page or batch is not None))
+        bind = any(c.get("op") == "bindRead" for c in changes)
+        if bind and (not name.lower().endswith(".tui") or any(c.get("op") != "bindRead" for c in changes)):
+            raise ValueError("Keep read bindings in a separate page edit")
+        create_device = device_plan and not undo and entry["expectedSha256"] is None
+        path = io.target_path(root, manifest, pages, devices, name,
+                              exists=not (create or new_page or create_device or batch is not None))
+        if device_plan and (not path.is_relative_to(root / devices) or path.suffix.lower() != ".json"):
+            raise ValueError("Device edits require a native device file")
         if path in seen or path.relative_to(root).as_posix() != name:
             raise ValueError("Duplicate or noncanonical project file: " + name)
         seen.add(path)
@@ -496,7 +530,7 @@ def edit_round(args, validate, *, batch=None):
                 details["createdPage"] = created[name]["ui_code"]
             # Restore original array formatting on exact undo. Keep unrelated later
             # manifest edits by applying the guarded inverse patch otherwise.
-            if undo and (controls or script_edit or new_page or (replace_order and before == previous["after"])):
+            if undo and (controls or script_edit or new_page or device_plan or bind or (replace_order and before == previous["after"])):
                 if new_page and previous.get("createdPage") != details["createdPage"]:
                     raise ValueError("Missing page creation receipt")
                 snap = snapshots[name]
@@ -505,6 +539,8 @@ def edit_round(args, validate, *, batch=None):
                         (io.sha(new) if new is not None else None) != previous["before"]):
                     raise ValueError("Undo snapshot does not match the receipt")
                 if before != previous["after"]:
+                    if device_plan or bind:
+                        raise ValueError("Device or binding changed since the round")
                     if new_page:
                         raise ValueError("Created page changed since the round")
                     if is_lua or new is None:
@@ -513,6 +549,10 @@ def edit_round(args, validate, *, batch=None):
                 if controls:
                     details = dict(addedWidgetIds=previous["removedWidgetIds"],
                                    removedWidgetIds=previous["addedWidgetIds"])
+            elif device_plan or bind:
+                new = rendered[name] if device_plan else render_bindings(semantic_snapshot, catalog, name, changes, old)
+                if len(new) > io.MAX_BYTES or not isinstance(io.strict_json(new), dict):
+                    raise ValueError("Invalid generated native document")
             elif new_page:
                 new = (json.dumps(created[name],ensure_ascii=False,allow_nan=False,indent=2)+"\n").encode("utf-8")
             elif controls:
@@ -534,7 +574,7 @@ def edit_round(args, validate, *, batch=None):
             elif is_lua:
                 new, identity = _lua_patch(old,changes,undo,previous)
             else:
-                new, identity = _json_patch(old,changes,undo,previous,manifest=path == manifest)
+                new, identity = _json_patch(old,changes,undo,previous,manifest=path == manifest, relink=relink)
             if path == manifest and any(e["pathComponents"] == ["homePageId"] for e in changes):
                 home_change = io.strict_json(old)["homePageId"], io.strict_json(new)["homePageId"]
             if order_paths:
@@ -552,7 +592,7 @@ def edit_round(args, validate, *, batch=None):
         if total > io.MAX_BYTES * 2:
             raise ValueError("Selected sources exceed the batch size limit")
         targets.append((path, old, new, dict(path=name, expectedSha256=before)))
-        if (controls or script_edit or new_page or replace_order) and not undo:
+        if (controls or script_edit or new_page or replace_order or device_plan or bind) and not undo:
             structural.append(targets[-1])
         item = dict(path=name, before=before, after=io.sha(new) if new is not None else None, identity=identity,
                     changes=len(changes), **details)
@@ -563,6 +603,12 @@ def edit_round(args, validate, *, batch=None):
         return dict(success=False, written=False, conflicts=conflicts)
 
     staged = {p:new for p,_,new,_ in targets}
+    pinned = None if undo else plan.get("revision")
+    if relink:
+        from project_changes import verify_relink
+        pinned = verify_relink(manifest, plan, {**batch.staged, **staged} if batch is not None else staged, undo)
+        if batch is not None:
+            batch.relink_revision = pinned
     if page_order is not None:
         from hmi import page_order_targets, staged_page_paths
         pending = {**batch.staged, **staged} if batch is not None else staged
@@ -623,6 +669,8 @@ def edit_round(args, validate, *, batch=None):
                 transfer["luaReview"] = review
 
     def verify_inputs():
+        if verify_external is not None:
+            verify_external()
         if getattr(args,"journal",None):
             args.journal.verify()
         if io.regular(manifest).read_bytes() != manifest_bytes or io.regular(plan_path).read_bytes() != plan_bytes:
@@ -646,6 +694,8 @@ def edit_round(args, validate, *, batch=None):
         else:
             report = validate(manifest, staged=staged)
         copy_history_warnings(result, report)
+        if not undo and "changeImpact" in report:
+            result["changeImpact"] = report["changeImpact"]
         # Validation can traverse many pages. Recheck the inputs afterwards.
         verify_inputs()
         if not report["success"]:
@@ -667,5 +717,9 @@ def edit_round(args, validate, *, batch=None):
         result["undoSha256"] = io.sha(backup)
     # Recheck read-only dependencies and page membership after staging.
     page_set = None
+    if preview_only:
+        preflight()
+        return dict(result, written=False)
     return io.commit_files(root, targets, output, round_result=result, preflight=preflight, undo_data=backup,
-                           verify_inputs=verify_inputs)
+                           verify_inputs=verify_inputs, manifest_path=manifest, expected_revision=pinned,
+                           verify_saved=verify_saved)

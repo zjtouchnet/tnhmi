@@ -53,3 +53,15 @@ Modbus TCP 和 RTU 都把用户给出的站号传给 `connection.stationNumber`�
 ## 删除已登记点位
 
 先用 `hmi_project_data_query` 的 `device_points` 查询取得实际 `deviceId`、`pointId` 和 `sourceHash`，后者填入 `expectedDeviceSourceSha256`。使用 `hmi_project_review` 核对点位的使用方。有活动绑定、成员或脚本引用时，先按用户委托停用或迁移引用并保存。点位删除使用 `hmi_change_apply` 的 `device.point.delete`，仅提交同一设备的点位删除。要求只预检时使用 `hmi_change_prepare`。宿主批准并提交后，重新查询点表确认所选点已移除。需要撤销时使用这次提交返回的 `operationId`。外部删除支持具有已验证坐标的通用 Modbus TCP/RTU。
+
+## 连接模式的选型、点位和仿真
+
+- 设计器内新增采集设备时直接用 `hmi_device_add`。厂家、型号、接口、实际传输都可单独作为条件。由工具列出真实候选并让用户选择，多问时只补缺失的连接参数。只查询用 `hmi_device_catalog_query` 的 `catalogOnly:true`，在线选型以当前已安装的 `tn_dc` 为准。
+
+- 新增本地 PLC 点位且地址和类型已知时，一次调用 `hmi_local_plc_apply`。例如 `{"operationId":"add-color","points":[{"name":"颜色反馈","address":"LW60","dataType":"STRING","length":12}]}`。`STRING` 和 `RAW` 必须填字节长度，数值点可填 `simulationRange`。绑定和 Lua 写值使用保存回执中的点位 ID、类型与长度。地址段或类型不明确时批量查询。[连接模式建点与量程](../mcp/typed-changes.md)
+
+- 给外部设备加点用 `hmi_external_plc_apply`，优先传工程中的实际 `deviceId`。点表预览使用 `previewOnly:true`；按返回的逐行差异处理冲突，保存后用 `hmi_external_plc_bind` 按实际点位 ID 和方向绑定控件。
+
+- 先保存新增点位，再用回执中的 `points[].pointId` 或原生 `tempRefMap[点位的tempRef].pointId` 填写 Lua 的 `ui:readByID`、`ui:writeByID` 和点位映射表。批量循环用实际 IDs 数组。跨轮从原 `operationId` 的回执恢复映射。已有点位可用一次 `hmi_project_data_query` 查当前设备。
+
+- 仿真点位用原始存储单位填写 `simulationRange`，覆盖正常、超限、恢复、阈值及计数值。浮点可传 `floatSize`。已有点位按已保存的 `pointId` 批量用 `simulation.range.configure`，外部点同时传实际 `deviceId`。运行验收检查实际读回和报警恢复。[仿真量程](simulation-and-monitoring.md)

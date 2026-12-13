@@ -264,19 +264,22 @@ def project_sources(argument, *, staged=None):
     root = manifest_path.parent
     observed = {}
 
-    def source(path):
-        if path.is_symlink() or path.resolve() != path or not path.is_file():
+    def source(path, *, checked_raw=None):
+        if checked_raw is None and (path.is_symlink() or path.resolve() != path or not path.is_file()):
             raise ValueError("Expected a regular project file: " + str(path))
         # During request undo, inspect callers after their own inverse edits.
         # Keep removed page definitions available for page-scoped lookup.
-        raw = staged.get(path) if staged else None
+        raw = staged.get(path) if staged else checked_raw
         if raw is None:
             raw = b"" if staged and path in staged and path.suffix.lower()==".lua" else path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
+        if path.suffix.lower() == ".lua":
+            document, digest = raw, hashlib.sha256(raw).hexdigest()
+        else:
+            from sequence_cache import decode_json
+            document, digest = decode_json(raw, strict_json_loads)
         if observed.setdefault(path, digest) != digest:
             raise ValueError("Source changed during inspection. Read the target again")
-        return ({"path": path.relative_to(root).as_posix(), "sha256": digest},
-                strict_json_loads(raw.decode("utf-8-sig")) if path.suffix.lower() != ".lua" else raw)
+        return {"path": path.relative_to(root).as_posix(), "sha256": digest}, document
 
     entry, manifest = source(manifest_path)
     from hmi_tasks import project_key
@@ -539,6 +542,15 @@ def matches_catalog_type(value, expected):
         "object": lambda: isinstance(value, dict),
         "null": lambda: value is None
     }.get(expected, lambda: True)()
+
+
+def catalog_type_differences(widget, fields):
+    for field in fields:
+        components = field.get("pathComponents", [])
+        exists, actual = value_at_path(widget, components)
+        expected = field.get("type")
+        if exists and not matches_catalog_type(actual, expected):
+            yield ".".join(components), expected
 
 
 def validate_variable_write_targets(props, context, errors):
@@ -1126,9 +1138,22 @@ def page_order_targets(order, pages_dir, paths):
 
 
 def check(manifest_path, deep=True, staged=None):
+    import sequence_cache
+
+    reuse = sequence_cache.active()
+    source_keys = {}
+
+    def decode_source(path, content):
+        document, source_keys[path] = sequence_cache.decode_json(content, strict_json_loads)
+        return document
+
     def read_source(path):
         if staged is not None and path in staged:
+            if reuse:
+                return decode_source(path, staged[path])
             return strict_json_loads(staged[path].decode("utf-8-sig"))
+        if reuse:
+            return decode_source(path, path.read_bytes())
         return read_json(path)
 
     errors = []
@@ -1176,8 +1201,7 @@ def check(manifest_path, deep=True, staged=None):
     forbidden_types = generation_policy.get("forbiddenWidgetTypes", {})
     control_entries = read_json(SKILL / "catalogs/controls/authoritative-index.json")["controls"]
     control_entries = {entry["requestedType"].casefold(): entry for entry in control_entries}
-    # Only share read-only catalog definitions within this check. A later check
-    # in the same process must see any refreshed catalog.
+    # Read each used field catalog once per check, including after refresh.
     fields_by_file = {}
     if not known_types:
         errors.append("Skill control catalog missing; use the complete packaged skill")
@@ -1186,7 +1210,14 @@ def check(manifest_path, deep=True, staged=None):
     device_capabilities = {}
     project_point_owners = {}
     staged_local = None
-    for file in sorted(devices_dir.glob("*.json")):
+    device_paths = set(devices_dir.glob("*.json"))
+    for path, content in (staged or {}).items():
+        if path.parent == devices_dir and path.suffix.lower() == ".json":
+            if content is None:
+                device_paths.discard(path)
+            else:
+                device_paths.add(path)
+    for file in sorted(device_paths):
         device = read_source(file)
         if not isinstance(device, dict):
             errors.append(f"{file.name}: device must be an object")
@@ -1482,6 +1513,7 @@ def check(manifest_path, deep=True, staged=None):
             errors.append(f"{file.name}: widgets must be an array")
             continue
         hosted_pages[normalized_page_id] = (file.name, page)
+        page_key = source_keys[file] if reuse else None
         check_images = deep and (staged is None or file in staged)
         previous_widgets = {}
         if check_images and staged is not None and file.is_file():
@@ -1492,7 +1524,7 @@ def check(manifest_path, deep=True, staged=None):
                     if isinstance(item, dict)
                 }
         widget_ids = set()
-        for widget in page.get("widgets", []):
+        for widget_index, widget in enumerate(page.get("widgets", [])):
             widget_count += 1
             if not isinstance(widget, dict):
                 errors.append(f"{file.name}: widget must be an object")
@@ -1553,14 +1585,32 @@ def check(manifest_path, deep=True, staged=None):
                 if entry:
                     fields_file = entry["fields"]
                     if fields_file not in fields_by_file:
-                        fields_by_file[fields_file] = read_json(SKILL / "catalogs/controls" / fields_file).get("fields", [])
-                    for field in fields_by_file[fields_file]:
-                        exists, actual = value_at_path(widget, field.get("pathComponents", []))
-                        if exists and not matches_catalog_type(actual, field.get("type")):
-                            dotted = ".".join(field.get("pathComponents", []))
-                            warnings.append(context + f": {dotted} differs from the catalog default type {field.get('type')}; "
-                                            "the runtime may accept conversion, so preserve existing values and verify native behavior")
-                for target_path, target in address_targets(props):
+                        fields_path = SKILL / "catalogs/controls" / fields_file
+                        catalog = (decode_source(fields_path, fields_path.read_bytes()) if reuse
+                                   else read_json(fields_path))
+                        fields_by_file[fields_file] = (catalog.get("fields", []),
+                                                       source_keys[fields_path] if reuse else None)
+                    fields, fields_key = fields_by_file[fields_file]
+                    if reuse:
+                        differences = sequence_cache.memo(
+                            "check_widget_catalog_types", (page_key, widget_index, fields_key),
+                            lambda: tuple(catalog_type_differences(widget, fields)), limit=8192,
+                        )
+                    else:
+                        differences = catalog_type_differences(widget, fields)
+                    for dotted, expected in differences:
+                        warnings.append(context + f": {dotted} differs from the catalog default type {expected}; "
+                                        "the runtime may accept conversion, so preserve existing values and verify native behavior")
+                # Reuse extraction only. Resolve the target against the current
+                # device catalog and project on every check.
+                if reuse:
+                    targets = sequence_cache.memo(
+                        "check_widget_address_targets", (page_key, widget_index),
+                        lambda: tuple(address_targets(props)), limit=8192,
+                    )
+                else:
+                    targets = address_targets(props)
+                for target_path, target in targets:
                     if target.get("enabled") is False or not nonempty_string(str(target.get("deviceId", ""))):
                         continue
                     target_device = str(target["deviceId"]).strip().casefold()
@@ -1799,6 +1849,38 @@ def export_page(source, executable, destination, timeout=90, expected=None):
     return result
 
 
+def verify_project(args):
+    project = resolve_manifest_argument(args.project)
+    if args.designer is None:
+        raise ValueError("verify requires --designer or TN_HMI_DESIGNER_PATH; offline generation/checking do not require a designer")
+    designer = args.designer.resolve(strict=True)
+    # A fresh directory prevents stale reports from producing false success.
+    output = args.output.resolve() / ("run-" + uuid.uuid4().hex[:12])
+    output.mkdir(parents=True)
+    report = output / "report.json"
+    command = [str(designer), "--agent-quality-project", str(project),
+               "--agent-quality-report", str(report),
+               "--agent-quality-render-output", str(output / "pages")]
+    if args.build:
+        command += ["--agent-quality-build-output", str(output / "project.xdp")]
+    else:
+        command += ["--agent-quality-no-build"]
+    process = subprocess.run(command, cwd=project.parent, timeout=args.timeout,
+                             capture_output=True)
+    (output / "stdout.log").write_bytes(process.stdout)
+    (output / "stderr.log").write_bytes(process.stderr)
+    native = read_json(report) if report.is_file() else {}
+    pipe_geometry = native_pipe_join_check(native, args.require_pipe_joins)
+    result = {"success": process.returncode == 0 and native.get("success") is True
+                        and (not args.require_pipe_joins or pipe_geometry["passed"] is True),
+              "exitCode": process.returncode, "report": str(report),
+              "designerSha256": hashlib.sha256(designer.read_bytes()).hexdigest(),
+              "level": "designer-native", "details": native, "pipeGeometry": pipe_geometry}
+    (output / "verification.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
 def preview_edits(args, receipt):
     """Preview failures do not change the outcome of an already saved round."""
     if args.designer is None:
@@ -1856,7 +1938,8 @@ def preview_edits(args, receipt):
 
 def pending_file_edit(args):
     """A partially published batch cannot be used as a verified project snapshot."""
-    if not hasattr(args, "project") or args.command == "recover":
+    if (not hasattr(args, "project") or args.command == "recover"
+            or (args.command in ("workflow", "sequence") and getattr(args, "action", None) == "recover")):
         return None
     # Qt keys its journal by the absolute spelling used to open the project.
     # Resolving a Windows SUBST drive first loses the designer's transaction.
@@ -1905,7 +1988,66 @@ def main():
     trace_cmd.add_argument("--page", required=True, help="Page ui_code")
     trace_cmd.add_argument("--widget", required=True, help="Exact widgetId on that page")
     project_help = "Explicit .tnp file or a directory containing exactly one .tnp file"
-    for query in (inspect, refs, trace_cmd):
+    impact = commands.add_parser("impact", help="Summarize a saved project or assess a change across files")
+    impact.add_argument("--device", help="Device ID, optionally qualify a point")
+    impact.add_argument("--point", help="Point ID or unique name")
+    impact.add_argument("--page", help="Page ui_code")
+    impact.add_argument("--widget", help="Exact widgetId on --page")
+    impact.add_argument("--revision", help="Require the same saved snapshot as a previous query")
+    audit = commands.add_parser("audit", help="Check project-wide static links and flag ambiguous references")
+    audit.add_argument("--code", help="Show only this issue code while retaining the global summary")
+    audit.add_argument("--severity", choices=("error","review"), help="Limit matches, not the audit result")
+    relink = commands.add_parser("relink", help="Plan a reversible batch of point reference changes without editing sources")
+    relink.add_argument("--mapping-file", type=Path, required=True, help="JSON object mapping existing point IDs")
+    relink.add_argument("--plan-out", type=Path, help="Write a new private apply plan outside the project")
+    objects = commands.add_parser("objects", help="Find project objects and inspect typed editable fields by ID")
+    objects.add_argument("project", type=Path, help=project_help)
+    objects.add_argument("--kind", help="Object kind such as widget, point, history or alarm")
+    objects.add_argument("--id", help="Exact object ID. Include --kind and any required scope")
+    objects.add_argument("--page", help="Page ID for widgets")
+    objects.add_argument("--device", help="Device ID for points")
+    objects.add_argument("--search", help="Find partial names, identifiers and static caption previews")
+    objects.add_argument("--impact", action="store_true",
+                         help="Summarize dependencies and review items for exact targets without changing the project")
+    objects.add_argument("--targets-file", type=Path, help="Inspect a JSON array of up to 16 exact targets")
+    objects.add_argument("--revision", help="Pin a previous result, required when paging")
+    objects.add_argument("--limit", type=int, default=12)
+    objects.add_argument("--offset", type=int, default=0)
+    sequence = commands.add_parser("sequence", help="Stage dependent object workflows, save or undo as one edit")
+    sequence.add_argument("project", type=Path, help=project_help)
+    sequence.add_argument("action", choices=("plan","advance","status","undo","recover"))
+    sequence.add_argument("--work-dir", type=Path, required=True, help="Dedicated private folder outside the project")
+    sequence.add_argument("--steps-file", type=Path, help="JSON with revision and operations or steps for plan/advance")
+    sequence.add_argument("--plan-hash", help="Require the exact reviewed sequence")
+    sequence.add_argument("--repair", action="store_true", help="Only with recover after reviewing the journal")
+    sequence.add_argument("--designer", type=Path, default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
+    workflow = commands.add_parser("workflow", help="Plan, validate and commit independent task results as one round")
+    workflow.add_argument("project", type=Path, help=project_help)
+    workflow.add_argument("action", choices=("prepare","plan","apply","status","undo","recover","advance"))
+    workflow.add_argument("--repair",action="store_true",help="Explicitly restore or finalize a verified interrupted workflow")
+    workflow.add_argument("--work-dir", type=Path, required=True, help="Private request folder outside project and skill")
+    requests = workflow.add_mutually_exclusive_group()
+    requests.add_argument("--operations-file", type=Path, help="Properties, page/widget edits, read bindings or a device-only round pinned to objects revision")
+    requests.add_argument("--goal", help="One objective, optionally with independent numbered steps")
+    requests.add_argument("--request", action="append", help="One short subtask per flag")
+    requests.add_argument("--requests-file", type=Path, help="Private JSON array of named requests with dependsOn")
+    workflow.add_argument("--work-hash", help="Pin the coordinator's workflow.json for advance")
+    workflow.add_argument("--plan-hash", help="Require this exact merged plan digest")
+    workflow.add_argument("--designer",type=Path,default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
+    focus = commands.add_parser("focus", help="Find project entities and cross-page dependencies, without editing sources")
+    selector = focus.add_mutually_exclusive_group()
+    selector.add_argument("--request", help="Short natural-language request, used only locally")
+    selector.add_argument("--device", help="Device ID, optionally qualifying --point")
+    selector.add_argument("--page", help="Page code, optionally qualifying --widget")
+    selector.add_argument("--list-kind", help="Page through saved definitions of one entity kind")
+    selector.add_argument("--review-code", help="Page through grouped Lua review locations by code")
+    focus.add_argument("--point", help="Existing point ID")
+    focus.add_argument("--widget", help="Widget ID on --page")
+    focus.add_argument("--depth", type=int, choices=(1,2,3), default=2)
+    focus.add_argument("--cache-dir", type=Path, help="Existing private directory outside the project for incremental indexing")
+    for query in (audit, relink, focus):
+        query.add_argument("--revision", help="Require the exact saved revision from impact or audit")
+    for query in (inspect, refs, trace_cmd, impact, audit, relink, focus):
         query.add_argument("project", type=Path, help=project_help)
         query.add_argument("--offset", type=int, default=0)
         query.add_argument("--limit", type=int, default=24)
@@ -1988,6 +2130,24 @@ def main():
                   for name, path in sorted(templates.items())]}
     elif args.command == "inspect":
         result = inspect_project(args.project, args.offset, args.limit, import_report=args.import_report)
+    elif args.command == "objects":
+        from project_objects import query as object_query
+        result = object_query(args)
+    elif args.command == "sequence":
+        from project_sequence import run
+        result = run(args)
+    elif args.command == "workflow":
+        from project_workflow import run
+        result = run(args)
+    elif args.command == "focus":
+        from project_focus import query as focus_query
+        result = focus_query(args)
+    elif args.command in ("audit", "relink"):
+        from project_changes import query as project_query
+        result = project_query(args)
+    elif args.command == "impact":
+        from project_impact import analyze
+        result = analyze(project_sources(args.project), args)
     elif args.command == "refs":
         from project_references import references
         result = references(project_sources(args.project), args)
@@ -2029,35 +2189,8 @@ def main():
     elif args.command == "preview":
         result = export_page(args.page, args.designer, args.output, args.timeout)
     else:
-        project = resolve_manifest_argument(args.project)
-        if args.designer is None:
-            raise ValueError("verify requires --designer or TN_HMI_DESIGNER_PATH; offline generation/checking do not require a designer")
-        designer = args.designer.resolve(strict=True)
-        # A fresh directory prevents stale reports from producing false success.
-        output = args.output.resolve() / ("run-" + uuid.uuid4().hex[:12])
-        output.mkdir(parents=True)
-        report = output / "report.json"
-        command = [str(designer), "--agent-quality-project", str(project),
-                   "--agent-quality-report", str(report),
-                   "--agent-quality-render-output", str(output / "pages")]
-        if args.build:
-            command += ["--agent-quality-build-output", str(output / "project.xdp")]
-        else:
-            command += ["--agent-quality-no-build"]
-        process = subprocess.run(command, cwd=project.parent, timeout=args.timeout,
-                                 capture_output=True)
-        (output / "stdout.log").write_bytes(process.stdout)
-        (output / "stderr.log").write_bytes(process.stderr)
-        native = read_json(report) if report.is_file() else {}
-        pipe_geometry = native_pipe_join_check(native, args.require_pipe_joins)
-        result = {"success": process.returncode == 0 and native.get("success") is True
-                            and (not args.require_pipe_joins or pipe_geometry["passed"] is True),
-                  "exitCode": process.returncode, "report": str(report),
-                  "designerSha256": hashlib.sha256(designer.read_bytes()).hexdigest(),
-                  "level": "designer-native", "details": native, "pipeGeometry": pipe_geometry}
-        (output / "verification.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if args.command in ("inspect", "check", "refs", "trace", "history", "verify"):
+        result = verify_project(args)
+    if args.command in ("objects", "inspect", "impact", "focus", "audit", "check", "refs", "trace", "history", "verify"):
         result = pending_file_edit(args) or result
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["success"] else 1

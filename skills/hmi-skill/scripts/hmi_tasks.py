@@ -38,11 +38,23 @@ def strict_json(raw):
 
 def regular(path, *, exists=True):
     path = Path(os.path.abspath(path))
+    windows = os.name == "nt"
     for parent in (path, *path.parents):
-        linked = parent.is_symlink() or (os.name == "nt" and parent.exists() and
+        if windows:
+            try:
+                entry = parent.lstat()
+            except (OSError, ValueError):
+                # Let pathlib handle missing, inaccessible and invalid paths as before.
+                pass
+            else:
+                if not (entry.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or stat.S_ISLNK(entry.st_mode)):
+                    continue
+        linked = parent.is_symlink() or (windows and parent.exists() and
                                         parent.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
         if linked:
             raise TaskError("linked_path", str(parent))
+    # lstat does not canonicalize Windows aliases such as 8.3 names.
     if path.resolve() != path: raise TaskError("linked_path", str(path))
     if exists and not path.is_file(): raise TaskError("missing_file", str(path))
     return path
@@ -291,7 +303,7 @@ def recover_files(project, receipt_path, *, repair=False):
 
 
 def commit_files(root, targets, receipt_path, *, round_result=None, preflight=None, undo_data=None,
-                 warnings=None, manifest_path=None, verify_inputs=None):
+                 warnings=None, manifest_path=None, verify_inputs=None, expected_revision=None, verify_saved=None):
     """Share the project lock, staging and guarded rollback across file editors."""
     import file_recovery
     receipt = output_path(receipt_path, root)
@@ -323,6 +335,15 @@ def commit_files(root, targets, receipt_path, *, round_result=None, preflight=No
                 os.chmod(name, stat.S_IMODE(p.stat().st_mode))
         result = round_result or dict(ok=True, kind="hmi-batch-commit", projectRoot=str(root),
                       files=[dict(path=e[3]["path"], sha256=e[3]["newSha256"]) for e in targets], automaticReplay=False)
+        links = None
+        if manifest_path is not None:
+            from project_changes import Snapshot
+            links = Snapshot(manifest_path)
+            if expected_revision is not None and links.revision != expected_revision:
+                raise TaskError("stale_project", "Project revision changed before saving")
+            integrity = links.compare({p:new for p,_,new,_ in targets})
+            if not device_commit:  # Device receipts have a fixed external schema.
+                result["integrity"] = integrity
         if warnings:
             result["warnings"] = warnings
         receipt_data = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -337,6 +358,8 @@ def commit_files(root, targets, receipt_path, *, round_result=None, preflight=No
         if verify_inputs is not None:
             # Recheck read-only inputs after staging, before publishing any edits.
             verify_inputs()
+        if links is not None:
+            links.verify(links.hashes)
         if undo_data is not None:
             _publish_record(private, undo_data)
             inverse = private
@@ -360,6 +383,15 @@ def commit_files(root, targets, receipt_path, *, round_result=None, preflight=No
         for p, old, new, entry in targets:
             if (regular(p, exists=False).exists() if new is None else regular(p).read_bytes() != new):
                 raise TaskError("readback_conflict", entry["path"])
+        # The post-write bytes and all untouched dependencies must reproduce
+        # the exact project checked above. Any difference uses guarded rollback.
+        if links is not None:
+            links.verify(links.expected)
+        if verify_saved is not None:
+            # Run semantic acceptance on the saved bytes while rollback is still possible.
+            verify_saved()
+            if links is not None:
+                links.verify(links.expected)
         guard.verify()
         publishing = True
         write_new(receipt, receipt_data)

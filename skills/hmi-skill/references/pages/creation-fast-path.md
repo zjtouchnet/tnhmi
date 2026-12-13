@@ -55,3 +55,15 @@ python scripts/catalog.py controls show-many label button lcd switch-gauge pipe 
 例如用户指定四列宽度为 `72/90/132/90` 时，最后一列标题过长也不能把 `90` 改成 `110`，更不能删列、改标题或删数据。先查询该控件实际支持的表头字体/显示属性；在用户没有固定这些属性且结果仍可读的情况下调整后重新预览。`grid` 的表头使用 `headerTextStyle`，表体专用样式使用 `bodyTextStyle`，通用 `textStyle` 只提供后者未指定时的字体回退；原生属性编辑器保存表体样式后会移除通用 `textStyle`。不要只改变被专用样式覆盖的通用字段。控件专属字段以当前 MCP schema 或对应属性资料为准。
 
 若保持用户明确要求后依然无法展示完整可读内容，指出具体字段和受限范围，询问是否允许调整；不要报告已满足需求。最后回读本轮相关原生字段，核对精确值、控件 ID、原始数据与最新图像，避免视觉修复偷偷改变已经正确的内容。
+
+## 新建、移动页面与常用显示控件
+
+- 用户要新建页面、指定首页或启动页时，文件模式先看[建页与首页](../project/external-file-mode.md#建页与首页)，将 `.tui`、所需 `.lua` 和 `homePageId` 计入同一轮。单独建页默认保留原首页。仅在已选设计器专用变更通道时，在 `hmi_change_apply` 的 `changes` 中提交 `{"kind":"project.homePage.set","pageId":"实际页面ID"}`。可在建页批次中一起提交。保存后用 `hmi_workspace_inspect` 独立核对 `project.homePageId`。运行验收先检查实际首帧的页面 ID。
+
+- 用户要把整页移到已有目录或移回页面根目录时，先查[整页换目录](../project/external-file-mode.md#整页换目录)。文件命令用 `movePage` 单独一批，核对源页、配对脚本和工程清单版本，保留文件名与 `ui_code`。改内容另分批，共用 `--request-dir`。发现手改或目标占用时停下核对。
+
+- 新增温度、压力、设定值等只读数值读数时，默认创建原生 `lcd`，用 `displayStyle:"text"` 显示普通字体，并使用已确认的读取来源。名称和单位用相邻 `label`，文案沿用工程语言。布尔报警使用原生 `bit_lamp` 并以 `label` 标注含义，数值输入用 `edit`。用户明确指定 BCG 数码管时使用 `numeric-indicator`。详见[原生 LCD](property-numeric-indicators.md#lcd-与-numeric-indicator-不是同一个控件)。
+
+- 显示固定日期时间时，读回数值和格式两项。用户示例里的 `/`、`-`、`.` 分别用 `dateSeparator:"slash"`、`"minus"`、`"dot"`，在预览调整时保留指定格式。数值日期指示器的七段外观可以画斜杠。详见[时钟与日期](property-time-resources.md)。
+
+- 新建普通单行文本框、批号和名称字段时，在 `edit` 的 properties 显式设置 `dataFormat:"string"`。只填文字初值或 `contentType:"text"` 会保留原生 UINT16；配置[键盘动作](../logic/actions.md)前，先读回实际目标的格式。

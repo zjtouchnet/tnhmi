@@ -1,13 +1,15 @@
 # TouchNet HMI 工程技能
 
-[下载 v536 完整技能 ZIP](https://github.com/zjtouchnet/tnhmi/releases/tag/v536)。v536 包含 2,509 个文件，提供工程模板、控件与设备目录、图库查询、Lua 接口、文件编辑与验证工具。入口为 `hmi-skill/SKILL.md`。本版支持按阶段保存与接续、配套页面与脚本移动、整轮撤销，并完善按钮回调、空目录查询与错误定位。
+主分支提供 [完整技能 550](skills/hmi-skill)，包含 2,594 个文件。支持工程对象查询、模板继承、跨步骤绑定、整轮撤销和本地验证。大型工程可以复用页面、脚本和引用分析结果，重复定位时可选用私有增量索引。
+
+[下载主分支源码 ZIP](https://github.com/zjtouchnet/tnhmi/archive/refs/heads/main.zip) 后，取出 `skills/hmi-skill` 整个目录。需要单独的技能 ZIP 时，将该目录连同顶层 `hmi-skill` 文件夹一起压缩。也可下载[已发布的历史版 v536](https://github.com/zjtouchnet/tnhmi/releases/tag/v536)。
 
 ## 导入 Agent
 
 在要开发的工程目录里运行。`npx skills` 需要 Node.js 22.20 或更高版本。
 
 ```bash
-npx skills add zjtouchnet/tnhmi@v536 --skill hmi-skill --copy
+npx skills add zjtouchnet/tnhmi@main --skill hmi-skill --copy
 ```
 
 按提示选择客户端，或加 `-a` 指定客户端。手工安装时，把解压后的完整 `hmi-skill` 目录复制到下表所示的位置，保持 `SKILL.md`、`scripts`、`catalogs` 和 `assets` 的相对路径。

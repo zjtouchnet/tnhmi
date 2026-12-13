@@ -325,6 +325,16 @@ class WidgetRoundTests(unittest.TestCase):
         save(self.ui,page)
         before=self.snapshot()
         copy=dict(op="copyWidgets",sources=dict(description_label="msg",title_label="title"),dx=10,dy=400)
+        # A copied reference must not introduce another broken event/page link.
+        with self.assertRaisesRegex(ValueError, "New broken reference"):
+            self.edit([copy])
+        self.assertEqual(self.snapshot(),before)
+        external = io.read_json(self.ui)
+        outside = external["widgets"][0]
+        external.update(ui_code="title_label", widgets=[outside], bindings=[])
+        outside["props"]["interactions"]["events"] = [dict(id="outside",trigger="click",steps=[])]
+        save(self.ui.with_name("title_label.tui"),external)
+        before=self.snapshot()
         result=self.edit([copy])
         self.assertTrue(result["success"],result)
         new=io.read_json(self.ui)

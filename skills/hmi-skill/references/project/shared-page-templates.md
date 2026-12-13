@@ -2,6 +2,40 @@
 
 同类工位重复使用一张普通的 `.tui` 和同名 `.lua` 作为公共源。每台设备仍有可单独编辑和运行的原生页面。运行端只读生成出的原生工程。设计器手工编辑不需要安装 Python 或 MCP。
 
+## AI 直接使用 template.sync
+
+先查 `python scripts/hmi.py objects <工程.tnp> --kind page --id overview`。用控件精确查询可缩小例外范围。若已有关联，读取 inheritance。
+
+- template.instanceCount 给出登记数量，instances 最多列出 8 个。instance.changedSinceSync 反映上次同步后的文件改动，sourceChangedSinceSync 核对公共页、Lua 及已登记参数版本。哈希匹配不能证明设备采集可用。
+- instance.savedOverridePaths 返回最多 32 条已保存的例外路径，截断时查看 savedOverridePathsTruncated。控件级 widgetStatus 仅描述该控件的保存状态，页级 bindings、Lua 另查页面。遇到 review、映射不一致、缺失文件或新手改要先核对计划。
+- 一轮只放一个 template.sync。首次指定 sources 和 instances，已登记的同一族也可以省略 instances。省略时只同步已登记实例，首次没建成的机台必须用原清单补齐。更新公共源已有的普通字段可放入 edits，只允许针对该公共页或其控件的 target 和 set。结构、绑定、脚本改动单独完成后再同步，它们不属于本轮公共字段撤销范围。
+
+下面的例子可在 assets/examples/local-monitoring 的副本执行。把查询结果的 revision 填入 JSON，使用 [对象操作命令](objects.md) 的 prepare、plan、advance。只读检查停在 plan。该例明确沿用本机示范点位，多个真实机台需要分别核实各自点位。
+
+```json
+{
+  "revision":"<objects 返回的 revision>",
+  "operations":[{
+    "id":"station",
+    "op":"template.sync",
+    "target":{"kind":"page","id":"overview"},
+    "sources":{"pressure":"1001","command":"1002"},
+    "instances":[{"pageId":"unit_a","displayName":"一号机","create":true,"points":{"pressure":"1001","command":"1002"}}],
+    "edits":[{"target":{"kind":"widget","pageId":"overview","id":"title"},"set":{"text":"机组监控"}}]
+  }]
+}
+```
+
+已登记实例省略 displayName 或 points 时沿用该机保存值。已登记族的 sources、labels 不一致时需显式提交映射和实例清单。未登记的已有页只有明确授权接管时才能用 adopt。新页使用 create。拒绝嵌套模板和跨模板接管。
+
+保留单机修改是默认行为。仅当用户要求将某个字段重新跟随公共源时，用上一次已核实的例外路径，例如下列操作。不要把整个控件或整页当作字段恢复。
+
+```json
+{"id":"restore","op":"template.sync","target":{"kind":"page","id":"overview"},"overrides":[{"pageId":"unit_a","restore":[["page","widgets","title","props","text"]]}]}
+```
+
+检查 templateRound.requestedPageIds、instances、deviceWarnings 和 pending。advance 返回 partial 时只报告已确认的页面，集中列出未解决机台，补齐后带新 revision 和原清单在新工作目录重试。已经满足的 edits 仍会核对。全部待处理时 template_pending 不落盘。unchanged 表示没有新写入。若有保存回执，`workflow <工程.tnp> undo --work-dir <原目录>` 一并撤销本轮公共属性、实例页、配对脚本和继承记录。后续冲突保留，重新核查后处理。
+
 ## 先判断修改范围
 
 - 用户只要求修改某台时，按[文件模式](external-file-mode.md)直接修改该实例。允许增加、删除控件，改变属性、绑定或配对 Lua。按页面和 `widgetId` 定位，保留其他控件 ID。随后同步会识别这些差异。

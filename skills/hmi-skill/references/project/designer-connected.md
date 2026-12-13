@@ -117,3 +117,29 @@
 - 遵守原生权限模式。只读会话可查询、预览和提供未应用的代码候选，不能提交源码、导入图库、执行构建或启动/操作运行端；工作区模式还须处于当前会话工程范围。不能通过审批、切换工具或文件写入绕过只读限制。
 - 编译、静态导图、仿真与设备运行是不同证据，只报告实际完成的步骤；连接模式不绕过工具能力去启动独立 DSH 或改本机其他工程。
 - 编译使用 `hmi_project_build` 的原生准备和执行流程。成功返回的 `runtimeBuildId` 可传给 `hmi_run_project`；插件只运行该会话的已核验 XDP。实际测试步骤见[本机运行端](dsh-runtime.md)。
+
+## 选择项目文件、专用工具或脚本候选
+
+- 在设计器项目对话中先看 `hmi_context` 的当前页、选区和草稿。工程属性、ICE/TCE 采集上报先查 [`project` 和 `points`，按原值写 `site` 和 `pointReport`](designer-connected.md#工程属性与点位上报)。已有工程优先用 [`hmi_source` 增删、分组复制、查点、绑定和写 Lua](designer-connected.md#已有工程的文件修改)。先读页面，再用 `points` 找可读点。新增控件用 `tempRef`，脚本用 `{{cid:名称}}`。同一需求分批保存时由设计器自动归组。中断或用户要求撤销时，先用 [`history` 核对需求和保存结果](designer-connected.md#按需求查询和撤销)，整轮文件撤销用 `undoRequest`。需要新建页面或设备、写绑定、多列数据、资源注册和复杂事件时才按宿主能力切换专用工具。脚本编辑器和单控件事件目标用 `hmi_code_propose` 提供候选，由用户应用、保存。
+
+- 纯知识/API 查询直接用对应工具。涉及修改时先取得当前工程目标，切换目标后重新取得上下文。
+
+- AI 修改项目属性时，先在[工程设置入口](../logic/settings.md#在设计器中用-ai-修改)确认功能对应的字段。用 `hmi_capability_query({"siteSettingKeys":[...]})` 按字段查定义，用 `hmi_project_data_query` 查当前值。修改项目属性、设备或点位时，有未保存改动也直接提交，设计器会保存已完成的编辑，并继续同一操作。根据 `hostBlocker` 和 `nextAction` 处理实际保存错误或其他阻塞。
+
+- 当前项目会话已提供 `hmi_widget_edit` 时，单个控件的小修改优先一次 `hmi_widget_edit`，传实际 pageId、唯一 widgetId 或原文 matchText、稳定 operationId 与必要 properties。工具内部读取最新源、原生准备/提交并核对实际值，不让模型重复传哈希。目标有多个且当前选择不能确定时，仅询问一次具体控件。
+
+- 工程对话中的纯 Lua 修改直接用 `hmi_lua_apply`。已有脚本提供局部 `edits`，空脚本提供 `initialSource`。宿主已确认保存时无需重读。用已有的控件和事件，只有缺少接口签名时才精确查询，涉及原生配置时才查对应界面或 Action 契约。工程设置和批量设备点位用 `project`，大批分片用 `batch`，运行验收用 `runtime`。混合任务按阶段切换，排查工具可见性才用 `all`。
+
+## 定位目标和恢复操作
+
+- 只知道保存的控件显示名时，在目标页用 `hmi_workspace_inspect` 的 `widgetDisplayNames` 定向查找。工具返回真实 `widgetId`，同名时会返回多个候选。`pageWidgetCount` 是整页控件数，`matchingWidgetCount` 是筛选命中数。准确显示名未命中时，先省略控件筛选、设 `includeProperties:false` 枚举这一页，再按真实 CID 定向读取所需属性。大回执用 `nextRequest` 原样续读。
+
+- 工程源版本变化由集成自动读取最新内容、重新准备并继续；已提交但验证待恢复只恢复原操作验证，不能重新新增。受保护的工程变更按用户交给AI的要求执行，不再逐项确认；原生只读、工程范围、事务及未知结果防重仍有效。operationId 在同一次操作的重试/查询中保持不变。
+
+- 大计划因一个字段被原生校验拒绝且返回retainedPlan时，用 `hmi_change_correct` 修正该计划的少量字段，不把几十个控件重新生成一遍。按changeRef（changeId/tempRef/widgetId）或widgetType选择变更，path是原变更项内的准确字段路径；移除不支持的额外字段或设置正确字面值。工具仅允许尚未写入的计划，仍完整原生校验并提交；已提交/结果未知的计划只能查原操作，不能更正重放。
+
+- 连接模式通常使用上述一次执行工具；高级 `hmi_change_prepare` 也可省略 `expectedWorkspaceRevision`，由集成读取当前源并在原生不可变计划之间自动重新准备，不手抄长哈希。
+
+- 已知业务目标时，一次 `hmi_context_prepare` 限定 `pages/widgetIds/luaTarget`，只补确实缺少的方法签名。需要修改界面时才查必要的 `widgetTypes/fields` 与默认值。只有该流程实际调用的原生动作或系统变量才查询对应 `actionIds/systemVariableIds`。
+
+- 专题路径不知道时，在提供该工具的 `core` 范围 用 `hmi_knowledge_query({"query":"控件闪烁","entryMode":"designer-connected","limit":2})` 定向找资料。需要正文时用命中项的 `readRequest`，续读原样提交 `nextRequest`。已知 URI 直接用 `hmi_skill_read`。完整参数、hash 和恢复流程见[MCP 入口](../mcp/index.md)。

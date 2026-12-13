@@ -237,3 +237,17 @@ Selection与grid候选行不同：未真实选中过行时，不能凭Selection=
 若启动返回 `runtime_in_use`，原生单实例规则仍在起作用。构建可继续，仿真需等当前实例关闭或切换到可用的运行主机。
 当前运行器/协议缺失、空工程无可观察控件时明确能力缺口。构建成功、窗口可见、模型读图、
 按钮交互和真机/PLC 分开报告。只验证新增或受影响内容，不重复旧案例。
+
+## 整工程分批交付与验收
+
+- 大型工程复用设计器自动建立的 DSH 目标。空工程在默认 `core` 调用一次 `hmi_project_create`，用创建回执的 `initialPage.pageId` 开始保存总览、点位、其它页面和脚本。用户要求仅预览时才传 `prepareOnly:true`。按当前阶段用 `core`、`ui` 或 `runtime`，需要其它接口时再切范围。仅排查跨范围的工具可见性时使用 `all`。每轮完成一张页面或一个业务模块，保存后继续用原回执。先保存 Lua，再启用对应定时器或生命周期回调。全部交付项保存且所需验证通过后结束目标。
+
+- 运行点击回执有 `luaCallbackError` 时，按回执的页面、控件、回调和行号定位脚本，经 `hmi_lua_apply` 保存修复，再重新编译运行。状态的 `lastLuaCallbackError` 用命令 ID 关联最近一次已派发点击。[运行验证](dsh-runtime.md)
+
+- 新建项目内 CSV 采样、趋势或导出流程时，调用一次 `hmi_history_csv_install`。直接用回执给出的 `hmiCsvAppend`、`hmiHistoryQuery`、`hmiHistoryPlot`、`hmiCsvExport` 和同一份历史文件。原生趋势先建 `chart` / `historical-line-chart`，再用实际控件 ID 调 `hmiHistoryPlot`。共享文件混有报警事件时，趋势、报表同时筛选采样类型。查询和定时器共用该函数，暂停时跳过定时刷新。导出使用当前筛选返回的记录。[公共模板](../logic/functions.md)
+
+- 大工程先完成总览的布局、绑定、脚本和导航。在 `hmi_change_apply` 填 `completedPageIds`，或在 `hmi_lua_apply` 同时指定 `pageId` 和 `completePage: true`，回执中的 `savedPageIds` 表示可以开始本机验收。对已完成所需行为验证的页面，在 `hmi_runtime_verify` 的 `acceptPageIds` 指定页面，批次须核对实际控件状态或业务值。以 `acceptedPageIds` 确认该版本已受保护。
+
+- 目标中断后从原目标的保存回执继续。保留 `acceptedPages`，复用 `savedPagesPendingAcceptance` 并验证原有控件，按运行回执修复失败项。待确认操作先用原 `operationId` 查询。标记 `requiresSourceReadback` 的操作已确认提交，须定向回读原目标再使用其 ID 或验证业务。
+
+完整工程先分批保存页面、点位、脚本和导航，再用 `hmi_run_project(operationId, interactive=true)` 一次完成构建和本机启动。独立模拟点位按寄存器宽度留出地址，LW 的 REAL32、INT32、UINT32 各占两个字。用 `hmi_runtime_verify` 合并连续步骤，中间批次传 `capture:false`，最后截实际曲线或导出结果。需要清空运行数据时关闭当前实例，复用同一个 `buildId` 启动 `fresh`。修改源码后才重新构建。验收报告依据实际查询数据、页面状态和导出文件。

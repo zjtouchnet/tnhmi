@@ -275,7 +275,34 @@ def action_write_targets(script):
                      and isinstance(value, str) and value.strip()}
 
 
-def references(sources, args):
+def _scripts(page, file, lua, source):
+    """Include saved lifecycle scripts, even if the paired Lua file is absent."""
+    import base64
+    lifecycle = page.get("lifecycle")
+    if isinstance(lifecycle, dict):
+        for key, flag in (("initScriptBase64", "enable_init_script"),
+                          ("closeScriptBase64", "enable_end_script"),
+                          ("userTimerScriptBase64", "enable_user_timer")):
+            value = lifecycle.get(key)
+            if not value:
+                continue
+            meta = dict(pathComponents=("lifecycle", key), enabled=lifecycle.get(flag) is True)
+            try:
+                raw = base64.b64decode(value.strip(), validate=True)
+                script = raw.decode("utf-8-sig")
+            except (ValueError, AttributeError, TypeError):
+                script = None
+            yield file, script, meta
+    if lua.exists():
+        script_file, raw = source(lua)
+        try:
+            script = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            script = None
+        yield script_file, script, {}
+
+
+def references(sources, args, *, observe=None):
     root, entry, manifest, pages, devices, source = sources
     if args.offset < 0 or not 1 <= args.limit <= 100:
         raise ValueError("Require offset >= 0 and limit between 1 and 100")
@@ -284,11 +311,16 @@ def references(sources, args):
     query = _key(args.point or args.device or args.page)
     if not query or (args.widget is not None and not args.widget):
         raise ValueError("Specify a nonempty target")
+    qualifier = _key(getattr(args, "point_device", None))
     rows, hashes = [], {}
     total = review = 0
 
     def add(file, kind, *, needsReview=False, **details):
         nonlocal total, review
+        if details.get("enabled") is False:
+            needsReview = True
+        if observe:
+            observe(file["path"], kind, needsReview, details)
         if args.offset <= total < args.offset + args.limit:
             hashes[file["path"]] = file["sha256"]
             rows.append(dict(path=file["path"], kind=kind, needsReview=needsReview, **details))
@@ -313,6 +345,8 @@ def references(sources, args):
                 if args.device and query == _key(device):
                     device_ids.add(_key(item.get("pointId")))
                 if args.point:
+                    if qualifier and qualifier != _key(device):
+                        continue
                     match = (file, device, item, ["points", i])
                     if query == _key(item.get("pointId")):
                         candidates.append(match)
@@ -421,6 +455,47 @@ def references(sources, args):
                     if (args.device and _key(ref) in device_ids) or (args.point and _key(ref) == point_id):
                         add(file, "templateRole", role=role, pathComponents=[field,role], **info)
 
+    def script_usages(script_file, script, page_id, meta):
+        for line, method, values in _calls(script):
+            info = dict(line=line, method=method, pageId=page_id, **meta)
+            if args.widget:
+                if method == "function" and any(values[0] == prefix+args.widget for prefix in WIDGET_CALLBACKS):
+                    add(script_file, "callback", **info)
+                elif method in WIDGET_METHODS:
+                    if not values or args.widget in widget_targets(method,values[0]):
+                        add(script_file, "luaWidget", needsReview=not values, **info)
+            elif args.page:
+                if method == "openDialog" and (not values or _key(values[0]) == query):
+                    add(script_file, "luaPage", needsReview=not values, **info)
+                elif method=="executeAction" and (not values or values[0]=="page.navigate"):
+                    page_target = values[1] if values and isinstance(values[1],str) else None
+                    if not page_target or _key(page_target)==query:
+                        add(script_file,"luaNavigation",needsReview=not page_target,**info)
+            elif method=="executeAction" and (not values or values[0]=="variable.write"):
+                target_node = values[1] if values and isinstance(values[1],dict) else {}
+                base = _address(target_node.get("deviceId"),target_node)
+                if (base[0] and base[0]!=_key(device)
+                        or args.point and any(known and known != expected for known, expected in zip(base, address))):
+                    continue
+                if args.device or not all(base) or (base==address and not _disjoint_bits(target_node,point)):
+                    uncertain = not all(base) or bool(args.point and (
+                        invalid_layout or overlaps!=1 or _layout(target_node)!=_layout(point)))
+                    add(script_file,"luaAddress",needsReview=uncertain,**info)
+            elif not args.page and method in ("readByID", "writeByID", "read", "write"):
+                if method.endswith("ByID"):
+                    if not values or (args.device and _key(values[0]) in device_ids):
+                        add(script_file, "luaPoint", needsReview=not values, **info)
+                    elif args.point and _key(values[0]) == point_id:
+                        add(script_file, "luaPoint", **info)
+                elif not values or _key(values[0]) == _key(device):
+                    if args.device or len(values) < 3:
+                        add(script_file, "luaAddress", needsReview=len(values) < 3, **info)
+                    elif tuple(map(_key, values[:3])) == address:
+                        # ui:write has a value argument between address and type.
+                        index = 4 if method == "write" else 3
+                        add(script_file, "luaAddress", needsReview=overlaps != 1 or len(values) < index+2
+                            or (_key(values[index]), values[index+1], "-1") != _layout(point), **info)
+
     seen_pages = seen_widgets = 0
     event_ids,invocations = set(),[]
     for path in sorted(pages.rglob("*.tui")):
@@ -474,53 +549,12 @@ def references(sources, args):
                 context["widgetId"] = node["controlId"]
             usage(file, node, loc, context)
         lua = path.with_suffix(".lua")
-        if not lua.exists():
-            continue
-        script_file, raw = source(lua)
-        try:
-            script = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            add(script_file, "luaEncoding", needsReview=True, pageId=page_id)
-            continue
-        for line, method, values in _calls(script):
-            info = dict(line=line, method=method, pageId=page_id)
-            if args.widget:
-                if method == "function" and any(values[0] == prefix+args.widget for prefix in WIDGET_CALLBACKS):
-                    add(script_file, "callback", **info)
-                elif method in WIDGET_METHODS:
-                    if not values or args.widget in widget_targets(method,values[0]):
-                        add(script_file, "luaWidget", needsReview=not values, **info)
-            elif args.page:
-                if method == "openDialog" and (not values or _key(values[0]) == query):
-                    add(script_file, "luaPage", needsReview=not values, **info)
-                elif method=="executeAction" and (not values or values[0]=="page.navigate"):
-                    page_target = values[1] if values and isinstance(values[1],str) else None
-                    if not page_target or _key(page_target)==query:
-                        add(script_file,"luaNavigation",needsReview=not page_target,**info)
-            elif method=="executeAction" and (not values or values[0]=="variable.write"):
-                target_node = values[1] if values and isinstance(values[1],dict) else {}
-                base = _address(target_node.get("deviceId"),target_node)
-                if (base[0] and base[0]!=_key(device)
-                        or args.point and any(known and known != expected for known, expected in zip(base, address))):
-                    continue
-                if args.device or not all(base) or (base==address and not _disjoint_bits(target_node,point)):
-                    uncertain = not all(base) or bool(args.point and (
-                        invalid_layout or overlaps!=1 or _layout(target_node)!=_layout(point)))
-                    add(script_file,"luaAddress",needsReview=uncertain,**info)
-            elif not args.page and method in ("readByID", "writeByID", "read", "write"):
-                if method.endswith("ByID"):
-                    if not values or (args.device and _key(values[0]) in device_ids):
-                        add(script_file, "luaPoint", needsReview=not values, **info)
-                    elif args.point and _key(values[0]) == point_id:
-                        add(script_file, "luaPoint", **info)
-                elif not values or _key(values[0]) == _key(device):
-                    if args.device or len(values) < 3:
-                        add(script_file, "luaAddress", needsReview=len(values) < 3, **info)
-                    elif tuple(map(_key, values[:3])) == address:
-                        # ui:write has a value argument between address and type.
-                        index = 4 if method == "write" else 3
-                        add(script_file, "luaAddress", needsReview=overlaps != 1 or len(values) < index+2
-                            or (_key(values[index]), values[index+1], "-1") != _layout(point), **info)
+        for script_file, script, meta in _scripts(data, file, lua, source):
+            if script is None:
+                add(script_file, "luaEncoding", needsReview=True, pageId=page_id, **meta)
+                continue
+            script_usages(script_file, script, page_id, meta)
+
     for file,page_id,loc,event in invocations:
         if event in event_ids:
             add(file,"eventInvocation",pageId=page_id,pathComponents=loc,eventId=event)

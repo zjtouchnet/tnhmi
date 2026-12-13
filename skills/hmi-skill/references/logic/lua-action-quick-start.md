@@ -55,3 +55,15 @@
 - 普通按钮点击使用事件 ID `click`。Lua 函数名使用 `onClick` 加控件 ID，例如 `onClicksample_button`。空脚本的回执提供 `lua.initialHandler` 时，用其中的事件参数和返回的函数名提交 `hmi_lua_apply`。已有自动回调、显式注册和 V2 调用沿用实际入口。复杂回调、页面生命周期和 GUI 线程查 [事件](lua-events.md) 与 [线程](lua-threading.md)。
 - 跳页用本工程真实页面 ID。例如在已挂接的按钮处理函数内调用 `ui:executeAction("page.navigate", {target="details", navigationMode="replace"})`，保存返回和错误，结束当前流程；实际到达目标页另行确认。
 - 表格可从 [追加十行示例](../../assets/examples/script-workflows/append_ten.lua) 入手；设备写入语义参照 [本地动作验证工程](../../assets/examples/lua-action-bridge/README.md)。
+
+## 按钮与工位动作读回
+
+- 新按钮的校验、联动、反馈及点位读写优先写在本页 Lua 事件中。自动点击使用全局函数 `onClick` 直接拼接真实 `widgetId`，见[页面事件连接](lua-events.md#无设备写入的自动点击示例)。不要自造 `onTap`。编辑已有事件时，在 `hmi_lua_edit_context` 和 `hmi_lua_apply` 传同一个 `event`，按实际注册的函数名修改。共享回调或动态注册要检查整页脚本。保留已有简单原生动作；迁移到 Lua 时，同一次点击的同一副作用只保留一个执行入口。验收时触发真实控件事件，核对界面反馈和写入次数。
+
+- 有设备动作的工位先按[工位动作与读回](../verification/ai-authoring-regression.md#工位动作与读回)明确每个按钮的前置条件、写请求、PLC 反馈点和拒绝时的表现。工步、完成、报警恢复与设定值接受以独立回读更新画面和记录。启停和动作确认可用[命令与独立反馈](../project/lua-tasks.md#命令与独立反馈)模板。写入成功或同一地址读回只表示命令已接受或写值一致。缺独立反馈点时显示“状态待确认”，把缺失的点位、状态值及超时要求集中询问。
+
+- 业务逻辑默认写同页 Lua。表单校验、表格操作、状态转换和错误反馈优先写在相关函数里。已有界面优先复用，只有需求涉及界面或缺少必要控件时才配置页面。已有事件沿用原挂接，新按钮优先用自动回调，一条业务只挂一次。简单原生动作、持续采集、绑定、权限和报警规则按原生契约处理。按需读 [动作与设备读写速查](lua-action-quick-start.md)。
+
+- Lua 文件接口统一推荐冒号写法，例如 `cutil:fileSize(path)`、`cutil:appendFile(path, text)`、`cutil:readFileAsString(path)`。文件操作失败时处理返回值或错误，再继续业务流程。
+
+- 查常用脚本直接用 `hmi_lua_query({"mode":"scripts","query":"表格每次追加10行","limit":2})`。只有需要浏览全部分类时才省略 `query`。命中后直接把该项的 `readRequest` 交给 `hmi_skill_read`；需要某个确切签名再查询 `owner/name`。[脚本检索](lua-api-lookup.md)

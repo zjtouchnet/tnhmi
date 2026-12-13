@@ -63,6 +63,48 @@ class TemplateTests(unittest.TestCase):
         args = SimpleNamespace(project=self.root, receipt=self.folder / ("receipt-%s.json" % number))
         return template_sync.undo_sync(args, hmi.check)
 
+    def test_stage_sync_previews_creation_without_writing_files_or_directories(self):
+        before = self.snapshot()
+        entries = set(self.folder.rglob("*"))
+        result, targets = template_sync.stage_sync(self.root/"project.tnp", self.plan)
+        self.assertEqual(set(self.folder.rglob("*")), entries)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(result["allRequestedResolved"])
+        self.assertEqual(result, self.sync(dry=True))
+        self.sync()
+        added = {path: new for path, old, new, _ in targets if old is None}
+        self.assertEqual(len(added), 6)
+        self.assertEqual(self.snapshot(), {**before, **added})
+
+    def test_stage_sync_candidate_inherits_changes_and_keeps_local_overrides(self):
+        self.sync()
+        local = hmi.read_json(self.b)
+        controls(local)["title"]["props"]["text"] = "Local label"
+        save(self.b, local)
+        self.b.with_suffix(".lua").write_bytes(b"-- Local script\n")
+        shared = hmi.read_json(self.master)
+        controls(shared)["title"]["props"]["text"] = "Shared label"
+        controls(shared)["title"]["y"] += 5
+        candidate = template_sync._encode(shared)
+        before = self.snapshot()
+        manifest = self.root/"project.tnp"
+        original, _ = template_sync.stage_sync(manifest, self.plan)
+        result, targets = template_sync.stage_sync(manifest, self.plan, master_bytes=candidate)
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotEqual(result["version"], original["version"])
+        proposed = {path: new for path, _, new, _ in targets}
+        self.assertNotIn(self.master, proposed)
+        self.assertNotIn(self.b.with_suffix(".lua"), proposed)
+        self.assertEqual(controls(hmi_tasks.strict_json(proposed[self.a]))["title"],
+                         controls(shared)["title"])
+        local_title = controls(hmi_tasks.strict_json(proposed[self.b]))["title"]
+        self.assertEqual(local_title["props"]["text"], "Local label")
+        self.assertEqual(local_title["y"], controls(shared)["title"]["y"])
+        self.master.write_bytes(candidate)
+        self.assertEqual(result, self.sync(dry=True))
+        self.sync()
+        self.assertEqual(self.snapshot(), {**before, self.master: candidate, **proposed})
+
     def test_inspect_distinguishes_local_file_edits_from_saved_overrides(self):
         def info():
             return next(x["inheritance"] for x in hmi.inspect_project(self.root)["sources"]
@@ -381,9 +423,16 @@ class TemplateTests(unittest.TestCase):
         self.b.with_suffix(".lua").write_text('function refresh() ui:set("alarm_note","local") end', encoding="utf-8")
         master = hmi.read_json(self.master)
         master["widgets"].remove(controls(master)["alarm_note"])
-        save(self.master, master)
+        candidate = template_sync._encode(master)
+        before = self.snapshot()
+        staged, targets = template_sync.stage_sync(self.root/"project.tnp", self.plan, master_bytes=candidate)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(staged["allRequestedResolved"])
+        self.assertNotIn(self.b, {path for path, _, _, _ in targets})
+        self.master.write_bytes(candidate)
         before = self.snapshot()
         result = self.sync()
+        self.assertEqual(result["pending"], staged["pending"])
         self.assertEqual([p["pageId"] for p in result["pending"]], ["unit_b"])
         self.assertIn("alarm_note", result["pending"][0]["reason"])
         self.assertNotIn("alarm_note", controls(hmi.read_json(self.a)))

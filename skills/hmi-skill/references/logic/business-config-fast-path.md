@@ -22,3 +22,11 @@
 5. 本地数据/仿真通过不认证现场PLC和生产服务。平台或依赖不可用时保留可编辑配置和明确未验收项；PID按用户要求暂停。
 
 完整字段和源码依据均复用上述专题。只改技能说明时检查文档/路由/示例与随包一致性，不因此运行整套业务案例。
+
+## 中心 MES、表格与本地用户
+
+- 接入中心 MES 前，按[中心 MES 查询与 SQL 规则](database-actions.md)读回工程已保存的 `remote_db_enabled`、`remote_db_server`、`remote_db_port`。这三个字段配置实际的 TouchNet（ICE）数据库端点。TCE 采集上报使用同一端点，另由 `remote_db_collection_report_enabled` 控制。当前运行端的两条链路都不读取项目属性中的 `enable_ice/cent_server/cent_port`。`hmi_mes_schema` 只查询离线表结构，实际连接状态单独核验。
+
+- 列表筛选、翻页和选中行联动可复用[查询表格脚本框架](query-grid.md)。实际查询、结果字段、稳定键、业务文案和操作规则由当前工程提供。
+
+- 组态的本地用户由运行端 SQLite 和原生认证管理。登录、改密、用户管理和控件权限默认走[本地用户与权限](security.md)。中心 MES 的用户与角色属于另一套体系，按中心接口独立处理。

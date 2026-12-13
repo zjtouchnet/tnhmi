@@ -121,3 +121,17 @@
 - 预览路径和 artifact URI 不写入 `imageSource`，工程继续引用图库短名。本轮导入可以用原生回执，已有用户素材也可以按登记名称、关键词或组名查询后复用。
 
 选型任务交付简短表格即可：资源/类型、原状态、不确定性；不重复抄写所有候选的元数据。修改后的页面显示、保存和运行行为需要对应验证，素材预览不替代这些验收。
+
+## 按素材来源查询与放置
+
+- 常用选图用 `hmi_picture_query` 的 `usageCategories:true` 发现当前推荐分类，再用返回的 `usageCategory` 搜关键词。精确型号或选不出合适候选时，省略用途分类并按关键词或实际目录查全库。用原文件与完整状态组，缺项如实报告。选图无需读画布，详见[按用途查图库](picture-search-fast-path.md)。
+
+- 用户提到之前导入、创作或自行管理的图时，先用 `hmi_picture_query` 的 `library:"user"` 按名称、关键词或组名查询。只知道分类时，先用 `directoryQuery` 查目录，再用返回的 `directoryId` 浏览样例或筛选关键词。复用查询返回的 `placementSelection` 即可放置原素材和完整状态组。
+
+- 复用解包工程或当前工程随附的图时，用 `hmi_picture_query` 的 `library:"project"`，按名称、关键词或组名查询当前工程所存的版本。复制返回的 `placementSelection`，保存后从页面预览核对。
+
+- 文件模式按[系统图库命令](picture-search-file-mode.md)找图。候选较多可用 `python scripts/picture_lookup.py search "用途" --brief`。仅对选定的动态系统 SVG 用 `python scripts/picture_data.py show 原短名.svg` 获取真实量程、列或节点。普通展示图片直接沿用完整预设。
+
+- 每个布局批次用 `hmi_change_apply.picturePlacements` 随该批控件一起提交图片。每项原样复制 `placementSelection`，再补目标页、唯一 `tempRef` 和几何。系统图库选择带 `shortFileName`；用户导入或自绘 SVG 使用已提交回执的 `importOperationId` 和相应资源或状态组的 `resourceId`。旧回执缺少 `placementSelection` 时，用导入回执的 `operationId` 和对应项的 `fileId` 或 `groupId`。只放单图可用 `hmi_picture_place`。[成组选图和提交](picture-search-fast-path.md)
+
+- 单张自绘 SVG 要入库并上页时用 `hmi_picture_place` 的 `authoredSvg` 和 `apply:true`。动态源稿按[图片和图表数据绑定规范](picture-data-binding.md#svg-公开参数与动态源稿)编写，从 `hmi_resource_import` 回执的 `svgDataModes` 确认 `value` 或 `json-value` 已保留。已导入的图使用 `importOperationId`，完整原生多态组和 GIF 参数由工具保留。保存后还需输入不同数据验证图面变化。

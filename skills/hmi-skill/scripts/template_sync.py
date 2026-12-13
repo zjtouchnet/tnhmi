@@ -331,9 +331,13 @@ def _labels(shared, effective, patterns, mapped, points, overrides):
 
 
 def _saved_plan(store, name, project_id, manifest, read):
-    plan = dict(projectId=project_id, projectKey=io.project_key(manifest), template=name, instances=[])
-    for path in sorted(store.glob("*.json")):
-        state = io.strict_json(read(path))
+    records = ((path, io.strict_json(read(path))) for path in sorted(store.glob("*.json")))
+    return _plan_from_states(records, name, project_id, io.project_key(manifest))
+
+
+def _plan_from_states(records, name, project_id, project_key):
+    plan = dict(projectId=project_id, projectKey=project_key, template=name, instances=[])
+    for path, state in records:
         if state.get("template") != name or state.get("projectId") != project_id:
             continue
         if state.get("pageId", "").casefold()+".json" != path.name:
@@ -348,7 +352,7 @@ def _saved_plan(store, name, project_id, manifest, read):
     return plan
 
 
-def undo_sync(args, validate, *, batch=None):
+def undo_sync(args, validate, *, batch=None, workflow=None):
     root, manifest, pages, devices = io.source_root(args.project)
     receipt = io.regular(args.receipt)
     if receipt.is_relative_to(root):
@@ -357,7 +361,8 @@ def undo_sync(args, validate, *, batch=None):
     if record.get("request") and batch is None:
         raise ValueError("Undo this grouped request using --request-dir")
     key = io.project_key(manifest)
-    if (record.get("kind") != "hmi-template-sync" or not record.get("success")
+    expected_kind = "hmi-file-apply" if workflow is not None else "hmi-template-sync"
+    if (record.get("kind") != expected_kind or not record.get("success")
             or record.get("project") != key or not record.get("undoSha256")):
         raise ValueError("Expected this project's sync receipt. For apply use the original --changes-file")
     output = io.output_path(receipt.with_name(receipt.name+".undone.json"), root)
@@ -369,6 +374,18 @@ def undo_sync(args, validate, *, batch=None):
     if plan["project"] != key or plan["projectId"] != project["projectId"]:
         raise ValueError("Wrong project or source location")
     instances = {_key(i["pageId"]) for i in record["instances"]}
+    if workflow is not None:
+        # The reviewed workflow may include scalar edits to the existing master.
+        # Bind every inverse entry, including the private baselines, to its plan.
+        family = workflow["templateRound"]
+        if (record["template"] != family["template"] or record["instances"] != family["instances"]
+                or record["files"] != workflow["files"] or len(plan["files"]) != len(workflow["files"])):
+            raise ValueError("Template receipt does not match this workflow")
+        for inverse, actual in zip(plan["files"], workflow["files"]):
+            original = inverse["original"]
+            digest = io.sha(original.encode("utf8")) if original is not None else None
+            if (inverse["path"], digest, inverse["after"]) != (actual["path"], actual["before"], actual["after"]):
+                raise ValueError("Template inverse differs from the reviewed changes")
     targets, files, conflicts, seen = [], [], [], set()
     for row in reversed(plan["files"]):
         name = row["path"]
@@ -378,8 +395,10 @@ def undo_sync(args, validate, *, batch=None):
             path = io.target_path(root, manifest, pages, devices, name, exists=False)
             if path.suffix.lower() not in (".tui", ".lua"):
                 raise ValueError("Expected a page or paired Lua")
-        if (path in seen or path.relative_to(root).as_posix() != name or _key(path.stem) not in instances
-                or _key(path.stem) == _key(record["template"])):
+        master = _key(path.stem) == _key(record["template"])
+        allowed = (workflow is not None and path.suffix.lower()==".tui" and row["original"] is not None
+                   if master else _key(path.stem) in instances)
+        if path in seen or path.relative_to(root).as_posix() != name or not allowed:
             raise ValueError("Unexpected or duplicate undo target")
         seen.add(path)
         current = batch.read(path) if batch is not None else (path.read_bytes() if path.is_file() else None)
@@ -404,6 +423,8 @@ def undo_sync(args, validate, *, batch=None):
             files.append(dict(path=name, before=before, after=io.sha(old) if old is not None else None))
     result = dict(kind="hmi-template-undo", project=key, template=record["template"], success=not conflicts,
                   files=[] if conflicts else files, conflicts=conflicts)
+    if workflow is not None:
+        result.update(kind="hmi-file-undo", planHash=record["planHash"])
     if conflicts:
         return result
     if batch is not None:
@@ -421,7 +442,7 @@ def undo_sync(args, validate, *, batch=None):
         if page_set_snapshot(manifest)!=inventory:
             raise ValueError("Page sources changed during template undo")
     return io.commit_files(root, targets, output, round_result=result, preflight=preflight,
-                           verify_inputs=verify_inputs if removing else None)
+                           verify_inputs=verify_inputs if removing else None, manifest_path=manifest)
 
 
 def _page_files(directory):
@@ -538,25 +559,22 @@ def validate_restoration(manifest,staged,validate,*,relocated=()):
     return checked
 
 
-def sync(args, validate):
-    checkpoint = getattr(args, "checkpoint", False)
-    if checkpoint and args.changes_file is not None:
-        raise ValueError("Use --checkpoint with --template and existing instance mappings")
-    root, manifest, pages, devices = io.source_root(args.project)
-    store = io.regular(root/".tn-ai"/"templates", exists=False)
-    inputs = {}
-    def read(path):
-        if path not in inputs:
-            inputs[path] = io.regular(path).read_bytes()
-        return inputs[path]
+def stage_sync(manifest, plan, *, master_bytes=None):
+    """Preview a native plan and return its instance writes and inheritance baselines.
+
+    The caller validates the complete staged project and guards its inputs when
+    committing. An optional candidate master is used only as the shared source.
+    """
+    source = io.source_root(manifest)
+    store = io.regular(source[0]/".tn-ai"/"templates", exists=False)
+    result, targets, _ = _stage_sync(source, store, plan, lambda path: io.regular(path).read_bytes(),
+                                     master_bytes=master_bytes)
+    return result, targets
+
+
+def _stage_sync(source, store, plan, read, *, master_bytes=None):
+    root, manifest, pages, devices = source
     project = io.strict_json(read(manifest))
-    if args.changes_file is None:
-        plan = _saved_plan(store, args.template, project["projectId"], manifest, read)
-    else:
-        plan_path = io.regular(args.changes_file)
-        if plan_path.is_relative_to(root):
-            raise ValueError("Keep template plans outside the project")
-        plan = io.strict_json(read(plan_path))
     if not project.get("projectId") or project["projectId"] != plan.get("projectId") or plan.get("projectKey") != io.project_key(manifest):
         raise ValueError("Wrong template project or location")
     if not isinstance(plan.get("instances"), list) or not 1 <= len(plan["instances"]) <= 64:
@@ -570,7 +588,9 @@ def sync(args, validate):
     master = inventory.get(_key(plan["template"]))
     if not master:
         raise ValueError("Unknown template page")
-    template = io.strict_json(read(master))
+    baseline_master = read(master)
+    raw_master = baseline_master if master_bytes is None else master_bytes
+    template = io.strict_json(raw_master)
     if template["ui_code"] != master.stem:
         raise ValueError("Template ID does not match source")
     lua_path = master.with_suffix(".lua")
@@ -583,7 +603,7 @@ def sync(args, validate):
     patterns = plan.get("labels", {})
     if not isinstance(patterns, dict):
         raise ValueError("Expected a label pattern per widget ID")
-    version = _digest([io.sha(inputs[master]), io.sha(lua_bytes), sources, patterns])
+    version = _digest([io.sha(raw_master), io.sha(lua_bytes), sources, patterns])
     targets, instances, pending, device_warnings = [], [], [], []
     seen = {_key(master.stem)}
     for spec in plan["instances"]:
@@ -614,7 +634,8 @@ def sync(args, validate):
         if present and not previous:
             # An explicitly adopted copy can still contain all the original
             # machine addresses. Only differences from the source are local.
-            original = _expand(dict(template, ui_code=page_id), lua)
+            # Adopt relative to the original master, before any inline edits.
+            original = _expand(dict(io.strict_json(baseline_master), ui_code=page_id), lua)
             previous = dict(base=[[list(k),v] for k,v in _fingerprints(original).items()])
         try:
             _bind(common, lua, sources, spec.get("points", {}), points)
@@ -683,6 +704,47 @@ def sync(args, validate):
 
     if sum(len(t[1] or b"")+len(t[2]) for t in targets) > 32*1024*1024:
         raise ValueError("Split template updates into smaller batches")
+    files = [dict(path=e["path"], before=e["expectedSha256"], after=io.sha(new))
+             for path, old, new, e in targets if path.suffix.lower() in (".tui", ".lua")]
+    baselines = [path.stem for path, *_ in targets if path.parent == store]
+    result = dict(success=bool(instances), kind="hmi-template-sync", template=master.stem, version=version,
+                  baselineUpdates=baselines, mappingScope="submittedPlan",
+                  requestedPageIds=[spec["pageId"] for spec in plan["instances"]],
+                  allRequestedResolved=not pending, deviceWarnings=device_warnings,
+                  instances=instances, pending=pending, files=files, previewOnly=True)
+    if pending:
+        result["retryWith"] = "--changes-file"
+    return result, targets, lua_path
+
+
+def sync(args, validate):
+    checkpoint = getattr(args, "checkpoint", False)
+    if checkpoint and args.changes_file is not None:
+        raise ValueError("Use --checkpoint with --template and existing instance mappings")
+    source = io.source_root(args.project)
+    root, manifest, _, _ = source
+    store = io.regular(root/".tn-ai"/"templates", exists=False)
+    inputs = {}
+
+    def read(path):
+        if path not in inputs:
+            inputs[path] = io.regular(path).read_bytes()
+        return inputs[path]
+
+    project = io.strict_json(read(manifest))
+    if args.changes_file is None:
+        plan = _saved_plan(store, args.template, project["projectId"], manifest, read)
+    else:
+        plan_path = io.regular(args.changes_file)
+        if plan_path.is_relative_to(root):
+            raise ValueError("Keep template plans outside the project")
+        plan = io.strict_json(read(plan_path))
+    result, targets, lua_path = _stage_sync(source, store, plan, read)
+    result["previewOnly"] = args.dry_run
+    if args.changes_file is None:
+        result.update(mappingScope="savedInstances", allRequestedResolved=None,
+                      scopeNotice="Only saved instances were checked. Retry unsaved instances with the original --changes-file plan.")
+
     def preflight():
         staged = {path:new for path, _, new, _ in targets}
         result = validate(manifest, staged=staged)
@@ -693,21 +755,7 @@ def sync(args, validate):
         for path, data in inputs.items():
             if io.regular(path).read_bytes() != data:
                 raise ValueError("Source changed during template preparation: " + path.name)
-    files = [dict(path=e["path"], before=e["expectedSha256"], after=io.sha(new))
-             for path, old, new, e in targets if path.suffix.lower() in (".tui", ".lua")]
-    baselines = [path.stem for path, *_ in targets if path.parent == store]
-    result = dict(success=bool(instances), kind="hmi-template-sync", template=master.stem, version=version,
-                  baselineUpdates=baselines,
-                  mappingScope="savedInstances" if args.changes_file is None else "submittedPlan",
-                  requestedPageIds=[spec["pageId"] for spec in plan["instances"]],
-                  allRequestedResolved=None if args.changes_file is None else not pending,
-                  deviceWarnings=device_warnings,
-                  instances=instances, pending=pending, files=files, previewOnly=args.dry_run)
-    if args.changes_file is None:
-        result["scopeNotice"] = "Only saved instances were checked. Retry unsaved instances with the original --changes-file plan."
-    if pending:
-        result["retryWith"] = "--changes-file"
-    if checkpoint and (files or pending):
+    if checkpoint and (result["files"] or result["pending"]):
         # The caller only authorized recording an already materialized change.
         # Never propagate an outstanding template change as a side effect.
         return dict(result, success=False, written=False, previewOnly=True,
@@ -732,4 +780,4 @@ def sync(args, validate):
         # A busy project or invalid plan must not leave a misleading undo
         # snapshot or prevent a subsequent clean retry with the same receipt.
         store.mkdir(parents=True, exist_ok=True)
-    return io.commit_files(root, targets, receipt, round_result=result, preflight=prepare_commit, undo_data=inverse)
+    return io.commit_files(root, targets, receipt, round_result=result, preflight=prepare_commit, undo_data=inverse, manifest_path=manifest)
