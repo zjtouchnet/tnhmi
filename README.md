@@ -1,8 +1,10 @@
 # TouchNet HMI 工程技能
 
-[下载 v566 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v566/hmi-skill-v566-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v566/hmi-skill-v566-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v566)
+[下载 v566.1 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v566.1/hmi-skill-v566.1-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v566.1/hmi-skill-v566.1-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v566.1)
 
 [完整技能目录](skills/hmi-skill)包含 2,612 个文件。解压后从 `hmi-skill/SKILL.md` 开始使用。请保留整个目录，包括脚本、索引、参考文档、示例和资源。
+
+v566.1 新增[大工程批量变更与中断恢复指南](docs/batch-changes.md)。全量 ZIP 沿用 v566 技能内容，已安装 v566 的用户可直接阅读指南，无需重装。设计器及其内置插件需要单独更新。
 
 大工程可按模块生成，遇到输出截断或会话中断时，先检查已保存的进度，再继续未完成的部分。参阅[分批生成与断点续作](skills/hmi-skill/references/project/bounded-io.md)，了解如何用 `hmi.py resume` 核对工程状态，以及用 `--brief` 精简批量操作回执。
 
