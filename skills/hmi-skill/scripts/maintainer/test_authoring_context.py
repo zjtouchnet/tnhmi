@@ -16,6 +16,19 @@ spec.loader.exec_module(MODULE)
 
 
 class AuthoringContextTest(unittest.TestCase):
+    def test_dynamic_queries_distinguish_markers_color_targets_and_scene_actions(self):
+        context = MODULE.build(["modify-control"], controls=["line", "label", "scene3d"],
+                               properties=["colorCondition", "animations.color"], detail="compact")
+        line, label, scene = context["controls"]["data"]["results"]
+        for item, targets in ((line, ["border"]), (label, ["text"]), (scene, None)):
+            self.assertFalse(item["runtimeContracts"])
+            routing = item["animationCapabilities"]
+            self.assertEqual(routing.get("colorTargets"), targets)
+            self.assertIn("colorCondition", routing["doNotWrite"])
+        self.assertIn("scene3d-draft", scene["animationCapabilities"]["reference"])
+        self.assertIn("color", line["animationCapabilities"]["definitions"])
+        self.assertIn("color", scene["animationCapabilities"]["unsupported"])
+
     def test_verification_only_reads_target_rules_without_saved_defaults_or_commands(self):
         with patch.object(MODULE, "command", side_effect=AssertionError("No property/Lua subprocess for verification-only context")):
             result = MODULE.build(["verify-runtime-interaction"], ["tree", "edit"], detail="compact")

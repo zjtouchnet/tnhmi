@@ -79,6 +79,96 @@ def _action_fields():
             for action in catalog["actions"]}
 
 
+def configured_action_refs(step):
+    """Selected runtime inputs/outputs only. Never scan literal data, SQL or headers for IDs."""
+    params = step.get("parameters")
+    if not isinstance(params, dict) or not isinstance(params.get("config"), dict):
+        return
+    config = params["config"]
+    action = step.get("actionType")
+    base = ("parameters", "config")
+
+    def rows(key, node=config, path=base):
+        items = node.get(key) if isinstance(node, dict) else None
+        if isinstance(items, list):
+            for i, row in enumerate(items):
+                if isinstance(row, dict):
+                    yield row, path + (key, i)
+
+    def ref(node, key, at, role, review=False):
+        if isinstance(node, dict) and key in node:
+            item = node[key]
+            address = key in ("deviceVariable", "address", "targetAddress", "output_address")
+            valid = isinstance(item, dict) if address else isinstance(item, str) and item.strip()
+            if valid:
+                yield node, key, at + (key,), role, review
+
+    def source(value, at):
+        if not isinstance(value, dict):
+            return
+        if value.get("sourceType") == "deviceVariable":
+            yield from ref(value, "deviceVariable", at, "read")
+        elif value.get("sourceType") == "controlProperty":
+            yield from ref(value.get("controlProperty"), "controlId", at + ("controlProperty",), "read")
+
+    if action == "remote.http.call":
+        for row, at in rows("parameters"):
+            yield from source(row.get("source"), at + ("source",))
+        targets = {"controlProperty": "targetControlId", "deviceVariable": "targetAddress",
+                   "chart": "targetChartId", "grid": "targetGridId"}
+        for row, at in rows("resultMappings"):
+            key = targets.get(str(row.get("targetType")))
+            if key:
+                yield from ref(row, key, at, "write")
+    elif action in ("remote.database.query", "remote.database.visual_query",
+                    "remote.database.update", "remote.database.delete"):
+        # Visual queries also execute the saved, compiled SQL bindings.
+        for row, at in rows("parameters"):
+            if row.get("source") == "address":
+                yield from ref(row, "address", at, "read")
+            elif row.get("source") == "control":
+                yield from ref(row, "controlId", at, "read")
+        if action in ("remote.database.query", "remote.database.visual_query"):
+            yield from ref(config, "gridTarget", base, "write", config.get("fillGrid") is not True)
+            for row, at in rows("outputs"):
+                target = row.get("targetType", "control")
+                if target in ("address", "control"):
+                    yield from ref(row, "targetAddress" if target == "address" else "targetControlId",
+                                   at, "write", config.get("writeTargets") is not True)
+    elif action in ("remote.database.visual_update", "remote.database.visual_insert", "remote.database.visual_delete"):
+        if action != "remote.database.visual_delete":
+            for row, at in rows("assignments"):
+                yield from source(row.get("valueSource"), at + ("valueSource",))
+                output = row.get("output")
+                if isinstance(output, dict) and output.get("targetType") == "controlProperty":
+                    yield from ref(output.get("controlProperty"), "controlId", at + ("output", "controlProperty"), "write")
+        if action != "remote.database.visual_insert":
+            for row, at in rows("children", config.get("conditions"), base + ("conditions",)):
+                yield from source(row.get("valueSource"), at + ("valueSource",))
+    elif action == "system.action":
+        command = config.get("actionId")
+        bindings = {"action.audio.set_volume": "volume", "action.audio.set_mute": "muted",
+                    "action.display.set_brightness": "brightness", "action.time.set_local": "date_time",
+                    "action.alarm.export": "destination_path", "action.session.login_silent": "userName"}
+        targets = {"action.print.cancel": "printJobId", "action.alarm.acknowledge": "alarmId",
+                   "action.alarm.acknowledge_group": "alarmGroupId"}
+        if not isinstance(command, str):
+            return
+        for field, keys in (("arguments", bindings), ("target", targets)):
+            group = config.get(field)
+            if command in keys and isinstance(group, dict):
+                key = keys[command]
+                yield from source(group.get(key), base + (field, key))
+        args = config.get("arguments")
+        if isinstance(args, dict) and command in ("action.picture.select", "action.file.select", "action.directory.select"):
+            at = base + ("arguments",)
+            if command == "action.picture.select":
+                key = "currentPicture" if "currentPicture" in args else "current_picture"
+                yield from source(args.get(key), at + (key,))
+            yield from ref(args, "output_address", at, "write", args.get("output_to_address") is not True)
+            yield from ref(args, "output_control", at, "write", args.get("output_to_control", True) is not True)
+
+
 def action_controls(step):
     """Only typed current-page targets. A navigation target can be a page with the same ID."""
     params = step.get("parameters")
@@ -91,6 +181,17 @@ def action_controls(step):
             for i,row in enumerate(params[key]):
                 if isinstance(row,dict) and "target" in row:
                     yield row,"target",("parameters",key,i,"target")
+
+
+def copy_action_controls(step):
+    yield from action_controls(step)
+    for row, key, tail, role, _ in configured_action_refs(step):
+        # widget_round already handles typed input controls and targetControlId.
+        # A second remap could clobber an ID that is also a source of this copy.
+        if key == "targetControlId" or (key == "controlId" and role == "read" and tail[-2] == "controlProperty"):
+            continue
+        if isinstance(row[key], str):
+            yield row, key, tail
 
 
 def widget_events(page, widget_id=None):
@@ -217,6 +318,98 @@ def _action_target(raw, names):
     return _literal(target,names)
 
 
+_POINT_METHODS = {"read", "write", "readByID", "writeByID"}
+
+
+def _point_calls(tokens):
+    """Mirror native Lua point lookup. Never run scripts or resolve computed keys."""
+    words = [word for word, _ in tokens]
+    if "ui" not in words:
+        return
+    args = _lua_arguments(words) or {}
+    stack, ends = [], {}
+    for i, word in enumerate(words):
+        if word == "[":
+            stack.append(i)
+        elif word == "]" and stack:
+            ends[stack.pop()] = i
+    receivers, aliases = {"ui"}, defaultdict(set)
+    for i, (word, line) in enumerate(tokens):
+        if word not in receivers and word not in aliases:
+            continue
+        if i and words[i-1] in (".", ":") and not (i >= 2 and words[i-2:i] == [".", "."]):
+            continue
+        methods = set(aliases.get(word, ()))
+        pos = i + 1
+        if word in receivers and pos < len(words) and words[pos] in (".", ":"):
+            if pos+1 >= len(words) or words[pos+1] not in _POINT_METHODS:
+                continue
+            methods = {words[pos+1]}
+            pos += 2
+        elif word in receivers and pos in ends:
+            end = ends[pos]
+            key = _literal(words[pos+1], {}) if end == pos+2 else None
+            if key is not None and key not in _POINT_METHODS:
+                continue
+            methods = {key or "indexed"}
+            pos = end + 1
+        if pos >= len(words) or words[pos] != "(":
+            if i >= 2 and words[i-1] == "=" and words[i-2].isidentifier():
+                name = words[i-2]
+                if methods:
+                    aliases[name].update(methods)
+                else:
+                    receivers.add(name)
+                if i >= 3 and words[i-3] == "local":
+                    continue
+            for method in sorted(methods):
+                yield line, method, []
+            continue
+        raw = args.get(pos, [])
+        if raw and isinstance(raw[0], str) and raw[0] in receivers:
+            raw = raw[1:]
+        for method in sorted(methods):
+            values = []
+            for index, token in enumerate(raw[:6]):
+                # The write payload is not part of its address.
+                if method == "write" and index == 3:
+                    values.append(None)
+                    continue
+                value = _literal(token, {})
+                if value is None:
+                    break
+                values.append(value)
+            yield line, method, values
+
+
+def _register_overlap(address, point, values, index, modbus):
+    """Compare numeric ranges only in known word areas. Never propose a rewrite."""
+    _, segment, base = address
+    if len(values) < 3 or _key(values[1]) != segment:
+        return False
+    if not ((modbus and segment in ("3x", "4x")) or (address[0] == "0" and segment in ("lw", "rw"))):
+        return False
+    if not all(re.fullmatch(r"[0-9]{1,9}", value) for value in (base, values[2])):
+        return False
+
+    def width(dtype, length):
+        if dtype in ("raw", "bytes", "string"):
+            return (int(length)+1)//2 if re.fullmatch(r"[0-9]{1,9}", length) else None
+        if not dtype:
+            return None
+        words = 4 if dtype.endswith("64") or dtype == "double" else (
+            2 if dtype.endswith("32") or dtype in ("float", "real") else 1)
+        if address[0] == "0":
+            return words * int(length) if re.fullmatch(r"[0-9]{1,9}", length) else None
+        return words
+
+    dtype, length, _ = _layout(point)
+    source = width(_key(values[index]), values[index+1] if len(values)>index+1 else "") if len(values)>index else None
+    target = width(dtype, length)
+    start, other = int(base), int(values[2])
+    return (source is None or start < other + source) and (target is None or other < start + target)
+
+
 def _calls(script):
     tokens = lua_tokens(script)
     action_args = None
@@ -239,6 +432,8 @@ def _calls(script):
             yield line, "function", [tokens[i-2][0]]
         if token != "ui" or i + 3 >= len(tokens) or tokens[i+1][0] != ":" or tokens[i+3][0] != "(":
             continue
+        if tokens[i+2][0] in _POINT_METHODS:
+            continue
         if tokens[i+2][0]=="executeAction":
             if action_args is None:
                 action_args = _lua_arguments([item[0] for item in tokens]) or {}
@@ -260,6 +455,7 @@ def _calls(script):
             if tokens[j+1][0] == ")":
                 break
         yield line, tokens[i+2][0], args
+    yield from _point_calls(tokens)
 
 
 def action_write_targets(script):
@@ -317,7 +513,7 @@ def references(sources, args, *, observe=None):
 
     def add(file, kind, *, needsReview=False, **details):
         nonlocal total, review
-        if details.get("enabled") is False:
+        if details.get("enabled") is False or details.get("inactiveSceneSource"):
             needsReview = True
         if observe:
             observe(file["path"], kind, needsReview, details)
@@ -328,6 +524,7 @@ def references(sources, args, *, observe=None):
         review += int(needsReview)
 
     point, point_id, address = None, None, None
+    modbus_devices, point_scripts = set(), []
     if args.page:
         target = dict(pageId=args.page)
         if args.widget:
@@ -337,9 +534,16 @@ def references(sources, args, *, observe=None):
         for path in sorted(devices.glob("*.json")):
             file, data = source(path)
             device = data["deviceId"]
+            driver = data.get("driver")
+            if isinstance(driver,dict) and re.fullmatch(r"(?:lib)?modbus_(?:tcp|rtu)\.(?:dll|so)", _key(driver.get("file"))):
+                modbus_devices.add(_key(device))
             if args.device and query == _key(device):
                 candidates.append((file, device, None, []))
             for i, item in enumerate(data.get("points", [])):
+                fields = item.get("fields")
+                script = fields.get("lua_str") if isinstance(fields,dict) else None
+                if isinstance(script,str) and script:
+                    point_scripts.append((file,script,("points",i,"fields","lua_str")))
                 if args.point:
                     by_address[_address(device, item)].append(item)
                 if args.device and query == _key(device):
@@ -374,6 +578,9 @@ def references(sources, args, *, observe=None):
                 if _key(context.get("pageId")) == query:
                     for row,key,tail in action_controls(node):
                         if _key(row[key]) == _key(args.widget):
+                            add(file, "widgetRef", pathComponents=path+tail, **context)
+                    for row, key, tail, _, _ in configured_action_refs(node):
+                        if key not in ("controlId", "targetControlId") and isinstance(row[key], str) and _key(row[key]) == _key(args.widget):
                             add(file, "widgetRef", pathComponents=path+tail, **context)
                     for key in ("controlId", "targetWidgetId", "targetControlId", "targetCid", "peer_id",
                                 "pipe.connection_peer_id", "widgetID"):
@@ -481,13 +688,19 @@ def references(sources, args, *, observe=None):
                     uncertain = not all(base) or bool(args.point and (
                         invalid_layout or overlaps!=1 or _layout(target_node)!=_layout(point)))
                     add(script_file,"luaAddress",needsReview=uncertain,**info)
-            elif not args.page and method in ("readByID", "writeByID", "read", "write"):
+            elif not args.page and method == "indexed":
+                if not values or (_key(values[0]) == _key(device) and
+                                  (args.device or len(values)<2 or _key(values[1]) == address[1])):
+                    add(script_file, "luaAddress", needsReview=True, **info)
+            elif not args.page and method in _POINT_METHODS:
                 if method.endswith("ByID"):
                     if not values or (args.device and _key(values[0]) in device_ids):
                         add(script_file, "luaPoint", needsReview=not values, **info)
                     elif args.point and _key(values[0]) == point_id:
                         add(script_file, "luaPoint", **info)
                 elif not values or _key(values[0]) == _key(device):
+                    if args.point and len(values) >= 2 and _key(values[1]) != address[1]:
+                        continue
                     if args.device or len(values) < 3:
                         add(script_file, "luaAddress", needsReview=len(values) < 3, **info)
                     elif tuple(map(_key, values[:3])) == address:
@@ -495,6 +708,18 @@ def references(sources, args, *, observe=None):
                         index = 4 if method == "write" else 3
                         add(script_file, "luaAddress", needsReview=overlaps != 1 or len(values) < index+2
                             or (_key(values[index]), values[index+1], "-1") != _layout(point), **info)
+                    elif _register_overlap(address, point, values, 4 if method == "write" else 3,
+                                           _key(device) in modbus_devices):
+                        add(script_file, "luaAddress", needsReview=True, **info)
+
+    if not args.page:
+        for file, script, loc in point_scripts:
+            script_usages(file, script, None, dict(pathComponents=loc))
+        for i, module in enumerate(manifest.get("commonFunctions", [])):
+            script = module.get("luaSource") if isinstance(module,dict) else None
+            if isinstance(script,str) and script:
+                script_usages(entry, script, None, dict(pathComponents=("commonFunctions",i,"luaSource"),
+                                                        moduleCode=module.get("moduleCode")))
 
     seen_pages = seen_widgets = 0
     event_ids,invocations = set(),[]
@@ -513,11 +738,12 @@ def references(sources, args, *, observe=None):
         elif args.widget:
             continue
         read_paths = {}
-        if not args.page and data.get("bindings"):
+        if not args.page and (data.get("bindings") or any(
+                str(w.get("widgetType", "")).casefold() == "scene3d" for w in data["widgets"])):
             from project_bindings import page_reads
-            for read in page_reads(data):
+            for read in page_reads(data, include_scene=True):
                 loc = read["pathComponents"]
-                details = {k:v for k,v in read.items() if k in ("propertyName","sourceKind","supersededBy")}
+                details = {k:v for k,v in read.items() if k in ("propertyName","sourceKind","supersededBy","sceneTarget")}
                 if loc[0]=="bindings":
                     read_paths[loc[:-1]] = details
                     # Bare point IDs are already found by usage(). A descriptor
@@ -538,6 +764,13 @@ def references(sources, args, *, observe=None):
             if len(loc) >= 2 and loc[0] == "widgets":
                 widget = data["widgets"][loc[1]]
                 context.update(widgetId=widget["widgetId"], widgetType=widget["widgetType"])
+                if widget["widgetType"] == "scene3d" and not args.page:
+                    # The instance's external equipment number is independent of acquisition IDs.
+                    if ((loc[2:4] == ("props", "scene3d.instances") and len(loc) == 5)
+                            or (loc[2:5] == ("props", "scene3d", "instances") and len(loc) == 6)):
+                        continue
+                    if loc[-1:] == ("deviceVariable",) and loc not in read_paths and "interactions" not in loc:
+                        context["inactiveSceneSource"] = True
                 if len(loc) >= 5 and loc[2] == "props" and loc[3] in ("chartBindings","gridBindings") and isinstance(loc[4], int):
                     series = widget["props"][loc[3]][loc[4]]
                     context.update(bindingCollection=loc[3], bindingId=series.get("id"))
@@ -547,6 +780,13 @@ def references(sources, args, *, observe=None):
                         add(file, "control", pathComponents=loc, **context)
             elif len(loc) >= 2 and loc[0] == "bindings" and "controlId" in node:
                 context["widgetId"] = node["controlId"]
+            if not args.page and "interactions" in loc and node.get("actionType") == "script.execute":
+                params = node.get("parameters")
+                if isinstance(params,dict):
+                    key = "code" if "code" in params else "script"
+                    if isinstance(params.get(key),str):
+                        script_usages(file, params[key], page_id, dict(widgetId=context.get("widgetId"),
+                            pathComponents=loc+("parameters",key)))
             usage(file, node, loc, context)
         lua = path.with_suffix(".lua")
         for script_file, script, meta in _scripts(data, file, lua, source):
@@ -562,4 +802,4 @@ def references(sources, args, *, observe=None):
         raise ValueError("Page or page-scoped widget is missing or ambiguous")
     return dict(success=True, target=target, manifest=entry, sources=hashes, matches=rows,
                 total=total, needsReview=review, nextOffset=args.offset+len(rows) if args.offset+len(rows)<total else None,
-                coverage="Static IDs, base addresses and literal Lua calls. Review dynamic scripts and address overlaps separately.")
+                coverage="Static IDs, Lua calls and aliases, and numeric overlaps in standard Modbus and local word areas. Review dynamic scripts and other address ranges separately.")

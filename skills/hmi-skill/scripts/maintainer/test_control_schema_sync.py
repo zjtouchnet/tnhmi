@@ -480,9 +480,15 @@ class ControlSchemaSyncTest(unittest.TestCase):
             if authoritative.get("supportsWriteBinding") is True:
                 write_supported.add(widget_type)
         self.assertEqual(set(native_types), {row["widgetType"] for row in read_json(CATALOGS / "widget-types.json")["types"]})
-        self.assertEqual(len(read_supported), 48)
-        self.assertEqual(len(write_supported), 21)
-        self.assertEqual(len(read_supported & write_supported), 20)
+        # Match exact type identities across independent source and package
+        # schemas. Counts alone miss both substitutions and newly added types.
+        for folder in (RUNTIME_SCHEMA_SOURCE, CATALOGS / "controls/controls"):
+            for flag, expected in (("supportsReadBinding", read_supported),
+                                   ("supportsWriteBinding", write_supported)):
+                actual = {name for name in native_types
+                          if read_json(folder / f"{name}.schema.json").get(flag) is True}
+                self.assertEqual(actual, expected, (folder, flag))
+        self.assertEqual(write_supported - read_supported, {"set_word"})
 
         baselines = (
             ("runtime", RUNTIME_SCHEMA_SOURCE),
@@ -499,8 +505,8 @@ class ControlSchemaSyncTest(unittest.TestCase):
                         CATALOGS, schema_source, schema_output)
                     self.assertEqual(report["nativeTypes"], len(native_types))
                     self.assertEqual(set(report["selectedTypes"]), set(native_types))
-                    self.assertEqual(report["readEnabledTypes"], 48)
-                    self.assertEqual(report["writeEnabledTypes"], 21)
+                    self.assertEqual(report["readEnabledTypes"], len(read_supported))
+                    self.assertEqual(report["writeEnabledTypes"], len(write_supported))
                     self.assertEqual(len(report["writtenSchemas"]), len(native_types))
                     self.assertEqual({path.name for path in schema_output.glob("*.schema.json")},
                                      {f"{widget_type}.schema.json" for widget_type in native_types})
@@ -640,8 +646,9 @@ class ControlSchemaSyncTest(unittest.TestCase):
                                                      schema.get("optionalPropertyDefs", [])})
                         self.assertNotIn(field_name,
                                          schema["defaultProps"].get(binding_name, {}))
-            self.assertEqual(read_supported, 48)
-            self.assertEqual(write_supported, 21)
+            for key, count in (("supportsReadBinding", read_supported), ("supportsWriteBinding", write_supported)):
+                self.assertEqual(count, sum(read_json(package_out / f"{name}.schema.json").get(key) is True
+                                            for name in native_types))
             switch = read_json(package_out / "switch-gauge.schema.json")
             self.assertIs(switch["supportsWriteBinding"], True)
             self.assertIs(switch["defaultProps"]["writeDevice"]["enabled"], False)

@@ -65,6 +65,34 @@ class ImpactTests(unittest.TestCase):
         args.update(kwargs)
         return impact.analyze(hmi.project_sources(self.project), SimpleNamespace(**args))
 
+    def test_scene_sources_are_scoped_and_overrides_are_not_counted_as_active(self):
+        data = json.loads(self.page.read_text(encoding="utf8"))
+        binding = dict(sourceType="deviceVariable", deviceVariable=dict(
+            deviceId="A0",segment="D",address="0",type="UINT16",length=1))
+        other = dict(sourceType="constant",constant=dict(value=1))
+        machine = dict(id="oven", deviceId="A1",statusSource=binding,
+                       properties=dict(eqpt_state=dict(source=other), temperature=dict(source=binding)))
+        behavior = dict(inputs=dict(temp=dict(valueSource=binding)),
+                        actions={str(i):dict(owner="oven",input="temp") for i in range(15)})
+        data["widgets"].append(dict(widgetType="scene3d",widgetId="plant",props={
+            "scene3d.instances":[machine],"scene3d.automation":behavior}))
+        put(self.page,data)
+        impact = self.query(point="p0_0")
+        self.assertEqual(impact["byDomain"]["scene3d"], 2)
+        self.assertTrue(any(r.get("inactiveSceneSource") and r["needsReview"] for r in impact["matches"]))
+        self.assertFalse(any(r.get("widgetId")=="plant" for r in self.query(device="A1")["matches"]))
+        rows = self.query(page="cell0", widget="plant")["outgoing"]["matches"]
+        inputs = [r for r in rows if r.get("propertyName")=="scene3d.input.temp"]
+        self.assertEqual(inputs[0]["sceneTarget"]["consumerCount"],15)
+        self.assertTrue(inputs[0]["sceneTarget"]["consumersTruncated"])
+        self.assertEqual(len(inputs[0]["sceneTarget"]["consumers"]),12)
+        self.assertEqual(len([r for r in rows if r["kind"]=="point"]),2)
+        data["bindings"]=[dict(controlId="plant",propertyName="scene3d.input.temp",variableId="p1_0")]
+        put(self.page,data)
+        rows = self.query(page="cell0", widget="plant")["outgoing"]["matches"]
+        self.assertTrue(any(r["kind"]=="supersededRead" and r["propertyName"]=="scene3d.input.temp" for r in rows))
+        self.assertTrue(any(r.get("pointId")=="p1_0" and r["sceneTarget"]["input"]=="temp" for r in rows))
+
     def test_multidevice_same_address_and_name(self):
         before = {f:f.read_bytes() for f in self.project.rglob("*") if f.is_file()}
         with self.assertRaisesRegex(ValueError, "found 2"):

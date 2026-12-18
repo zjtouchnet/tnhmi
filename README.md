@@ -1,8 +1,10 @@
 # TouchNet HMI 工程技能
 
-主分支提供 [完整技能 550](skills/hmi-skill)，包含 2,594 个文件。支持工程对象查询、模板继承、跨步骤绑定、整轮撤销和本地验证。大型工程可以复用页面、脚本和引用分析结果，重复定位时可选用私有增量索引。
+[下载 v564 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v564/hmi-skill-v564-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v564/hmi-skill-v564-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v564)
 
-[下载主分支源码 ZIP](https://github.com/zjtouchnet/tnhmi/archive/refs/heads/main.zip) 后，取出 `skills/hmi-skill` 整个目录。需要单独的技能 ZIP 时，将该目录连同顶层 `hmi-skill` 文件夹一起压缩。也可下载[已发布的历史版 v536](https://github.com/zjtouchnet/tnhmi/releases/tag/v536)。
+[完整技能目录](skills/hmi-skill)包含 2,606 个文件。解压后从 `hmi-skill/SKILL.md` 开始使用。请保留整个目录，包括脚本、索引、参考文档、示例和资源。
+
+本版增加了[采集配置助手](skills/hmi-skill/references/project/acquisition.md)，可整理待确认的设备和点位清单。可按控件查询[动画参数](skills/hmi-skill/references/pages/animations.md)，或根据[三维场景指南](skills/hmi-skill/references/pages/property-scene3d.md)选择草稿、相机和模型实例的编辑入口。已有工程支持模板继承、跨步骤绑定、整轮撤销和增量检索。
 
 ## 导入 Agent
 
@@ -19,7 +21,7 @@ npx skills add zjtouchnet/tnhmi@main --skill hmi-skill --copy
 | [Codex](https://developers.openai.com/codex/skills) | `-a codex` | `.agents/skills/hmi-skill/` |
 | [Claude Code](https://code.claude.com/docs/en/skills) | `-a claude-code` | `.claude/skills/hmi-skill/` |
 | [独立 DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/skill/skill-filesystem/README.md) | 使用 `-a codex` 安装到共享技能目录，也可手工复制 | `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/` |
-| [WorkBuddy](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market) | 桌面版「技能 → 添加技能 → 上传技能」，选完整 ZIP | 支持从 `.agents/skills/` 导入 |
+| [WorkBuddy](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market) | 桌面版「技能 → 添加技能 → 上传技能」，选完整 ZIP | 5.11.3 默认扫描 `.codebuddy/skills/hmi-skill/`，参见[安装说明](skills/hmi-skill/references/project/skill-installation.md) |
 | [TRAE](https://docs.trae.cn/ide_skills) | `-a trae`，国内版 `-a trae-cn` | `.trae/skills/hmi-skill/`，也可用 `.agents/skills/hmi-skill/` |
 | [ZCode](https://zcode.z.ai/cn/docs/skill) | `-a zcode`，或在技能页面导入 | `.zcode/skills/hmi-skill/`，也可用 `.agents/skills/hmi-skill/` |
 | [OpenCode](https://opencode.ai/docs/skills/) | `-a opencode` | `.agents/skills/hmi-skill/` 或 `.opencode/skills/hmi-skill/` |

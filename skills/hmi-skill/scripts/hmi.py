@@ -1658,7 +1658,7 @@ def check(manifest_path, deep=True, staged=None):
                 errors.append(f"{file.name}: invalid page binding controlId/propertyName/variableId")
         if deep and bindings and not errors:
             from project_bindings import page_reads
-            resolved = page_reads(page)
+            resolved = page_reads(page, include_scene=True)
             by_path = {r["pathComponents"]:r for r in resolved}
             for row in resolved:
                 if row["sourceKind"]=="invalidDescriptor":

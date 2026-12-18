@@ -5,7 +5,7 @@ import re
 
 from project_bindings import _offset, _read_device, page_reads
 from project_references import (_action_fields, _disjoint_bits, _key, _layout, _objects,
-                                _valid_bit_layout, point_access)
+                                _valid_bit_layout, configured_action_refs, point_access)
 from project_trace import _writes_to_read_address
 
 
@@ -257,6 +257,8 @@ def _action_direction(page, loc):
     action_fields = _action_fields().get(action_type)
     if action_fields is None or parameter_loc+1 >= len(loc) or loc[parameter_loc+1] not in action_fields:
         return None
+    if loc[parameter_loc+1] == "config" and (action_type == "system.action" or action_type.startswith("remote.")):
+        return None  # Only the selected, typed inputs and outputs are eligible.
     parent = _object(_at(page, loc[:-1]))
     if loc[-1] == "deviceVariable":
         if parent.get("sourceType") == "deviceVariable":
@@ -412,7 +414,19 @@ def _page(page, points, emit, review, template):
                 typed = dict(typed, type=raw["dataType"])
             apply(loc, raw, _BOTH if shared else _READ, node=typed, mirror=mirror, entry=row)
 
+    configured = {}
     for loc, raw in _objects(page):
+        # Only direct, enabled steps may contribute new automatic replacements.
+        # The same field names can also occur in stored literals or inactive branches.
+        if (len(loc) == 8 and loc[0] == "widgets" and loc[2:5] == ("props", "interactions", "events")
+                and loc[6] == "steps" and isinstance(loc[5], int) and isinstance(loc[7], int)):
+            interactions = _object(_at(page, loc[:4]))
+            event = _object(_at(page, loc[:6]))
+            if interactions.get("schemaVersion") in (2, "2") and all(
+                    item.get("enabled", True) is True for item in (interactions, event, raw)):
+                for record, key, tail, role, dormant in configured_action_refs(raw):
+                    if not dormant and isinstance(record[key], dict):
+                        configured[loc + tail] = _ACCESS[role]
         if loc in covered:
             continue
         for selector_loc, selector in _other_page_selectors(loc, raw):
@@ -432,7 +446,7 @@ def _page(page, points, emit, review, template):
             if raw.get("enabled") is True:
                 apply(loc, raw, _WRITE)
                 continue
-        direction = _action_direction(page, loc)
+        direction = configured.get(loc) or _action_direction(page, loc)
         if direction is not None:
             apply(loc, raw, direction)
         elif any(points.resolve(raw, frozenset())):

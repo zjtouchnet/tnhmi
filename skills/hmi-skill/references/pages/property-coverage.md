@@ -1,6 +1,6 @@
-# 75 个 canonical 控件的语义覆盖账本
+# 控件语义覆盖账本
 
-基线来自包内 `catalogs/widget-types.json.types`；这里每个类型恰好一行。103 份 authoritative 是 canonical 类型加 BCG 命令请求的精确默认，不等于103个独立控件。BCG 命令变体从 chart 对应语义及其专用默认继续展开。
+基线来自包内 `catalogs/widget-types.json.types`；这里每个类型恰好一行。精确默认值清单还包含 BCG 命令变体。BCG 命令变体从 chart 对应语义及其专用默认继续展开。
 
 状态定义：**专属部分**＝已经解释本类型的实质字段/单位/关系，但不宣称全部字段穷尽；**专题路由**＝已有对应功能文档，本账本不把它升级为每字段语义完备；**仅通用**＝本轮只保证通用外观/身份/默认入口，专属字段语义尚不足；**实现限制**＝已发现保存字段或类型名称不能推导实际能力。没有任何一行表示全平台、全组合和真实设备已验证。
 
@@ -33,7 +33,7 @@
 | `event_view` | [数据控件](controls-data.md) | 专题路由；报警视图列和过滤需业务配置 |
 | `function_key` | [按钮](property-buttons-state.md) | 专题路由；系统命令见logic/functions |
 | `inference` | [推理与视频](property-inference-video.md) | 专属部分；Windows图片输入/不支持反馈经隔离原生验证；真实模型、结果映射与目标平台推理未验证 |
-| `map_view` | [时间与资源](property-time-resources.md) | 本地 GeoJSON、配色、点标记、缩放和平移，原生默认从源码取得 |
+| `map_view` | [时间与资源](property-time-resources.md) | 专属部分；本地 GeoJSON、配色、点标记、缩放和平移，目标平台显示需验证 |
 | `gant` | [数据控件](controls-data.md) | 专题路由；区间、单元宽及编辑行为未穷尽 |
 | `grid` | [表格](property-grid.md) | 专属部分；所有代理/虚拟表/导出未全测 |
 | `group` | [布局](layout-and-groups.md) | 专题路由；可视分组框而非控件父子树 |
@@ -43,7 +43,7 @@
 | `line` | [基础图形](property-primitives.md) | 专属部分；非none箭头名称当前不区分具体形状 |
 | `line_wait` | [专用控件](property-specialized-controls.md) | 实现限制；默认字段与运行时字段不对齐，且当前不是自动等待动画 |
 | `linear-gauge` | [仪表](property-charts-gauges.md) | 专属部分；线性专有外观需继续查默认与面板 |
-| `list_view` | [页面容器](property-page-containers.md) | 已实测模板行数据、Lua 初始化、关闭拦截和原生分页 |
+| `list_view` | [页面容器](property-page-containers.md) | 专属部分；模板行数据、Lua 初始化、关闭拦截与分页组合需单独验证 |
 | `listbox` | [选择控件](property-selection-and-color.md) | 专属部分；动态来源和全部多选组合未实测 |
 | `mileston` | [数据控件](controls-data.md) | 专题路由；里程碑专属数据行为未穷尽 |
 | `mult_edit` | [专用控件](property-specialized-controls.md) | 专属部分；多行、替换/旧版追加、只读与写绑定优先级已说明 |
@@ -63,6 +63,7 @@
 | `set_bit` | [按钮](property-buttons-state.md) | 专题路由；写算法/松开/失败逻辑另需验证 |
 | `set_word` | [按钮](property-buttons-state.md) | 专题路由；整数操作/越界策略另需验证 |
 | `shape` | [图片](pictures.md) | 专题路由；图形资源参数由图库维护 |
+| `scene3d` | [三维场景](property-scene3d.md) | 专题路由；草稿、保存、脚本与实际运行分别核验，不能以静态模型替代动作效果 |
 | `slider` | [数值指示](property-numeric-indicators.md) | 专属部分；只读/整数步长，写目标另需验证 |
 | `spliter` | [专用控件](property-specialized-controls.md) | 专属部分；历史拼写、方向、同级目标与运行时拖动已说明 |
 | `state_timeline` | [数据控件](controls-data.md) | 专题路由；状态区间和时间编码需补充 |

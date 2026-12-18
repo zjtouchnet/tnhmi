@@ -86,6 +86,13 @@ def _located(document, parts):
     return document
 
 
+def _read_at(snapshot, cache, path, parts):
+    if path not in cache:
+        cache[path] = {tuple(row["pathComponents"]): row
+                       for row in _page_reads(snapshot.documents[snapshot.root/path])}
+    return cache[path].get(tuple(parts), {})
+
+
 def _point_review(snapshot, graph, edge, page_reads):
     """Qualify a resolved endpoint using its saved address, layout and access evidence."""
     via, ref = edge.get("viaAddress"), edge["target"]
@@ -102,9 +109,7 @@ def _point_review(snapshot, graph, edge, page_reads):
     if parts[-1:] == ("startAddress",):
         return "continuousRecipeRange"
     if edge["relation"] == "read" and PurePosixPath(path).suffix.casefold() == ".tui":
-        if path not in page_reads:
-            page_reads[path] = {tuple(row["pathComponents"]): row["node"] for row in _page_reads(document)}
-        raw = page_reads[path].get(parts)
+        raw = _read_at(snapshot, page_reads, path, parts).get("node")
     else:
         raw = None
     if raw is None:
@@ -276,13 +281,17 @@ def _widget_templates(snapshot, graph, selected):
     return rows.values()
 
 
-def _item(snapshot, graph, index, matches, reason, pages):
+def _item(snapshot, graph, index, matches, reason, pages, page_reads):
     edge = graph.edges[index]
     best = min(matches.values(), key=lambda route: (len(route), route))
     item = dict(_anchor(edge), source=_visible_ref(graph, edge["source"]),
                 target=_visible_ref(graph, edge["target"]), domain=_domain(snapshot, edge),
                 scope="indirect" if best else "direct", status="review" if reason else "confirmed",
                 targetIndexes=sorted(matches))
+    if edge["relation"] == "read" and "line" not in edge and edge["path"].lower().endswith(".tui"):
+        read = _read_at(snapshot, page_reads, edge["path"], edge.get("pathComponents", ()))
+        if "sceneTarget" in read:
+            item.update(domain="scene3d", sceneTarget=read["sceneTarget"], propertyName=read["propertyName"])
     if best:
         item["via"] = [_anchor(graph.edges[i]) for i in best]
     else:
@@ -345,7 +354,7 @@ def summarize(snapshot, catalog, targets, *, offset=0, limit=12) -> dict:
             for index in addresses[_device(target["id"])]:
                 _add_edge(matches, index, i, ())
 
-    rows = [_item(snapshot, graph, index, routes, reasons[index], pages) for index, routes in matches.items()]
+    rows = [_item(snapshot, graph, index, routes, reasons[index], pages, page_reads) for index, routes in matches.items()]
     rows.extend(_unknowns(graph, selected, pages))
     rows.extend(_widget_templates(snapshot, graph, selected))
     rows.sort(key=lambda pair: ("writeRisk" not in pair[0], _STATUSES.index(pair[0]["status"]),

@@ -17,6 +17,53 @@ spec.loader.exec_module(MODULE)
 
 
 class PageBuilderTest(unittest.TestCase):
+    def test_animation_profiles_round_trip_and_reject_unpublished_keys(self):
+        from control_animations import catalog, profile
+        kinds = {entry["widgetType"] for entry in self.builder.entries.values()} - set(self.builder.forbidden)
+        self.assertEqual(kinds, set(catalog()["controls"]))
+        binding = {"deviceId": "0", "segment": "LW", "address": "0", "type": "UINT16"}
+        all_keys = set().union(*catalog()["profiles"])
+        for kind in sorted(kinds):
+            for key in sorted(all_keys):
+                with self.subTest(kind=kind, animation=key):
+                    animation = {"enabled": True, "binding": binding, "trigger": {"type": "==", "value": "1"}}
+                    if key == "color" and key in profile(kind):
+                        target = profile(kind)[key]["properties"]["params"]["properties"]["target"]["enum"][0]
+                        animation["params"] = {"target": target, "color": "#2244aa"}
+                    if key == "image_switch":
+                        animation["params"] = {"imageSource": "000_centrifugal_pump_0.svg"}
+                    spec = {"id": "a", "type": kind, "props": {"animations": {key: animation}}}
+                    if key not in profile(kind):
+                        with self.assertRaisesRegex(ValueError, "does not support"):
+                            self.builder.widget(spec)
+                        continue
+                    saved = MODULE.parse_json(json.dumps(self.builder.widget(spec)))
+                    self.assertEqual(saved["props"]["animations"][key], animation)
+
+    def test_animation_delta_preserves_legacy_and_checks_effective_settings(self):
+        from control_animations import MARKERS
+        props = {"animations": {"color": {"enabled": True, "params": {"target": "text", "color": "#00ff00"},
+                 "binding": {"deviceId": "0", "segment": "LW", "address": "0"}}}}
+        page = self.builder.apply({"page": {"ui_code": "main"},
+                                   "widgets": [{"type": "label", "id": "a", "props": props}]})
+        page["widgets"][0]["props"]["colorCondition"] = {"expression": "old"}
+        before = copy.deepcopy(page)
+        def update(delta):
+            return self.builder.apply({"changes": [{"id": "a", "props": delta}]}, page)
+        for marker in MARKERS:
+            with self.assertRaisesRegex(ValueError, "design marker"):
+                update({marker: "value"})
+        for patch in [{"color": {"params": {"target": "fill"}}}, {"color": {"enabled": 1}},
+                      {"blink": {"enabled": True}}, {"rotate": {"enabled": True}},
+                      {"color": {"trigger": {"type": "range", "minimum": "4", "maximum": "3"}}}]:
+            with self.assertRaises(ValueError):
+                update({"animations": patch})
+        updated = update({"animations": {"color": {"params": {"color": "#ff0000"}}}})
+        expected = copy.deepcopy(before)
+        expected["widgets"][0]["props"]["animations"]["color"]["params"]["color"] = "#ff0000"
+        self.assertEqual(updated, expected)
+        self.assertEqual(page, before)
+
     def test_inspect_csv_mistake_is_explained_without_inferred_values_or_writes(self):
         with tempfile.TemporaryDirectory(prefix="hmi-inspect-args-") as directory:
             target = Path(directory) / "home.tui"

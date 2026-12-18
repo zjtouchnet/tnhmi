@@ -76,7 +76,95 @@ def _explicit(variable, generated):
     return dict(pointId=variable),"variableId"
 
 
-def page_reads(page):
+def _map(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value):
+    return value if isinstance(value, list) else []
+
+
+def scene_section(props, name):
+    flat = "scene3d." + name
+    if flat in props:
+        return props[flat], (flat,)
+    return _map(props.get("scene3d")).get(name), ("scene3d", name)
+
+
+def _input_consumers(automation):
+    """Static dependencies only. Conditions and priority decide actual playback."""
+    actions = _map(automation.get("actions"))
+    consumers = {}
+
+    def use(name, **item):
+        if not isinstance(name, str) or not name:
+            return
+        details = consumers.setdefault(name, dict(consumerCount=0, consumers=[]))
+        details["consumerCount"] += 1
+        if len(details["consumers"]) < 12:
+            details["consumers"].append({k:v for k,v in item.items() if isinstance(v, (str, int, bool))})
+        else:
+            details["consumersTruncated"] = True
+
+    for key, action in actions.items():
+        action = _map(action)
+        use(action.get("input"), role="direct", action=key, owner=action.get("owner", ""))
+    for key, rule in _map(automation.get("rules")).items():
+        rule = _map(rule)
+        trigger = rule.get("trigger", "command")
+        info = dict(rule=key, enabled=rule.get("enabled") is not False)
+        if trigger not in ("command", "start"):
+            use(rule.get("input"), role="trigger", trigger=trigger, **info)
+        for index, step in enumerate(_list(rule.get("steps"))):
+            step = _map(step)
+            use(step.get("wait"), role="wait", step=index, **info)
+            use(_map(step.get("if")).get("input"), role="condition", step=index, **info)
+    return consumers
+
+
+def _scene_reads(props, loc, cid, record):
+    # Scene3D::readDescription and sceneBindings select a single status, one
+    # source per property and the named automation inputs. Never scan arbitrary
+    # model metadata or use a visual instance's deviceId as a PLC device.
+    def bind(source, path, prop, target):
+        source = _map(source)
+        if source.get("sourceType") == "deviceVariable":
+            raw = _map(source.get("deviceVariable"))
+            node = _read_device(raw, {}) if raw else None
+            if node:
+                for key in ("pointId", "point_id", "variableId"):
+                    if key in raw:
+                        node[key] = raw[key]
+            record(cid, prop, loc+path+("deviceVariable",), node, "scene3d", sceneTarget=target)
+
+    instances, base = scene_section(props, "instances")
+    for i, row in enumerate(_list(instances)):
+        row = _map(row)
+        instance = row.get("id")
+        instance = instance if isinstance(instance, str) else ""
+        path = base+(i,)
+        properties = _map(row.get("properties"))
+        state = _map(properties.get("eqpt_state"))
+        prop = "scene3d.status."+instance if instance else None
+        target = dict(kind="status", instanceId=instance)
+        if "source" in state:
+            bind(state["source"], path+("properties","eqpt_state","source"), prop, target)
+        else:
+            bind(row.get("statusSource"), path+("statusSource",), prop, target)
+        for name, field in properties.items():
+            if name != "eqpt_state":
+                bind(_map(field).get("source"), path+("properties", name, "source"),
+                     "scene3d.property."+instance+"/"+name if instance else None,
+                     dict(kind="property", instanceId=instance, property=name))
+    automation, base = scene_section(props, "automation")
+    automation = _map(automation)
+    consumers = _input_consumers(automation)
+    for name, entry in _map(automation.get("inputs")).items():
+        bind(_map(entry).get("valueSource"), base+("inputs", name, "valueSource"),
+             "scene3d.input."+name, dict(kind="input", input=name, **consumers.get(name, {})))
+
+
+def page_reads(page, *, include_scene=False):
     """Return all candidates, including the original path of every displaced read.
 
     RuntimePage::addBinding replaces only the same (controlId, propertyName).
@@ -85,6 +173,8 @@ def page_reads(page):
     last, rows = {}, []
     def record(cid, prop, location, node, kind, **meta):
         key = (cid,prop)
+        if key in last and "sceneTarget" in last[key]:
+            meta.setdefault("sceneTarget", last[key]["sceneTarget"])
         row = dict(controlId=cid,propertyName=prop,pathComponents=location,
                    node=node,sourceKind=kind,**meta)
         if cid and prop:
@@ -98,6 +188,8 @@ def page_reads(page):
         props = widget.get("props",{})
         kind = widget["widgetType"].strip().lower()
         loc = ("widgets",index,"props")
+        if include_scene and kind == "scene3d":
+            _scene_reads(props, loc, cid, record)
         read = props.get("readDevice")
         if isinstance(read,dict) and read.get("enabled"):
             prop = next((str(read[k]).strip() for k in ("propertyName","targetProperty","bindingProperty")

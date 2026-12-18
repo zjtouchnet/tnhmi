@@ -2,6 +2,10 @@
 
 ## AI 配置步骤
 
+离线编辑时，用 `python scripts/catalog.py controls show <控件类型> --property animations` 查允许的动画和变色目标。再用 `--property animations.<动画类型>` 只取该动作的参数。批量查询可用 `authoring_context.py --detail compact`，每类控件的 `animationCapabilities` 来自设计器公开定义。空列表表示该控件没有通用二维动画。三维场景内部的设备、部件和模型动画走[三维场景](../project/scene3d-draft.md)。
+
+不要把设计标记写成表达式。显隐、闪烁、变色分别查询 `animations.visible`、`blink`、`color`，水平或垂直移动查询 `translate` 和对应的 `movementType`。例如文字变色选择 text，直线变色选择 border。禁用和恢复可用页面脚本 `ui:disable(cid)` 和 `ui:enable(cid)`，保留原权限判断。多状态显示先查控件的读绑定和状态映射。只改外观时保留已有绑定、报警阈值和业务规则。缺少业务阈值时从工程或用户取得，不自行填写。
+
 1. 用 `hmi_capability_query` 查询控件的原生类型和 `fieldPaths:["animations"]`，从 `nativeWidgetSchema.optionalPropertyDefs` 查看该类型允许的动画、字段和 JSON 类型。
 2. 从工程查询点位，按返回的设备 ID、段、地址和数据类型编写读绑定。新控件可在 `widget.add.properties.animations` 一起保存。修改已有控件时用 `widget.setProperties`，指定保存后的 CID。临时引用只在创建它的同一批内有效。
 3. 用 `hmi_workspace_inspect` 按 CID 回读 `fields:["animations"]`。源结构用 `hmi_project_check` 检查。需要编译或实跑时，查看[构建与运行专题](../project/dsh-runtime.md)，在设计器 AI 中用 `hmi_tool_scope` 选择 `runtime` 并调用 `hmi_project_build`，取得实际构建产物。实跑时改变点位至少两次，确认输入变化及条件解除后的状态。

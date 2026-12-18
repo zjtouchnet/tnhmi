@@ -14,6 +14,8 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 def save(path, value):
+    if path.is_file() and read(path) == value:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -27,7 +29,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--owners", nargs="*", default=[])
+    parser.add_argument("--signatures-only", action="store_true", help="Keep help examples and independent source snapshots unchanged")
     args = parser.parse_args()
+    if args.signatures_only and args.owners:
+        parser.error("Use --owners only when refreshing examples")
     repo = args.repo.resolve(strict=True)
     owners = set(args.owners)
     if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in owners):
@@ -52,7 +57,7 @@ def main():
         raise ValueError("Incomplete declaration extraction or unpublished owner")
     # Review example changes before writing: unrelated existing examples must stay identical.
     aggregates = []
-    for filename, key, owner_key, count_key in (
+    for filename, key, owner_key, count_key in () if args.signatures_only else (
         ("api_examples_v2.json", "examples", "apiId", "exampleCount"),
         ("owner_examples_v2.json", "owners", "owner", "ownerCount"),
     ):
@@ -67,8 +72,19 @@ def main():
         updated["expectedCount"] = len(updated[key])
         aggregates.append((filename, updated))
     parsed_index = []
-    for position, (namespace, entries) in enumerate(sorted(namespaces.items())):
-        filename = f"namespace-{position:03d}.json"
+    # Stable filenames avoid rewriting unrelated namespaces on insertion.
+    index_path = catalog / "lua-api/index.json"
+    existing = read(index_path)["namespaces"] if index_path.is_file() else []
+    slots = {item["namespace"]: item["file"] for item in existing}
+    if (len(existing) != len(slots) or len(set(slots.values())) != len(slots)
+            or any(not re.fullmatch(r"namespace-[0-9]{3,}\.json", f) for f in slots.values())):
+        raise ValueError("Invalid namespace index")
+    position = 1 + max((int(f[10:-5]) for f in slots.values()), default=-1)
+    for namespace, entries in sorted(namespaces.items()):
+        filename = slots.get(namespace)
+        if filename is None:
+            filename = f"namespace-{position:03d}.json"
+            position += 1
         save(catalog / "lua-api" / filename, {"namespace": namespace, "entries": entries})
         parsed_index.append({"namespace": namespace, "file": filename, "entryCount": len(entries)})
     save(catalog / "lua-api/index.json", {"source": source.relative_to(repo).as_posix(),
@@ -91,6 +107,8 @@ def main():
                     ("baselib", repo.parent / "baselib_v4", "src/eutils_http.h"),
                     ("baselib", repo.parent / "baselib_v4", "src/eutils_http_client.cpp"),
                     ("runtime", repo.parent / "tn_ai_app", "src/runtime/runtime_lua_media.inc")]
+    if args.signatures_only:
+        source_specs = source_specs[:1]
     for domain, directory, relative in source_specs:
         src = directory / relative
         target = catalog / "source-contracts" / domain / (relative + ".txt")

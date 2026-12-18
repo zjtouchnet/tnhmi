@@ -35,6 +35,31 @@ class ProjectIntegrityTests(unittest.TestCase):
     def scan(self):
         return scan(self.docs, self.entry, self.devices)
 
+    def test_dormant_query_targets_are_review_only(self):
+        config = dict(gridTarget="retired", fillGrid=False, writeTargets=False,
+                      outputs=[dict(targetControlId="old")])
+        self.widget["props"]["interactions"] = dict(schemaVersion=2, events=[
+            dict(steps=[step("remote.database.query", config=config)])])
+        rows = self.scan()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r["severity"] for r in rows}, {"review"})
+        config.update(fillGrid=True, writeTargets=True)
+        self.assertEqual([r["severity"] for r in self.scan()], ["error", "error"])
+
+    def test_external_result_direction_and_named_targets(self):
+        config = dict(parameters=[dict(source=dict(sourceType="deviceVariable", deviceVariable=address()))],
+                      resultMappings=[dict(targetType="deviceVariable", targetAddress=address()),
+                                      dict(targetType="chart", targetChartId="missing_chart"),
+                                      dict(targetType="grid", targetGridId="meter")])
+        self.widget["props"]["interactions"] = dict(schemaVersion=2, events=[
+            dict(steps=[step("remote.http.call", config=config)])])
+        rows = self.scan()
+        self.assertEqual({r["pathComponents"][-1] for r in rows}, {"targetAddress", "targetChartId"})
+        self.assertEqual(len(rows), 2)
+        config["resultMappings"][1]["targetChartId"] = "meter"
+        self.device["points"][0]["fields"]["read_write_type"] = "6"
+        self.assertEqual(self.scan(), [])
+
     def test_direct_and_builtin_addresses_do_not_require_registered_points(self):
         self.view["bindings"] = [dict(controlId="meter", propertyName="value", variableId=source) for source in
                                  ("EXTERNAL:P1|4x|123|UINT16|1", "LW3", "LB2", "LSYSVAR.Value")]

@@ -82,6 +82,29 @@ class ObjectImpactTests(unittest.TestCase):
         options.setdefault("limit", 32)
         return summarize(snapshot, catalog, list(targets), **options)
 
+    def test_one_point_crosses_2d_business_and_3d_without_assuming_runtime_playback(self):
+        page = io.read_json(self.home)
+        source = dict(sourceType="deviceVariable", deviceVariable=lw(0))
+        scene = dict(instances=[dict(id="arm", deviceId="operator-code", statusSource=source,
+                                     properties=dict(count=dict(source=source)))],
+                     automation=dict(inputs=dict(cycle=dict(valueSource=source)),
+                                     actions=dict(rotate=dict(input="cycle", owner="arm")),
+                                     rules=dict(raiseArm=dict(trigger="rise", input="cycle",
+                                                              steps=[{"wait":"cycle","if":{"input":"cycle"}}]))))
+        page["widgets"].append(widget("plant", "scene3d", scene3d=scene))
+        put(self.home, page)
+        report = self.query(SIGNAL)
+        self.assertEqual(report["byDomain"]["scene3d"], 3)
+        self.assertTrue(all(report["byDomain"][key] for key in ("bindings","alarms","recipes","history")))
+        reads = {row["propertyName"]:row for row in report["items"] if row["domain"] == "scene3d"}
+        self.assertEqual(set(reads), {"scene3d.status.arm","scene3d.property.arm/count","scene3d.input.cycle"})
+        self.assertEqual(reads["scene3d.status.arm"]["sceneTarget"]["instanceId"], "arm")
+        result = reads["scene3d.input.cycle"]["sceneTarget"]
+        self.assertEqual(result["consumerCount"], 4)
+        self.assertEqual({x["role"] for x in result["consumers"]}, {"direct","trigger","wait","condition"})
+        self.assertEqual(result["consumers"][0]["owner"], "arm")
+        self.assertNotIn("scene3d", self.query(SIBLING)["byDomain"])
+
     def test_point_scope_and_direction(self):
         report = self.query(SIGNAL)
         for domain in ("chartBindings", "gridBindings", "history", "alarms", "recipes", "bindings", "templates",

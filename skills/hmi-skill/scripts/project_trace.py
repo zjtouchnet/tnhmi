@@ -5,7 +5,7 @@ import re
 from project_bindings import page_reads
 from project_references import (CALLBACK_EVENTS, REGISTRATIONS, WIDGET_METHODS, _address, _key,
                                 _action_target, _disjoint_bits, _layout, _literal, _lua_arguments,
-                                _valid_bit_layout, action_controls,
+                                _valid_bit_layout, action_controls, configured_action_refs,
                                 lua_tokens, point_access, widget_targets)
 
 
@@ -225,7 +225,7 @@ def trace(sources, args):
             or len({_key(cid) for cid in widgets})!=len(data["widgets"])):
         raise ValueError("Verify the page code and unique page-scoped control IDs")
     widget = widgets[args.widget]
-    readings = page_reads(data)
+    readings = page_reads(data, include_scene=True)
     location = ("widgets",data["widgets"].index(widget))
     script = page.with_suffix(".lua")
     rows = []
@@ -316,7 +316,8 @@ def trace(sources, args):
                         or (_key(binding.get("pointId"))==_key(point["pointId"])
                             and len(points[_key(point["pointId"])])==1)):
                     peer(reader["controlId"],"sameAddressReader",pointId=point["pointId"],
-                         propertyName=reader["propertyName"],definition=ui["path"])
+                         propertyName=reader["propertyName"],definition=ui["path"],
+                         **({"sceneTarget": reader["sceneTarget"]} if "sceneTarget" in reader else {}))
 
     emit("control",widgetId=args.widget,widgetType=widget["widgetType"],pathComponents=location,
          enabled=widget.get("enabled",True),readOnly=widget.get("readOnly",False))
@@ -374,6 +375,14 @@ def trace(sources, args):
                 navigate(params.get("target"),**where)
             elif action=="event.invoke":
                 emit("review",reason="followInvokedEvent",targetEventId=params.get("eventId"),**where)
+            for row, key, tail, direction, dormant in configured_action_refs(step):
+                fields = dict(pathComponents=loc+tail, eventId=event_id)
+                if dormant or step.get("enabled") is False:
+                    emit("review", reason="inactiveActionBinding", direction=direction, **fields)
+                elif isinstance(row[key], dict):
+                    endpoint(row[key], direction, **fields)
+                else:
+                    peer(row[key], "controlRead" if direction == "read" else "controlUpdate", **fields)
             for row,key,tail in action_controls(step):
                 peer(row[key],"controlUpdate",pathComponents=loc+tail,eventId=event_id)
     had_script = script.exists()

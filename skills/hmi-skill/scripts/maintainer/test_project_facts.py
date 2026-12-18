@@ -107,6 +107,39 @@ class ProjectFactTests(unittest.TestCase):
                          {("read", "2", False), ("write", "3", True), ("read", "4", False),
                           ("write", "4", False), ("write", "5", True)})
 
+    def test_external_action_copy_and_inactive_references(self):
+        from widget_round import _copy_references, check_removals
+        params = dict(parameters=[dict(source="control", controlId="filter")],
+                      gridTarget="list", fillGrid=True, writeTargets=False,
+                      outputs=[dict(targetControlId="text"), dict(targetType="address", targetAddress=address(17))])
+        http = dict(parameters=[dict(source=dict(sourceType="controlProperty", controlProperty=dict(controlId="filter")))],
+                    resultMappings=[dict(targetType="chart", targetChartId="plot"),
+                                    dict(targetType="grid", targetGridId="list"),
+                                    dict(targetType="controlProperty", targetControlId="text")])
+        literal = dict(sourceType="constant", constant=dict(value="private"))
+        mutation = dict(assignments=[dict(valueSource=literal, output=dict(targetType="controlProperty",
+                                                                          controlProperty=dict(controlId="text")))])
+        trigger = event(step("remote.database.query", config=params), step("remote.http.call", config=http),
+                        step("remote.database.visual_insert", config=mutation),
+                        step("system.action", config=dict(actionId="action.file.select", arguments=dict(output_control="text"))),
+                        step("window.close", target="stale"))
+        trigger["id"] = "run"
+        owner = widget("run", "button", interactions=dict(schemaVersion=2, events=[trigger]))
+        page = dict(ui_code="line", widgets=[owner])
+        rows = extract("views/line.tui", "page", page)["links"]
+        self.assertEqual(sum(r.get("review", False) for r in rows), 2)
+        self.assertEqual(len(rows), 10)
+        self.assertNotIn("private", json.dumps(rows))
+        self.assertNotIn("stale", json.dumps(rows))
+        with self.assertRaises(ValueError):
+            check_removals(json.dumps(page).encode(), b"", ["plot"])
+        remap = {k:k+"_2" for k in ("list", "filter", "text", "plot")}
+        _copy_references([owner], remap, across=True)
+        copied = extract("views/line.tui", "page", page)["links"]
+        ids = lambda links: [r["target"]["id"] for r in links if r["target"]["kind"] == "widget"]
+        self.assertEqual(ids(copied), [remap[k] for k in ids(rows)])
+        self.assertEqual(len(ids(copied)), 9)
+
     def test_manifest_feature_nodes_and_selected_binding_modes(self):
         doc = dict(projectId="plant", homePageId="start",
             history=dict(groups=[dict(groupId="log", points=[False, dict(deviceId="P1", pointId="sensor")])]),

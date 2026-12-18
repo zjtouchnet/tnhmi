@@ -169,6 +169,41 @@ ui:read("9", "LW", "0", "UINT16", 1)
         with self.assertRaisesRegex(ValueError, "duplicate names"):
             self.refs(point="本地反馈")
 
+    def test_point_calls_in_shared_action_and_device_scripts(self):
+        manifest = read(self.entry)
+        manifest["commonFunctions"] = [dict(moduleCode="Access", functions=["getReader"],
+            luaSource="function getReader()\nreturn ui['read']\nend")]
+        write(self.entry, manifest)
+        page = read(self.ui)
+        step = dict(actionType="script.execute", parameters=dict(code=
+            "local u=ui\nlocal f=u['readByID']\nreturn f(u,'1001')"))
+        page["widgets"][0]["props"]["interactions"] = dict(events=[dict(steps=[step])])
+        write(self.ui, page)
+        config = self.root/"device/local_hmi.json"
+        data = read(config)
+        point = next(p for p in data["points"] if p["pointId"] == "1001")
+        point.setdefault("fields", {})["lua_str"] = "local u=ui\nu[ops[n]](u,'0','LW',addr)"
+        write(config,data)
+        self.lua.write_text("ui['read'](ui,'0','RW',n)\nui[op](ui,'9','LW',0)\n"
+                            "--ui['read'](ui,'0','LW',0)\nui['set'](ui,'0','LW',0)", encoding="utf8")
+        rows = [r for r in self.refs(point="1001")["matches"] if "method" in r]
+        self.assertEqual([(r["method"],r["line"],r["needsReview"]) for r in rows],
+                         [("indexed",2,True),("read",2,True),("readByID",3,False)])
+        self.assertEqual(rows[1]["moduleCode"],"Access")
+        self.assertEqual(rows[2]["pathComponents"][-2:],("parameters","code"))
+
+    def test_lua_word_ranges_and_aliases(self):
+        config = self.root/"device/local_hmi.json"
+        data = read(config)
+        point = next(p for p in data["points"] if p["pointId"] == "1001")
+        point["address"] = "50"
+        write(config,data)
+        self.lua.write_text("local read=ui.read\nread(ui,0,'LW',48,'UINT32',1)\n"
+                            "read(ui,0,'LW',49,'UINT32',1)\nother.read(ui,0,'LW',50)\n"
+                            "ui['write'](ui,0,'LW',48,calc(1,2),'UINT16',3)",encoding="utf8")
+        rows = [r for r in self.refs(point="1001")["matches"] if "method" in r]
+        self.assertEqual([(r["line"], r["needsReview"]) for r in rows],[(3,True),(5,True)])
+
     def test_page_scoped_callbacks_and_navigation(self):
         page = read(self.ui)
         page["ui_code"] = "detail"

@@ -8,7 +8,7 @@ import hmi_tasks as io
 from json_delta import _serialize
 from page_history import _by_id
 from project_references import (_action_fields, _calls, _literal, _objects, WIDGET_CALLBACKS, WIDGET_METHODS,
-                                action_controls, widget_targets)
+                                copy_action_controls, widget_targets)
 
 
 WIDGET_EDITS = ("addWidget", "removeWidget", "copyWidgets")
@@ -109,7 +109,7 @@ def _copy_references(copies, cid_map, *, across=False):
                     params["eventId"] = events[params["eventId"]]
                 elif across:
                     raise ValueError(f"Review external event.invoke {params.get('eventId')!r} before cross-page transfer")
-            for row,key,_ in action_controls(node):
+            for row,key,_ in copy_action_controls(node):
                 remap(row,key)
             if node.get("sourceType") == "controlProperty":
                 remap(node["controlProperty"],"controlId")
@@ -355,7 +355,7 @@ def check_removals(page_bytes, lua_bytes, removed):
     if not keys:
         return
     for path,node in _objects(io.strict_json(page_bytes)):
-        for row,key,tail in action_controls(node):
+        for row,key,tail in copy_action_controls(node):
             if str(row[key]).casefold() in keys:
                 raise ValueError("Remaining action target of removed widget: " + str(path+tail))
         for key in ("controlId","targetWidgetId","peer_id","pipe.connection_peer_id","targetControlId","targetCid","widgetID"):

@@ -24,13 +24,26 @@ SHARED_BINDING_FIELD_TYPES = (("type", "string"), ("length", "integer"),
 PUBLISHED_SHARED_BINDING_WIDGET_TYPES = {"lcd", "bit_lamp", "numeric-indicator", "switch-gauge"}
 PUBLISHED_OPTIONAL_CONTROL_PATHS = {
     "bit_lamp": {"fallbackImageEnabled", "indicatorMode", "outputReverse"},
+    # Published authoring contracts absent from an unconfigured widget.
+    # A full schema refresh must not turn them into dedicated-only fields.
+    "chart": {"chartBindings", "realtimeMaxPoints", "realtimeSampleIntervalMs"},
+    "combobox": {"editable", "inputSearchMode"},
+    "container": {"imageStates"},
+    "date": {"displayFormat"},
+    "edit": {"minimum", "maximum"},
     "grid": {"gridRecipeId", "gridRecipeSelectedOnly"},
+    "label": {"borderLineStyle", "borderRadius", "borderWidth", "captionLayout", "verticalAlign"},
     "lcd": {"readExpression"},
     "line_wait": {"min", "max", "value", "fillColor", "dimColor"},
+    "rect": {"borderRadius"},
+    "scene3d": {"scene3d.camera.targetOffset", "scene3d.defaultView", "scene3d.modelCatalog",
+                "scene3d.runtimeEditMode", "scene3d.views"},
     "slider": {"orientation", "step", "invertedAppearance"},
     "switch-gauge": {"write.algorithm"},
+    "tab": {"clipHostedPage"},
     "time-gauge": {"durationHours", "frameWidth", "intervals", "majorStep", "maximum",
                    "minimum", "minorStep", "scaleLabels", "startPosition", "startTime"},
+    "web": {"webBridge.allowedKeys", "webBridge.allowedOrigins", "webBridge.requireReady"},
 }
 
 
@@ -610,7 +623,6 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
                 if array_path in array_fields:
                     array_fields[array_path]["itemFields"][components[numeric_index + 1]] = field_type
 
-    added_paths = []
     for path, native_type, native_default in direct_fields:
         location = definition_locations.get(path)
         if location is None:
@@ -619,7 +631,6 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
                           "sourceLayer": "authoritative-default-types"}
             schema.setdefault("propertyDefs", []).append(definition)
             definition_locations[path] = ("propertyDefs", len(schema["propertyDefs"]) - 1)
-            added_paths.append(path)
             continue
         list_name, index = location
         definition = schema[list_name][index]
@@ -641,7 +652,6 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
                           "sourceLayer": "authoritative-default-types", "itemSchema": {}}
             schema.setdefault("propertyDefs", []).append(definition)
             definition_locations[path] = ("propertyDefs", len(schema["propertyDefs"]) - 1)
-            added_paths.append(path)
             location = definition_locations[path]
         list_name, index = location
         definition = schema[list_name][index]
@@ -715,7 +725,6 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
     published_optional_paths = (PUBLISHED_OPTIONAL_CONTROL_PATHS.get(widget_type, set())
                                 & definition_locations.keys())
     non_authoritative_paths.difference_update(published_optional_paths)
-    added_paths.extend(published_optional_paths)
     for path, location in definition_locations.items():
         list_name, index = location
         definition = schema[list_name][index]
@@ -728,18 +737,9 @@ def _sync_one_control_schema(widget_type, authoritative, field_catalog, schema):
 
     schema["unsupportedArrayMutationPaths"] = sorted(unsupported_arrays)
     schema["nonAuthoritativeDedicatedPaths"] = sorted(non_authoritative_paths)
-    if "flatPropertyPaths" in schema:
-        paths = set(schema.get("flatPropertyPaths", []))
-        paths.update(added_paths)
-        paths.update(shared_binding_paths)
-        schema["flatPropertyPaths"] = sorted(paths, key=str.casefold)
-    else:
-        schema["flatPropertyPaths"] = sorted(
-            {definition.get("path", "")
-             for list_name in ("propertyDefs", "optionalPropertyDefs")
-             for definition in schema.get(list_name, [])}
-            | shared_binding_paths,
-            key=str.casefold)
+    # This index describes discovery, not write permission. Rebuild it from
+    # all definitions so pre-existing optional paths cannot silently disappear.
+    schema["flatPropertyPaths"] = sorted(_definition_path_map(schema), key=str.casefold)
     return schema
 
 

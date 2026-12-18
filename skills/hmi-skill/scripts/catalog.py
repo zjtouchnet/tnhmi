@@ -16,6 +16,7 @@ SKILL = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True  # Read-only consumer queries must not create skill cache files.
 sys.path.insert(0, str(SKILL / "scripts"))  # Packaged siblings only; also supports Python -I.
 CATALOGS = SKILL / "catalogs"
+from control_animations import discover
 CONTROL_POLICY = CATALOGS / "controls/generation-policy.json"
 ACTION_CATALOG = CATALOGS / "config/interaction_actions_v2.json"
 PARAMETER_VALUE_CATALOG = CATALOGS / "config/interaction_parameter_values_v2.json"
@@ -323,6 +324,7 @@ def controls(args):
     # resolved types. Avoid duplicating the entire hint list in model context.
     defaults.pop("defaultPropertyTypes", None)
     fields = load(base / entry["fields"])
+    animations = discover(entry["widgetType"], [args.property] if args.property else [])
     if args.property:
         query = args.property.casefold()
         matched = []
@@ -342,9 +344,21 @@ def controls(args):
             result["supportConclusion"] = "undetermined"
             result["nextRead"] = (semantic or {}).get("semanticReference")
             result["nextAction"] = "Read nextRead for this property's contract; do not repeat the full catalog or guess unsupported CLI flags."
+        if query.removeprefix("props.") == "animations" or any(
+                key in animations for key in ("doNotWrite", "definitions", "unsupported")):
+            result["animationCapabilities"] = animations
+            result["nextRead"] = animations["reference"]
+            available = bool(animations.get("definitions") or
+                             (query.removeprefix("props.") == "animations" and animations["types"]))
+            result.update(success=available, lookupStatus="animation-capability",
+                          supportConclusion="published" if available else "not-a-writable-animation",
+                          nextAction="Use only listed types and color targets. Query animations.<type> for exact parameters.")
+            emit(result)
+            return 0 if available else 1
         emit(result)
         return 0 if matched else 1
     emit({"success": True, "catalogEntry": entry, "defaults": defaults,
+          "animationCapabilities": animations,
           "fields": None if args.compact else fields, "semanticCoverage": semantic,
           "fractionalValuePaths": [field["pathComponents"] for field in fields.get("fields", [])
                                    if field.get("type") == "number" and type(field.get("default")) is int],

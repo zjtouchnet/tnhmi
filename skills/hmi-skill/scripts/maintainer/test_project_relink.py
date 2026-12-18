@@ -58,6 +58,31 @@ class PointRelinkTests(unittest.TestCase):
             node[field] = edit["newValue"]
         return result
 
+    def test_configured_outputs_relink_only_selected_live_paths(self):
+        def event(action, config, enabled=True):
+            return dict(enabled=enabled, steps=[dict(actionType=action, parameters=dict(config=config))])
+        a = dict(sourceType="deviceVariable", deviceVariable=address())
+        literal = dict(sourceType="constant", constant=copy.deepcopy(a))
+        http = dict(parameters=[dict(source=a), dict(source=literal)],
+                    resultMappings=[dict(targetType="deviceVariable", targetAddress=address())])
+        sql = dict(parameters=[dict(source="address", address=address())], writeTargets=False,
+                   outputs=[dict(targetType="address", targetAddress=address())])
+        self.docs[self.page]["widgets"] = [widget("send", "button", interactions=dict(schemaVersion=2, events=[
+            event("remote.http.call", http), event("remote.database.query", sql),
+            event("remote.http.call", copy.deepcopy(http), False)]))]
+        before = copy.deepcopy(self.docs)
+        edits, reviews = self.run_plan()
+        self.assertEqual(self.docs, before)
+        self.assertTrue(reviews)
+        changed = self.apply(edits, self.page)["widgets"][0]["props"]["interactions"]["events"]
+        first, second, disabled = [e["steps"][0]["parameters"]["config"] for e in changed]
+        self.assertEqual(first["parameters"][0]["source"]["deviceVariable"]["address"], "8")
+        self.assertEqual(first["parameters"][1]["source"], literal)
+        self.assertEqual(first["resultMappings"][0]["targetAddress"]["deviceId"], "B")
+        self.assertEqual(second["parameters"][0]["address"]["address"], "8")
+        self.assertEqual(second["outputs"], sql["outputs"])
+        self.assertEqual(disabled, http)
+
     def test_native_multidevice_references_and_unrelated_fields(self):
         exact = address(enabled=True, pointId="a", userLabel="4")
         action = dict(id="act", actionType="variable.write", parameters={"target": address(),

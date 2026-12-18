@@ -18,6 +18,7 @@ import uuid
 SKILL = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SKILL / "scripts"))
+from control_animations import discover
 
 
 def read_json(path):
@@ -102,8 +103,10 @@ def compact_controls(data, properties):
                                  ".".join(map(str, field.get("pathComponents", []))).casefold())
             for query in properties)]
         schema_file = SKILL / "catalogs/controls/controls" / (entry["widgetType"] + ".schema.json")
-        optional = read_json(schema_file).get("optionalPropertyDefs", []) if properties and schema_file.is_file() else []
-        runtime_contracts = [field for field in optional if any(
+        schema = read_json(schema_file) if properties and schema_file.is_file() else {}
+        optional = schema.get("optionalPropertyDefs", [])
+        restricted = set(schema.get("nonAuthoritativeDedicatedPaths", []))
+        runtime_contracts = [field for field in optional if field.get("sourceLayer") != "runtime-marker" and any(
             query.casefold() in (str(field.get("path", "")).casefold(),
                                  str(field.get("path", "")).rsplit(".", 1)[-1].casefold())
             for query in properties)]
@@ -118,14 +121,16 @@ def compact_controls(data, properties):
             references.append(reference)
         output.append({"success": True, "requestedType": item["requestedType"],
                        "widgetType": entry["widgetType"],
+                       "animationCapabilities": discover(entry["widgetType"], properties),
                        "defaultSize": item.get("defaults", {}).get("defaultSize"),
                        "fields": selected, "fieldQueryKeys": list(properties),
                        "runtimeContracts": runtime_contracts,
+                       "dedicatedOnlyPaths": [f["path"] for f in runtime_contracts if f["path"] in restricted],
                        "runtimeContractSource": str(schema_file.relative_to(SKILL)) if runtime_contracts else None,
                        "catalogEntry": entry,
                        "semanticReferences": references,
                        "fullQuery": "catalog.py controls show " + item["requestedType"],
-                       "warning": "No field match is not proof of unsupported functionality. Query the exact property contract if needed; defaults are supplied by page_builder."})
+                       "warning": "Do not infer generic write permission for dedicatedOnlyPaths. No field match is not proof of unsupported functionality. Query the exact contract if needed; defaults are supplied by page_builder."})
     result = {"success": data.get("success", False), "results": output}
     requested = list(dict.fromkeys(item["requestedType"] for item in output if item.get("success")))
     if requested:

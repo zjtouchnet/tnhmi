@@ -86,7 +86,24 @@ def export(skill_root: Path = SKILL) -> dict[str, Any]:
     controls = extract_controls(skill_root)
     payload = build_payload(controls)
     target = skill_root / "catalogs/controls/semantic-coverage.json"
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # The generated entry points and semantic routes must describe the same
+    # canonical controls. Legacy read schemas remain on disk, outside active creation.
+    index_path = target.with_name("index.json")
+    index = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    entries = []
+    for item in sorted(controls, key=lambda row: row["widgetType"]):
+        kind = item["widgetType"]
+        relative = f"controls/{kind}.schema.json"
+        path = (index_path.parent / relative).resolve()
+        if not path.is_relative_to((index_path.parent / "controls").resolve()) or (
+                json.loads(path.read_text(encoding="utf-8-sig")).get("type") != kind):
+            raise ValueError("Incorrect schema for " + kind)
+        entries.append({"type": kind, "status": "active", "file": relative})
+    index["controls"] = entries
+    index["commonPropertySets"] = [item for item in index["commonPropertySets"]
+                                   if item["type"] not in {row["type"] for row in entries}]
+    for path, data in ((target, payload), (index_path, index)):
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return payload
 
 

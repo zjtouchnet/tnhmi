@@ -47,6 +47,10 @@ def _inventory(root, entry, pages, devices, *, check_files=True):
 def _domain(kind, details):
     parts = details.get("pathComponents", ())
     if details.get("method") or kind == "luaEncoding":
+        if "interactions" in parts:
+            return "actions"
+        if parts and parts[0] in ("commonFunctions", "points"):
+            return parts[0]
         return "lifecycle" if parts else "lua"
     if kind in ("definition", "control"):
         return "definition"
@@ -54,6 +58,8 @@ def _domain(kind, details):
         return "templates"
     if parts and parts[0] in ("events", "history", "pidLoops", "recipes", "simulations", "variables"):
         return parts[0]
+    if details.get("sceneTarget"):
+        return "scene3d"
     if details.get("bindingCollection"):
         return details["bindingCollection"]
     if "interactions" in parts:
@@ -82,7 +88,7 @@ def _overview(manifest, documents, devices_dir):
             if "" in ids or len(ids) != len(widgets):
                 raise ValueError("Missing or ambiguous widget ID on page " + code)
             types.update(w["widgetType"] for w in widgets)
-            reads = page_reads(data)
+            reads = page_reads(data, include_scene=True)
             replaced = sum("supersededBy" in row for row in reads)
             actions = sum(bool(node.get("actionType")) for _, node in _objects(widgets))
             counts.update(pages=1, widgets=len(widgets), actions=actions,

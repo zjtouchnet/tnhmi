@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 
 from project_bindings import page_reads
-from project_references import _action_fields, _address, _key, _layout, action_controls, point_access
+from project_references import _action_fields, _address, _key, _layout, action_controls, configured_action_refs, point_access
 from project_trace import _writes_to_read_address
 
 
@@ -63,7 +63,7 @@ def _page_reads(page):
         for row in page["bindings"]:
             bindings.append({k: _id(v) for k, v in _object(row).items()
                              if k in ("controlId", "propertyName", "variableId")})
-    return page_reads(dict(widgets=widgets, bindings=bindings))
+    return page_reads(dict(widgets=widgets, bindings=bindings), include_scene=True)
 
 
 def scan(documents, manifest_path, devices_dir):
@@ -322,14 +322,18 @@ def scan(documents, manifest_path, devices_dir):
                 if node.get("type") == "page":
                     named(path, at + ("ref",), "pageId", node.get("ref"), page_ids, inactive, **context)
                 for field in ("controlId", "targetWidgetId", "targetControlId", "targetCid", "pipe.connection_peer_id"):
-                    if field == "targetControlId" and at in remote_arguments:
+                    if at + (field,) in checked or (field == "targetControlId" and at in remote_arguments):
                         continue
                     named(path, at + (field,), "widgetId", node.get(field), own_widgets, inactive, exact=True, **context)
                 if kind == "pipe":
                     named(path, at + ("peer_id",), "widgetId", node.get("peer_id"), own_widgets, inactive, exact=True, **context)
-                if node.get("sourceType") == "deviceVariable":
+                if node.get("sourceType") == "deviceVariable" and at + ("deviceVariable",) not in checked:
                     ref = _object(node.get("deviceVariable"))
-                    endpoint(path, at + ("deviceVariable",), ref, "read", inactive, **context)
+                    # Scene reads above have already resolved overrides. Remaining
+                    # scene sources outside interactions are dormant metadata.
+                    dormant = kind == "scene3d" and "interactions" not in tail and tail[:1] in (
+                        ("scene3d",), ("scene3d.instances",), ("scene3d.automation",))
+                    endpoint(path, at + ("deviceVariable",), ref, "read", inactive or dormant, **context)
                     checked.add(at + ("deviceVariable",))
                 if at not in checked and {"deviceId", "segment", "address"}.issubset(node) and not inactive:
                     endpoint(path, at, node, None, **context)
@@ -347,7 +351,8 @@ def scan(documents, manifest_path, devices_dir):
                             named(path, arg_path + ("targetControlId",), "widgetId", argument.get("targetControlId"),
                                   page_widgets[destination], inactive, exact=True, **context)
                 for field, parameter_type in _action_fields().get(action, {}).items():
-                    if parameter_type == "pageTarget" or user_window and field == "target":
+                    if parameter_type == "pageTarget" or field == "target" and (
+                            user_window or action == "window.close" and params.get("targetKind") == "user"):
                         named(path, at + ("parameters", field), "pageId", params.get(field), page_ids, inactive,
                               required=action in ("page.navigate", "window.open"), **context)
                     if parameter_type == "recipeDefinition":
@@ -360,6 +365,15 @@ def scan(documents, manifest_path, devices_dir):
                     target_path = at + ("parameters", "target")
                     endpoint(path, target_path, params.get("target"), "write", inactive, **context)
                     checked.add(target_path)
+                for row, field, suffix, direction, dormant in configured_action_refs(node):
+                    target_path = at + suffix
+                    if isinstance(row[field], dict):
+                        endpoint(path, target_path, row[field], direction, inactive or dormant, **context)
+                        checked.add(target_path)
+                    else:
+                        named(path, target_path, "widgetId", row[field], own_widgets, inactive or dormant,
+                              exact=True, **context)
+                        checked.add(target_path)
                 for row, field, suffix in action_controls(node):
                     if field == "tabControlId" and (params.get("tabTargetScope") == "parent"
                             or params.get("openMode", params.get("navigationMode", "tab")) != "tab"):

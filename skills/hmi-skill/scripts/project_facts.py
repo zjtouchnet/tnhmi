@@ -3,9 +3,9 @@
 from pathlib import PurePosixPath
 import re
 
-from project_bindings import _offset
+from project_bindings import _offset, scene_section
 from project_integrity import _object, _page_reads, _rows
-from project_references import _action_fields, action_controls
+from project_references import _action_fields, action_controls, configured_action_refs
 from project_relink import _READ_MODIFY_WRITE
 from project_trace import _writes_to_read_address
 
@@ -212,7 +212,13 @@ def _steps(facts, owner, events, config, field, path, review=False, in_error=Fal
         params = _object(step.get(params_field))
         p = at + (params_field,)
         inactive = review or step.get("enabled") is False
-        user_window = action in ("window.open", "window.close") and params.get("targetKind", "user") == "user"
+        user_window = action in ("window.open", "window.close") and params.get(
+            "targetKind", "current" if action == "window.close" else "user") == "user"
+        saved = dict(actionType=action, parameters=params)
+        for row, key, suffix, relation, dormant in configured_action_refs(saved):
+            value = row[key]
+            target = _endpoint(value) if isinstance(value, dict) else _ref("widget", value, pageId=page)
+            facts.link(owner, target, relation, p + suffix[1:], inactive or dormant)
         for key, kind in _action_fields().get(action, {}).items():
             value = params.get(key)
             loc = p + (key,)
@@ -249,7 +255,7 @@ def _steps(facts, owner, events, config, field, path, review=False, in_error=Fal
             elif kind in ("valueSource", "valueCondition", "controlPropertyValue", "controlUpdates", "gridRowFields",
                           "windowArguments", "valueMappings", "resultMappings", "recordExportHeaders", "recordExportRows"):
                 _typed_values(facts, owner, value, loc, inactive)
-        for target, key, suffix in action_controls(dict(actionType=action, parameters=params)):
+        for target, key, suffix in action_controls(saved):
             if key == "tabControlId" and params.get("tabTargetScope") == "parent":
                 continue
             if key == "tabControlId" and action != "page.tabSwitch" and params.get(
@@ -318,7 +324,14 @@ def _page_facts(facts, doc):
             field = "gridRecipeId" if kind == "grid" else "recipeId"
             facts.link(widget, _ref("recipe", props.get(field)), "uses", loc + (field,))
         if kind == "scene3d":
-            _typed_values(facts, widget, props.get("scene3d.instances"), loc + ("scene3d.instances",))
+            instances, base = scene_section(props, "instances")
+            for index, item in _rows({"instances": instances}, "instances"):
+                config = _object(item.get("interactions"))
+                inactive = config.get("schemaVersion") not in (2, "2") or config.get("enabled") is False
+                for j, event in _rows(config, "events"):
+                    _steps(facts, widget, events, event, "steps",
+                           loc + base + (index, "interactions", "events", j),
+                           inactive or event.get("enabled") is False)
         if kind == "pipe":
             connections = _object(props.get("pipe.connections"))
             for port, connection in connections.items():

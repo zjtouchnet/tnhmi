@@ -21,6 +21,7 @@ SKILL = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True  # Consumer queries must not create library cache files.
 sys.path.insert(0, str(SKILL / "scripts"))  # Only packaged code, including Python -I clean-room use.
 from picture_lookup import Lookup
+from control_animations import check_delta
 
 
 def parse_json(text):
@@ -197,6 +198,7 @@ class Builder:
         if not isinstance(props, dict):
             raise ValueError("props delta must be an object")
         state["props"] = merge(state["props"], props)
+        check_delta(state["widgetType"], props, state["props"])
         return state
 
     def apply(self, spec, original=None):
@@ -246,7 +248,10 @@ class Builder:
             allowed = {"id", "props", "x", "y", "z", "width", "height", "group_id", "visible", "enabled", "locked", "readOnly", "displayName"}
             if set(change) - allowed:
                 raise ValueError("Unsupported update keys; changing IDs/types requires explicit native editing")
-            widget.update(merge(widget, {key: value for key, value in change.items() if key != "id"}))
+            updated = merge(widget, {key: value for key, value in change.items() if key != "id"})
+            if "props" in change:
+                check_delta(widget.get("widgetType"), change["props"], updated["props"])
+            widget.update(updated)
         for item in spec.get("widgets", []):
             if original is not None and isinstance(item, dict) and isinstance(item.get("id"), str):
                 existing = next((widget for widget in page["widgets"]
