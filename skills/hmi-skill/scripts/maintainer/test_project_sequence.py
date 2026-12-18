@@ -79,6 +79,30 @@ class ProjectSequence(unittest.TestCase):
         self.assertEqual(self.snapshot(),self.before)
         self.assertFalse(list(self.work.iterdir()))
 
+    def test_brief_preserves_plan_and_counts_all_generated_ids(self):
+        widgets = [dict(type="lcd", x=10+90*(n%5), y=10+45*(n//5),
+                        width=85, height=42, tempRef="v"+str(n)) for n in range(20)]
+        page = dict(make_page(), widgets=widgets, lua="-- local\n")
+        put(self.spec, dict(revision=self.revision, steps=[dict(id="screen", operations=[page])]))
+        full = self.seq("plan")
+        plan = self.seq("plan", "--brief")
+        for key in ("planHash", "workHash", "integrity"):
+            self.assertEqual(plan[key], full[key])
+        for key in ("writeImpact", "reviews", "fingerprint"):
+            self.assertEqual(plan["changeImpact"][key], full["changeImpact"][key])
+        self.assertNotIn("samples", plan["changeImpact"]["objects"])
+        self.assertNotIn("tempRefMap", plan["steps"][0])
+        self.assertEqual(plan["steps"][0]["tempRefOmitted"], 20)
+        pin = ("--plan-hash", plan["planHash"])
+        result = self.seq("advance", "--brief", *pin)
+        self.assertTrue(result["readback"])
+        self.assertEqual(plan["changeImpact"], result["changeImpact"])
+        step = self.seq("status")["steps"][0]
+        self.assertEqual((step["tempRefCount"], len(step["tempRefMap"]), step["tempRefOmitted"]),
+                         (20, 16, 4))
+        self.assertTrue(self.seq("undo", *pin)["written"])
+        self.assertEqual(self.snapshot(), self.before)
+
     def test_status_rejects_modified_summary(self):
         put(self.spec,dict(revision=self.revision,operations=[title("A")]))
         self.seq("advance")

@@ -273,14 +273,19 @@ def _summary(step, operations, prepared, applied):
     pages = {operation["id"]: operation["target"]["id"] for operation in operations
              if operation.get("op") in ("addWidget", "copyWidgets", "createPage")}
     generated = []
+    total_refs = 0
     for task in tasks:
         mapping = task.get("tempRefMap", {})
         if not mapping:
             continue
+        total_refs += len(mapping)
         page_id, = {pages[task_id] for task_id in task["operationIds"] if task_id in pages}
         if _REPORT_ID.fullmatch(page_id):
             generated.extend(dict(pageId=page_id, tempRef=name, id=cid) for name, cid in sorted(mapping.items())
                              if _REPORT_ID.fullmatch(name) and _REPORT_ID.fullmatch(cid))
+    if total_refs:
+        result["tempRefCount"] = total_refs
+        result["tempRefOmitted"] = total_refs - min(16, len(generated))
     if generated:
         result["tempRefMap"] = generated[:16]
     return result

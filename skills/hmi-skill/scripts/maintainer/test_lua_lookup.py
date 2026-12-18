@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 SKILL = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("lua_api", SKILL / "scripts/lua_api.py")
@@ -13,6 +15,39 @@ spec.loader.exec_module(MODULE)
 
 
 class LuaLookupTest(unittest.TestCase):
+    def test_signature_batch_reads_only_the_index_and_selected_owner_once(self):
+        with patch.object(MODULE, "read_json", wraps=MODULE.read_json) as read:
+            result = MODULE.signatures_for_queries(["ui:read", "ui:set"])
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(len(read.call_args_list), 2)
+        self.assertTrue(all(call.args[0].parent == MODULE.CATALOG for call in read.call_args_list))
+
+    def test_file_batch_roundtrip_preserves_signatures_and_refuses_output_cursor(self):
+        argv = [sys.executable, "-B", str(SKILL / "scripts/lua_api.py"), "--queries-file", "-"]
+        names = ["CLuaChartUtil.setWnd", "CLuaChartUtil.setOption", "ui:read"]
+
+        def run(*args):
+            return subprocess.run([*argv, *args], input=json.dumps(names), capture_output=True,
+                                  encoding="utf-8", timeout=15)
+
+        first = run("--max-bytes", "1024")
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        page = json.loads(first.stdout)
+        self.assertTrue(page["nextCursor"])
+        second = run("--max-bytes", "1024", "--cursor", page["nextCursor"])
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+        self.assertEqual(json.loads(second.stdout)["start"], len(page["parts"]))
+        with tempfile.TemporaryDirectory(prefix="lua-query-") as directory:
+            path = Path(directory) / "queries.json"
+            rejected = run("--output", str(path), "--cursor", page["nextCursor"])
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse(path.exists())
+            saved = run("--output", str(path))
+            self.assertEqual(saved.returncode, 0, saved.stderr + saved.stdout)
+            self.assertTrue(json.loads(saved.stdout)["success"])
+            self.assertEqual(MODULE.read_json(path), MODULE.signatures_for_queries(names))
+            self.assertNotEqual(run("--output", str(path)).returncode, 0)
+
     def test_grid_combo_delegate_lookup_preserves_signature_and_field_name_example(self):
         result = MODULE.lookup("CLuaGridUtil.setColComboDelegate", 1)
         self.assertTrue(result["success"])

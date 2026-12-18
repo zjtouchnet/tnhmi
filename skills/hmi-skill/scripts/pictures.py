@@ -3,6 +3,8 @@ import argparse
 import json
 import subprocess
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from picture_lookup import Lookup
 
 
@@ -16,6 +18,9 @@ def main():
     search.add_argument("--limit", type=int, default=3)
     show = commands.add_parser("show")
     show.add_argument("picture")
+    from response_budget import add_budget_args, render
+    for query in commands.choices.values():
+        add_budget_args(query)
     args = parser.parse_args()
     lookup = Lookup()
     if args.command == "show":
@@ -29,7 +34,7 @@ def main():
         if args.group_id:
             request["groupKey"] = args.group_id
         result = lookup._canonical_native(request)
-    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    print(render(result, args.max_bytes, args.cursor))
     return 0
 
 

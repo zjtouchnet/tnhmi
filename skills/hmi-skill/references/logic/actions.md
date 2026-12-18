@@ -8,9 +8,9 @@
 
 参数值的真实类型、对象/数组字段、静态限制、动态上下文和示例另见[参数值合同](../../catalogs/config/interaction_parameter_values_v2.json)：先取 `types[parameters[].type]`，再看 `actionKeyRules["<actionId>.<key>"]` 的例外和上下文要求。该目录由原生能力描述导出；37类的状态仍分complete/partial/unsupported，不把缺口改成任意JSON。内部模型也可从本轮 `interactionV2.parameterValueContracts` 一次取得这份合同，状态以当前原生版本为准。
 
-需要精确查询多个动作而不是浏览 Lua API 时，使用 `python scripts/catalog.py actions show-many <actionId...> --output <技能目录外的新JSON文件>`。结果只包含请求动作的完整定义、被引用的参数类型合同/authoring 状态、对应 `actionKeyRules`、原生运行效果条目和本页相关语义路由；它不读取工程。`--output` 只允许新建文件，不覆盖已有结果。
+用 `python scripts/catalog.py actions show-many <actionId...>` 查看指定动作的定义、`actionKeyRules`、原生运行效果和语义路由。只核对一个参数时，用 `python scripts/catalog.py actions show control.update --parameter property` 取得该参数的定义和值合同。需要全部引用的参数类型合同和编写状态时加 `--full`，或用 `--output <技能目录外的新JSON文件>` 保存完整结果。目录查询只读取技能包。
 
-`--output` 的父目录必须已存在。若目录由本轮 `authoring_context.py` 创建，先等该命令完成，再执行依赖它的查询；不能将这两个有目录依赖的命令并行。无需保存查询文件时省略 `--output`，直接读取标准输出。命令返回的 `success:false` 或非零退出码仍是失败，不能仅以工具部件状态 `completed` 判为成功。
+`--output` 需要已存在的父目录和尚未使用的文件名。若由本轮 `authoring_context.py` 创建父目录，等它完成再写文件。直接读取标准输出时，如有 `nextCursor`，保留已读的 `parts`，给原命令加 `--cursor <nextCursor>` 继续。命令返回 `success:false` 或非零退出码表示失败。
 
 类型名不是 JSON 包装键。例如 `controlTarget` 是实际控件 ID **字符串**，不是 `{widgetId:...}` 对象；`controlPropertyName` 是已注册属性 ID 字符串。相同参数名在不同动作中可以有不同结构：`control.update.target` 是控件 ID，`variable.write.target` 才是设备地址对象。不要根据名字互相套用。
 

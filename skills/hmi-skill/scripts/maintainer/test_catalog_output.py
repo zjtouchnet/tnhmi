@@ -15,6 +15,22 @@ SKILL = Path(__file__).resolve().parents[2]
 CATALOG = SKILL / "scripts" / "catalog.py"
 
 
+def run_query(*arguments):
+    return subprocess.run([sys.executable, "-I", "-B", str(CATALOG), *arguments],
+                          capture_output=True, check=False)
+
+
+def leaves(value, path=()):
+    if isinstance(value, dict) and value:
+        for key, child in value.items():
+            yield from leaves(child, (*path, key))
+    elif isinstance(value, list) and value:
+        for key, child in enumerate(value):
+            yield from leaves(child, (*path, key))
+    else:
+        yield path, value
+
+
 def run_show_many(output_path: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -46,6 +62,79 @@ def run_settings_search(query: str) -> subprocess.CompletedProcess[str]:
 
 
 class CatalogOutputTests(unittest.TestCase):
+    def test_control_compact_by_default_and_exact_property_lookup(self):
+        command = ("controls", "show", "color_button")
+        compact = json.loads(run_query(*command).stdout)
+        full = json.loads(run_query(*command, "--full", "--max-bytes", "0").stdout)
+        self.assertEqual(compact["defaults"], full["defaults"])
+        self.assertIsNone(compact["fields"])
+        self.assertGreater(len(full["fields"]["fields"]), 0)
+        result = json.loads(run_query(*command, "--property", "target.type").stdout)
+        self.assertEqual(result["fields"][0]["pathComponents"], ["props", "target.type"])
+
+    def test_device_section_and_exact_setting_keep_authoritative_values(self):
+        command = ("devices", "show", "modbus_tcp")
+        raw = json.loads(run_query(*command, "--raw", "--max-bytes", "0").stdout)
+        selected = json.loads(run_query(*command, "--section", "PARAMS").stdout)
+        self.assertTrue(selected["success"])
+        self.assertEqual(selected["section"], "params")
+        self.assertEqual(selected["rows"], raw["rawSections"]["params"])
+        search = json.loads(run_query("settings", "search", "hmi_model").stdout)
+        exact = json.loads(run_query("settings", "show", "hmi_model").stdout)
+        self.assertEqual(search["results"][0], exact["setting"])
+        self.assertTrue(exact["setting"]["options"])
+
+    def test_actions_compact_and_exact_parameter_lookup(self):
+        command = ("actions", "show", "control.update")
+        compact = json.loads(run_query(*command).stdout)["results"][0]
+        full = json.loads(run_query(*command, "--full", "--max-bytes", "0").stdout)["results"][0]
+        self.assertEqual(compact["actionDefinition"], full["actionDefinition"])
+        self.assertNotIn("parameterTypeContracts", compact)
+        selected = json.loads(run_query(*command, "--parameter", "property").stdout)["results"][0]
+        (parameter,) = selected["actionDefinition"]["parameters"]
+        self.assertEqual(parameter["key"], "property")
+        self.assertEqual(selected["parameterTypeContracts"],
+                         {parameter["type"]: full["parameterTypeContracts"][parameter["type"]]})
+        self.assertIn("control.update.property", selected["actionKeyRules"])
+        failure = run_query(*command, "--parameter", "missing")
+        self.assertEqual(failure.returncode, 1)
+        self.assertFalse(json.loads(failure.stdout)["success"])
+
+    def test_full_action_stdout_resumes_within_utf8_budget_without_data_loss(self):
+        command = ("actions", "show-many", "recipe.manage", "variable.write", "records.export_csv",
+                   "control.update", "--full")
+        budget = 1024
+        original = json.loads(run_query(*command, "--max-bytes", "0").stdout)
+        received = {}
+        cursor = None
+        for _ in range(100):
+            args = ("--cursor", cursor) if cursor is not None else ()
+            result = run_query(*command, "--max-bytes", str(budget), *args)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertLessEqual(len(result.stdout), budget)
+            page = json.loads(result.stdout)
+            self.assertTrue(page["paged"])
+            for part in page["parts"]:
+                path = tuple(part["path"])
+                if "text" in part:
+                    text = received.get(path, "")
+                    self.assertEqual(len(text), part["offset"])
+                    received[path] = text + part["text"]
+                else:
+                    for leaf, value in leaves(part["value"], path):
+                        self.assertNotIn(leaf, received)
+                        received[leaf] = value
+            if cursor is None:
+                stale = run_query("controls", "show", "label", "--max-bytes", str(budget),
+                                  "--cursor", page["nextCursor"])
+                self.assertEqual(stale.returncode, 1)
+                self.assertIn("cursor", json.loads(stale.stdout)["error"].casefold())
+            cursor = page["nextCursor"]
+            if cursor is None:
+                break
+        self.assertIsNone(cursor)
+        self.assertEqual(received, dict(leaves(original)))
+
     def test_specific_multiline_search_does_not_expand_nested_generic_text(self):
         for query in ("多行文本框", "多行输入框", "多行编辑框", "多行文本",
                       "multiline text input", "MULTI-LINE TEXT BOX"):

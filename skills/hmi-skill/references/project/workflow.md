@@ -103,3 +103,23 @@ python scripts/hmi.py workflow <工程.tnp> undo --work-dir <目录>
 plan 不写工程。任务未齐时不提交。冲突按 taskIds、path 协调修改，验收失败按 failures 的 taskId 和从 0 开始的 index 定位，再次 plan。工程已变化时用新目录重新准备，保留手改。apply 会重新计算计划、校验暂存结果、保存并读回，再生成回执。可配 --designer 或 TN_HMI_DESIGNER_PATH 请求预览，单独核对 preview 状态。离线通过后仍须按需求验证界面和运行行为。
 
 同一回执再次提交不会重放，status 对已保存工程重新检查。undo 仅按原回执撤销本轮，有冲突时先核对后续修改。若进程意外退出，先确认没有写入者，再用 `python scripts/hmi.py workflow <工程.tnp> recover --work-dir <目录>` 只读检查。核对日志与备份后，确需恢复时追加 --repair，未提交的恢复原内容，已提交的完成清理。无法判定时保留日志，不强制覆盖。
+
+## 断点续作
+
+输出超限、会话中断或保存进程退出后，先使用相同的工程与私有工作目录运行只读检查。已保留原 `workHash` 时一并传入，便于识别主清单或步骤文件变化。sequence 首次保存前的计划只在当时的输出中，续作需传入原步骤文件并重新预演。
+
+```text
+python scripts/hmi.py resume <工程.tnp> --work-dir <原目录> --work-hash <原workHash>
+python scripts/hmi.py resume <工程.tnp> --work-dir <原目录> --steps-file <原步骤.json> --work-hash <原workHash>
+```
+
+| state | 下一步 |
+|---|---|
+| waiting | 按 `pending.ready` / `pending.unresolved` 核对待办，完整列表用 `workflow status` 查询。 |
+| ready | 用原输入运行 `workflow plan` 或 `sequence plan`。核对工程版本、计划与影响范围后，再按原授权决定是否保存。 |
+| applied / undone | 核对原保存或撤销回执。`saved: true` 表示当前工程仍匹配已保存版本。运行、现场或设计器验证另看各自回执。 |
+| write_pending | 确认写入者是否仍在运行。`journalState` 为 `pendingRollback` 表示回执尚未发布，为 `committed` 表示回执已发布、清理待完成。按 `kind` 使用原目录运行 `workflow recover` 或 `sequence recover` 检查详情，核实后才使用 `--repair`。 |
+| stale | 核对当前 `revision`、`checkpointRevision` 与本轮输入。工程有人工改动时先保留现状，再按当前版本重新准备。 |
+| blocked | 按 `code` 与 `nextAction` 检查。`same_failed_input` 可从 `correction` 定位失败回执，先纠正受影响的片段。缺少 `checkpoint_missing` 对应证据时先找回原工作目录或步骤文件。 |
+
+`resume` 只读取工程与检查点。`saved: null` 表示当前保存结果尚未确认。`write_pending`、`stale` 和 `blocked` 的退出码是 3，供调用端暂停后续写入。

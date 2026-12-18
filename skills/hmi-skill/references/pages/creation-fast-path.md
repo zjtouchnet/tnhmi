@@ -19,7 +19,7 @@ python scripts/catalog.py controls show-many label button lcd switch-gauge pipe 
 
 结果中 `defaults.widgetType/defaultProperties/defaultSize` 是实际保存格式；`semanticCoverage` 给出相应属性语义专题。控件默认值是类型依据，不是所有业务属性的穷举。只有本页需要的读写、动作、权限、状态功能再读取对应专题。几何始终写 widget 顶层 `x/y/z/width/height`；`props` 使用完整的 `defaultProperties`，保留其中 `bcg.commandKey` 等带点的字面键。
 
-需要把大批量字段完整结果保存到工程上下文时，给 `show-many` 增加 `--output`，并确保目标父目录已存在、JSON 文件尚不存在且位于只读技能目录外。此模式把完整 `fields` 和其他查询信息写入 UTF-8 JSON，终端只返回文件路径与 SHA-256；无 `--output` 时仍保持原有紧凑输出。
+需要把大批量字段完整结果保存到工程上下文时，给 `show-many` 增加 `--output`，并确保目标父目录已存在、JSON 文件尚不存在且位于只读技能目录外。终端返回文件路径与 SHA-256。直接读取标准输出时，如有 `nextCursor`，保留已读的 `parts`，给原命令加 `--cursor <nextCursor>` 继续。
 
 控件的原生字段允许 `textStyle.unit` 时，可以用 `"px"` 指定像素字号，例如 label 和 LCD。已有字号和单位应保留。省略单位时，20pt 在 96 DPI 下约为 26.7px，中文宽度估算需按实际单位转换。过长文案在用户没有固定相应尺寸时可增宽、拆行或分离地址信息，避免因缩小字号而难以阅读。
 

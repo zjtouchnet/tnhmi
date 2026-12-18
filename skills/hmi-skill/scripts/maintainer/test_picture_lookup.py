@@ -70,6 +70,25 @@ class PictureLookupTests(unittest.TestCase):
             self.assertEqual(len(full["results"][0]["items"][0]["preset"]["imageStates"]), 4)
             self.assertEqual(full["results"][1]["status"], "usage-categories")
 
+    def test_large_brief_export_returns_receipt_not_replay_cursor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.json"
+            query = [sys.executable, "-I", "-B", str(FILE), "batch", "--requests", "-",
+                     "--brief", "--output", str(path), "--max-bytes", "1024"]
+            requests = [{"query": "离心泵", "limit": 3}, {"query": "报警灯", "limit": 3}]
+            data = json.dumps(requests).encode()
+            r = subprocess.run(query, input=data, capture_output=True, check=True)
+            receipt = json.loads(r.stdout)
+            self.assertLessEqual(len(r.stdout), 1024)
+            self.assertTrue(receipt["summaryOnly"])
+            self.assertNotIn("nextCursor", receipt)
+            self.assertEqual(Path(receipt["output"]), path.resolve())
+            saved = path.read_bytes()
+            self.assertEqual(len(json.loads(saved)["results"]), 2)
+            again = subprocess.run(query + ["--cursor", "wrong"], input=data, capture_output=True)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual(saved, path.read_bytes())
+
     def test_brief_keeps_native_pipe_geometry_in_mixed_batch(self):
         requests = [{"query": "向上流动的管道"}, {"query": "三通"}, {"query": "三通阀", "limit": 1},
                     {"query": "垂直管道", "kind": "picture", "limit": 1}]

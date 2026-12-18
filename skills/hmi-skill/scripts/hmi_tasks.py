@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from json_delta import _serialize
 
 SKILL = Path(__file__).resolve().parents[1]
@@ -488,6 +489,9 @@ def main(argv=None):
     device_apply = commands.add_parser("device-apply")
     device_apply.add_argument("--project", required=True); device_apply.add_argument("--plan", required=True)
     device_apply.add_argument("--plan-sha256", required=True); device_apply.add_argument("--receipt", required=True)
+    from response_budget import add_budget_args, compact, render as render_response
+    for query in (summary, template, device_inspect):
+        add_budget_args(query, default_bytes=16384)
     args = parser.parse_args(argv)
     try:
         if args.command.startswith("device-"):
@@ -549,7 +553,8 @@ def main(argv=None):
                               files=[dict(path=e["path"], operations=e["operations"]) for e in result["files"]], automaticExecution=False)
                 if warnings:
                     result["warnings"] = warnings
-        print(json.dumps(result, ensure_ascii=False)); return 0 if result.get("ok") else 2
+        print(render_response(result, args.max_bytes, args.cursor) if hasattr(args, "max_bytes") else compact(result))
+        return 0 if result.get("ok") else 2
     except (TaskError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         result = dict(ok=False, error=dict(code=getattr(error,"code","task_host_error"), message=str(error), **getattr(error,"details",{})), automaticReplay=False)
         print(json.dumps(result, ensure_ascii=False)); return 2

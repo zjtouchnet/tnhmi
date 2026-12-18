@@ -5,23 +5,25 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 
 # TN HMI 工程技能
 
-批量加设备、从仪表手册或点表提取地址、按已有点位生成只读监控页，先读[采集配置助手](references/project/acquisition.md)。只生成待确认的表格或工程计划，禁止猜测站号、地址基准和写权限。
+先定向查缺项，再做最小差量。只读当前任务对应的章节，复用同版本结果。查多种控件优先 `python scripts/authoring_context.py --tasks add-control --controls switch-gauge thermo edit`，只补查要写的属性。结果有 `paged:true` 时按需用原参数加 `--cursor <nextCursor>` 续读，不能把一页当全量。
 
-独立 DSH 从工程根目录启动。安装一份完整目录到 `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/`，下一层直接是 `SKILL.md` 和配套资源，不要多套一层压缩包名。设计器内使用随附版本。第三方工具首次安装、替换完整包或恢复旧版本，参见[离线安装与回退](references/project/skill-installation.md)。
+**大任务和中断**。点表、模板和 Base64 在本地处理。逐个写短模块或小批操作，写完检查并记录进度，不一次生成整套脚本。遇到 `max_output_tokens`、压缩或“继续”，先核对上一次写入。生成器用 `draft_parts.py`，工程文件流程用 `hmi.py resume <工程> --work-dir <原目录>`，宿主查原操作回执。只补未完成项，反复超限就缩小分片。大批量用 sequence 或 workflow 的 `--brief` 精简回执，保留写入风险和复核项。见[分批与恢复](references/project/bounded-io.md)。
+
+批量加设备、从手册提取地址或生成只读监控页先看[采集助手](references/project/acquisition.md)。只生成待确认清单或计划，不猜站号、地址基准和写权限。
+
+独立 DSH 从工程根目录启动，完整技能放在 `.agents/skills/hmi-skill/` 或 `.dsh/skills/hmi-skill/`，下一层直接是 `SKILL.md`。设计器用内置版。见[离线安装与回退](references/project/skill-installation.md)。
 
 ## 按用户指定的阶段交付
 
-用户明确要求「先完成这一步，等我说继续」时，只执行当前阶段。保存、检查并读回后，简短报告结果和待办，立即结束回复。原需求里提到的「继续」和工具返回的成功都不算新授权。收到用户下一条继续指令后，先查本次历史和工程现状，保留期间的手改，从未完成的步骤接着做。没有指定停顿时，直接完成整项需求。
+明确要求分阶段时，当前阶段保存、检查、读回后简报并停止，等用户新指令。原需求里的“继续”和工具成功不算授权。未要求停顿时按授权连续完成。中断、版本变化和保存后重查受影响项。
 
-同一轮已取得的文件内容、目录列表和检查结果可直接复用。相同参数无变化时，不循环查询。缺信息时只补查缺项，保存、版本变化或中断后再核对。工程已保存、检查和读回均符合当前阶段时结束本阶段，用自然语言报告结果。
-
-按钮与交互要验证触发结果。先看[事件绑定](references/logic/lua-events.md)。页面 Lua 自动点击回调是 `onClick` 直接拼控件 ID（`bt1` → `onClickbt1`）。其他函数名须显式注册。用 `ui:set` 更新显示，勿编造 `hmi.setValue`。已有交互动作时避免重复绑定。对已授权的离线模拟，在运行端触发并比较前后读数，再触发一次排除重复执行。若仅保存或预览，说明尚未验证交互。
+按钮查[事件绑定](references/logic/lua-events.md)。自动点击用 `onClick` 拼真实 ID（`bt1` → `onClickbt1`），其他函数名显式注册。用 `ui:set` 更新显示。授权离线模拟时触发两次检查反馈和有无重复执行。
 
 ## 选择当前写入通道
 
-1. **独立文件模式**。可写工作区默认走[文件编辑](references/project/external-file-mode.md)，使用常规文件读写即可。按指定 `.tnp` 的 `paths` 定位工程，不从多个入口中猜 `project.tnp`。空工程从 `assets/starter/` 起步。换副本后重读目标并重建计划。按[定向文件读取](references/project/file-mode-retrieval.md)只取目标片段。改属性、建页、增删复制控件、绑定显示值、建设备或复用点组先用 [objects](references/project/objects.md) 查 ID 与关联，单轮用 workflow prepare --operations-file。跨轮目标优先用 [sequence](references/project/objects.md#跨模块目标一次保存) 隔离预演、一次保存和整轮撤销。新控件用 fromStep 和 tempRef 做 bindRead。自然语言整轮修改、多任务协作或自动纠错先用 [workflow](references/project/workflow.md) 的 prepare 固定目标和版本，协调者用 advance 分派、预检、保存、读回和按需构建。按 state 继续，advance 返回 saved 为真才可报告已保存，失败不盲目重试。需求只说用途、名称或跨页关系时，先用 [focus](references/project/file-mode-retrieval.md#自然语言定位与跨页依赖) 定位候选，复核 plan.status，歧义集中确认。跨文件改动用 `hmi.py impact <工程>` 核对影响范围和版本，`audit` 查断链，点位批量改绑先按[引用迁移](references/project/file-mode-retrieval.md#工程引用审计与点位改绑)执行 `relink` 预检，再整轮保存和复查。单目标可选用 `hmi.py inspect` 定位、`trace` 查按钮的动作与反馈、`refs` 反查引用。工程属性、报警和配方在 `.tnp`，设备与点位在设备 JSON，控件与绑定在 `.tui`，行为在同名 `.lua`。
-2. **设计器连接**。从可信 `hmi_context` 核对当前工程、页面、选区或草稿，遵守[宿主目标与权限](references/project/designer-connected.md)。普通项目编辑优先用已发布的 `hmi_source`，单控件、页面、点位或运行按需选宿主实际提供的工具。脚本编辑器或单控件事件目标用 `hmi_code_propose` 提供候选，由用户应用和保存。专题路径已知时用 `hmi_skill_read` 读对应的 `hmi-skill://references/...`，不明时用 `hmi_knowledge_query`，再复用命中的 `readRequest`。
-3. **三维草稿**。在设计器里创建或修改三维设备、动作、报警灯或动态标签时，用 `hmi_tool_scope` 选 `scene3d`，按[三维草稿](references/project/scene3d-draft.md)读当前版本、一次编辑并回放。保留同一设备、绑定和手改。操作已保存的实例、GLB、相机或拾取时才查[已保存三维场景](references/project/scene3d-saved.md)。
+1. **独立文件**。按指定 `.tnp` 的 `paths` 定位，空工程从 `assets/starter/` 起步，换副本重建计划。需求模糊先用 [focus](references/project/file-mode-retrieval.md#自然语言定位与跨页依赖) 查候选与 plan.status。用 [objects](references/project/objects.md) 查 ID 和可写字段，单轮走 `workflow prepare --operations-file`，跨轮用 [sequence](references/project/objects.md#跨模块目标一次保存) 预演、保存与整轮撤销。自然语言目标或多人协作用 [workflow](references/project/workflow.md) 固定版本，协调者执行 advance，核对 state 与 saved。跨文件先 impact、audit，批量改绑先 [relink 预检](references/project/file-mode-retrieval.md#工程引用审计与点位改绑)。见[文件编辑](references/project/external-file-mode.md)。
+2. **设计器连接**。用 `hmi_context` 核对[目标和权限](references/project/designer-connected.md)。一般工程编辑优先 `hmi_source`。脚本编辑器和单控件事件用 `hmi_code_propose` 提交候选，由用户应用。已知路径用 `hmi_skill_read`，否则用 `hmi_knowledge_query` 返回的 readRequest。
+3. **三维草稿**。用 `hmi_tool_scope` 选 `scene3d`，按[三维草稿](references/project/scene3d-draft.md)读取、编辑、回放，保留绑定和手改。操作已保存实例、GLB、相机或拾取才查[已保存三维场景](references/project/scene3d-saved.md)。
 
 同一源文件每轮只走一个写入通道。只读咨询保持只读。草稿、只读目标、被拒操作和缺失的宿主能力按实际限制处理，不能改用磁盘或另一个通道绕过。下列 `hmi_*` 工具以宿主实际提供为准。
 

@@ -1,10 +1,12 @@
 # TouchNet HMI 工程技能
 
-[下载 v564 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v564/hmi-skill-v564-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v564/hmi-skill-v564-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v564)
+[下载 v566 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v566/hmi-skill-v566-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v566/hmi-skill-v566-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v566)
 
-[完整技能目录](skills/hmi-skill)包含 2,606 个文件。解压后从 `hmi-skill/SKILL.md` 开始使用。请保留整个目录，包括脚本、索引、参考文档、示例和资源。
+[完整技能目录](skills/hmi-skill)包含 2,612 个文件。解压后从 `hmi-skill/SKILL.md` 开始使用。请保留整个目录，包括脚本、索引、参考文档、示例和资源。
 
-本版增加了[采集配置助手](skills/hmi-skill/references/project/acquisition.md)，可整理待确认的设备和点位清单。可按控件查询[动画参数](skills/hmi-skill/references/pages/animations.md)，或根据[三维场景指南](skills/hmi-skill/references/pages/property-scene3d.md)选择草稿、相机和模型实例的编辑入口。已有工程支持模板继承、跨步骤绑定、整轮撤销和增量检索。
+大工程可按模块生成，遇到输出截断或会话中断时，先检查已保存的进度，再继续未完成的部分。参阅[分批生成与断点续作](skills/hmi-skill/references/project/bounded-io.md)，了解如何用 `hmi.py resume` 核对工程状态，以及用 `--brief` 精简批量操作回执。
+
+使用[采集配置助手](skills/hmi-skill/references/project/acquisition.md)，可整理待确认的设备和点位清单。可按控件查询[动画参数](skills/hmi-skill/references/pages/animations.md)，或根据[三维场景指南](skills/hmi-skill/references/pages/property-scene3d.md)选择草稿、相机和模型实例的编辑入口。已有工程支持模板继承、跨步骤绑定、整轮撤销和增量检索。
 
 ## 导入 Agent
 

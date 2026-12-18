@@ -7,7 +7,6 @@ Example: python scripts/authoring_context.py --tasks create-basic-project add-co
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import re
 from pathlib import Path
 import subprocess
@@ -19,16 +18,22 @@ SKILL = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SKILL / "scripts"))
 from control_animations import discover
+from lua_api import context_queries
+from picture_lookup import Lookup, batch_requests, native_helper_path, shortlist
+from response_budget import add_budget_args, render
 
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def command(script, *args, input_text=None):
+def command(script, *args):
+    if script == "catalog.py":
+        # Consume the complete child result. Budget only the public stdout.
+        args = (*args, "--max-bytes", "0")
     started = time.perf_counter()
     run = subprocess.run([sys.executable, "-X", "utf8", str(SKILL / "scripts" / script), *args],
-                         capture_output=True, encoding="utf-8", timeout=60, input=input_text)
+                         capture_output=True, encoding="utf-8", timeout=60)
     try:
         result = json.loads(run.stdout)
     except ValueError:
@@ -37,37 +42,25 @@ def command(script, *args, input_text=None):
             "elapsedMs": round((time.perf_counter() - started) * 1000, 3)}
 
 
-def native_pictures(*args, input_text=None):
-    """One complete picture query; never silently fall back to Python lookup."""
-    candidates = []
-    explicit = os.environ.get("TN_HMI_PICTURE_QUERY_PATH")
-    if explicit:
-        candidates.append(Path(explicit))
-    elif os.environ.get("TN_HMI_DESIGNER_PATH"):
-        candidates.append(Path(os.environ["TN_HMI_DESIGNER_PATH"]).parent
-                          / "AI/resources/tools/hmi_picture_query.exe")
-    else:
-        candidates.append(SKILL.parent / "tools/hmi_picture_query.exe")
-    executable = next((path for path in candidates if path.is_file()), None)
-    if executable is None:
+def native_pictures(requests):
+    """Query the native gallery in one batch, splitting at its output limit."""
+    if native_helper_path() is None:
         return {"exitCode": 127, "data": {"success": False,
             "error": "Static hmi_picture_query.exe not found; supply TN_HMI_PICTURE_QUERY_PATH or the installed designer path. No Python picture fallback."},
             "elapsedMs": 0}
     started = time.perf_counter()
-    run = subprocess.run([str(executable.resolve()), *args], capture_output=True,
-                         encoding="utf-8", input=input_text, timeout=10)
+    lookup = Lookup()
     try:
-        data = json.loads(run.stdout)
-    except ValueError:
-        data = {"success": False, "error": run.stderr or run.stdout or "Invalid native query JSON"}
-    code = run.returncode
-    if code == 0 and (not isinstance(data, dict) or not data.get("success")
-            or not isinstance(data.get("results"), list) or not data["results"] or any(
+        rows = lookup._canonical_native(requests, split_large=True)
+        if any(
             not item.get("presetComplete") or not isinstance(item.get("preset"), dict)
-            for result in data.get("results", []) for item in result.get("items", []))):
-        code = 1
-        data = {"success": False, "error": "The installed picture tool does not return complete presets; update the native tool instead of running another Python lookup."}
-    return {"exitCode": code, "data": data,
+            for result in rows for item in result.get("items", [])
+        ):
+            raise ValueError("The installed picture tool does not return complete presets; update the native tool.")
+        data = {**lookup.last_metadata, "results": rows}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        data = {"success": False, "error": str(error)}
+    return {"exitCode": 0 if data["success"] else 1, "data": data,
             "elapsedMs": round((time.perf_counter() - started) * 1000, 3)}
 
 
@@ -129,7 +122,7 @@ def compact_controls(data, properties):
                        "runtimeContractSource": str(schema_file.relative_to(SKILL)) if runtime_contracts else None,
                        "catalogEntry": entry,
                        "semanticReferences": references,
-                       "fullQuery": "catalog.py controls show " + item["requestedType"],
+                       "fullQuery": "catalog.py controls show " + item["requestedType"] + " --full",
                        "warning": "Do not infer generic write permission for dedicatedOnlyPaths. No field match is not proof of unsupported functionality. Query the exact contract if needed; defaults are supplied by page_builder."})
     result = {"success": data.get("success", False), "results": output}
     requested = list(dict.fromkeys(item["requestedType"] for item in output if item.get("success")))
@@ -187,12 +180,23 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
         raise ValueError(
             "Maximum 20 task routes, 20 expanded control types and 20 Lua queries"
         )
-    if pictures and picture_queries:
+    if pictures is not None and picture_queries:
         raise ValueError("Choose --pictures JSON file or --picture-query strings, not both")
-    if pictures and not Path(pictures).is_file():
-        raise ValueError("--pictures requires an existing requests JSON file; for plain names use --picture-query \"离心泵\" \"设置图标\"")
     if len(picture_queries) > 30:
         raise ValueError("Maximum 30 picture queries")
+    if pictures is not None:
+        if isinstance(pictures, list):
+            payload = pictures
+        else:
+            path = Path(pictures)
+            if not path.is_file():
+                raise ValueError("--pictures requires an existing requests JSON file; for plain names use --picture-query \"离心泵\" \"设置图标\"")
+            payload = read_json(path)
+        requests = payload.get("requests") if isinstance(payload, dict) else payload
+        requests = batch_requests(requests)
+    else:
+        requests = [{"id": str(index), "query": query, "limit": 1}
+                    for index, query in enumerate(picture_queries)]
     paths = list(dict.fromkeys(path for task in tasks for path in routes[task].get("mustRead", [])))
     documents = []
     for name in paths:
@@ -277,16 +281,13 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
         work = {}
         if controls and not verification_only:
             work["controls"] = pool.submit(command, "catalog.py", "controls", "show-many", *controls)
-        if pictures:
-            work["pictures"] = pool.submit(native_pictures, "batch", "--requests", str(Path(pictures).resolve()))
-        elif picture_queries:
-            payload = json.dumps({"requests": [{"id": str(index), "query": query, "limit": 1}
-                                                for index, query in enumerate(picture_queries)]}, ensure_ascii=False)
-            work["pictures"] = pool.submit(native_pictures, "batch", "--requests", "-", input_text=payload)
-        for query in lua:
-            work["lua:" + query] = pool.submit(command, "lua_api.py", query, "--max-examples", "1")
+        if requests:
+            work["pictures"] = pool.submit(native_pictures, requests)
+        queries = context_queries(lua, full=detail == "full")
         for key, future in work.items():
-            result[key] = future.result()
+            queries[key] = future.result()
+        for key, query in queries.items():
+            result[key] = query
             if key == "controls" and detail == "compact":
                 result[key]["data"] = compact_controls(result[key]["data"], properties)
             if result[key]["exitCode"] != 0:
@@ -309,7 +310,7 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
 
 
 def save_parts(result, directory):
-    """Bound each complete logical record below a conservative host tool-output limit."""
+    """Save the complete JSON and bounded reading parts outside the skill."""
     directory = directory.resolve()
     if directory.is_relative_to(SKILL):
         raise ValueError("Context output must be outside the read-only skill library")
@@ -326,38 +327,118 @@ def save_parts(result, directory):
             records += [{"kind": "picture-request", "data": item} for item in value["data"]["results"]]
         elif key.startswith("lua:") or key in ("controls", "pictures"):
             records.append({"kind": key, **value})
-    chunks, pending = [], []
-    def encode(items):
-        blocks = []
-        for item in items:
-            if item["kind"] == "document" and "content" in item:
-                blocks.append("## Packaged document: " + item["path"] + "\n\n" + item["content"])
-            else:
-                blocks.append("## " + item["kind"] + "\n\n```json\n" + json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n```\n")
-        return "\n\n".join(blocks)
+    chunks = []
+    pending = []
+    def flush():
+        if pending:
+            chunks.append(("\n\n".join(pending), len(pending)))
+            pending.clear()
     for record in records:
-        if len(encode([record]).encode("utf-8")) > 40000:
-            raise ValueError("One logical record exceeds the bounded output; query it separately: " + record["kind"])
-        if len(encode(pending + [record]).encode("utf-8")) > 40000 or encode(pending + [record]).count("\n") > 1800:
-            chunks.append(pending)
-            pending = []
-        pending.append(record)
-    if pending:
-        chunks.append(pending)
+        if record["kind"] == "document" and "content" in record:
+            block = "## Packaged document: " + record["path"] + "\n\n" + record["content"]
+        else:
+            block = "## " + record["kind"] + "\n\n```json\n" + json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n```\n"
+        if fits_part(block):
+            if not fits_part("\n\n".join([*pending, block])):
+                flush()
+            pending.append(block)
+        else:
+            flush()
+            chunks.extend((part, 1) for part in split_part(block))
+    flush()
     output.mkdir(parents=True, exist_ok=False)
+    complete = output / "context.json"
+    with complete.open("w", encoding="utf-8", newline="\n") as stream:
+        json.dump(result, stream, ensure_ascii=False, separators=(",", ":"))
+        stream.write("\n")
     parts = []
-    for number, chunk in enumerate(chunks, 1):
+    for number, (text, count) in enumerate(chunks, 1):
         path = output / ("part-%02d.md" % number)
-        text = encode(chunk)
         with path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(text + "\n")
-        parts.append({"path": str(path), "bytes": len(text.encode("utf-8")), "records": len(chunk)})
-    return {"success": result["success"], "unresolvedPictureRequests": result.get("unresolvedPictureRequests", []),
+        parts.append({"path": str(path), "bytes": len(text.encode("utf-8")), "records": count})
+    receipt = {"success": result["success"], "unresolvedPictureRequests": result.get("unresolvedPictureRequests", []),
             "queryErrors": result.get("queryErrors", []),
-            "mustReadParts": parts, "output": str(output),
-            "instruction": ("Read the listed parts once. Compact parts contain routes/selected fields, not full reference content; consult only the needed references."
+            "mustReadParts": parts, "output": str(output), "resultFile": str(complete),
+            "instruction": ("Read only the relevant records from resultFile by path. Use parts for selected defaults and routes."
                             if result.get("detail") == "compact" else
-                            "Read every listed part once; full requested documents are included. Do not reread the original documents or catalogs.")}
+                            "Use resultFile for exact JSON. Read only needed parts in order; do not reload source catalogs.")}
+    manifest = output / "parts.json"
+    receipt["partsFile"] = str(manifest)
+    with manifest.open("w", encoding="utf-8", newline="\n") as stream:
+        json.dump(receipt, stream, ensure_ascii=False, separators=(",", ":"))
+        stream.write("\n")
+    return receipt
+
+
+def fits_part(text):
+    return len(text.encode("utf-8")) <= 40000 and text.count("\n") <= 1800
+
+
+def split_part(text):
+    remaining = text.encode("utf-8")
+    while remaining:
+        prefix = remaining[:40000]
+        lines = prefix.split(b"\n", 1801)
+        if len(lines) > 1801:
+            prefix = b"\n".join(lines[:1800]) + b"\n"
+        # A byte boundary can fall inside one UTF-8 code point. Its complete
+        # bytes remain at the start of the next part.
+        part = prefix.decode("utf-8", errors="ignore")
+        yield part
+        remaining = remaining[len(part.encode("utf-8")):]
+
+
+def stdout_context(result):
+    """Keep content stable across lookups and keep image presets on demand."""
+    projected = {}
+    for key, value in result.items():
+        if key in ("controls", "pictures") or key.startswith("lua:"):
+            value = {field: item for field, item in value.items() if field != "elapsedMs"}
+            if key == "pictures":
+                data = {field: item for field, item in value["data"].items() if field != "elapsedMs"}
+                if result["detail"] == "compact" and "results" in data:
+                    data["results"] = [shortlist(row) for row in data["results"]]
+                    data["shortlistOnly"] = True
+                    data["instruction"] = "Select a candidate by its original basename and review status. Read the complete preset for the selected appearance before authoring."
+                    data["presetLookup"] = "python scripts/picture_lookup.py show <matchedSource or shortFileName> --output <new-file.json>"
+                value["data"] = data
+        projected[key] = value
+    return projected
+
+
+def context_request(args):
+    if not args.request_file:
+        if not args.tasks:
+            raise ValueError("Provide --tasks or --request-file")
+        return {"tasks": args.tasks, "controls": args.controls or (), "pictures": args.pictures,
+                "lua": args.lua or (), "picture_queries": args.picture_query or (),
+                "detail": args.detail or "compact", "properties": args.properties or ()}
+    if any(value is not None for value in (args.tasks, args.controls, args.pictures, args.lua,
+                                           args.picture_query, args.detail, args.properties)):
+        raise ValueError("--request-file supplies the query and cannot be combined with individual query arguments")
+    path = None if args.request_file == "-" else Path(args.request_file).resolve()
+    data = read_json(path) if path else json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("The context request must be a JSON object")
+    list_fields = {"tasks", "controls", "lua", "pictureQueries", "properties"}
+    extra = data.keys() - list_fields - {"pictures", "detail"}
+    if extra:
+        raise ValueError("Unknown context request fields: " + ", ".join(sorted(extra)))
+    for key in list_fields:
+        values = data.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError(key + " must be a JSON array of nonempty strings")
+    if not data.get("tasks"):
+        raise ValueError("The context request requires at least one task")
+    pictures = data.get("pictures")
+    if isinstance(pictures, str) and pictures.strip():
+        pictures = (path.parent if path else Path.cwd()) / pictures
+    elif pictures is not None and not isinstance(pictures, list):
+        raise ValueError("pictures must be a requests file path or a JSON array of picture request objects")
+    return {"tasks": data["tasks"], "controls": data.get("controls", ()), "pictures": pictures,
+            "lua": data.get("lua", ()), "picture_queries": data.get("pictureQueries", ()),
+            "detail": data.get("detail", "compact"), "properties": data.get("properties", ())}
 
 
 CLI_EXAMPLE = "python scripts/authoring_context.py --tasks add-control --controls label button --properties text textStyle"
@@ -376,30 +457,35 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = ContextArgumentParser(description=__doc__)
-    parser.add_argument("--tasks", nargs="+", required=True)
-    parser.add_argument("--detail", choices=("compact", "full"), default="compact",
+    parser.add_argument("--tasks", nargs="+", help="Task route IDs")
+    parser.add_argument("--request-file", help="Read the context request from a UTF-8 JSON file or - for stdin")
+    parser.add_argument("--detail", choices=("compact", "full"),
                         help="Default: small task routes and selected fields, not complete documents")
-    parser.add_argument("--properties", nargs="*", default=[], help="Exact control field keys needed this round")
-    parser.add_argument("--controls", nargs="*", default=[],
+    parser.add_argument("--properties", nargs="*", help="Exact control field keys needed this round")
+    parser.add_argument("--controls", nargs="*",
                         help="Native target types; verification-only tasks return operation rules without saved defaults")
     parser.add_argument("--pictures", type=Path)
-    parser.add_argument("--picture-query", nargs="+", default=[], help="Plain image search strings; no requests file needed")
-    parser.add_argument("--lua", nargs="*", default=[])
+    parser.add_argument("--picture-query", nargs="+", help="Plain image search strings; no requests file needed")
+    parser.add_argument("--lua", nargs="*")
     parser.add_argument("--output", type=Path, help="Write bounded complete parts to an isolated project scratch directory")
+    add_budget_args(parser)
     args = parser.parse_args()
+    if args.output and args.cursor is not None:
+        parser.error("Use --cursor for read-only stdout continuation without --output")
     try:
-        result = build(args.tasks, args.controls, args.pictures, args.lua, args.picture_query,
-                       detail=args.detail, properties=args.properties)
+        result = build(**context_request(args))
         if args.output:
             result = save_parts(result, args.output)
+            if args.max_bytes and len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 2 > args.max_bytes:
+                result = {key: result[key] for key in ("success", "output", "resultFile", "partsFile")}
+        else:
+            result = stdout_context(result)
+        encoded = render(result, 0 if args.output else args.max_bytes, args.cursor)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         result = {"success": False, "error": str(error)}
-        if str(error).startswith("Unknown task:"):
+        if str(error).startswith(("Unknown task:", "Provide --tasks")):
             result["example"] = CLI_EXAMPLE
-    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-    if not args.output and len(encoded.encode("utf-8")) > 40000:
-        result = {"success": False, "error": "Context exceeds 40 KiB; select fewer task/field queries or use --output for complete parts. Nothing was truncated."}
-        encoded = json.dumps(result, ensure_ascii=False)
+        encoded = render(result, args.max_bytes)
     print(encoded)
     return 0 if result["success"] else 1
 

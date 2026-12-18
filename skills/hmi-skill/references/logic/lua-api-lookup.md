@@ -31,11 +31,15 @@ python scripts/lua_api.py CTNHttpUtil.get
 python scripts/lua_api.py cutil.trim --max-examples 1
 python scripts/lua_api.py --list-owners
 python scripts/lua_api.py --search setClickEvent --limit 5
+python scripts/lua_api.py --queries ui:read CLuaGridUtil.setHelp
+python scripts/lua_api.py --queries-file apis.json --output signatures.json
 ```
 
 以上从技能根运行，只读包内 JSON，不调用设计器、不联网、不安装依赖。`ui:read` 映射到 `CUILuaUtil.read`；实例变量名 `grid` 不是类型名，写 `CLuaGridUtil.getValue`。大小写和重载保留真实发布目录；构造器内部项可以用 `CLuaGridUtil..call` 查询，不代表页面脚本需要写这种调用形式。
 
-只记得裸方法名时用 `--search`：返回真实公开 owner/method 和可查询的精确名称，不会把裸名自动当成 ui 方法。找到合适 owner 后再查询完整签名；同名 read 可能属于多个对象，不能选第一个就执行。一次需要多个已知签名时使用 authoring_context.py 的 `--lua` 参数合并查询。
+只记得裸方法名时用 `--search`，结果包含真实公开的 owner/method、精确名称及各匹配项的签名。遇到同名 `read` 时根据对象选择。多个精确名称用 `--queries` 或 `--queries-file` 一次查签名。文件内容为 UTF-8 JSON 字符串数组，例如 `["ui:read", "CLuaGridUtil.setHelp"]`，也可用 `--queries-file -` 从标准输入读取。如果同时需要任务文档和控件属性，用 `authoring_context.py --lua` 合并查询。
+
+标准输出默认受 `--max-bytes` 限制。超限时返回 `parts` 和 `nextCursor`，保持查询、输入文件和字节预算一致，以 `--cursor <nextCursor>` 继续读取，直到 `nextCursor` 为 null。`--output <新文件.json>` 保存所选查询范围内的完整 JSON，文件父目录须已存在；有输出文件时直接读取其中所需字段。
 
 ## 输出分四层解读
 
@@ -44,7 +48,7 @@ python scripts/lua_api.py --search setClickEvent --limit 5
 3. `examples`：原帮助库示例及前置上下文。`originalCatalogVerificationClaim/originalCatalogReviewedFlag` 只是原目录声明，不是本查询或你工程的验证结果；模板化说明不足以证明语义完整。
 4. `executionPerformed=false`：查询没有执行任何代码。没有语义复核的项会显示 `semanticReviewAvailable=false`，不会编造参数含义补满页面。
 
-同名重载要单独看返回值：例如 setHelp 容器重载为 void，JSON 重载为 bool。查询返回所有签名；示例可能截断，查看 `exampleCount/examplesTruncated`，必要时提高 `--max-examples` 或直接打开相应 owner 文件。
+同名重载要单独看返回值，例如 setHelp 的容器重载为 void，JSON 重载为 bool。精确查找返回全部签名，标准输出默认给一个示例，示例只在 `examples` 中显示一次。查看 `exampleCount` 和 `examplesTruncated`，需要更多示例时提高 `--max-examples`。
 
 ## 新旧示例与语言
 

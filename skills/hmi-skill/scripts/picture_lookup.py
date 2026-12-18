@@ -206,7 +206,14 @@ def main():
                              help="Save complete UTF-8 JSON to a new file outside the skill; existing files are never overwritten")
     for command in (search, batch):
         command.add_argument("--brief", action="store_true", help="List candidates only. --output still stores complete presets.")
+    sys.path.insert(0, str(SKILL / "scripts"))
+    from response_budget import add_budget_args, render
+    for query in commands.choices.values():
+        add_budget_args(query)
     args = parser.parse_args()
+    writes = args.output or getattr(args, "preview_dir", None)
+    if writes and args.cursor is not None:
+        raise ValueError("Use the saved output file for continuation, not a second export")
     lookup = Lookup()
     if args.command == "show":
         result = lookup.show(args.picture)
@@ -215,10 +222,11 @@ def main():
     else:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig")) if args.requests == "-" else read(Path(args.requests))
         requests = data.get("requests") if isinstance(data, dict) else data
-        results = lookup._canonical_native(batch_requests(requests), split_large=bool(args.output or args.brief))
+        results = lookup._canonical_native(batch_requests(requests), split_large=True)
         if args.preview_dir:
             preview_choices(lookup, results, args.preview_dir)
         result = {**lookup.last_metadata, "results": results}
+    full_result = result
     if args.output:
         output = args.output.resolve()
         if output.is_relative_to(SKILL):
@@ -234,8 +242,22 @@ def main():
             result["output"] = str(output)
     elif args.output:
         result = {"success": True, "output": str(output),
-                  "instruction": "Read this file once. It contains the complete result, original basenames and typed presets."}
-    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+                  "instruction": "Use response_budget.py with --path to select a preset from the saved JSON."}
+    if not writes:
+        result.pop("elapsedMs", None)
+        print(render(result, args.max_bytes, args.cursor))
+        return
+    encoded = render(result, 0)
+    if args.max_bytes and len(encoded.encode("utf-8")) + 2 > args.max_bytes:
+        # Repeating a preview command would create files again. Preserve the
+        # exact selected presets and preview paths in the new private directory.
+        if not args.output:
+            output = args.preview_dir.resolve() / "results.json"
+            with output.open("x", encoding="utf-8", newline="\n") as saved:
+                saved.write(render(full_result, 0) + "\n")
+        encoded = render({"success": True, "output": str(output), "summaryOnly": True,
+                          "instruction": "Read selected records with response_budget.py --path."}, 0)
+    print(encoded)
 
 
 if __name__ == "__main__":

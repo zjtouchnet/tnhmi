@@ -136,7 +136,7 @@ def objects(root, kind, revision):
     items = []
     while True:
         args = [sys.executable, "-B", str(Path(__file__).with_name("hmi.py")), "objects", str(root), "--kind", kind,
-                "--limit", "32", "--offset", str(len(items)), "--revision", revision]
+                "--max-bytes", "0", "--limit", "32", "--offset", str(len(items)), "--revision", revision]
         result = json.loads(subprocess.run(args, stdout=subprocess.PIPE, check=False).stdout)
         require(result["success"] and revision == result["revision"], "Refresh objects and revision")
         items.extend(result["items"])

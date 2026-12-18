@@ -64,8 +64,12 @@ relink 只预检，省略 --plan-out 可只看摘要。检查返回的改动范�
 本节的文件脚本命令用于独立文件模式；设计器连接模式保留相同业务契约，通过实际 MCP 的定向读取和批量变更执行，不运行这些命令覆盖实时工程。
 1. 已有控件：用 `page_builder.py inspect` 一次读取目标 ID 和本轮字段，取得真实 hash。已有资料未变时直接复用，不重复读整页/历史示例。
 2. 同页同类修改合并进一次 `page_builder.py update`；新控件也批量创建，默认值由脚本补齐。模型不逐控件抄整段 JSON，不并发改同一文件。详见 [批量输入](../pages/page-builder.md)。
-3. 有知识缺口时才查询，例如 `python scripts/authoring_context.py --tasks add-control --controls label button --properties text textStyle`，默认 compact。`--tasks` 必填；新增控件用 `add-control`，修改用 `modify-control`，不是填写控件类型或用途。已知要补完整默认时，复用结果的 `fullQueryBatch` 一次查询多个类型，不逐项重查。需要完整专题再用 `--detail full`；返回目录不是语义验证，不能据缺少某字段删掉合法数据。
+3. 有知识缺口时才查询，例如 `python scripts/authoring_context.py --tasks add-control --controls label button --properties text textStyle`。新增控件选 `add-control`，修改选 `modify-control`。默认 compact 只返回任务路由、所需属性、Lua 签名和图库候选。需要完整控件默认时，使用结果中的 `fullQueryBatch` 一次取得。需要任务文档正文、Lua 示例或图库完整预设时选 `--detail full`，选定单个候选后也可以按 `presetLookup` 取得完整预设。目录查询用于核对已发布契约，实际支持和运行行为仍需按改动验证。
 4. 图片统一用随包静态 `hmi_picture_query.exe` 批量查询 **hmi_picture 数据库**，一次返回完整 typed preset、注册参数和状态组，不依赖 Python、不再重复查预设；已知短文件名直接精确查询。技能不附带图库缩略图或合页，必要时用同工具 `preview` 按需导出；案例效果图只用于学习布局。完整合并选中 preset，保留所有状态与注册类型，不扫描全库。见 [图库查询](../pages/picture-search-fast-path.md)。
+
+多项内容要保存或续读时，用 `python scripts/authoring_context.py --request-file <查询.json>` 固定输入。UTF-8 JSON 对象至少包含 `tasks`，例如 `{"tasks":["modify-control"],"controls":["label"],"properties":["text"],"lua":["ui:read"]}`。可选 `detail`、`pictureQueries` 和 `pictures`。`pictures` 接受原生图库请求对象数组，或相对查询文件的图库请求文件路径。也可从 `--request-file -` 读取，图库相对路径从当前目录解析。
+
+只读查询超过 `--max-bytes` 后，用相同查询和预算加 `--cursor <nextCursor>` 继续。`--output <目录>` 每次创建独立的上下文子目录，保留当前详情级别的完整 `context.json`、原生图库预设和阅读部件清单 `parts.json`。回执包含 `resultFile` 和 `partsFile`。巨大文档可跨多个 Markdown 部件，按顺序读取；需要精确 JSON 时读取 `resultFile` 中对应字段。恢复已导出的查询直接读取现有回执文件。
 
 已给出的脚本或专题路径直接相对技能根读取，不先 glob 确认。DSH 的 glob 将搜索命令运行在会话工作目录；技能根在工程外时，`scripts/*.py` 等带目录前缀模式可能未命中，不能据此判断文件未随包。确需定位只用已知文件名（如 `catalog.py` 或 `**/catalog.py`）一次，命中即读，不再列整个技能树。需同时取得多个控件默认值时，用一次 `python <技能根>/scripts/catalog.py controls show-many switch-gauge bit_lamp pipe`（类型换成本轮真实列表），默认 compact；复用完整 typed defaults 和语义路由，不逐项重复 show。已有完整结果不因换按钮或修改文案再查询默认值。
 

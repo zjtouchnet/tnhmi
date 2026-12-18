@@ -16,6 +16,51 @@ spec.loader.exec_module(MODULE)
 
 
 class AuthoringContextTest(unittest.TestCase):
+    def test_request_json_and_read_only_cursor_share_a_stable_result(self):
+        command = [sys.executable, "-B", str(SKILL / "scripts/authoring_context.py"), "--request-file", "-"]
+        request = json.dumps({"tasks": ["add-control", "write-lua"], "controls": ["label", "grid"],
+                              "properties": ["text", "selectionBehavior"], "lua": ["ui:read", "ui:set"]})
+
+        def run(*args):
+            return subprocess.run([*command, *args], input=request, capture_output=True,
+                                  encoding="utf-8", timeout=15)
+
+        complete = run("--max-bytes", "0")
+        self.assertEqual(complete.returncode, 0, complete.stderr + complete.stdout)
+        data = json.loads(complete.stdout)
+        self.assertTrue(data["success"])
+        self.assertEqual(data["lua:ui:read"]["data"]["apiId"], "CUILuaUtil.read")
+        self.assertNotIn("examples", data["lua:ui:read"]["data"])
+        first = run("--max-bytes", "1024")
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        page = json.loads(first.stdout)
+        self.assertTrue(page["nextCursor"])
+        second = run("--max-bytes", "1024", "--cursor", page["nextCursor"])
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+        resumed = json.loads(second.stdout)
+        self.assertEqual(page["sha256"], resumed["sha256"])
+        self.assertEqual(resumed["start"], len(page["parts"]))
+        for reply in (first, second):
+            self.assertLessEqual(len(reply.stdout.encode("utf-8")), 1024)
+        conflict = run("--tasks", "add-control")
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("cannot be combined", json.loads(conflict.stdout)["error"])
+
+    def test_full_export_splits_oversized_documents_and_preserves_full_json(self):
+        data = MODULE.build(["modify-control"], detail="full")
+        long_document = "汉" * 20480 + "\n" * 1900 + "末尾"
+        data["documents"] = [{"path": "long-document.md", "content": long_document}]
+        with tempfile.TemporaryDirectory(prefix="hmi-long-context-") as directory:
+            receipt = MODULE.save_parts(data, Path(directory))
+            self.assertEqual(MODULE.read_json(Path(receipt["resultFile"])), data)
+            self.assertEqual(MODULE.read_json(Path(receipt["partsFile"])), receipt)
+            parts = [Path(item["path"]).read_bytes() for item in receipt["mustReadParts"]]
+            for part in parts:
+                self.assertLessEqual(len(part), 40001)
+                self.assertLessEqual(part.count(b"\n"), 1801)
+            joined = b"".join(part[:-1] for part in parts).decode("utf-8")
+            self.assertIn(long_document, joined)
+
     def test_dynamic_queries_distinguish_markers_color_targets_and_scene_actions(self):
         context = MODULE.build(["modify-control"], controls=["line", "label", "scene3d"],
                                properties=["colorCondition", "animations.color"], detail="compact")
@@ -192,6 +237,11 @@ class AuthoringContextTest(unittest.TestCase):
                          "Preserve the complete current native preset, not an old gallery snapshot")
         self.assertEqual(data["results"][1]["widgetTypes"], ["pipe"])
         self.assertEqual(data["imagePayloadReads"], 0)
+        projected = MODULE.stdout_context(result)["pictures"]["data"]
+        self.assertTrue(projected["shortlistOnly"])
+        self.assertNotIn("elapsedMs", projected)
+        self.assertNotIn("preset", projected["results"][0]["items"][0])
+        self.assertEqual(projected["results"][0]["items"][0]["matchedSource"], pump["matchedSource"])
 
     def test_existing_control_edit_bundles_update_contract_without_create_docs(self):
         result = MODULE.build(["modify-existing-project", "modify-control"])

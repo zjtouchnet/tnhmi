@@ -2109,10 +2109,28 @@ def main():
     preview.add_argument("--designer", type=Path, default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
     preview.add_argument("--output", type=Path, required=True)
     preview.add_argument("--timeout", type=int, default=90)
+    from response_budget import add_budget_args, brief_receipt, compact, render
+    for operation in (workflow, sequence):
+        operation.add_argument("--brief", action="store_true",
+                               help="Omit repetitive object/reference samples and transient ID lists from stdout only")
+    resume = commands.add_parser("resume", help="Inspect a workflow/sequence checkpoint without replaying writes")
+    resume.add_argument("project", type=Path, help=project_help)
+    resume.add_argument("--work-dir", type=Path, required=True)
+    resume.add_argument("--steps-file", type=Path, help="Original steps for a sequence interrupted before save")
+    resume.add_argument("--work-hash", help="Expected hash of the original plan or prepared work")
+    for query in (inspect, refs, trace_cmd, impact, audit, objects, focus, history, offline,
+                  commands.choices["list-templates"]):
+        add_budget_args(query, default_bytes=16384)
     args = parser.parse_args()
+    if args.command == "resume":
+        import project_resume
+        report, code = project_resume.run(args.project, args.work_dir, steps_file=args.steps_file,
+                                          work_hash=args.work_hash)
+        print(compact(report))
+        return code
     pending = pending_file_edit(args)
     if pending:
-        print(json.dumps(pending, ensure_ascii=False, indent=2))
+        print(render(pending, getattr(args, "max_bytes", 0), getattr(args, "cursor", None)))
         return 1
     if getattr(args,"request_dir",None):
         from request_history import RequestHistory
@@ -2142,6 +2160,12 @@ def main():
     elif args.command == "focus":
         from project_focus import query as focus_query
         result = focus_query(args)
+        # Warm-cache counters describe this invocation, not the engineering content.
+        # A re-read must not invalidate a page solely because its index was reused.
+        if args.cache_dir and args.max_bytes and isinstance(result.get("index"), dict):
+            if args.cursor is not None or len(compact(result).encode("utf-8")) + 2 > args.max_bytes:
+                for key in ("reused", "extracted", "removed"):
+                    result["index"].pop(key, None)
     elif args.command in ("audit", "relink"):
         from project_changes import query as project_query
         result = project_query(args)
@@ -2192,7 +2216,10 @@ def main():
         result = verify_project(args)
     if args.command in ("objects", "inspect", "impact", "focus", "audit", "check", "refs", "trace", "history", "verify"):
         result = pending_file_edit(args) or result
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if getattr(args, "brief", False):
+        result = brief_receipt(result)
+    # Only repeatable reads accept a cursor. Never replay a mutation to read its receipt.
+    print(render(result, args.max_bytes, args.cursor) if hasattr(args, "max_bytes") else compact(result))
     return 0 if result["success"] else 1
 
 

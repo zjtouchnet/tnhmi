@@ -300,7 +300,11 @@ def main():
     parser.add_argument("--types", nargs="+", default=[], help="exact native types for list")
     parser.add_argument("--find-text", default="", help="case-insensitive ID/name/text substring for list")
     parser.add_argument("--limit", type=int, default=40, help="list result limit, 1..100")
+    from response_budget import add_budget_args, render
+    add_budget_args(parser)
     args = parser.parse_args()
+    if args.mode in ("create", "update") and args.cursor is not None:
+        raise ValueError("Only inspect/list can be continued; never replay a page write")
     started = time.perf_counter()
     target = page_target(args.page)
     if args.mode in ("inspect", "list"):
@@ -314,11 +318,8 @@ def main():
             if args.types or args.find_text or args.limit != 40:
                 raise ValueError("Type/text/limit filters are only for list")
             result = inspect_page(target, args.ids, args.properties)
-        result["elapsedMs"] = round((time.perf_counter() - started) * 1000, 3)
-        encoded = json.dumps(result, ensure_ascii=False)
-        if len(encoded.encode("utf-8")) > 40000:
-            raise ValueError("Inspect output exceeds 40 KiB; select fewer IDs/keys, not truncated values")
-        print(encoded)
+        # Exclude variable timing from content-bound read cursors.
+        print(render(result, args.max_bytes, args.cursor))
         return
     if not args.spec or args.ids or args.properties or args.types or args.find_text or args.limit != 40:
         raise ValueError("Create/update require --spec; IDs/properties filters are only for inspect")

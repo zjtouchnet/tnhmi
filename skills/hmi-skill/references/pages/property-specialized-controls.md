@@ -88,7 +88,7 @@ local actual = ui:get("record_text") -- 用实际结果更新本页反馈
 
 ## 生成检查清单
 
-1. 用 `catalog.py controls show <type>` 取得字段和本页路由。
+1. 用 `catalog.py controls show <type> --property <field>` 查目标字段及本页路由。需要完整字段表时加 `--full` 并省略 `--property`。
 2. 保持 `bcg.commandKey`、`bcg.kind` 以及所有带点键的字面拼写。
 3. 不把展示属性当作采集、报警或写入能力。
 4. 涉及 `spliter` 拖动、`switch-gauge` 写入、闪烁/跑马灯计时的工程，离线检查后仍需设计器和运行时验证。

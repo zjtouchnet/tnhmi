@@ -32,7 +32,9 @@
 
 深色页面还要检查树节点、列表/下拉项目、表头和未选中行的真实文字颜色；只改背景而保留默认深色文字，会出现“控件存在但内容不可读”。按各控件正式字体/前景属性配套设置，并看运行图的普通项和选中项，不只看标题或当前选中高亮。
 
-常用类型只需一次 `catalog.py controls show-many label button edit switch-gauge pipe`。只有一个字段不清楚时，例如 `catalog.py controls show switch-gauge --property style`，直接返回默认值、真实pathComponents和语义路由。不要用Get-ChildItem递归找同名JSON或自行猜结构：authoritative保存defaultProperties，fields保存字段定义，旧controls是参考schema，不能把其中任何一个对象当成另一个数组。page_builder会读取真实默认值，不必为了自动补默认props再打印每个控件的完整字段清单。
+用一次 `catalog.py controls show-many label button edit switch-gauge pipe` 取得这些类型的原生默认值和语义路由。查询单个字段时，例如 `catalog.py controls show switch-gauge --property style`，直接读取默认值、`pathComponents` 和语义路由。需要完整字段表时加 `--full`，需要批量保存完整 JSON 时用 `show-many ... --output <技能目录外的新JSON文件>`。`page_builder.py` 会自动读取原生默认值。
+
+目录标准输出默认限 8192 个 UTF-8 字节。结果含 `nextCursor` 时，保留已读的 `parts`，用原命令的相同参数加 `--cursor <nextCursor>` 继续。每个 `part.path` 指向原始 JSON 中的位置。`nextCursor` 为 `null` 表示已读完。保存完整结果的命令已有文件回执，无需继续分页。
 
 新增只读开关和直管可参考 [两控件生成输入](../../assets/ui-style/control-snippets.json)，合入自己的布局，不照抄其ID/坐标到已有页。它不是完整工程；已有完整学习工程仍在下文的包内示例。
 
