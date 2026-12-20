@@ -19,6 +19,22 @@
 
 ## 三维编辑
 
+### 容器和流动管线
+
+用户说“给两个罐连水管，水从左向右流”时，先 inspect 当前场景，确认已有对象和端口。缺模型时用 gallery 搜索“立式储罐”“卧式”“三通”或 Valve 等中英文关键词。优先选 VC 系列容器、PF 系列管件。默认保留管壁原有的金属、铜或其他实物材质，水流使用蓝白标识。用户未要求时不要把管壁染绿。用 gallery 加对象，再 inspect 新 revision，查看 pipePorts、pipeWarnings 和对象 properties。模型编号、对象 id、外部 deviceId 和铭牌 eqpt_code 分别处理。
+
+* 连管用独立的一次 edit，patch 里只传 pipeRoute。起终点优先用已查到的 owner、port（从 0 数），中间折点用场景坐标，单位米，Y 为高度。DN 取端口公称直径，同径直连，异径先放匹配的变径件。支路 at 为主管直段预留点的索引。例子中的每个坐标和编号都要换成当前场景的值。
+
+```json
+{"pipeRoute":{"id":"feed","dn":100,"points":[[0,1,0],[1,1,0],[2,1,0],[2,1,2]],"branches":[{"at":1,"points":[[1,2,0]]}],"properties":{"enable_flow":{"default":true},"flow_speed":{"default":25},"flow_direction":{"default":1}}}}
+```
+
+* 封闭容器默认用实物外壳，保留外置液位计或数值读数，敞口槽从上方看液面。用户要求查看内部时设 showInterior 为 true，恢复实体外观设为 false。showLiquid 默认 true，设为 false 同时隐藏液体、液面波动和液位计色柱，保留液位值、绑定和读数。需要直接看到罐内液体时同时设置 showInterior 和 showLiquid 为 true。容器 value 默认 0–100，rangeMin、rangeMax 是原始读数量程。levelMode 为 height 时按内腔高度，为 volume 时按截面累计容积插值。visual_value 控制读数，unit 控制单位。liquidColor、shellColor、accentColor 分别控制液体、壳体和辅助件。alarmEnabled 开启后 lowLevel 和 highLevel 按量程百分比比较。搅拌动作独立于液位。
+* 管件 enable_flow 控制流动，flow_speed 为 0–100，0 停止，flow_direction 为 1 或 -1。flow_style 可选 arrow、luminous、continuous、pulse、bubbles、solids。三通的 branch_enable_flow 与 branch_run_flow_direction 可单独绑定。阀门 opening 为 0–100。同一 network 的阀门关到 0 会停止该管线的流标。管径、折点和连接由 pipeRoute 控制。
+* 绑定用 inspect 返回的 projectPoints。已有确定点时只改目标属性，如 patch.objects.tank.properties.value.pointRef 填入实际 deviceId、pointId。不要编造点位。无真实点时使用设计默认值并说明是预览。用 inspect 检查保存的 source、端口和管线警告。静态截图无法证明连续流动，验收时还应比较运行端不同时刻、停流和反向状态。
+
+照片、清单和可编辑几何见[三维场景生成](scene-generation.md)。先 inspect 确认当前版本支持的操作。单件精修时用当前 revision 和 owner，保留原部件名。对已有 linked 组的单个成员，用 `patch.models` 下该实例的 `localParts` 单独提交字段。它与共享 parts、解除 linked 分开操作。置字段为 null 恢复该字段继承，置部件为 null 恢复该部件，置 localParts 为 null 恢复该实例全部继承。不要直接写 partOverrides。组内锁定、待恢复字段与删除或换形冲突时停下核对。
+
 1. 先定位。用 hmi_context 的 scene3dDraft 或选中的 scene3d 控件。否则用 hmi_workspace_inspect 查当前页的 scene3d 控件，只有一个就直接使用。没有场景控件才切到 ui 用 widget.add 新增一个，读回真实 ID 后切回 scene3d。多个目标无法判断时才问一句。页面常规编辑切回 files，建页用 ui，用户明确要求运行时再切 runtime。
 2. 先用 hmi_scene3d mode=inspect 传 pageId、controlId，读当前草稿 revision。已有设备再带 owner=实例 id 读取 object、model.parts、actions、inputs 和 rules。若 `pendingInspectorEdits=true`，属性框里还有未提交的手工输入，当前返回值没有包含这些文字。先保留输入，暂缓编辑、撤销和重做。待用户提交或修正输入后，重新 inspect 获取当前 revision。不确定时用 mode=schema 核对字段，后续 edit 和 simulate 都带同一个 pageId、controlId。只分析时不改动。
 3. 新建或修改自定义三维设备时，用 mode=edit，顶层 code 写标准 Blender Python，owner 是场景对象 ID。HMI 的编号、采集和联动放在同次请求的 patch。沿用已读的 pageId、controlId 和 revision。只新增模型时可以省略 patch，在已打开的三维场景也可直接传 mode=edit 和 code。省略 owner 会新建对象，返回 bpy.owner。修改必须给原 owner 和最新 revision。

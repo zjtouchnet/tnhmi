@@ -16,6 +16,22 @@ spec.loader.exec_module(MODULE)
 
 
 class AuthoringContextTest(unittest.TestCase):
+    def test_custom_lua_only_loads_authoring_guide_and_links_the_contract(self):
+        for detail in ("full", "compact"):
+            result = MODULE.build(["write-custom-lua"], detail=detail)
+            self.assertNotIn("editCommands", result)
+            self.assertNotIn("deviceCommands", result)
+            guide, = result["documents"]
+            self.assertEqual(result["protocolSelection"]["standard"], "add-device-and-points")
+            self.assertEqual(guide["path"], "references/devices/custom-lua.md")
+            self.assertEqual("content" in guide, detail == "full")
+            self.assertIn("device.customLua.create", result["policy"])
+            if detail == "full":
+                self.assertEqual(guide["content"], (SKILL / guide["path"]).read_text(encoding="utf-8"))
+                for path in result["routes"][0]["optionalRead"]:
+                    self.assertTrue((SKILL / path).is_file())
+                    self.assertIn("(" + Path(path).name + ")", guide["content"])
+
     def test_request_json_and_read_only_cursor_share_a_stable_result(self):
         command = [sys.executable, "-B", str(SKILL / "scripts/authoring_context.py"), "--request-file", "-"]
         request = json.dumps({"tasks": ["add-control", "write-lua"], "controls": ["label", "grid"],

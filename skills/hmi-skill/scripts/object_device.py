@@ -14,7 +14,8 @@ import workflow_checks
 import workflow_plan
 
 
-DEVICE_OPS = frozenset(("device.create", "points.add", "points.copy", "device.update", "points.update"))
+DEVICE_OPS = frozenset(("device.create", "points.add", "points.copy", "device.update", "points.update",
+                        "device.customLua.create"))
 _FIELDS = {
     "device.create": {"driverId", "model", "interface", "draftMode", "deviceId",
                       "deviceCode", "displayName", "location", "values", "enabled"},
@@ -333,7 +334,16 @@ def _assertions(snapshot, after):
     return checks
 
 
-def _compute(snapshot, operations):
+def _plan_files(snapshot, operations):
+    if any(op.get("op") == "device.customLua.create" for op in operations):
+        from custom_lua_device import create_disabled
+        _require(len(operations) == 1, "Create one custom_lua device and its points in a separate round")
+        doc = create_disabled(snapshot, operations[0])
+        path = snapshot.devices / (doc["deviceId"] + ".json")
+        _require(path not in snapshot.hashes and not path.exists(), "Device file already exists")
+        return [dict(path=path.relative_to(snapshot.root).as_posix(), operation="create",
+                     expectedSha256=None, bom=False,
+                     content=json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n")]
     native = _native_operations(snapshot, operations)
     _exact_targets(snapshot, native)
     captured = _capture(snapshot)
@@ -342,9 +352,14 @@ def _compute(snapshot, operations):
     result, _, request = device_task_io.compute(SimpleNamespace(project=snapshot.manifest, lua=None), io, spec)
     if captured != request["fileHashes"]:
         raise io.TaskError("stale_project", "Device inputs differ from the workflow snapshot")
+    return result["files"]
+
+
+def _compute(snapshot, operations):
+    planned = _plan_files(snapshot, operations)
     snapshot.verify(snapshot.hashes)
     files, outputs, documents = [], {}, {}
-    for entry in result["files"]:
+    for entry in planned:
         name = entry["path"]
         path = snapshot.root / name
         if (entry["operation"] not in ("create", "update") or path.parent != snapshot.devices or

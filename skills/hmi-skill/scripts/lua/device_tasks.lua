@@ -401,6 +401,16 @@ local function plan(req,idx,refs)
       usedDevices[key(id)]=true
       local values=op.values or {};for k in pairs(values) do need(k=="connection","unsupported_device_values","Creation overrides currently accept typed connection fields only") end
       local d=copy(draft.deviceDefaults);merge(d,values);connection(d,values.connection or {});d.schemaVersion=1;d.deviceId=id;d.deviceCode=op.deviceCode or id;d.displayName=op.displayName or op.deviceCode or id
+      if d.driverId=="modbus_rtu" or d.driverId=="modbus_tcp" then
+        -- Match the designer's generic Modbus create path. Existing devices
+        -- may have independent legacy settings and are not migrated here.
+        local ext=d.driverProperties.extProperties
+        local station=(values.connection or {}).stationNumber
+        if station==nil then station=tonumber(ext.dev_addr) end
+        need(integer(station) and station>=0 and station<=255,"invalid_connection_value","Check the Modbus station (0..255)")
+        d.connection.stationNumber=station
+        number_mirror(ext,"dev_addr",station)
+      end
       d.location=copy(op.location or {locationId="default",displayName="Default",locationCode="default"});d.points=A();d.members=A()
       need(op.enabled==nil or type(op.enabled)=="boolean","invalid_enabled","Device enabled must be boolean")
       d.enabled=op.enabled==true;d.featureFlags=d.enabled and 1 or 0

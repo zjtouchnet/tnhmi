@@ -1258,10 +1258,15 @@ def check(manifest_path, deep=True, staged=None):
             elif not nonempty_string(model) or not interface_name:
                 errors.append(f"{file.name}: exact model and interface mode are required for external devices")
             else:
-                capability = device_capability(driver_id, model, interface_name)
+                if driver_id == "custom_lua" and "lua_script" in ext:
+                    from custom_lua_device import capability as script_capability
+                    capability = script_capability(device, errors)
+                else:
+                    capability = device_capability(driver_id, model, interface_name)
                 device_capabilities[device_key] = capability
                 if capability is None:
-                    errors.append(f"{file.name}: driverId is not in the packaged device catalog")
+                    if driver_id != "custom_lua" or "lua_script" not in ext:
+                        errors.append(f"{file.name}: driverId is not in the packaged device catalog")
                 elif not capability["modelKnown"]:
                     errors.append(f"{file.name}: model is not an exact match for driverId")
                 elif not capability["interfaceKnown"]:
@@ -1971,6 +1976,21 @@ def pending_file_edit(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    # Avoid loading workbook and mesh parsers for ordinary 2D operations.
+    scene_command = None
+    for name, description in (
+        ("scene-sources", "Reconcile visual observations and asset lists"),
+        ("scene-create", "Build a new editable scene from a spreadsheet, layout and site photographs"),
+        ("scene-iteration", "Render, compare and refine photo assemblies with resumable visual decisions"),
+        ("scene-photo", "Recognize a photo silhouette and build an editable local GLB"),
+        ("scene-compose", "Build a new native scene project from an inventory and GLB models"),
+        ("scene-review", "Review scene resources and compare a saved project with its baseline"),
+        ("scene-replay", "Review a snapshot or replay recorded inputs, commands and controls offline"),
+    ):
+        sub = commands.add_parser(name, help=description)
+        if sys.argv[1:2] == [name]:
+            scene_command = __import__(name.replace("-", "_"))
+            scene_command.add_arguments(sub)
     init = commands.add_parser("init", help="Copy the bundled starter without TN software")
     init.add_argument("directory", type=Path)
     init.add_argument("--into-workspace", action="store_true",
@@ -2122,6 +2142,10 @@ def main():
                   commands.choices["list-templates"]):
         add_budget_args(query, default_bytes=16384)
     args = parser.parse_args()
+    if scene_command is not None:
+        result = scene_command.run(args)
+        print(compact(result))
+        return 0 if result["success"] else 1
     if args.command == "resume":
         import project_resume
         report, code = project_resume.run(args.project, args.work_dir, steps_file=args.steps_file,

@@ -62,6 +62,75 @@ class ObjectDeviceTest(unittest.TestCase):
             self.plan(*operations)
         self.assertEqual(error.exception.code, code, str(error.exception))
 
+    def test_existing_model_uses_standard_device_flow_before_script_generation(self):
+        from custom_lua_device import standard_candidates
+        self.assertIn("modbus_tcp", standard_candidates("Modbus TCP", "TCP"))
+        self.assertIn("siemens_s7", standard_candidates("S7-1200", "TCP"))
+        self.assertNotIn("siemens_s7", standard_candidates("S7-1200", "COM"))
+        self.error("standard_driver_candidate",
+                   dict(id="standard", op="device.customLua.create", model="Modbus TCP",
+                        interface="TCP", deviceCode="STANDARD", displayName="PLC"))
+
+    def test_standard_modbus_rtu_creates_serial_point_without_lua(self):
+        create = dict(id="serial", op="device.create", driverId="modbus_rtu", model="Modbus RTU",
+                      interface="COM", deviceId="1007", deviceCode="METER",
+                      values=dict(connection=dict(port=3, baudRate=9600, dataBits=8, stopBits=1,
+                                                  parity="E", stationNumber=8)))
+        point = dict(name="Temperature", segment="4x", address="0", dataType="UINT16", accessMode="read")
+        add = dict(id="pv", op="points.add", dependsOn=["serial"], deviceId="1007", points=[point])
+        snap, plan = self.plan(create, add)
+        device = io.strict_json(verify_device_plan(snap, plan["files"])["device/1007.json"])
+        self.assertEqual(device["driver"]["file"], "modbus_rtu.dll")
+        self.assertNotIn("lua_script", device["driverProperties"]["extProperties"])
+        self.assertFalse(device["enabled"])
+        self.assertEqual(device["connection"]["stationNumber"], 8)
+        self.assertEqual(device["driverProperties"]["extProperties"]["dev_addr"], "8")
+        self.assertEqual(device["points"][0]["address"], "0")
+        self.error("invalid_connection_value", dict(create, values=dict(connection=dict(stationNumber=256))))
+        self.error("address_bounds", create, dict(add, points=[dict(point, address="65535", dataType="UINT32")]))
+
+    def test_custom_lua_script_and_point_roundtrip_without_execution(self):
+        example = (SKILL / "references/devices/custom-lua-examples.md").read_text(encoding="utf-8")
+        script = example.split("```lua\n", 1)[1].split("\n```", 1)[0] + '\nerror("must not run")\n'
+        point = dict(name="Temperature", segment="MEAS", address="temp", dataType="REAL32", cycleMs=750)
+        op = dict(id="meter", op="device.customLua.create", model="STREAM", interface="TCP",
+                  deviceCode="TEST", displayName="Meter", parameters=dict(tcp_ip="192.0.2.8"),
+                  luaScript=script, points=[point])
+        snap, plan = self.plan(op)
+        files = json.loads(json.dumps(plan["files"], sort_keys=True))
+        saved = io.strict_json(verify_device_plan(snap, files)["device/1002.json"])
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["featureFlags"], 0)
+        self.assertEqual(saved["driver"]["file"], "custom_lua.dll")
+        self.assertEqual(saved["connection"]["port"], 6001)
+        self.assertEqual(saved["driverProperties"]["extProperties"]["lua_script"], script)
+        self.assertEqual(saved["points"][0]["fields"]["read_write_type"], 0)
+        self.assertEqual(saved["points"][0]["fields"]["get_cycle"], 750)
+        self.assertFalse((self.root / "device/1002.json").exists())
+        for patch in (dict(interface="COM"), dict(parameters={}), dict(model="unknown"),
+                      dict(points=[dict(point, address="bad")]), dict(points=[dict(point, dataType="INT16")]),
+                      dict(points=[dict(point, accessMode="write")]), dict(points=[point, point]),
+                      dict(enabled=True), dict(luaScript=script + "function ("), dict(luaScript=script + "\0")):
+            with self.subTest(keys=list(patch)):
+                self.error("invalid_custom_lua", dict(op, **patch))
+
+    def test_custom_lua_uses_only_the_selected_serial_profile(self):
+        example = (SKILL / "references/devices/custom-lua-write-examples.md").read_text(encoding="utf-8")
+        script = example.split("```lua\n", 1)[1].split("\n```", 1)[0]
+        point = dict(name="Temperature", segment="MEAS", address="temp", dataType="REAL32", cycleMs=1000)
+        op = dict(id="serial", op="device.customLua.create", model="ENV2", interface="COM",
+                  deviceCode="ENV2_COM", displayName="Meter", parameters=dict(com_port=3),
+                  luaScript=script, points=[point])
+        snap, plan = self.plan(op)
+        device = io.strict_json(verify_device_plan(snap, plan["files"])["device/1002.json"])
+        self.assertEqual(device["connection"], dict(port=3, baudRate=19200, stationNumber=8,
+                                                     parity="E", dataBits=8, stopBits=1))
+        self.assertEqual(device["driverProperties"]["extProperties"]["timeout"], "1500")
+        self.error("invalid_custom_lua", dict(op, points=[dict(point, address="rh")]))
+        self.error("invalid_custom_lua", dict(op, interface="TCP"))
+        save(self.root / "device/1002.json", device)
+        self.error("endpoint_exists", dict(op, deviceCode="ANOTHER"))
+
     def test_copy_only_the_selected_point_layout_to_a_fresh_device(self):
         create = dict(id="device", op="device.create", driverId="modbus_tcp", model="Modbus TCP",
                       interface="Ethernet", deviceId="1008", deviceCode="PLC_B")

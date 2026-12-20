@@ -214,6 +214,8 @@ python scripts/hmi.py objects <工程.tnp> --targets-file <目标数组.json> --
 
 ### 设备与点位单独成轮
 
+仪器自定义协议使用 [device.customLua.create](../devices/custom-lua.md)，按脚本静态头一次新增一台停用设备和只读点表。此操作不依赖固定驱动快照，不执行脚本。
+
 使用配套 Lua 工具，必要时由环境指定 TN_HMI_LUA_PATH。先按设备目录查询真实 driverId、model、interface 和地址格式。新设备禁用，连接信息只从本次明确提供的原生连接字段设置。禁用设备不能直接做 bindRead。下例仅在对应 ID 空闲时使用。
 
 ```json

@@ -4,6 +4,7 @@
 
 | 层级 | 专题 |
 |---|---|
+| 仪器手册、协议报文与自定义采集 | [根据通讯手册编写 custom_lua 采集脚本](custom-lua.md) |
 | 联动操作入口 | [设备增删改、点位批量与控件绑定](device-point-binding-workflow.md) |
 | 驱动与通信 | [型号接口和连接](drivers-and-connections.md) |
 | 地址语法与类型 | [地址段、边界和粒度](segments-and-addresses.md) |

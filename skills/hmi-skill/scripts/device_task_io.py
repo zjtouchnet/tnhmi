@@ -53,11 +53,17 @@ def capability(device, h):
         return dict(segments={'lb': dict(unit='bit', minimum=0, maximum=65535, write=True),
                               'lw': dict(unit='word', minimum=0, maximum=65535, write=True),
                               'rw': dict(unit='word', minimum=0, maximum=65535, write=True)})
-    if device.get('driverId', '').casefold() != 'modbus_tcp': return None
+    driver = device.get('driverId', '').casefold()
+    interface = {'modbus_tcp': 'Ethernet', 'modbus_rtu': 'COM'}.get(driver)
+    if not interface: return None
     import hmi
     ext = device.get('driverProperties', {}).get('extProperties', {})
-    cap = hmi.device_capability('modbus_tcp', ext.get('model', ''), 'Ethernet')
+    cap = hmi.device_capability(driver, ext.get('model', ''), interface)
     if not cap or not cap.get('interfaceKnown'): return None
+    # Both generic drivers use the same PDU offsets and segment reference numbers.
+    # Do not apply these rules to vendor variants, even when they advertise Modbus.
+    if driver == 'modbus_rtu' and (device.get('interface', {}).get('mode') != 1
+            or ext.get('model') != 'Modbus RTU'): return None
     address_base, issue = hmi.resolve_generic_modbus_tcp_address_base(ext, cap)
     if issue: raise h.TaskError('invalid_address_base', issue)
     segments = {}

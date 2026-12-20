@@ -27,7 +27,7 @@
 
 ## 原生文件与可选工具的边界
 
-- `hmi_tasks.py device-inspect/device-plan/device-apply`提供有界摘要和部分批量操作，规则/例子在[联动流程](device-point-binding-workflow.md)。它的数字地址运算目前限LOCAL和通用Modbus TCP，不支持某地址不表示设计器不支持该驱动。
+- `hmi_tasks.py device-inspect/device-plan/device-apply`提供有界摘要和部分批量操作，规则/例子在[联动流程](device-point-binding-workflow.md)。它的数字地址运算目前限 LOCAL、通用 Modbus TCP 和通用 Modbus RTU。不支持某地址时核对设计器的标准驱动，不能直接改用自定义脚本。
 - 已明确选择直接文件模式、且有准确型号/接口/字段依据时可直接编辑其它原生配置。不能拿直接编辑规避宿主权限、源冲突、只读段、重复ID、地址越界或残留引用等保护；没有语法/类型依据就如实列未完成，不猜地址。
 - 数组、字符串、RAW和位域按该接口真实length单位及布局处理。LOCAL数值单元素按类型宽度占字，不能把length增大当数值数组；外部驱动规则另查，不将此限制外推全部协议。
 - 设备文件和fields未知键保留，整数、布尔、地址字符串不统一转换；采样周期和上报周期采用当前落盘单位。重命名不换点ID，CSV导入后不能假定原ByID引用仍正确。

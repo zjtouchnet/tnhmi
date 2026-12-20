@@ -1,6 +1,6 @@
 ---
 name: hmi-skill
-description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、设备 JSON 和 Lua，支持按钮、PLC 点表、绑定、图库图片与 value、SVG 多列图表、报警、趋势、配方及权限。普通文件编辑无需 MCP。
+description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、设备 JSON 和 Lua，支持按钮、PLC 点表、绑定、图库图片与 value、SVG 多列图表、报警、趋势、配方及权限。按通讯手册优先配置内置协议，未覆盖时编写 custom_lua 脚本并配置。普通文件编辑无需 MCP。
 ---
 
 # TN HMI 工程技能
@@ -8,6 +8,8 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 先定向查缺项，再做最小差量。只读当前任务对应的章节，复用同版本结果。查多种控件优先 `python scripts/authoring_context.py --tasks add-control --controls switch-gauge thermo edit`，只补查要写的属性。结果有 `paged:true` 时按需用原参数加 `--cursor <nextCursor>` 续读，不能把一页当全量。
 
 **大任务和中断**。点表、模板和 Base64 在本地处理。逐个写短模块或小批操作，写完检查并记录进度，不一次生成整套脚本。遇到 `max_output_tokens`、压缩或“继续”，先核对上一次写入。生成器用 `draft_parts.py`，工程文件流程用 `hmi.py resume <工程> --work-dir <原目录>`，宿主查原操作回执。只补未完成项，反复超限就缩小分片。大批量用 sequence 或 workflow 的 `--brief` 精简回执，保留写入风险和复核项。见[分批与恢复](references/project/bounded-io.md)。
+
+收到仪器通讯手册、协议或报文时，[先核对内置驱动](references/devices/custom-lua.md)（任务 `write-custom-lua`）。已支持的协议直接配置标准设备、接口和点表，不写 Lua。仅在标准驱动不覆盖时生成 custom_lua 并配置。新设备停用，默认只读。不连接设备、不执行采集、不下发命令、不部署。
 
 批量加设备、从手册提取地址或生成只读监控页先看[采集助手](references/project/acquisition.md)。只生成待确认清单或计划，不猜站号、地址基准和写权限。
 
@@ -20,6 +22,8 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 按钮查[事件绑定](references/logic/lua-events.md)。自动点击用 `onClick` 拼真实 ID（`bt1` → `onClickbt1`），其他函数名显式注册。用 `ui:set` 更新显示。授权离线模拟时触发两次检查反馈和有无重复执行。
 
 ## 选择当前写入通道
+
+一句话建三维场景、按照片精修单件、布局图配 Excel 或分区生成，先看[三维场景生成](references/project/scene-generation.md)。少量多角度照片需要分件编辑时，用该文档的 freeform 观察记录和 `--reconstruct --components`，从侧面核对重复件。扫描顶面缺失时仅在有闭合证据的区段使用 `--closed-top`。同一设备有连续环拍时按该文档的摄影测量流程加 `--scan 设备目录`，检查实际采纳与退回原因。新建时默认用 `scene-create --reconstruct`，按编号复用 CAD 导出件或图库，缺少模型时做本地深度融合并逐台择优。已有逐轮任务或用户明确要求视觉模型分轮复选时才用 `scene-iteration`。普通快速生成用 `scene-create`。单件用 `scene-photo`，已有模型映射用 `scene-sources` 和 `scene-compose`，比较改动用 `scene-review`。重建历史动作时用 [scene-replay --timeline](references/project/scene-replay.md)。
 
 1. **独立文件**。按指定 `.tnp` 的 `paths` 定位，空工程从 `assets/starter/` 起步，换副本重建计划。需求模糊先用 [focus](references/project/file-mode-retrieval.md#自然语言定位与跨页依赖) 查候选与 plan.status。用 [objects](references/project/objects.md) 查 ID 和可写字段，单轮走 `workflow prepare --operations-file`，跨轮用 [sequence](references/project/objects.md#跨模块目标一次保存) 预演、保存与整轮撤销。自然语言目标或多人协作用 [workflow](references/project/workflow.md) 固定版本，协调者执行 advance，核对 state 与 saved。跨文件先 impact、audit，批量改绑先 [relink 预检](references/project/file-mode-retrieval.md#工程引用审计与点位改绑)。见[文件编辑](references/project/external-file-mode.md)。
 2. **设计器连接**。用 `hmi_context` 核对[目标和权限](references/project/designer-connected.md)。一般工程编辑优先 `hmi_source`。脚本编辑器和单控件事件用 `hmi_code_propose` 提交候选，由用户应用。已知路径用 `hmi_skill_read`，否则用 `hmi_knowledge_query` 返回的 readRequest。

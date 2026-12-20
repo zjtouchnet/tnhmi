@@ -221,6 +221,16 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
     device_tasks = {"add-device-and-points", "modify-device-and-points", "manage-device-point-bindings",
                     "batch-edit-points", "delete-device-or-points", "bind-control"}
     selected_tasks = set(tasks)
+    if "write-custom-lua" in selected_tasks:
+        result["protocolSelection"] = {
+            "designer": "hmi_device_catalog_query → hmi_device_add → hmi_external_plc_apply",
+            "offline": "python -B scripts/catalog.py devices search <型号或协议>",
+            "standard": "add-device-and-points",
+            "rule": routes["write-custom-lua"]["scope"],
+        }
+        if selected_tasks == {"write-custom-lua"}:
+            result.pop("editCommands", None)
+            result["policy"] = result["protocolSelection"]["rule"]
     existing_tasks = {"continue-project-task", "modify-existing-project", "modify-control",
                       "modify-control-structure", "modify-page-structure", "bind-control",
                       "modify-device-and-points", "manage-device-point-bindings", "batch-edit-points",
@@ -319,7 +329,8 @@ def save_parts(result, directory):
                 "policy": result["policy"], "routes": result["routes"]}]
     records += [{"kind": "document", **doc} for doc in result["documents"]]
     for key, value in result.items():
-        if key in ("deviceCommands", "editCommands", "structuralFileEditing", "runtimeVerification", "projectLookup"):
+        if key in ("deviceCommands", "editCommands", "structuralFileEditing", "runtimeVerification", "projectLookup",
+                   "protocolSelection"):
             records.append({"kind": key, "data": value})
         elif key == "controls" and "results" in value["data"]:
             records += [{"kind": "control", "data": item} for item in value["data"]["results"]]
