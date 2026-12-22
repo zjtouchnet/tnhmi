@@ -54,7 +54,7 @@ $picTool = Join-Path (Split-Path $env:TN_HMI_DESIGNER_PATH) 'AI/resources/tools/
 - 精确短名只证明资源存在，不证明它符合用途。若用途检索未命中，不能拿文档中的示例文件名反向认定设备种类；先看 ai_subject/ai_features 和 reviewRequired。描述写明“具体类型待核实”的图不能被宣称为已确认的离心泵或其它具体设备。保留原未命中结果，不修改图库含义或放宽用户硬条件来制造通过；泛化示意需求可如实标注“泵示意/类型待核实”，并把资源完整性与主体匹配分别验收。
 - 普通开关和管道可能返回 `status=native-control` 和 `widgetTypes`，空 `items` 表示应继续查控件属性。普通开关用 `switch-gauge`。
 - 管道优先使用原生 `pipe`，包括静态管网和带流动效果的管段。默认使用 `kind:"any"`。用 `recommendedProperties` 选择直管、弯头、三通或四通，再按 [管网规则](pipes.md) 校准方向、外框和端点。弯头的默认方向仅是起点。禁止新建 `pipeh`、`pipev`。只有明确要图片时才指定 `kind:"picture"`，历史文件名按原引用精确查询。管道泵、三通阀等仍按设备查找。
-- 在 any 且未限定目录时，“液位容器”或“tank liquid level”可返回 component.container 的原生控件配置。找静态罐图时使用 picture 和罐体主体词。
+- 在 any 且未限定目录时，“液位容器”或“tank liquid level”可返回 component.container 的原生控件配置。新建液位画面优先按[容器液位选型](picture-data-binding.md#容器液位选型)用具体罐型查动态 SVG，确认量程、单位和绘制。找静态罐图时使用 picture 和罐体主体词。
 
 查询数量上限不是性能保证。新界面先查少数实际用途，每项默认1个候选；未命中表示这个检索词没有结果，不等于工具故障。可针对同一用途补一个准确英文关键词或已知分类，不扩散成十几个近义词反复搜索。已有完整preset直接复用；没有合适专用图时说明缺口，使用语义正确的原生控件，不用泵等无关素材代替充电桩。`success:false/error:interrupted` 是本次查询被中断，不能读取缺失的results当成功；先减少本次批次/候选或改用已知原名精确查询，不增加超时、不绕过边界。工具确实不可用与正常not-found分别报告。
 
@@ -172,7 +172,7 @@ matched表示找到完整登记配置，不证明外观符合意图或编号等�
 内部助手继续调用真实hmi_picture_query，不是本EXE，也不运行Python：完整配置在queries[].items[].preset，原名在shortFileName/picture；显式shortFileNames在exactMatches[]，未找到必须found=false。已有原名可合并请求hmi_context_prepare：
 
 ```json
-{"task":"配置指定容器图片","widgetTypes":["picture"],"pictureShortFileNames":["container_horizontal_leg_tank.svg"]}
+{"task":"配置顶驱搅拌罐液位","widgetTypes":["picture"],"pictureShortFileNames":["top_drive_mixing_tank_pipe_legs_variable_level_base.svg"]}
 ```
 
 内部native-control返回后继续查控件schema；MCP不使用外部CLI的results布局或Python分组补查。旧版 Python 命令只转发到同一实时 C++ 查询；技能不保留图片清单或静态检索兜底，不自动安装 Python。查询不可用与正常未命中分别报告。四套图标的登记信息、完整目录和旧合法引用继续保留，Material不用于新生成。

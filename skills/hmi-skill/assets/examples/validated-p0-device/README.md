@@ -5,10 +5,10 @@
 
 - `project.tnp`、`pages/home.tui`、配对 `home.lua` 和设备 JSON。
 - Modbus TCP 的 `127.0.0.1:15021`，MainPressure/UINT16 和 PumpRun/BOOL。
-- 明确的设备成员，以及 numeric-indicator 与标准 switch-gauge。
+- 明确的设备成员，以及 文字式 LCD 与标准 switch-gauge。
 - 采样/上报的友好字段与真实底层字段同步。
 
-新增、修改和实际读图修复均由模型完成；本副本采用已修复的原始输出，
+本版把读数换为文字 LCD，已重做离线检查、原生编译与预览。以下为改版前的验证记录。原工程由模型生成并修复，
 明确使用 px 字号及足够文本高度。它通过离线检查、设计器隔离重载、
 编译和实际静态渲染复看；设备数据版本的 worker 本机读写/缓存通过。
 最初失败教训：未指定 `textStyle.unit` 的字号按 pt，不是 px，

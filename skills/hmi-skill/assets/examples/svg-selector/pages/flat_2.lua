@@ -1,0 +1,1 @@
+-- Native switch-gauge writes LB0 directly.

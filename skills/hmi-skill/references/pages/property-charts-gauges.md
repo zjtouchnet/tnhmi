@@ -184,11 +184,9 @@ MCP 对 `chartBindings` 作完整数组原子替换：要保留的旧系列也�
 
 同样，密集小图的坐标/图例/数据标注会占用绘图区；页面边界检查不会发现相邻图框交叠，也不保证三元轴标题可读。先检查真实控件矩形，再选择足够的控件尺寸或分页，不编造未消费的“轴字体”字段。绘图与静态默认通过不等于运行端动态采集已经验证。
 
-## 数码管 numeric-indicator 的小数显示
+## 已有 numeric-indicator 的小数显示
 
-`value` 是数值；`decimals` 控制保留的小数位数，`drawDecimalPoint` 独立控制是否绘制小数点。默认小数点关闭。需要显示 118.5 ℃ 时，针对当前控件使用 `{"value":118.5,"decimals":1,"drawDecimalPoint":true}`；0.42 MPa 则是 `{"value":0.42,"decimals":2,"drawDecimalPoint":true}`，单位用对应标签或已发布的格式字段，不塞进数值。
-
-`cells`、前导零、正负号及数码管造型分别配置，不等于小数精度或点位缩放。只改 `decimals` 可能看见 1185/000042，红色末位也不是可读的小数点；必须看实际页面图，不能按源文件 value 推断显示正确。此规则在设计器与运行端均由 `SetDecimals` 和 `SetDrawDecimalPoint` 两个独立调用实现；不要求自动改写用户已有的无小数点风格。
+维护该控件时同时核对 `decimals` 和 `drawDecimalPoint`。小数精度、是否绘制小数点、前导零与点位换算分别配置，按实际画面和单位复核。新增读数见[文字 LCD](property-numeric-indicators.md)，新增仪表盘见[图库 SVG 示例](../../assets/examples/svg-gauge-panel/README.md)。
 
 ## 仪表的量程、刻度和指针
 

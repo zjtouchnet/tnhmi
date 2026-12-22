@@ -18,6 +18,7 @@ SKILL = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SKILL / "scripts"))
 from control_animations import discover
+import control_choices
 from lua_api import context_queries
 from picture_lookup import Lookup, batch_requests, native_helper_path, shortlist
 from response_budget import add_budget_args, render
@@ -40,6 +41,30 @@ def command(script, *args):
         result = {"error": run.stderr or run.stdout}
     return {"exitCode": run.returncode, "data": result,
             "elapsedMs": round((time.perf_counter() - started) * 1000, 3)}
+
+
+def preferred_pictures(requests, selections):
+    """Do not turn a missing position count into an unrelated keyword hit."""
+    valid = [row for row in requests if selections.get(row["id"]) != []]
+    result = native_pictures(valid) if valid else {
+        "exitCode": 0, "data": {"success": True, "results": []}, "elapsedMs": 0}
+    if not selections or result["exitCode"]:
+        return result
+    live = iter(result["data"]["results"])
+    rows = []
+    for request in requests:
+        choices = selections.get(request["id"])
+        if choices == []:
+            rows.append({"id": request["id"], "query": request["query"], "status": "not-found",
+                         "items": [], "reason": "No compatible switch type, style or count."})
+            continue
+        row = next(live)
+        if choices:
+            if not row.get("items") or not control_choices.validate(choices[0], row["items"][0]):
+                row.update(status="not-found", items=[], reason="Live gallery does not match selected group.")
+        rows.append(row)
+    result["data"]["results"] = rows
+    return result
 
 
 def native_pictures(requests):
@@ -113,6 +138,7 @@ def compact_controls(data, properties):
         if reference and reference not in references:
             references.append(reference)
         output.append({"success": True, "requestedType": item["requestedType"],
+                       **({"authoringHint": item["authoringHint"]} if "authoringHint" in item else {}),
                        "widgetType": entry["widgetType"],
                        "animationCapabilities": discover(entry["widgetType"], properties),
                        "defaultSize": item.get("defaults", {}).get("defaultSize"),
@@ -180,6 +206,7 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
         raise ValueError(
             "Maximum 20 task routes, 20 expanded control types and 20 Lua queries"
         )
+    selections = {}
     if pictures is not None and picture_queries:
         raise ValueError("Choose --pictures JSON file or --picture-query strings, not both")
     if len(picture_queries) > 30:
@@ -195,8 +222,28 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
         requests = payload.get("requests") if isinstance(payload, dict) else payload
         requests = batch_requests(requests)
     else:
-        requests = [{"id": str(index), "query": query, "limit": 1}
-                    for index, query in enumerate(picture_queries)]
+        # Only plain, exact vessel names are preferences. Explicit gallery
+        # requests above keep all their filters and source selections.
+        choices = read_json(SKILL / "assets/ui-style/vessel-choices.json") if picture_queries else {}
+        requests = []
+        for index, query in enumerate(picture_queries):
+            if not isinstance(query, str) or not query.strip():
+                raise ValueError("A picture query must be a non-empty string")
+            preferred = choices.get(query.strip())
+            candidates = control_choices.select(query) if not preferred else None
+            if candidates is not None:
+                selections[str(index)] = candidates
+                if candidates and candidates[0].get("widgetType"):
+                    native_type = candidates[0]["widgetType"]
+                    if native_type not in controls:
+                        if len(controls) >= 20:
+                            raise ValueError("Maximum 20 expanded control types including native switches")
+                        controls.append(native_type)
+                    continue
+                if candidates:
+                    preferred = candidates[0]["file"]
+            target = {"shortFileName": preferred} if preferred else {"query": query}
+            requests.append({"id": str(index), **target, "limit": 1})
     paths = list(dict.fromkeys(path for task in tasks for path in routes[task].get("mustRead", [])))
     documents = []
     for name in paths:
@@ -287,12 +334,25 @@ def build(tasks, controls=(), pictures=None, lua=(), picture_queries=(), *, deta
             result["policy"] = "Use structuralFileEditing and the linked native-file contract. Existing file editing is the authoring path; do not invent a Lua/CLI structure layer. Read only affected records, keep a coherent cross-file change set and preserve unrequested data. Existing helper limits do not prohibit authorized direct file edits; never bypass host write/permission rejections. No old-case reruns or product build for skill maintenance."
         else:
             result["policy"] += " Structural identity/array operations use structuralFileEditing directly; generic editCommands apply only where the existing helper actually supports the requested operation."
+    if not verification_only and selected_tasks & {"create-basic-project", "add-control", "choose-or-replace-picture"}:
+        result["policy"] += " 新建罐、釜、料斗优先查 03_容器 的动态液位 SVG + picture，核对 value 量程与绘制。"
+    if not verification_only and selected_tasks & {"create-basic-project", "add-control"}:
+        result["policy"] += ' 仪表盘优先系统图库 00_常用/06_仪表盘 动态 SVG + picture。只读数值用 lcd 的 displayStyle:"text"，布尔状态用 bit_lamp 配文字，输入用 edit。'
     with ThreadPoolExecutor(max_workers=4) as pool:
         work = {}
         if controls and not verification_only:
             work["controls"] = pool.submit(command, "catalog.py", "controls", "show-many", *controls)
+        if selections:
+            result["controlSelections"] = {
+                key: {"query": picture_queries[int(key)], "choice": rows[0] if rows else None,
+                      "alternativeIds": [r["id"] for r in rows[1:5]]}
+                for key, rows in selections.items()}
+            result["policy"] += " 按 controlSelections 选型。切换用内置 switch-gauge，直接取 controls。只读反馈不配写入或点击，帧数不等于档位。"
         if requests:
-            work["pictures"] = pool.submit(native_pictures, requests)
+            if selections:
+                work["pictures"] = pool.submit(preferred_pictures, requests, selections)
+            else:
+                work["pictures"] = pool.submit(native_pictures, requests)
         queries = context_queries(lua, full=detail == "full")
         for key, future in work.items():
             queries[key] = future.result()

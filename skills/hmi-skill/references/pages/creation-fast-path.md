@@ -27,9 +27,12 @@ python scripts/catalog.py controls show-many label button lcd switch-gauge pipe 
 |---|---|---|
 | 固定标题、说明 | label | text/textStyle；文字在 props，不是顶层 |
 | 用户操作 | button | text、标准 actions/events 和有效写目的地；外观不等于写成功 |
-| 只读工艺数值 | lcd | 复制保存点位的完整 readBinding 到 readDevice，保留数据类型和 length。名称及单位使用相邻 label |
+| 储罐、搅拌釜、料斗 | picture | 优先从 `03_容器` 选择[支持液位的 SVG](picture-data-binding.md#容器液位选型)，按图库预设和量程绑定，避免静态罐图 |
+| 仪表盘、指针表、负载环 | picture | 优先系统图库 `00_常用/06_仪表盘` 的动态 SVG，核对单位、量程、value 和绘制变化。见[三表示例](../../assets/examples/svg-gauge-panel/README.md) |
+| 只读工艺数值 | lcd | 设 displayStyle 为 text，背景与面板同色。 复制保存点位的完整 readBinding 到 readDevice，保留数据类型和 length。名称及单位使用相邻 label |
 | 工艺参数输入 | edit | 使用有效的写目标，确认范围和读回值 |
-| BCG 多造型开关 | switch-gauge | 六种 style、value、onLabel/offLabel、drawTextLabels、switch.* 字面键；见专用控件专题 |
+| 物理开关、拨码与命令键 | 先查[控件选型](control-choices.md) | 按语义区分档位、独立位、方向和外观帧，读回与命令分开。指示灯仅显示 |
+| 界面切换、滑块式开关（首选内置） | switch-gauge | 六种 style、value、onLabel/offLabel、drawTextLabels、switch.* 字面键；见专用控件专题 |
 | 普通交互二态开关 | switch/toggle_switch | onText/offText、读写目的地；不要套用 BCG switch.* 属性 |
 | 管网 | pipe | pipe.type、旋转、宽度、连接端点、流动属性；禁止 pipeh/pipev |
 | 工业设备图、图标 | picture | 一次图片批量查询返回完整 preset，原始短文件名写进 imageStates |

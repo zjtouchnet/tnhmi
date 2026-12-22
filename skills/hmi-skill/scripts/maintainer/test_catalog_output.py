@@ -62,6 +62,35 @@ def run_settings_search(query: str) -> subprocess.CompletedProcess[str]:
 
 
 class CatalogOutputTests(unittest.TestCase):
+    def test_readout_selection(self):
+        for query, expected in (("SVG仪表盘", "picture"), ("气路压力表", "picture"),
+                                ("液位容器", "picture"), ("搅拌罐", "picture"), ("料斗", "picture"),
+                                ("压力", "lcd"), ("数值显示", "lcd"), ("运行状态", "bit_lamp"),
+                                ("高温状态", "bit_lamp"), ("数值输入", "edit"),
+                                ("BCG数码管", "numeric-indicator")):
+            with self.subTest(query=query):
+                payload = json.loads(run_query("controls", "search", query).stdout)
+                self.assertEqual(payload["results"][0]["widgetType"], expected)
+
+    def test_examples_use_text_lcd_and_paired_svg_read_bindings(self):
+        examples = SKILL / "assets/examples"
+        for path in examples.rglob("*.tui"):
+            for widget in json.loads(path.read_bytes())["widgets"]:
+                self.assertNotEqual(widget["widgetType"], "numeric-indicator", path)
+                if widget["widgetType"] == "lcd":
+                    self.assertEqual(widget["props"].get("displayStyle"), "text", path)
+        page = json.loads((examples / "svg-gauge-panel/pages/overview.tui").read_bytes())
+        controls = {w["widgetId"]: w for w in page["widgets"]}
+        for key, address in (("pressure", "0"), ("load", "2"), ("speed", "4")):
+            gauge, lcd = controls[key + "_gauge"], controls[key + "_value"]
+            self.assertEqual((gauge["widgetType"], lcd["widgetType"]), ("picture", "lcd"))
+            binding = gauge["props"]["readDevice"]
+            self.assertEqual(binding, lcd["props"]["readDevice"])
+            self.assertTrue(binding["enabled"])
+            self.assertEqual((binding["deviceId"], binding["segment"], binding["address"]),
+                             ("0", "LW", address))
+            self.assertTrue(gauge["props"]["imageSource"].endswith(".svg"))
+
     def test_control_compact_by_default_and_exact_property_lookup(self):
         command = ("controls", "show", "color_button")
         compact = json.loads(run_query(*command).stdout)

@@ -37,7 +37,7 @@ helper的对象属性递归合并：例如`textStyle:{"size":13,"color":"#1F2937
 不要用全文件括号计数判断含引号/转义的JSON，也不要为定位一个语法字符另造多套追踪程序。
 
 ```json
-{"page":{"ui_code":"home","displayName":"泵站","pageWidth":800,"pageHeight":480},"widgets":[{"id":"title","type":"label","x":24,"y":24,"width":650,"height":48,"props":{"text":"泵站演示","textStyle":{"size":30,"bold":true}}},{"id":"pressure","type":"numeric-indicator","x":24,"y":100,"width":240,"height":90,"props":{"value":12.3,"decimals":1,"cells":4,"drawDecimalPoint":true,"drawLeadingZeros":false}},{"id":"status","type":"switch-gauge","x":330,"y":100,"width":180,"height":48,"readOnly":true,"props":{"style":"roundedRectangle"}},{"id":"pump","type":"picture","picture":"000_centrifugal_pump_0.svg","x":60,"y":220,"width":180,"height":180}]}
+{"page":{"ui_code":"home","displayName":"泵站","pageWidth":800,"pageHeight":480,"backgroundColor":"#FFFFFF"},"widgets":[{"id":"title","type":"label","x":24,"y":24,"width":650,"height":48,"props":{"text":"泵站演示","textStyle":{"size":30,"bold":true}}},{"id":"pressure_caption","type":"label","x":24,"y":72,"width":240,"height":28,"props":{"text":"出口压力 · kPa","textStyle":{"size":14,"color":"#183047"}}},{"id":"pressure","type":"lcd","x":24,"y":100,"width":240,"height":90,"props":{"value":"315.6","displayStyle":"text","backgroundColor":"#FFFFFF","borderColor":"#FFFFFF","textStyle":{"size":32,"bold":true,"color":"#095A92","backgroundColor":"#FFFFFF"}},"readOnly":true},{"id":"status","type":"switch-gauge","x":330,"y":100,"width":180,"height":48,"readOnly":true,"props":{"style":"roundedRectangle"}},{"id":"pump","type":"picture","picture":"000_centrifugal_pump_0.svg","x":60,"y":220,"width":180,"height":180}]}
 ```
 
 ```text

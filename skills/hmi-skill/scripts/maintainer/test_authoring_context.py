@@ -16,6 +16,16 @@ spec.loader.exec_module(MODULE)
 
 
 class AuthoringContextTest(unittest.TestCase):
+    def test_compact_display_guidance(self):
+        context = MODULE.build(["add-control"], controls=["picture", "lcd", "numeric-indicator"],
+                               detail="compact")
+        self.assertIn("06_仪表盘", context["policy"])
+        self.assertIn("03_容器", context["policy"])
+        picture, lcd, numeric = context["controls"]["data"]["results"]
+        self.assertIn("svg-gauge-panel", picture["authoringHint"])
+        self.assertIn('displayStyle:"text"', lcd["authoringHint"])
+        self.assertIn("lcd", numeric["authoringHint"])
+
     def test_custom_lua_only_loads_authoring_guide_and_links_the_contract(self):
         for detail in ("full", "compact"):
             result = MODULE.build(["write-custom-lua"], detail=detail)
@@ -387,6 +397,23 @@ class AuthoringContextTest(unittest.TestCase):
         names = [f"control-{index}" for index in range(21)]
         with self.assertRaisesRegex(ValueError, "expanded control types"):
             MODULE.build(["add-control"], controls=[",".join(names)])
+
+    def test_preferred_vessel_pictures_resolve_in_installed_gallery(self):
+        if not os.environ.get("TN_HMI_PICTURE_QUERY_PATH") or not os.environ.get("TN_HMI_PICTURE_DATABASE"):
+            self.skipTest("Requires installed gallery and native query tool")
+        choices = json.loads((SKILL / "assets/ui-style/vessel-choices.json").read_bytes())
+        self.assertEqual(len(set(choices.values())), 14)
+        self.assertTrue(set(choices.values()).isdisjoint({
+            "horizontal_water_storage_tank_twin_saddles_variable_level_base.svg",
+            "spherical_process_liquid_tank_cross_braced_columns_variable_level_base.svg",
+        }))
+        result = MODULE.build(["choose-or-replace-picture"], picture_queries=list(choices))
+        self.assertTrue(result["success"])
+        for row, expected in zip(result["pictures"]["data"]["results"], choices.values(), strict=True):
+            item = row["items"][0]
+            self.assertEqual(item["shortFileName"], expected)
+            self.assertEqual(item["recommendedWidgetType"], "picture")
+            self.assertTrue(item["presetComplete"])
 
     def test_plain_picture_queries_and_explicit_file_argument_contract(self):
         result = MODULE.build(["choose-or-replace-picture"], picture_queries=["离心泵", "settings gear icon", "管道"])

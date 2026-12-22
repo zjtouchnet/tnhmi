@@ -5,6 +5,10 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 
 # TN HMI 工程技能
 
+**开关与反馈分开选**。切换式开关直接用内置 `switch-gauge`，不搜图片。实体按钮、机械选择器与拨码优先查[多状态 SVG 选型](references/pages/control-choices.md)。先分控制与只读反馈，再按结构、平面或实体、档位或独立位数选。指示灯、信号塔、限位和急停反馈默认只读，不绑定控制动作。见[分档工程](assets/examples/svg-selector/README.md)。
+
+**新建显示控件**。仪表盘优先系统图库 `00_常用/06_仪表盘` 的动态 SVG，用 `picture` 绑定真实读数，先核对单位和量程。见[可运行的三表示例](assets/examples/svg-gauge-panel/README.md)。新建罐、釜、料斗优先系统图库 `03_容器` 中支持 `value` 的金属或剖面 SVG，按[14 款优先构型](assets/ui-style/vessel-choices.json)向当前库查短名，按[液位选型](references/pages/picture-data-binding.md#容器液位选型)核实图形变化。普通读数用 `lcd` 的 `displayStyle:"text"`，底色随面板，标题与单位清晰可读。运行、报警位用 `bit_lamp` 配状态文字，输入用 `edit`。保留用户明确指定的控件和已有样式。
+
 先定向查缺项，再做最小差量。只读当前任务对应的章节，复用同版本结果。查多种控件优先 `python scripts/authoring_context.py --tasks add-control --controls switch-gauge thermo edit`，只补查要写的属性。结果有 `paged:true` 时按需用原参数加 `--cursor <nextCursor>` 续读，不能把一页当全量。
 
 **大任务和中断**。点表、模板和 Base64 在本地处理。逐个写短模块或小批操作，写完检查并记录进度，不一次生成整套脚本。遇到 `max_output_tokens`、压缩或“继续”，先核对上一次写入。生成器用 `draft_parts.py`，工程文件流程用 `hmi.py resume <工程> --work-dir <原目录>`，宿主查原操作回执。只补未完成项，反复超限就缩小分片。大批量用 sequence 或 workflow 的 `--brief` 精简回执，保留写入风险和复核项。见[分批与恢复](references/project/bounded-io.md)。

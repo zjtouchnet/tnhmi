@@ -1,10 +1,10 @@
 # TouchNet HMI 工程技能
 
-[下载 v608.1 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v608.1/hmi-skill-v608.1-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v608.1/hmi-skill-v608.1-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v608.1)
+[下载 v611 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v611/hmi-skill-v611-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v611/hmi-skill-v611-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v611)
 
-**v608.1 为全量复验版。** 技能清单版本仍为 608，ZIP 的 SHA-256 与 v608 相同，已安装 v608 的用户无需重装。首次安装请下载上方完整 ZIP，保留整个 `hmi-skill/` 文件夹。
+**v611 新增[开关与反馈选型指南](skills/hmi-skill/references/pages/control-choices.md)。** 界面切换直接使用内置开关，机械开关按机构和档位选图，指示灯默认只读。可打开 [11 页开关示例](skills/hmi-skill/assets/examples/svg-selector)和 [SVG 仪表盘示例](skills/hmi-skill/assets/examples/svg-gauge-panel)查看配置。
 
-[完整技能目录](skills/hmi-skill)包含 2,649 个文件。解压后从 `hmi-skill/SKILL.md` 开始使用。
+[完整技能目录](skills/hmi-skill)包含 2,689 个文件。解压后从 `hmi-skill/SKILL.md` 开始使用。
 
 v608 支持从设备清单、布局图和多角度照片生成[可编辑三维场景](skills/hmi-skill/references/project/scene-generation.md)，可拆分机械部件、检查管路并[回放历史动作](skills/hmi-skill/references/project/scene-replay.md)。另见[大工程批量变更与中断恢复指南](docs/batch-changes.md)。设计器与可选摄影测量工具需单独安装。
 

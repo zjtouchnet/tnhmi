@@ -24,7 +24,7 @@
 
 批量换主题前把可见控件按角色列成ID集合，例如primary同时包含“启动”和“应用”；核对本轮inspect/update确实包含全部这些ID，不能以精简查询没有返回某按钮就忽略它。修改后对照角色检查各按钮背景/边框/前景，以及开关on/off两态，不只检查冷启动截图。已有不同业务语义的颜色不盲目统一；仅按用户本轮指定的视觉角色修改。
 
-选定所需类型后，设计器连接模式用一次 `hmi_context_prepare` 取必要类型和当前页，再批量 `hmi_change_prepare/commit`；只有明确授权的外部文件模式才用page_builder一次create/update。不要逐控件读全目录，不把所有默认属性重复填进每个控件。字段和API有缺口才读相应语义专题。图库走hmi_picture限量查询；新自绘素材按[设计与入库](ai-image-authoring.md)一次入库后用picture复用，不直接创建svg控件。开关优先switch-gauge、管道只用pipe；不要用设备图片代替标准开关，不生成pipeh/pipev。
+选定所需类型后，设计器连接模式用一次 `hmi_context_prepare` 取必要类型和当前页，再批量 `hmi_change_prepare/commit`；只有明确授权的外部文件模式才用page_builder一次create/update。不要逐控件读全目录，不把所有默认属性重复填进每个控件。字段和API有缺口才读相应语义专题。图库走hmi_picture限量查询；新自绘素材按[设计与入库](ai-image-authoring.md)一次入库后用picture复用，不直接创建svg控件。切换式开关用内置 `switch-gauge`。机械开关、实体按钮按[多状态 SVG 选型](control-choices.md)匹配图组并配置原生交互与读回。管道只用pipe，不生成pipeh/pipev。
 
 设备图库的黑色线稿放在深色背景上可能几乎不可见。实际看组合页，不只看原图：必要时使用已发布的配色参数、在图片前创建浅色承托底板，或选另一个可读的登记素材；保留原短名和完整状态组，不改SVG文件或伪造参数。渲染成功、设备标题可读，都不能替代设备轮廓本身清楚可辨。
 
@@ -55,8 +55,11 @@
 | 文本 | `props.text`、`props.textStyle`；普通新增保留原生默认字号及单位，未要求不传textStyle；明确视觉设计可设 `unit:"px"`，例如size16；已有pt单位不静默改为px |
 | 按钮 | `props.text/backgroundColor/borderColor/textStyle.color`；themeType不覆盖已有显式颜色，displayName不等于显示文本 |
 | 输入 | edit的真实 `contentType/dataFormat/value/readOnly/spinEnabled/spinStep`；“数值步进”不是旋转；数值与单位分开 |
-| 数值显示 | 新增只读读数默认 `lcd`，名称和单位使用相邻 `label`，文案沿用工程语言。根据控件使用专属字段处理显示精度，存储值保留原精度 |
-| 状态开关 | switch-gauge的style/onLabel/offLabel和字面 `switch.*`；仅显示时root和props只读；操作时必须有真实写入契约 |
+| 工艺容器 | 新建优先选 `03_容器` 中液面可见的金属或剖面 SVG。图中百分比在深色底上辨识度低时，用同源文字 LCD 显示清晰读数。见[液位选型](picture-data-binding.md#容器液位选型) |
+| 仪表盘 | 优先系统图库 `00_常用/06_仪表盘` 的动态 SVG，用 `picture` 保留完整预设。核对表内单位、量程和 `value`，与精确读数共用来源。见[机组仪表盘](../../assets/examples/svg-gauge-panel/README.md) |
+| 数值显示 | 新增只读读数默认 `lcd`，设 `displayStyle:"text"`。把 `textStyle.backgroundColor`、控件背景和边框设为底板色。深色底板如 `#102438` 配 `#65DEFF` 读数、`#F2F7FF` 标题，避免银底分格、补零和深底深字。运行、报警位用状态灯配文字。名称和单位使用相邻 `label`，文案沿用工程语言。根据控件使用专属字段处理显示精度，存储值保留原精度 |
+| 只读状态 | 指示灯、信号塔、限位与门磁、急停反馈只绑定实际反馈值，默认禁用写入、点击和导航 |
+| 标准状态开关 | switch-gauge的style/onLabel/offLabel和字面 `switch.*`；仅显示时root和props只读；操作时必须有真实写入契约 |
 | 管道 | `pipe.type`等字面键、真实端点和几何；装饰直段不能声称已连接/有实际流量 |
 
 仅在用户授权视觉设计时，新增label/button可参考16px正文、20px区标题、26px页标题；这不是普通新增控件的默认值，不要把16写成缺省pt单位。给长中文、负号、小数位和单位留余量。表格/图表使用完整矩形，不能在其“空白下半部”覆盖另一控件。面板背景可与内容包含重叠，两个可操作控件不得互相遮挡。修改布局合批处理标题、数值、单位、按钮；只换配色不要顺便改地址、Lua、ID或数据。

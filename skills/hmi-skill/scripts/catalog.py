@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True  # Read-only consumer queries must not create ski
 sys.path.insert(0, str(SKILL / "scripts"))  # Packaged siblings only; also supports Python -I.
 CATALOGS = SKILL / "catalogs"
 from control_animations import discover
+import control_choices
 from response_budget import add_budget_args, render
 CONTROL_POLICY = CATALOGS / "controls/generation-policy.json"
 ACTION_CATALOG = CATALOGS / "config/interaction_actions_v2.json"
@@ -43,6 +44,14 @@ ALIASES = {
         "multiline text input": ["mult_edit"], "multi-line text input": ["mult_edit"],
         "multiline text box": ["mult_edit"], "multi-line text box": ["mult_edit"],
         "multiline input": ["mult_edit"], "multi-line input": ["mult_edit"],
+        "液位容器": ["picture"], "容器液位": ["picture"], "储罐": ["picture"],
+        "搅拌罐": ["picture"], "反应釜": ["picture"], "料斗": ["picture"],
+        "仪表盘": ["picture"], "指针表": ["picture"], "压力表": ["picture"],
+        "数值显示": ["lcd"], "数字显示": ["lcd"], "只读数值": ["lcd"],
+        "实时读数": ["lcd"], "数值控件": ["lcd"], "数字控件": ["lcd"],
+        "状态灯": ["bit_lamp"], "运行状态": ["bit_lamp"], "高温状态": ["bit_lamp"],
+        "报警状态": ["bit_lamp"], "数值输入": ["edit"], "数字输入": ["edit"],
+        "BCG数码管": ["numeric-indicator"], "BCG 数码管": ["numeric-indicator"],
         "数码管": ["lcd"], "进度条": ["progress", "prograss"], "图表": ["chart"],
         "仪表": ["gauge"], "图片": ["picture"], "管道": ["pipe"]
     },
@@ -54,6 +63,15 @@ ALIASES = {
         "存储目录": ["data_save_directory"], "保留策略": ["data_retention_days"],
         "用户": ["user"], "权限": ["permission"], "配方": ["recipe"]
     }
+}
+
+
+CONTROL_HINTS = {
+    "container": "已有原生容器保留 value/maximum 契约。新建罐体优先查 03_容器 中支持 value 的动态 SVG + picture。",
+    "picture": "罐、釜、料斗优先查 03_容器 的动态液位 SVG，见 references/pages/picture-data-binding.md。仪表盘优先系统图库 00_常用/06_仪表盘 的动态 SVG，核对量程、单位与 value 绑定。见 assets/examples/svg-gauge-panel/README.md。",
+    "lcd": '只读数值用 displayStyle:"text"，textStyle.backgroundColor 与底板同色，名称和单位用高对比 label。',
+    "numeric-indicator": "仅维护已有或用户明确要求的分格数码管。普通读数选 lcd 文字模式，布尔状态选 bit_lamp 配文字。",
+    "bit_lamp": "运行和报警位配文字说明两态，绑定反馈点。多状态枚举查 word_lamp。",
 }
 
 
@@ -116,7 +134,10 @@ def query_terms(domain, query):
         # A specific control phrase owns its characters. Do not expand the
         # nested generic "文本" in "多行文本框" to unrelated label/edit types.
         # Separate phrases (e.g. "多行文本框和按钮") still expand independently.
-        remaining = query.casefold()
+        remaining = query.strip().casefold()
+        # A bare process quantity suggests a readout, not every phrase containing it.
+        if remaining in {"压力", "温度", "流量", "液位", "转速", "负载", "压力显示", "温度显示", "流量显示"}:
+            return [query, "lcd"]
         for key, values in sorted(ALIASES[domain].items(), key=lambda item: -len(item[0])):
             if key.casefold() in remaining:
                 terms.extend(values)
@@ -322,13 +343,42 @@ def controls(args):
     index = load(CATALOGS / "controls/authoritative-index.json")["controls"]
     if args.action == "search":
         terms = query_terms("controls", args.query)
+        native = any(e["requestedType"].casefold() == args.query.casefold() for e in index)
+        choices = None if native else control_choices.select(args.query)
+        if choices:
+            selected = choices[0]
+            if selected.get("widgetType"):
+                terms = [selected["widgetType"]]
+            elif selected["role"] == "只读反馈":
+                terms = ["bit_lamp" if selected["frames"] == 2 else "word_lamp", "picture"]
+            elif selected["family"].endswith("按钮"):
+                terms = ["button"]
+            else:
+                terms = ["picture", "set_word"]
+        elif choices == []:
+            terms = []
         matches = [e for e in index
                    if e.get("requestedType", "").casefold() not in forbidden
                    and e.get("widgetType", "").casefold() not in forbidden
                    and any(contains(e, term) for term in terms)]
+        if args.query.casefold() == "switch":
+            matches.sort(key=lambda e: e["widgetType"] != "switch-gauge")
+        if choices:
+            order = {term: i for i, term in enumerate(terms)}
+            matches = sorted((e for e in matches if e["widgetType"] in order),
+                             key=lambda e: order[e["widgetType"]])
         if not args.full:
             matches = [{key: e[key] for key in ("requestedType", "widgetType", "fieldCount")}
                        for e in matches]
+            for match in matches:
+                if choices and selected.get("widgetType"):
+                    match["authoringHint"] = "使用内置 switch-gauge。控制用位读写和单次 toggle，回显只读。"
+                elif choices:
+                    match["authoringHint"] = (selected["role"] + " · " + selected["family"]
+                        + "。按 references/pages/control-choices.md 查询多状态 SVG。"
+                        + ("不绑定写入或点击。" if selected["role"] == "只读反馈" else "确认实际写入方式与读回。"))
+                elif match["widgetType"] in CONTROL_HINTS:
+                    match["authoringHint"] = CONTROL_HINTS[match["widgetType"]]
         emit({"success": bool(matches), "query": args.query, "interpretedTerms": terms,
               "count": len(matches), "results": matches[:args.limit],
               "truncated": args.limit is not None and len(matches) > args.limit})
@@ -382,7 +432,9 @@ def controls(args):
             return 0 if available else 1
         emit(result)
         return 0 if matched else 1
+    hint = CONTROL_HINTS.get(entry["widgetType"])
     emit({"success": True, "catalogEntry": entry, "defaults": defaults,
+          **({"authoringHint": hint} if hint else {}),
           "animationCapabilities": animations,
           "fields": None if args.compact else fields, "semanticCoverage": semantic,
           "fractionalValuePaths": [field["pathComponents"] for field in fields.get("fields", [])
