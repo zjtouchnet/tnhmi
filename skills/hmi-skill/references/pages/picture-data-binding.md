@@ -26,7 +26,26 @@ AI 自创动态 SVG 时按[创作与交付流程](dynamic-svg-authoring.md)自�
 
 ## 容器液位选型
 
-优先按[14 款容器选型](../../assets/ui-style/vessel-choices.json)匹配结构。仅用其中的短名查询当前系统图库，预设、量程和可用性以实际返回为准。文件模式可用 `authoring_context.py --tasks choose-or-replace-picture --picture-query 顶驱搅拌罐 夹套搅拌釜`。用户指定的图片、构型或原有绑定优先。不匹配时按具体需求继续查，不能用相似但结构不同的容器代替。
+内置 DSH 按下表匹配结构，用 `hmi_picture_query` 核对短名。
+
+| 构型 | 系统图库短名 |
+|---|---|
+| 顶驱搅拌罐 | `top_drive_mixing_tank_pipe_legs_variable_level_base.svg` |
+| 夹套搅拌釜 | `jacketed_mixing_vessel_metal.svg` |
+| 锥底发酵罐 | `cone_bottom_fermentation_tank_braced_pipe_legs_variable_level_base.svg` |
+| 循环罐撬装系统 | `inline_recirculation_tank_process_skid_variable_level_base.svg` |
+| 锥顶立式储罐 | `cone_roof_liquid_tank_full_base_side_ladder_variable_level_base.svg` |
+| 移动配料罐 | `mobile_batching_tank_curved_tube_caster_frame_variable_level_base.svg` |
+| 双层保温罐 | `11_insulated_double_metal.svg` |
+| 立式压力罐 | `22_vertical_pressure_metal.svg` |
+| 穹顶储罐 | `20_dome_roof_metal.svg` |
+| 卧式压力罐 | `03_horizontal_saddle_metal.svg` |
+| 方形料斗 | `12_square_hopper_section.svg` |
+| 螺旋混合槽 | `14_u_trough_metal.svg` |
+| 锥底料罐 | `cone_bottom_vessel_metal.svg` |
+| IBC 吨桶 | `15_ibc_section.svg` |
+
+仅用其中的短名查询当前系统图库，预设、量程和可用性以实际返回为准。文件模式可用 `authoring_context.py --tasks choose-or-replace-picture --picture-query 顶驱搅拌罐 夹套搅拌釜`。用户指定的图片、构型或原有绑定优先。不匹配时按具体需求继续查，不能用相似但结构不同的容器代替。
 
 新建罐、釜、槽、料斗时优先在系统图库 `03_容器` 下按构型找动态 SVG。先匹配设备结构和介质，再选液面清晰、附件完整的金属或剖面款。用“顶驱搅拌罐”“锥底发酵罐”等具体名称，或按实际目录 ID 浏览“工艺容器构型与支承”“封闭罐体与封头”“其他容器类型”。笼统搜“储罐”可能只返回原生容器，搜“反应釜”也可能只返回静态 PNG。此时继续查具体构型或精确短名，不直接采用首项。
 

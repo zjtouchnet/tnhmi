@@ -62,6 +62,30 @@ def run_settings_search(query: str) -> subprocess.CompletedProcess[str]:
 
 
 class CatalogOutputTests(unittest.TestCase):
+    def test_visual_examples_are_discoverable(self):
+        for query, kind, path in (
+            ("平面饼图", "pie-chart", "energy-share/pages/share.tui"),
+            ("三维饼图", "pie3d-chart", "energy-share/pages/share.tui"),
+            ("曲线", "line-chart", "process-trends-dark/pages/detail.tui"),
+            ("SVG 曲线", "picture", "process-trends-dark/pages/summary.tui"),
+            ("表盘", "picture", "svg-gauge-panel/README.md"),
+            ("切换开关", "switch-gauge", "svg-selector/pages/flat_2.tui"),
+            ("平面三档开关", "button", "svg-selector/pages/flat_3.tui"),
+            ("实体四档旋钮", "picture", "svg-selector/pages/physical_4.tui"),
+        ):
+            with self.subTest(query=query):
+                match = json.loads(run_query("controls", "search", query).stdout)["results"][0]
+                self.assertEqual(match["requestedType"], kind)
+                self.assertIn(path, match["authoringHint"])
+                self.assertTrue((SKILL / "assets/examples" / path).is_file())
+        for query in ("四位拨码开关", "指示灯"):
+            matches = json.loads(run_query("controls", "search", query).stdout)["results"]
+            self.assertTrue(matches)
+            for match in matches:
+                self.assertNotIn("svg-selector/pages/", match["authoringHint"])
+                if query == "指示灯":
+                    self.assertIn("只读反馈", match["authoringHint"])
+
     def test_readout_selection(self):
         for query, expected in (("SVG仪表盘", "picture"), ("气路压力表", "picture"),
                                 ("液位容器", "picture"), ("搅拌罐", "picture"), ("料斗", "picture"),

@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import io
@@ -46,7 +47,13 @@ ALIASES = {
         "multiline input": ["mult_edit"], "multi-line input": ["mult_edit"],
         "液位容器": ["picture"], "容器液位": ["picture"], "储罐": ["picture"],
         "搅拌罐": ["picture"], "反应釜": ["picture"], "料斗": ["picture"],
-        "仪表盘": ["picture"], "指针表": ["picture"], "压力表": ["picture"],
+        "仪表盘": ["picture"], "表盘": ["picture"], "指针表": ["picture"], "压力表": ["picture"],
+        "平面饼图": ["pie-chart"], "二维饼图": ["pie-chart"], "2D饼图": ["pie-chart"],
+        "三维饼图": ["pie3d-chart"], "立体饼图": ["pie3d-chart"], "3D饼图": ["pie3d-chart"],
+        "饼图": ["pie-chart", "pie3d-chart"], "平面和三维饼图": ["pie-chart", "pie3d-chart"],
+        "曲线": ["line-chart"], "折线图": ["line-chart"], "趋势图": ["line-chart"],
+        "历史曲线": ["historical-line-chart"], "历史趋势图": ["historical-line-chart"],
+        "SVG曲线": ["picture"], "SVG趋势图": ["picture"], "SVG折线图": ["picture"],
         "数值显示": ["lcd"], "数字显示": ["lcd"], "只读数值": ["lcd"],
         "实时读数": ["lcd"], "数值控件": ["lcd"], "数字控件": ["lcd"],
         "状态灯": ["bit_lamp"], "运行状态": ["bit_lamp"], "高温状态": ["bit_lamp"],
@@ -67,12 +74,26 @@ ALIASES = {
 
 
 CONTROL_HINTS = {
+    "chart": "图表与背景成套选，见 references/pages/chart-styles.md。",
+    "line-chart": "密集曲线优先 BCG。见 assets/examples/process-trends-dark/pages/detail.tui 和同名 Lua，浅色用 process-trends-light。",
+    "switch-gauge": "内置切换，控制只配一次 toggle，回显只读。见 assets/examples/svg-selector/pages/flat_2.tui。",
     "container": "已有原生容器保留 value/maximum 契约。新建罐体优先查 03_容器 中支持 value 的动态 SVG + picture。",
     "picture": "罐、釜、料斗优先查 03_容器 的动态液位 SVG，见 references/pages/picture-data-binding.md。仪表盘优先系统图库 00_常用/06_仪表盘 的动态 SVG，核对量程、单位与 value 绑定。见 assets/examples/svg-gauge-panel/README.md。",
     "lcd": '只读数值用 displayStyle:"text"，textStyle.backgroundColor 与底板同色，名称和单位用高对比 label。',
     "numeric-indicator": "仅维护已有或用户明确要求的分格数码管。普通读数选 lcd 文字模式，布尔状态选 bit_lamp 配文字。",
     "bit_lamp": "运行和报警位配文字说明两态，绑定反馈点。多状态枚举查 word_lamp。",
 }
+
+
+def control_hint(entry, query=""):
+    kind = entry["requestedType"]
+    if kind in ("pie-chart", "pie3d-chart"):
+        return ("平面与三维共用 assets/examples/energy-share/pages/share.tui 和同名 Lua。"
+                "图内小字无底框。目标色与内置主题有差异，先读 references/pages/chart-styles.md。")
+    if kind == "picture" and any(k in query for k in ("曲线", "趋势图", "折线图")):
+        return ("少量展示用系统图库 SVG，见 assets/examples/process-trends-dark/pages/summary.tui，"
+                "浅色用 process-trends-light。密集曲线优先 BCG。")
+    return CONTROL_HINTS.get(kind, CONTROL_HINTS.get(entry["widgetType"]))
 
 
 def load(path):
@@ -134,7 +155,8 @@ def query_terms(domain, query):
         # A specific control phrase owns its characters. Do not expand the
         # nested generic "文本" in "多行文本框" to unrelated label/edit types.
         # Separate phrases (e.g. "多行文本框和按钮") still expand independently.
-        remaining = query.strip().casefold()
+        remaining = re.sub(r"(svg|[23]d)\s+(?=[曲折趋饼])", r"\1", query.strip().casefold())
+        remaining = remaining.replace("饼状图", "饼图")
         # A bare process quantity suggests a readout, not every phrase containing it.
         if remaining in {"压力", "温度", "流量", "液位", "转速", "负载", "压力显示", "温度显示", "流量显示"}:
             return [query, "lcd"]
@@ -361,6 +383,9 @@ def controls(args):
                    if e.get("requestedType", "").casefold() not in forbidden
                    and e.get("widgetType", "").casefold() not in forbidden
                    and any(contains(e, term) for term in terms)]
+        if native or "line-chart" in terms:
+            preferred = args.query.casefold() if native else "line-chart"
+            matches.sort(key=lambda e: e["requestedType"].casefold() != preferred)
         if args.query.casefold() == "switch":
             matches.sort(key=lambda e: e["widgetType"] != "switch-gauge")
         if choices:
@@ -372,13 +397,15 @@ def controls(args):
                        for e in matches]
             for match in matches:
                 if choices and selected.get("widgetType"):
-                    match["authoringHint"] = "使用内置 switch-gauge。控制用位读写和单次 toggle，回显只读。"
+                    match["authoringHint"] = CONTROL_HINTS["switch-gauge"]
                 elif choices:
                     match["authoringHint"] = (selected["role"] + " · " + selected["family"]
                         + "。按 references/pages/control-choices.md 查询多状态 SVG。"
                         + ("不绑定写入或点击。" if selected["role"] == "只读反馈" else "确认实际写入方式与读回。"))
-                elif match["widgetType"] in CONTROL_HINTS:
-                    match["authoringHint"] = CONTROL_HINTS[match["widgetType"]]
+                    if selected.get("example"):
+                        match["authoringHint"] += " 档位示例 assets/examples/svg-selector/pages/" + selected["example"] + ".tui。"
+                elif hint := control_hint(match, args.query):
+                    match["authoringHint"] = hint
         emit({"success": bool(matches), "query": args.query, "interpretedTerms": terms,
               "count": len(matches), "results": matches[:args.limit],
               "truncated": args.limit is not None and len(matches) > args.limit})
@@ -432,7 +459,7 @@ def controls(args):
             return 0 if available else 1
         emit(result)
         return 0 if matched else 1
-    hint = CONTROL_HINTS.get(entry["widgetType"])
+    hint = control_hint(entry)
     emit({"success": True, "catalogEntry": entry, "defaults": defaults,
           **({"authoringHint": hint} if hint else {}),
           "animationCapabilities": animations,

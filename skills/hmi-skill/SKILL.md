@@ -5,9 +5,19 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 
 # TN HMI 工程技能
 
+**文件模式复用示例**。先在技能目录运行 `python scripts/example_brief.py svg-selector physical_4 --id selector` 或 `python scripts/example_brief.py energy-share share --type pie-chart pie3d-chart`。参数为示例目录名和页名，按需用 `--offset` 续取 nextOffset。只把摘要送入对话，在本地按 widgetId 复制原控件全量属性、图组，重新绑定点位和事件。多页先保存骨架和导航，再逐页补逻辑。避免打印整页、长数组或 Base64。
+
+**跨页检查**。原生按钮的跳页属性是 `props["target.type"]="page"`、`props["target.ref"]=目标页ID`、`props["target.openMode"]="replace"`（替换打开时）。复用时覆盖原有扁平键，不能另加嵌套的 `props.target`。只改确认用于跳页的按钮，不要把其他控件的空引用补成当前页。逐个核对真实目标，文件模式运行 `python scripts/hmi.py audit <工程目录>` 排查断链。构建成功后还要测切页返回、读数保持、操作后点位与图形一致。页面整体移动时同步检查 Lua 内的绝对坐标。复用仪表时同时核对 SVG 的 tn-text、单位与绑定。按[值与异常](references/logic/lua-values-and-errors.md)解析 BOOL 回读，区分零档与停机，手动和自动模式均需实测启停并独立核对反馈。
+
+**内置 DSH 查选型和示例**。先用 `hmi_tool_scope` 选 `assets`（已有工具则跳过），用 `hmi_skill_read` 读文档，例如 `{"files":[{"uri":"hmi-skill://references/pages/control-choices.md"}]}`。同样可读 `assets/examples/` 下的 README、.tui 和 .lua。纯选型无需读当前工程。不要把技能路径传给 `hmi_source`，也不要请求 PNG、脚本目录或 `assets/ui-style/` 索引。按说明中的短名用 `hmi_picture_query` 确认图库。
+
 **开关与反馈分开选**。切换式开关直接用内置 `switch-gauge`，不搜图片。实体按钮、机械选择器与拨码优先查[多状态 SVG 选型](references/pages/control-choices.md)。先分控制与只读反馈，再按结构、平面或实体、档位或独立位数选。指示灯、信号塔、限位和急停反馈默认只读，不绑定控制动作。见[分档工程](assets/examples/svg-selector/README.md)。
 
-**新建显示控件**。仪表盘优先系统图库 `00_常用/06_仪表盘` 的动态 SVG，用 `picture` 绑定真实读数，先核对单位和量程。见[可运行的三表示例](assets/examples/svg-gauge-panel/README.md)。新建罐、釜、料斗优先系统图库 `03_容器` 中支持 `value` 的金属或剖面 SVG，按[14 款优先构型](assets/ui-style/vessel-choices.json)向当前库查短名，按[液位选型](references/pages/picture-data-binding.md#容器液位选型)核实图形变化。普通读数用 `lcd` 的 `displayStyle:"text"`，底色随面板，标题与单位清晰可读。运行、报警位用 `bit_lamp` 配状态文字，输入用 `edit`。保留用户明确指定的控件和已有样式。
+**图表与背景成套选**。密集趋势优先 BCG，少量概览可用图库 SVG。平面和三维饼图都用 BCG，默认在扇区内用无底框小字标注名称与数值。查[图表配色](references/pages/chart-styles.md)和[同页饼图示例](assets/examples/energy-share/README.md)。仅生成用户所需图种，示例的内置主题不作为目标色。
+
+**新建显示控件**。仪表盘优先系统图库 `00_常用/06_仪表盘` 的动态 SVG，用 `picture` 绑定真实读数，先核对单位和量程。见[可运行的三表示例](assets/examples/svg-gauge-panel/README.md)。新建罐、釜、料斗优先系统图库 `03_容器` 中支持 `value` 的金属或剖面 SVG，按[14 款优先构型与液位选型](references/pages/picture-data-binding.md#容器液位选型)查短名并核实图形变化。普通读数用 `lcd` 的 `displayStyle:"text"`，底色随面板，标题与单位清晰可读。运行、报警位用 `bit_lamp` 配状态文字，输入用 `edit`。保留用户明确指定的控件和已有样式。
+
+**内置 DSH 实作**。授权生成多页工程时，先确认工程可写并保存第一批页面或本地点，按当前页逐步补齐。选型先读短说明，避免连续翻读多个完整 .tui（含大量默认属性和样本）。BCG、SVG 曲线、饼图的精简字段见[图表配色](references/pages/chart-styles.md)。需要逻辑时只读对应 .lua。续读仅传返回的 cursor，不混传 files，不编造哈希。若宿主明确判为只读，停止写入，说明原因并请用户用肯定句明确要求“创建并保存工程”；不重复尝试写入。
 
 先定向查缺项，再做最小差量。只读当前任务对应的章节，复用同版本结果。查多种控件优先 `python scripts/authoring_context.py --tasks add-control --controls switch-gauge thermo edit`，只补查要写的属性。结果有 `paged:true` 时按需用原参数加 `--cursor <nextCursor>` 续读，不能把一页当全量。
 

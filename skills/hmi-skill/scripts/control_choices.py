@@ -56,6 +56,22 @@ NATIVE_SWITCH = dict(id="switch-gauge", widgetType="switch-gauge", family="界�
 def select(query):
     """None means outside the guide. An empty list means no compatible choice."""
     text = re.sub(r"[\s-]+", "", query.casefold())
+    rows = _select(text.replace("多状态svg", "").replace("svg", "") if not text.endswith(".svg") else text)
+    if not rows:
+        return rows
+    # Page IDs illustrate a position count, never the bit combinations of a DIP switch.
+    result = []
+    for row in rows:
+        if row.get("positions") and row.get("style") and not row.get("example"):
+            prefix = "physical" if row["style"] == "实体" else "flat"
+            page = f"{prefix}_{row['positions']}"
+            if (ROOT.parent / "examples/svg-selector/pages" / (page + ".tui")).is_file():
+                row = dict(row, example=page)
+        result.append(row)
+    return result
+
+
+def _select(text):
     style = next((prefix for prefix in STYLES if text.startswith(prefix)), "")
     text = text[len(style):].removeprefix("风格") if style else text
     exact = [r for r in catalog() if text in (r["id"].casefold(), r["name"].casefold())]
@@ -81,6 +97,8 @@ def select(query):
                         and (not style or r["style"] == STYLES[style])]
     if family == "拨码":
         kinds = ("滑动拨码", "琴键拨码")
+    elif family == "按钮" and style:
+        kinds = ("瞬时按钮", "启动按钮", "停止按钮", "点动按钮", "复位按钮")
     elif family in ("开关", "选择开关", "选择器") and (match or style):
         kinds = ("旋钮", "机械滑动开关", "翘板开关", "拨动开关", "编码器")
     elif not any(r["family"] == family for r in catalog()):

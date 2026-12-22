@@ -6,6 +6,8 @@
 
 | 示例 | 学习内容 | 入口 |
 |---|---|---|
+| BCG 平面、三维饼图 | 一页两图，共用班次、总量和图例 | [分项用电](../../assets/examples/energy-share/README.md) |
+| BCG 双曲线与 SVG 概览 | 三档采样窗口、供回水温度和图库摘要 | [深色](../../assets/examples/process-trends-dark/README.md) · [浅色](../../assets/examples/process-trends-light/README.md) |
 | 分档开关 | 平面与实体两种外观，11 页独立档位选择、Local HMI 和 LCD 回读 | [svg-selector](../../assets/examples/svg-selector/README.md) |
 | SVG 仪表盘 | 系统图库中的气路压力指针、负载弧线和转速环，各与文字 LCD 共用本地点位 | [svg-gauge-panel](../../assets/examples/svg-gauge-panel/README.md) |
 | 界面操作台 | 深色视觉角色、标准只读开关与pipe、真实启动/停止/应用/重置Lua；外部免费模型生成和增量修改 | [ui-authoring-workbench](../../assets/examples/ui-authoring-workbench/README.md) |

@@ -1,0 +1,1 @@
+-- Display-only gallery series use the authored sample rows.

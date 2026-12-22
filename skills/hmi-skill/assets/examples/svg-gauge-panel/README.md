@@ -1,6 +1,6 @@
 # 低压供气机组 · SVG 仪表盘
 
-用正式设计器打开 [project.tnp](project.tnp)，运行后观察三块表和对应的文字 LCD。[首页预览](preview.png) 为设计器静态初值。所有读数均为教学数据，无需外部设备。
+用正式设计器打开 [project.tnp](project.tnp)，进入 [pages/overview.tui](pages/overview.tui)，运行后观察三块表和对应的文字 LCD。[首页预览](preview.png) 为设计器静态初值。所有读数均为教学数据，无需外部设备。
 
 | 仪表 | 系统图库短名 | Local HMI | 图面量程 |
 |---|---|---|---|
