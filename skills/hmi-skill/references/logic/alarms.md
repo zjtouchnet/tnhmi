@@ -1,5 +1,16 @@
 # 报警与工程事件
 
+## 在现场画面标出异常设备
+
+现场屏就地提示用 [fieldalarm 页面](../../assets/examples/control-pages/pages/fieldalarm.tui)、[配套 Lua](../../assets/examples/control-pages/pages/fieldalarm.lua) 和 [事件规则片段](../../assets/examples/control-pages/fieldalarm.events.json)。原生事件列表仍用 alarms。先核对目标运行端支持现场报警条。
+
+1. 一页只放一个 `event_view`。通用设置勾选现场报警条，文件为 `props.eventViewScene=true`。示例宽 1280 高 66。按未确认优先、同状态高级别优先显示活动记录，同优先级轮播。中心按钮数字按活动记录计，含已确认而未恢复的记录。仍需确认时保留 `eventViewConfirmBeforeAcknowledge=true`。原有工程全局通知策略保持不变，示例为避免重复横幅关闭了全局展示。
+2. 设备的「其他 → 现场报警关联」填子类型 ID，例如 `props.alarmLinkCodes="P01_TRIP,P01_OVERHEAT"`。同一子类型对应多台设备时写 `子类型ID@对象ID`，对象 ID 从运行记录核对。没有唯一对应关系时先分配不同子类型。可选 `alarmLinkSide` 为 top/right/bottom/left，留空自动避让。多种故障宜省略 `alarmLinkText` 让事件名随记录变化。预留标签空间，放不下时保留轮廓。
+3. 按目标工程分配事件、子类型、编号、点位和存储配置。片段供合并参考，禁止整体覆盖既有 events。示例设备 0 的 1002/LW2 为跳闸，1003/LW4 为通信无效反馈，1009/LW16 为液位。后缀 `_COMM_LOSS` 用于自定义失联事件。失联读数由页面脚本置为未知，不能显示旧数或零。低液位限值 20% 仅为示例，同时核对标线、联锁、事件比较值。
+4. 只在独立本地点演练。移植时移除 inject、recover 与样本写入，启动只发授权请求，管路动画看反馈。消音不改记录，确认只处理当前一条，过载必须保持红色直至解除。未确认先恢复时当页灰标短暂保留约 8 秒，历史取自事件库。联锁由控制系统执行，界面禁用仅辅助提示。
+
+## 配置工程事件
+
 存储在 `.tnp.events`，结构为 `schemaVersion:1`、`customEventTypes:[]`、`customSubEventTypes:[]`、`events:[]`、`settings:{}`。不要把它写到控件的 Interaction V2。
 
 文件模式直接编辑工程入口，修改已有规则时按 `eventId` 找到原记录，保留无关属性。点位源要同时核实设备、点位 ID 和[原生读写方向](../devices/device-point-binding-workflow.md#先分清反馈与命令)。按实际测量值的单位填写比较阈值，`monitorDelayMs` 采用毫秒。可用随包的 `python scripts/hmi.py check <工程目录>` 校验规则、点位和通知地址。此检查不会连接设备、写通知或确认真实告警。

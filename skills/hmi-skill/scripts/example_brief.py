@@ -11,9 +11,22 @@ def describe(widget):
     props = widget["props"]
     result = dict(id=widget["widgetId"], type=widget["widgetType"],
                   rect=[widget[k] for k in ("x", "y", "width", "height")])
-    for field in ("bcg.commandKey", "themeStyle", "displayStyle", "imageSource"):
+    for field in ("bcg.commandKey", "themeStyle", "displayStyle", "imageSource",
+                  "eventViewScene", "alarmLinkCodes", "alarmLinkText", "alarmLinkSide"):
         if props.get(field):
             result[field] = props[field]
+    if widget["widgetType"] == "event_view":
+        for field in ("eventViewMaxRows", "eventViewShowCommandBar", "eventViewShowObject",
+                      "eventViewAllowAcknowledge", "eventViewConfirmBeforeAcknowledge"):
+            if field in props:
+                result[field] = props[field]
+        if props.get("eventViewScene"):
+            result["nativeActions"] = "内置消音、翻页和报警中心。允许确认时可确认当前一条，无需 Lua。"
+    if widget["widgetType"] == "pipe":
+        for field in ("pipe.type", "pipe.rotation.orientation", "pipe.flow_direction",
+                      "pipe.endpoint_flow_directions", "pipe.enable_flow", "pipe.connections"):
+            if field in props:
+                result[field] = props[field]
     if props.get("target.type") == "page":
         for field in ("target.type", "target.ref", "target.openMode"):
             result[field] = props.get(field)
@@ -40,7 +53,10 @@ def describe(widget):
 
 
 def select(example, page, kinds=(), ids=(), offset=0):
-    path = EXAMPLES / example / "pages" / (page + ".tui")
+    directory = EXAMPLES / example
+    if example == "input-selection-workbench":
+        directory = directory / "project"
+    path = directory / "pages" / (page + ".tui")
     if (not example or not page or any(c in example + page for c in "/\\:")
             or not path.resolve().is_relative_to(EXAMPLES.resolve()) or not path.is_file()):
         raise ValueError("Expected a packaged example and a page ID without extension")
@@ -49,7 +65,10 @@ def select(example, page, kinds=(), ids=(), offset=0):
                and (not kinds or w["widgetType"] in kinds or w["props"].get("bcg.commandKey") in kinds)]
     if offset < 0 or offset > len(matched):
         raise ValueError("Invalid offset")
+    # The summary is not the native .tui schema. Tell generators where to look
+    # without duplicating the entire widget in the model input.
     result = dict(source=path.relative_to(EXAMPLES).as_posix(), total=len(matched),
+                  sourceKeys={"id": "widgetId", "type": "widgetType", "properties": "props"},
                   size=[doc["pageWidth"], doc["pageHeight"]], widgets=[])
     for widget in matched[offset:offset+12]:
         item = describe(widget)

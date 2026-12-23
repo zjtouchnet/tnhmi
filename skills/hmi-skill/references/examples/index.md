@@ -1,15 +1,23 @@
-# AI 学习与模仿：完整工程示例
+# 按控件查页面用法
 
-先选与你的需求相近的工程，阅读其 README，再同时查看 `.tnp`、设备 JSON、`.tui` 和 `.lua`。不要只复制截图或一个控件props。以下工程全是原生源文件，不要求先运行设计器才能生成/修改。
+先按[控件名称、用途和控件 ID](../pages/control-uses.md)找目标。目录中的“字段”表示需要按当前资源配置，不能当成可运行的页面。
 
-完整工程示例均位于本技能库的 `assets/examples/` 下，各自包含原生工程、README、预览和 `verification-summary.json`；另有同目录增量修改案例、批量选图输入。相关文档与图库目录也随技能库携带；不引用技能库外的示例、输出目录或开发机路径。复制整个技能库即可阅读和改造；实际原生验证/渲染才需要设计器或运行器。
+默认在用户当前工程内工作。把页面需求拆成控件，逐项查[适用条件](../pages/visual-selection.md)和[页面与控件 ID](../../assets/examples/control-pages/README.md)。可以组合不同页的用法，保留目标工程已有样式、点位和手工修改。只取所需属性、绑定和必要函数，不导入示例工程、点表、测试按钮和初始化写入。
 
-| 示例 | 学习内容 | 入口 |
+例如给现有机台页加产量对比和报警记录。查 `python scripts/catalog.py controls search "机台产量对比"`，按返回的 exampleRef 取 `python scripts/example_brief.py control-pages output --id grouped`。再单独查 `control-pages alarms --id alarmsList`。前者使用现有计划和实绩，后者核对该工程的事件源与确认权限。无需新建页面或工程。
+
+| 需求 | 取用范围 | 入口 |
 |---|---|---|
+| 统计、设备联动、生产记录、质量 | 15 个独立页面，按控件 ID 查相应图形与脚本 | [单页控件目录](../../assets/examples/control-pages/README.md) |
 | BCG 平面、三维饼图 | 一页两图，共用班次、总量和图例 | [分项用电](../../assets/examples/energy-share/README.md) |
 | BCG 双曲线与 SVG 概览 | 三档采样窗口、供回水温度和图库摘要 | [深色](../../assets/examples/process-trends-dark/README.md) · [浅色](../../assets/examples/process-trends-light/README.md) |
 | 分档开关 | 平面与实体两种外观，11 页独立档位选择、Local HMI 和 LCD 回读 | [svg-selector](../../assets/examples/svg-selector/README.md) |
 | SVG 仪表盘 | 系统图库中的气路压力指针、负载弧线和转速环，各与文字 LCD 共用本地点位 | [svg-gauge-panel](../../assets/examples/svg-gauge-panel/README.md) |
+
+## 仅在需要工程级配置时查阅
+
+| 示例 | 学习内容 | 入口 |
+|---|---|---|
 | 界面操作台 | 深色视觉角色、标准只读开关与pipe、真实启动/停止/应用/重置Lua；外部免费模型生成和增量修改 | [ui-authoring-workbench](../../assets/examples/ui-authoring-workbench/README.md) |
 | 本地压力监控 | 本地点位、压力仿真、LCD绑定、本地运行/停止动作、报警与历史字段关联 | [local-monitoring](../../assets/examples/local-monitoring/README.md) |
 | 图库状态与液位 | 真实图库检索、同资源5种状态、连续液位20/55/85%、保持完整preset | [gallery-state-comparison](../../assets/examples/gallery-state-comparison/README.md) |
@@ -23,9 +31,9 @@
 
 另外，[控件测试生成器](../../scripts/maintainer/generate_control_fixture.py) 适合查看当前102个允许新建的类型/命令默认结构（禁用pipeh/pipev），不适合直接当完整业务教学工程：它禁用了交互和读写。属性小例子/正误对照见 [属性语义](../pages/property-semantics.md)；脚本函数使用细节见 [Lua说明](../logic/lua-host-api.md)。
 
-## 推荐模仿步骤
+## 仅在用户明确要求以完整示例新建工程时
 
-1. 把示例复制到新目录；不要覆盖技能包里的基准样例。
+1. 把含 project.tnp 的完整示例复制到新目录；不要覆盖技能包里的基准样例。
 2. 写清实际需求：输入是什么、如何处理、哪个控件显示、什么条件触发动作/报警、是否持久记录。
 3. 改清单标题、页面布局、控件ID和点位配置时同步所有引用。控件名不是采集点ID，状态编号不是业务名称。
 4. 第一轮保留本地仿真和本地输出，确认逻辑关系；接真实PLC时才按驱动/型号/地址段替换。不能只替换IP并沿用错误地址语法。

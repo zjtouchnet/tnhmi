@@ -16,6 +16,12 @@ def field_map(data):
 
 
 class NativeDefaultTypesTest(unittest.TestCase):
+    def test_pipe_scale_is_fractional_but_direction_is_integral(self):
+        fields = field_map({"requestedType": "pipe", "defaultProperties": {
+            "pipe.flow_particle_size_scale": 1, "pipe.flow_direction": 1}})
+        self.assertEqual(fields["props", "pipe.flow_particle_size_scale"]["type"], "number")
+        self.assertEqual(fields["props", "pipe.flow_direction"]["type"], "integer")
+
     def test_native_type_beats_json_integer_lexeme_and_preserves_strings(self):
         data = {
             "requestedType": "sample",

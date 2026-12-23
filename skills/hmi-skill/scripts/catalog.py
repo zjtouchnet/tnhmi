@@ -19,6 +19,7 @@ sys.path.insert(0, str(SKILL / "scripts"))  # Packaged siblings only; also suppo
 CATALOGS = SKILL / "catalogs"
 from control_animations import discover
 import control_choices
+import visual_examples
 from response_budget import add_budget_args, render
 CONTROL_POLICY = CATALOGS / "controls/generation-policy.json"
 ACTION_CATALOG = CATALOGS / "config/interaction_actions_v2.json"
@@ -51,6 +52,8 @@ ALIASES = {
         "平面饼图": ["pie-chart"], "二维饼图": ["pie-chart"], "2D饼图": ["pie-chart"],
         "三维饼图": ["pie3d-chart"], "立体饼图": ["pie3d-chart"], "3D饼图": ["pie3d-chart"],
         "饼图": ["pie-chart", "pie3d-chart"], "平面和三维饼图": ["pie-chart", "pie3d-chart"],
+        "三维环形图": ["doughnut3d-chart"], "三维面积图": ["area3d-chart"],
+        "三维漏斗图": ["funnel3d-chart"], "三维条形图": ["bar3d-chart"],
         "曲线": ["line-chart"], "折线图": ["line-chart"], "趋势图": ["line-chart"],
         "历史曲线": ["historical-line-chart"], "历史趋势图": ["historical-line-chart"],
         "SVG曲线": ["picture"], "SVG趋势图": ["picture"], "SVG折线图": ["picture"],
@@ -74,7 +77,8 @@ ALIASES = {
 
 
 CONTROL_HINTS = {
-    "chart": "图表与背景成套选，见 references/pages/chart-styles.md。",
+    "chart": "先按数据用途查 references/pages/visual-selection.md，再查 references/pages/chart-styles.md。",
+    "pipe": "接缝看 assets/examples/pipe-network-static/pages/home.tui；启停看 assets/examples/control-pages/pages/water.tui 和同名 Lua。",
     "line-chart": "密集曲线优先 BCG。见 assets/examples/process-trends-dark/pages/detail.tui 和同名 Lua，浅色用 process-trends-light。",
     "switch-gauge": "内置切换，控制只配一次 toggle，回显只读。见 assets/examples/svg-selector/pages/flat_2.tui。",
     "container": "已有原生容器保留 value/maximum 契约。新建罐体优先查 03_容器 中支持 value 的动态 SVG + picture。",
@@ -93,7 +97,14 @@ def control_hint(entry, query=""):
     if kind == "picture" and any(k in query for k in ("曲线", "趋势图", "折线图")):
         return ("少量展示用系统图库 SVG，见 assets/examples/process-trends-dark/pages/summary.tui，"
                 "浅色用 process-trends-light。密集曲线优先 BCG。")
-    return CONTROL_HINTS.get(kind, CONTROL_HINTS.get(entry["widgetType"]))
+    if kind not in ("picture", "pipe"):
+        # Keep the generic hint and exampleRef on the same default page.
+        default_ref = visual_examples.usage_index()[0].get(kind, ("", ""))[0]
+        for route in visual_examples.ROUTES:
+            if route[0] == kind and route[1] == default_ref:
+                return visual_examples.hint(route)
+    return (CONTROL_HINTS.get(kind) or visual_examples.usage_index()[0].get(kind, ("", ""))[1]
+            or CONTROL_HINTS.get(entry["widgetType"]))
 
 
 def load(path):
@@ -366,7 +377,8 @@ def controls(args):
     if args.action == "search":
         terms = query_terms("controls", args.query)
         native = any(e["requestedType"].casefold() == args.query.casefold() for e in index)
-        choices = None if native else control_choices.select(args.query)
+        named = visual_examples.named_type(requested)
+        choices = None if native or named == "slider" else control_choices.select(args.query)
         if choices:
             selected = choices[0]
             if selected.get("widgetType"):
@@ -379,12 +391,25 @@ def controls(args):
                 terms = ["picture", "set_word"]
         elif choices == []:
             terms = []
+        if named and not native and choices is None and requested not in ALIASES["controls"]:
+            terms = [named]
         matches = [e for e in index
                    if e.get("requestedType", "").casefold() not in forbidden
                    and e.get("widgetType", "").casefold() not in forbidden
                    and any(contains(e, term) for term in terms)]
-        if native or "line-chart" in terms:
-            preferred = args.query.casefold() if native else "line-chart"
+        example = visual_examples.find(args.query) if not native and choices is None else None
+        if example and named and named in terms and named != example[0]:
+            # A named variant (e.g. vertical or ring progress) wins over a
+            # shorter generic keyword like "progress".
+            example = None
+        if example:
+            preferred = example[0]
+            matches = ([e for e in index if e["requestedType"] == preferred]
+                       + [e for e in matches if e["requestedType"] != preferred])
+            if preferred not in terms:
+                terms.append(preferred)
+        elif native or "line-chart" in terms or named in terms:
+            preferred = args.query.casefold() if native else (named if named in terms else "line-chart")
             matches.sort(key=lambda e: e["requestedType"].casefold() != preferred)
         if args.query.casefold() == "switch":
             matches.sort(key=lambda e: e["widgetType"] != "switch-gauge")
@@ -402,10 +427,20 @@ def controls(args):
                     match["authoringHint"] = (selected["role"] + " · " + selected["family"]
                         + "。按 references/pages/control-choices.md 查询多状态 SVG。"
                         + ("不绑定写入或点击。" if selected["role"] == "只读反馈" else "确认实际写入方式与读回。"))
+                    if selected["family"] == "消音按钮":
+                        match["authoringHint"] += " 现场报警条已自带消音，查「报警横幅」的 fieldalarm / banner。"
                     if selected.get("example"):
                         match["authoringHint"] += " 档位示例 assets/examples/svg-selector/pages/" + selected["example"] + ".tui。"
+                elif example and match["requestedType"] == example[0]:
+                    match["authoringHint"] = visual_examples.hint(example)
                 elif hint := control_hint(match, args.query):
                     match["authoringHint"] = hint
+                # Only attach a validated page to the primary choice. Specific gallery
+                # selectors and SVG trends have their own examples, not a generic picture.
+                kind = match["requestedType"]
+                if match is matches[0]:
+                    match.update(visual_examples.search_reference(
+                        kind, requested, example, selected if choices else None))
         emit({"success": bool(matches), "query": args.query, "interpretedTerms": terms,
               "count": len(matches), "results": matches[:args.limit],
               "truncated": args.limit is not None and len(matches) > args.limit})
@@ -461,6 +496,7 @@ def controls(args):
         return 0 if matched else 1
     hint = control_hint(entry)
     emit({"success": True, "catalogEntry": entry, "defaults": defaults,
+          **visual_examples.reference(entry["requestedType"]),
           **({"authoringHint": hint} if hint else {}),
           "animationCapabilities": animations,
           "fields": None if args.compact else fields, "semanticCoverage": semantic,

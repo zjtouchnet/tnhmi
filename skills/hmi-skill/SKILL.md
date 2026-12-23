@@ -5,6 +5,12 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 
 # TN HMI 工程技能
 
+**组合现有页面**。先从[控件用途目录](references/pages/control-uses.md)按需取例。复用前从当前工程点表列出“用途 → 点名 → 实际读地址”，写完反查保存的每个 readDevice 和 Lua 地址。负载、启停请求、运行反馈要分别核对。仅新增页面时移除例页导航与高亮，核对 target.ref 为空。运行时用命令与反馈不同、各读数不相同的两组数据验收，检查遮挡、单位与无样本提示。在 DSH 的 PowerShell 中直接执行 Python，遇到管道访问失败改用 --limit、--id 缩小输出，避免重试重定向。
+
+**现场报警**。先查 `controls search "现场报警"`。现场报警条自带消音、翻页、确认和报警中心，查命中示例的事件片段及设备关联即可，不用遍历 Lua API、图库或所有工程页。列表另查“报警列表”。组合需求分控件短语查询。
+
+**按控件查例**。在用户当前工程内按需组合[独立页面中的控件](assets/examples/control-pages/README.md)，不为查例另建工程，不复制示例点表、初始化写入和测试操作。用户说的是任务时先看[按数据和操作选图](references/pages/visual-selection.md)，文件模式可运行 `python scripts/catalog.py controls search "水泵能耗排名"`。命中 exampleRef 时按 example、page、id 读取单个控件，例如 `python scripts/example_brief.py control-pages quality --id rank`。每页突出主控件，默认仅移植所需图、读写及必要操作，不复制整屏导航、汇总或装饰。设计稿只作参考，最终用运行截图核对。
+
 **文件模式复用示例**。先在技能目录运行 `python scripts/example_brief.py svg-selector physical_4 --id selector` 或 `python scripts/example_brief.py energy-share share --type pie-chart pie3d-chart`。参数为示例目录名和页名，按需用 `--offset` 续取 nextOffset。只把摘要送入对话，在本地按 widgetId 复制原控件全量属性、图组，重新绑定点位和事件。多页先保存骨架和导航，再逐页补逻辑。避免打印整页、长数组或 Base64。
 
 **跨页检查**。原生按钮的跳页属性是 `props["target.type"]="page"`、`props["target.ref"]=目标页ID`、`props["target.openMode"]="replace"`（替换打开时）。复用时覆盖原有扁平键，不能另加嵌套的 `props.target`。只改确认用于跳页的按钮，不要把其他控件的空引用补成当前页。逐个核对真实目标，文件模式运行 `python scripts/hmi.py audit <工程目录>` 排查断链。构建成功后还要测切页返回、读数保持、操作后点位与图形一致。页面整体移动时同步检查 Lua 内的绝对坐标。复用仪表时同时核对 SVG 的 tn-text、单位与绑定。按[值与异常](references/logic/lua-values-and-errors.md)解析 BOOL 回读，区分零档与停机，手动和自动模式均需实测启停并独立核对反馈。

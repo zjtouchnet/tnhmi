@@ -1,12 +1,14 @@
 # TouchNet HMI 工程技能
 
-**主分支为 v612。** 新增 [深色趋势](skills/hmi-skill/assets/examples/process-trends-dark)、[浅色趋势](skills/hmi-skill/assets/examples/process-trends-light)和[同页平面与三维饼图](skills/hmi-skill/assets/examples/energy-share)。参阅[图表样式与数据更新](skills/hmi-skill/references/pages/chart-styles.md)。在技能目录运行 `python scripts/example_brief.py energy-share share --type pie-chart pie3d-chart` 可按控件提取配置摘要。
+**当前版本 v617**。新增 [17 个独立控件参考页](skills/hmi-skill/assets/examples/control-pages)，可按[用途](skills/hmi-skill/references/pages/control-uses.md)选择趋势图、生产统计、循环泵管路和现场报警等示例。在技能目录运行 `python scripts/catalog.py controls search "现场报警"`，再用 `python scripts/example_brief.py control-pages fieldalarm --id banner` 查看报警条配置。现场报警联动需使用支持该功能的 TN HMI 设计器和运行端。
 
-[下载已发布的 v611 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v611/hmi-skill-v611-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v611/hmi-skill-v611-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v611)
+**v612** 新增 [深色趋势](skills/hmi-skill/assets/examples/process-trends-dark)、[浅色趋势](skills/hmi-skill/assets/examples/process-trends-light)和[同页平面与三维饼图](skills/hmi-skill/assets/examples/energy-share)。参阅[图表样式与数据更新](skills/hmi-skill/references/pages/chart-styles.md)。在技能目录运行 `python scripts/example_brief.py energy-share share --type pie-chart pie3d-chart` 可按控件提取配置摘要。
+
+[下载 v617 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v617/hmi-skill-v617-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v617/hmi-skill-v617-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v617)
 
 **v611 新增[开关与反馈选型指南](skills/hmi-skill/references/pages/control-choices.md)。** 界面切换直接使用内置开关，机械开关按机构和档位选图，指示灯默认只读。可打开 [11 页开关示例](skills/hmi-skill/assets/examples/svg-selector)和 [SVG 仪表盘示例](skills/hmi-skill/assets/examples/svg-gauge-panel)查看配置。
 
-[完整技能目录](skills/hmi-skill)包含 2,718 个文件。使用 v612 请下载主分支，保留完整的 `skills/hmi-skill` 目录。解压后从 `hmi-skill/SKILL.md` 开始使用。
+[完整技能目录](skills/hmi-skill)包含 2,774 个文件。解压后保留整个 `hmi-skill` 目录，从 `hmi-skill/SKILL.md` 开始使用。
 
 v608 支持从设备清单、布局图和多角度照片生成[可编辑三维场景](skills/hmi-skill/references/project/scene-generation.md)，可拆分机械部件、检查管路并[回放历史动作](skills/hmi-skill/references/project/scene-replay.md)。另见[大工程批量变更与中断恢复指南](docs/batch-changes.md)。设计器与可选摄影测量工具需单独安装。
 

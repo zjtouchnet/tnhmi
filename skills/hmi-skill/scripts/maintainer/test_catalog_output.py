@@ -62,6 +62,141 @@ def run_settings_search(query: str) -> subprocess.CompletedProcess[str]:
 
 
 class CatalogOutputTests(unittest.TestCase):
+    def test_graphics_by_business_question(self):
+        for query, kind, page in (
+            ("机台产量对比", "column-chart", "output"),
+            ("计划和实际", "column-chart", "output"),
+            ("三维柱状图", "column3d-chart", "output"),
+            ("各机台合格返工报废", "column-chart", "quality"),
+            ("水泵能耗排名", "bar-chart", "quality"),
+            ("负荷变化", "area-chart", "power"),
+            ("设备状态时长占比", "doughnut-chart", "power"),
+            ("泵阀联动", "pipe", "water"),
+            ("循环泵管道", "pipe", "pumpwatch"),
+            ("卧式循环泵", "picture", "pumpwatch"),
+            ("循环水泵", "picture", "pumpwatch"),
+            ("循环泵负载 水平进度条", "pro_h", "indicators"),
+            ("球阀", "picture", "water"),
+            ("输送带", "picture", "drive"),
+            ("设备一天内何时停过", "state_timeline", "states"),
+            ("故障经过", "event_timeline", "states"),
+            ("工序排程", "gant", "schedule"),
+            ("工单完成率", "prograss", "schedule"),
+            ("确认报警", "event_view", "alarms"),
+            ("event_view", "event_view", "alarms"),
+            ("现场报警", "event_view", "fieldalarm"),
+            ("报警横幅", "event_view", "fieldalarm"),
+            ("报警消音", "event_view", "fieldalarm"),
+            ("现场屏上的各类报警信息", "event_view", "fieldalarm"),
+            ("报警显示在设备上", "event_view", "fieldalarm"),
+            ("补水箱液位低报警", "event_view", "fieldalarm"),
+            ("报警历史记录", "event_view", "alarms"),
+            ("泵故障高亮", "event_view", "fieldalarm"),
+            ("尺寸分布", "histogram-chart", "distribution"),
+            ("哪台机台波动更大", "boxplot-chart", "distribution"),
+            ("工序损耗", "funnel-chart", "yieldview"),
+            ("功率效率和产量", "bubble-chart", "yieldview"),
+            ("回看最近的压力", "historical-line-chart", "history"),
+        ):
+            with self.subTest(query=query):
+                hit = json.loads(run_query("controls", "search", query).stdout)["results"][0]
+                self.assertEqual(hit["requestedType"], kind)
+                self.assertIn("/pages/" + page + ".tui", hit["authoringHint"])
+                ref = hit["exampleRef"]
+                self.assertEqual(ref["example"], "control-pages")
+                self.assertEqual(ref["page"], page)
+                self.assertIn(ref["id"], hit["authoringHint"])
+
+    def test_control_pages_are_independent(self):
+        root = SKILL / "assets/examples/control-pages"
+        self.assertFalse(list(root.rglob("*.tnp")))
+        self.assertFalse((root / "device").exists())
+        pages = list((root / "pages").glob("*.tui"))
+        self.assertTrue({"feedback", "indicators", "steps", "handover", "water", "drive",
+                         "output", "quality", "power", "states", "schedule", "alarms",
+                         "distribution", "yieldview", "history"} <= {page.stem for page in pages})
+        for page in pages:
+            self.assertTrue(page.with_suffix(".lua").is_file())
+            for widget in json.loads(page.read_bytes())["widgets"]:
+                props = widget["props"]
+                self.assertFalse(props.get("target.type") == "page" and props.get("target.ref"), page)
+
+    def test_field_alarm_links_are_resolvable(self):
+        root = SKILL / "assets/examples/control-pages"
+        page = json.loads((root / "pages/fieldalarm.tui").read_bytes())
+        rules = json.loads((root / "fieldalarm.events.json").read_bytes())
+        strips = [w for w in page["widgets"] if w["widgetType"] == "event_view"
+                  and w["props"].get("eventViewScene") is True]
+        self.assertEqual([w["widgetId"] for w in strips], ["banner"])
+        codes = {r["subEventTypeId"] for r in rules["events"] if r["enabled"]}
+        self.assertEqual(codes, {r["subEventTypeId"] for r in rules["customSubEventTypes"]})
+        self.assertEqual(codes, {code.split("@")[0] for w in page["widgets"]
+                                 for code in w["props"].get("alarmLinkCodes", "").split(",") if code})
+
+    def test_standalone_silence_still_offers_button(self):
+        hit = json.loads(run_query("controls", "search", "消音").stdout)["results"][0]
+        self.assertEqual(hit["requestedType"], "button")
+        self.assertIn("fieldalarm", hit["authoringHint"])
+
+    def test_scene_summary_preserves_disabled_confirmation(self):
+        sys.path.insert(0, str(SKILL / "scripts"))
+        try:
+            import example_brief
+            brief = example_brief.select("control-pages", "fieldalarm", ids=["banner"])
+        finally:
+            sys.path.pop(0)
+        strip, = brief["widgets"]
+        self.assertTrue(strip["eventViewScene"])
+        self.assertTrue(strip["eventViewAllowAcknowledge"])
+        self.assertIs(strip["eventViewConfirmBeforeAcknowledge"], False)
+        self.assertIn("消音", strip["nativeActions"])
+
+    def test_example_hints_resolve_to_real_widgets(self):
+        sys.path.insert(0, str(SKILL / 'scripts'))
+        try:
+            import visual_examples
+        finally:
+            sys.path.pop(0)
+        for kind, location, *_ in visual_examples.ROUTES:
+            example, page, target = location.split("/")
+            path = SKILL / "assets/examples" / example / "pages" / (page + ".tui")
+            with self.subTest(location=location):
+                self.assertTrue(path.with_suffix(".lua").is_file())
+                widgets = json.loads(path.read_bytes())["widgets"]
+                w = next(item for item in widgets if item["widgetId"] == target)
+                self.assertEqual(w["props"].get("bcg.commandKey") or w["widgetType"], kind)
+
+    def test_control_usage_covers_catalog_and_resolves_ids(self):
+        sys.path.insert(0, str(SKILL / "scripts"))
+        try:
+            import example_brief
+            import visual_examples
+        finally:
+            sys.path.pop(0)
+        catalog = json.loads((SKILL / "catalogs/controls/authoritative-index.json").read_bytes())
+        kinds, _ = visual_examples.usage_index()
+        self.assertEqual(set(kinds), {item["requestedType"] for item in catalog["controls"]})
+        for kind, (location, note) in kinds.items():
+            self.assertTrue(note)
+            if location == "字段":
+                continue
+            ref = visual_examples.reference(kind)["exampleRef"]
+            brief = example_brief.select(ref["example"], ref["page"], ids=[ref["id"]])
+            self.assertEqual(brief["total"], 1)
+            self.assertEqual(brief["sourceKeys"]["id"], "widgetId")
+            self.assertEqual(brief["sourceKeys"]["type"], "widgetType")
+            widget = brief["widgets"][0]
+            self.assertEqual(widget.get("bcg.commandKey") or widget["type"], kind)
+        for query, target in (("巡检备注", "notes"), ("温度计", "temperature"),
+                              ("复核进度", "waiting"), ("设备二维码", "assetCode"),
+                              ("环形进度条", "completion"), ("下拉选择", "gear_select"),
+                              ("泵负载 水平进度条", "progress"), ("滑块", "output_slider"),
+                              ("垂直进度条", "fill"), ("信号塔", "tower"),
+                              ("泵负载", "load"), ("压力表", "pressure_gauge"),
+                              ("运行指示灯", "pumpLamp"), ("平面三档开关", "pick0")):
+            hit = json.loads(run_query("controls", "search", query).stdout)["results"][0]
+            self.assertEqual(hit["exampleRef"]["id"], target, query)
+
     def test_visual_examples_are_discoverable(self):
         for query, kind, path in (
             ("平面饼图", "pie-chart", "energy-share/pages/share.tui"),

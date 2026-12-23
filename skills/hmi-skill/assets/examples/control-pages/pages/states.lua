@@ -1,0 +1,1 @@
+-- Native navigation only.

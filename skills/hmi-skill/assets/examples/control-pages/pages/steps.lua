@@ -1,0 +1,1 @@
+-- Display and local editing only. No writes or persistence.

@@ -1,6 +1,6 @@
 # 原生图表与页面配色
 
-先按用途选图，选定浅色或深色后同时复用页面、面板、图表、按钮和图例。已有工程沿用用户指定的主题。示例中的截图用于对照，工程使用可编辑的原生控件。
+先按[数据含义与复用边界](visual-selection.md)选图，选定浅色或深色后同时复用页面、面板、图表、按钮和图例。已有工程沿用用户指定的主题。示例中的截图用于对照，工程使用可编辑的原生控件。
 
 | 用途 | 推荐控件与页 | 深色 | 浅色 |
 |---|---|---|---|
@@ -10,6 +10,12 @@
 两个曲线示例目录分别为 `assets/examples/process-trends-dark/`、`assets/examples/process-trends-light/`，同名 .lua 提供数据。内置 DSH 查说明和页面源码，跳过 PNG 预览。
 
 平面 `pie-chart` 和三维 `pie3d-chart` 共用[一个示例页](../../assets/examples/energy-share/pages/share.tui)、[一份脚本](../../assets/examples/energy-share/pages/share.lua)和[运行预览](../../assets/examples/energy-share/preview.png)。只需要一种时仅生成该种，不复制整个对照页。
+
+## 统计与质量图
+
+- [班次分析](../../assets/examples/control-pages/README.md)使用浅色主题 25，面板白色，正文 #102945。多系列分组把 customSizePercent 设为 100，以免柱子重合。堆叠用 chart.sub_type=stacked。手工图例随实际主题核对，环形图使用主题 22。
+- [质量分析](../../assets/examples/control-pages/README.md)的气泡示例在 0–100 和 0–110 的轴范围设 bubbleScale=2400，其他范围必须重看大小和遮挡。箱线图零轴横穿箱体时单独排列组名。当前漏斗示例最后一行画在顶部。历史图在约 990 像素宽展示 30 点，核对首末样本，长窗口优先用普通 BCG 曲线。
+- 深色可参考[双曲线](../../assets/examples/process-trends-dark/README.md)与[设备联动](../../assets/examples/control-pages/README.md)。暗色标题栏 #071C3C、强调色 #26E1FC，保留正文反差。先用截图检查多系列是否可区分，再决定是否使用深色主题。
 
 ## 文件结构速查
 

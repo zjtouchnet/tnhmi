@@ -234,6 +234,9 @@ def default_property_fields(data):
         if requested_type == "container" and path == ["props", "phase"] and kind == "integer":
             field["type"] = "number"
             field["typeEvidence"] = "src/editor/ContainerControlUtils.h and runtime/src/runtime/runtime_container_picture_utils.h pass phase as a double. The renderer normalizes it to [0, 1]."
+        if requested_type == "pipe" and path == ["props", "pipe.flow_particle_size_scale"]:
+            field["type"] = "number"
+            field["typeEvidence"] = "Designer PipeControl.cpp and runtime pipe_control.cpp both read this scale via realValue into qreal."
         if requested_type == "numeric-indicator" and path == ["props", "value"]:
             field["type"] = "number"  # configureNumeric uses doubleProp/SetValue, not an integer-only value.
             field["typeEvidence"] = "runtime/src/widget_factory/controls/gauge_control.cpp::configureNumeric uses doubleProp and SetValue(double); an integer default does not restrict fractional values."
