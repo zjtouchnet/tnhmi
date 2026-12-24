@@ -35,6 +35,7 @@ def add_arguments(parser, *, automatic=True):
     parser.add_argument("--observations", type=Path, help="Optional scene-sources visual observations from the agent")
     parser.add_argument("--title", default="三维场景")
     parser.add_argument("--page-size", type=int, default=150)
+    parser.add_argument("--clearance-m",type=float,help="Minimum gap between estimated grid footprints, in metres")
     parser.add_argument("--designer", type=Path)
     parser.add_argument("--refine-rounds",type=int,choices=range(5),default=0,
                         help="Native render and photo registration passes per freeform model")
@@ -116,6 +117,29 @@ def extra(item,*names):
             value=ev.get("extra",{}).get(k)
             if value is not None:
                 return str(value).strip()
+
+
+def footprint_pitch(items, clearance, warnings):
+    """Use a conservative rotated envelope. Never move fixed survey or plan coordinates."""
+    if clearance is None:
+        return 5
+    require(math.isfinite(clearance) and 0<=clearance<=1000,"Invalid clearance in metres")
+    pitch=0
+    missing=0
+    for item in items:
+        w=extra(item,"widthM","宽度米")
+        d=extra(item,"depthM","厚度米")
+        yaw=float(extra(item,"yawDeg","朝向角度") or 0)
+        require(math.isfinite(yaw) and -360<=yaw<=360,"Invalid yaw")
+        if not w or not d:
+            missing+=1
+        w,d=float(w or 5),float(d or 5)
+        require(0<w<=1000 and 0<d<=1000,"Invalid equipment footprint")
+        c,t=abs(math.cos(math.radians(yaw))),abs(math.sin(math.radians(yaw)))
+        pitch=max(pitch,c*w+t*d,t*w+c*d)
+    if missing:
+        warnings.append(f"estimatedFootprints:{missing}")
+    return max(5,pitch+clearance)
 
 
 def locate(items, args, warnings):
@@ -435,6 +459,7 @@ def run(args, *, staging_parent=None):
             return dict(success=True,rendered=False,estimated=True,checks=checks)
         prepared=iteration_inputs(items,photos) if getattr(args,"inspect_depth",False) else {}
         locate(items,args,warnings)
+        pitch=footprint_pitch(items,getattr(args,"clearance_m",None),warnings)
         if not prepared:
             catalog=index_catalog(invoke(args.designer,mode="gallery")["items"])
         cache,mapping,used,report={},{},set(),[]
@@ -578,7 +603,7 @@ def run(args, *, staging_parent=None):
         compose.write_json(root/"map.json",mapping)
         project=root/"project"
         result=compose.run(SimpleNamespace(directory=project,inventory=inventory,models=root/"map.json",
-                           title=args.title,spacing=5,page_size=args.page_size,triangle_budget=2000000,asset_mib=120))
+                           title=args.title,spacing=pitch,page_size=args.page_size,triangle_budget=2000000,asset_mib=120))
         require(result["success"],"Incomplete scene mapping")
         add_ground(project,args.designer,items)
         if (root/"checks").exists():

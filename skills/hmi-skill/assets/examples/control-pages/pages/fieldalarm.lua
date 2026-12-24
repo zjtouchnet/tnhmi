@@ -7,13 +7,23 @@ end
 local function writeLW(a,v)
     return ui:write("0","LW",a,tostring(v),"UINT16",1)
 end
+-- 仅模拟独立单泵回路的供回水压差。实测压差直接读点，不用本段推算，也不写传感器。
+-- 500 ms 一次，按运行反馈向目标收敛。跳闸与正常停泵都卸压，恢复条件不建立压差。
+local function updateDemoDP()
+    local fb, dp = readLW("18"), readLW("8")
+    if (fb~=0 and fb~=1) or not dp or dp>400 then return end
+    local target = fb==1 and 215 or 0
+    if dp==target then return end
+    local nextDP = target + math.floor((dp-target)*0.4 + 0.5)
+    if not writeLW("8",nextDP) then return false end
+end
 local function status()
     local trip,fail,press,level,fb = readLW("2"),readLW("4"),readLW("8"),readLW("16"),readLW("18")
     local run = fb == 1
     local reason
     if trip == nil or fail == nil or level == nil or level > 100 or (fb ~= 1 and fb ~= 0) then reason="等待有效反馈"
     elseif trip ~= 0 then reason="过载保护未复位"
-    elseif fail ~= 0 or not press then reason="PT-01  压力信号无效"
+    elseif fail ~= 0 or not press or press > 400 then reason="PT-01  压力信号无效"
     elseif level < 20 then reason="补水箱液位低" end
     if moving ~= run then
         local ok = true
@@ -25,7 +35,7 @@ local function status()
         if ok then moving=run end
     end
     ui:set("pw_pump_status",run and "P-01    运行中" or (fb==0 and "P-01    已停止" or "P-01    未知"))
-    ui:set("fa_pressure",fail==0 and press and ("PT-01   "..press.." kPa") or "--  kPa")
+    ui:set("fa_pressure",fail==0 and press and press<=400 and ("压差  "..press.." kPa") or "--  kPa")
     ui:set("fa_level",level and level<=100 and (level.."%") or "--")
     local warning=level and level<20 or false
     if low ~= warning then
@@ -49,10 +59,14 @@ local function status()
     return run,reason
 end
 function pwInit() status() end
-function pwTick() status() end
+function pwTick()
+    local updated = updateDemoDP()
+    status()
+    if updated==false then ui:set("fa_reason","压差模拟写入失败") end
+end
 local function sample(trip,loss,level)
     if not (writeLW("6",0) and writeLW("18",0) and writeLW("2",trip) and writeLW("4",loss)
-        and writeLW("16",level) and writeLW("8",215)) then
+        and writeLW("16",level)) then
         ui:set("fa_reason","本地样本写入失败")
         return
     end

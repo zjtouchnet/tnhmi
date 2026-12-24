@@ -5,17 +5,33 @@ description: 创建和修改 TN HMI 组态工程。直接编辑 .tnp、.tui、�
 
 # TN HMI 工程技能
 
-**组合现有页面**。先从[控件用途目录](references/pages/control-uses.md)按需取例。复用前从当前工程点表列出“用途 → 点名 → 实际读地址”，写完反查保存的每个 readDevice 和 Lua 地址。负载、启停请求、运行反馈要分别核对。仅新增页面时移除例页导航与高亮，核对 target.ref 为空。运行时用命令与反馈不同、各读数不相同的两组数据验收，检查遮挡、单位与无样本提示。在 DSH 的 PowerShell 中直接执行 Python，遇到管道访问失败改用 --limit、--id 缩小输出，避免重试重定向。
+**从零创建多页工程**。先读[多页最短路径](references/pages/creation-fast-path.md)前 15 行，立即落盘工程骨架。先决定各页职责和切页路径，确定共享点表、统一计时入口和页面局部状态。切页再回来应保持累计量、报警和趋势，不重复初始化或重复推进；见[页面生命周期](references/pages/lifecycle.md)。先落盘，再按需查单个控件。DSH 的 PowerShell 直接执行 Python 命令，避免管道、2>&1 或重定向触发命名管道拒绝；在 Python 内筛选后只打印摘要。
+
+**内置 DSH 成组读数**。只需在空白区域新增多项只读数值时，先用 hmi_context 核对当前页。用户已确认完整读取地址时直接复用，缺少才用 hmi_source 查点。单独调用 `hmi_tool_scope {"mode":"pages"}`，等工具切换后用一次 `hmi_change_apply` 提交 operationId、changes:[] 和 metricGrid，按行填入每项的 ref、title 和 binding。无需切 assets、读示例、写脚本或再绑一次。已有控件和特殊布局按原需求编辑。
+
+**新建页面先设计，再查控件**。除用户明确要求复刻、沿用模板或指定布局外，示例只说明控件用法。即使任务和示例同名，也从空的 widgets 列表建立新页。先根据使用者要判断和操作的内容，列出设备、工艺连接、关键读数与动作。比较两种布置，选工艺路径清晰、遮挡更少的一种，确定主视区、读数区、操作区和独立配色。保留已有工程的人工修改、公共导航以及现场指定的工艺和位置。
+
+**新建二维组态页**先按本工程梳理设备、流向、读数、反馈和动作，见[自动布局和局部组合](references/pages/page-compose.md)。文件模式多台设备先用 `python scripts/picture_lookup.py candidates 设备词1 设备词2` 一次查短名和用途。优先用 `page_builder.py create --compose` 的 design 按工艺关系排布。离散工序用 stages，流体配管用 rows，精确布局用 parts 和 routes。内置 DSH 混合控件可按已公布的 autoLayout 在空区域按权重排布。内置 DSH 若已提供 `hmi_change_apply.metricGrid`，成组数值用它和已核实的读取参数。由本地生成标签、文本 LCD、原生管段、弯头与只读反馈。通用控件继续用 widgets，旧页保持原更新方式。按本轮输出余量分段，选型只运行一次 `python scripts/catalog.py controls show-many label button lcd --brief`，生成器直接从技能根目录按 defaultsFile 读取完整默认值，失败只修有问题的局部。
+
+1. 有文件编辑权限时先落盘小型生成脚本，按骨架、设备、管线、交互分段写入。复杂页用函数复用原生属性，由本地脚本序列化，禁止一次手写整页 JSON。续作只补缺失文件和段落，已有点表、Lua、图库核验结果直接复用。
+2. 只按控件查用法，`python scripts/example_brief.py 目录名 页名 --id 控件ID --pattern`。可取单个控件的原生属性、图库短名、接管方向和必要函数。禁止以范例页面为底稿、复制整个 widgets 数组或批量沿用原坐标和连接表。
+3. 图库查询用 `python scripts/picture_lookup.py search "循环泵" --kind picture --limit 2 --brief`（上限 5）。已有系统图库短名时直接用工程 check 核验，缺图再查。不要为同一控件反复枚举参考页或图库。
+4. 工艺图先按当前业务规划主设备和支路落位，按 `--pattern` 返回的 localGeometry 等比换算设备管口和液位窗（[计算规则](references/pages/pipes.md)），再独立计算每段 pipe、弯头、三通及双向连接。只复用元件规格和局部接头做法。不靠平移缩放、换色改标题、调换标签制造差异，也不要为了不同而虚构设备或改变真实流向。
+5. 从零生成的工程交付前必须运行 `python scripts/hmi.py check 工程目录 --new-design`。有 rectFillReview 时检查矩形 fill.color 与文字对比度。出现 layoutReview 时重新设计主体并复查。有 joinReview 时纠正隔空连接，不跨阀门或设备直连。有 portReview 时逐个对照运行图处理管口，不能仅以 success 为准。已指定模板、已有工程修改使用普通 check，保留用户布局。
+
+**复用控件**。先从[控件用途目录](references/pages/control-uses.md)按需取例。复用前从当前工程点表列出“用途 → 点名 → 实际读地址”，写完反查保存的每个 readDevice 和 Lua 地址。负载、启停请求、运行反馈要分别核对。仅新增页面时移除例页导航与高亮，核对 target.ref 为空。运行时用命令与反馈不同、各读数不相同的两组数据验收，检查遮挡、单位与无样本提示。
+
+**设备与管路**。设备名放在图片外的留白区，按控件矩形核对底座、管线、标注和文字间距。独立单泵 LOCAL 演示参考 [压差动态脚本](assets/examples/control-pages/pages/fieldalarm.lua) 的 `updateDemoDP`，按反馈升压，手停或跳闸后逐步卸压，复位保持停机。验证启动、停泵、恢复、重启的连续读数。实测点只读，静压和并联管网另按实际工况处理。
 
 **现场报警**。先查 `controls search "现场报警"`。现场报警条自带消音、翻页、确认和报警中心，查命中示例的事件片段及设备关联即可，不用遍历 Lua API、图库或所有工程页。列表另查“报警列表”。组合需求分控件短语查询。
 
-**按控件查例**。在用户当前工程内按需组合[独立页面中的控件](assets/examples/control-pages/README.md)，不为查例另建工程，不复制示例点表、初始化写入和测试操作。用户说的是任务时先看[按数据和操作选图](references/pages/visual-selection.md)，文件模式可运行 `python scripts/catalog.py controls search "水泵能耗排名"`。命中 exampleRef 时按 example、page、id 读取单个控件，例如 `python scripts/example_brief.py control-pages quality --id rank`。每页突出主控件，默认仅移植所需图、读写及必要操作，不复制整屏导航、汇总或装饰。设计稿只作参考，最终用运行截图核对。
+**按控件查例**。在用户当前工程内按需组合[独立页面中的控件](assets/examples/control-pages/README.md)，不为查例另建工程，不复制示例点表、初始化写入和测试操作。用户说的是任务时先看[按数据和操作选图](references/pages/visual-selection.md)，文件模式可运行 `python scripts/catalog.py controls search "水泵能耗排名"`。命中 exampleRef 时按 example、page、id 读取单个控件，例如 `python scripts/example_brief.py control-pages quality --id rank --pattern`。每页突出主控件，默认仅移植所需图、读写及必要操作，不复制整屏导航、汇总或装饰。设计稿只作参考，最终用运行截图核对。
 
-**文件模式复用示例**。先在技能目录运行 `python scripts/example_brief.py svg-selector physical_4 --id selector` 或 `python scripts/example_brief.py energy-share share --type pie-chart pie3d-chart`。参数为示例目录名和页名，按需用 `--offset` 续取 nextOffset。只把摘要送入对话，在本地按 widgetId 复制原控件全量属性、图组，重新绑定点位和事件。多页先保存骨架和导航，再逐页补逻辑。避免打印整页、长数组或 Base64。
+**文件模式复用示例**。先在技能目录运行 `python scripts/example_brief.py svg-selector physical_4 --id selector` 或 `python scripts/example_brief.py energy-share share --type pie-chart pie3d-chart`。不知控件 ID 时用 `python scripts/example_brief.py process-trends-dark detail --pattern` 查询类型和代表 ID，再加 --type 或 --id 取用法。按需用 `--offset` 续取 nextOffset。只把摘要送入对话，在本地按 widgetId 取单个控件的属性、图组，独立设置位置、ID、点位和事件。多页先保存骨架和导航，再逐页补逻辑。避免打印整页、长数组或 Base64。
 
 **跨页检查**。原生按钮的跳页属性是 `props["target.type"]="page"`、`props["target.ref"]=目标页ID`、`props["target.openMode"]="replace"`（替换打开时）。复用时覆盖原有扁平键，不能另加嵌套的 `props.target`。只改确认用于跳页的按钮，不要把其他控件的空引用补成当前页。逐个核对真实目标，文件模式运行 `python scripts/hmi.py audit <工程目录>` 排查断链。构建成功后还要测切页返回、读数保持、操作后点位与图形一致。页面整体移动时同步检查 Lua 内的绝对坐标。复用仪表时同时核对 SVG 的 tn-text、单位与绑定。按[值与异常](references/logic/lua-values-and-errors.md)解析 BOOL 回读，区分零档与停机，手动和自动模式均需实测启停并独立核对反馈。
 
-**内置 DSH 查选型和示例**。先用 `hmi_tool_scope` 选 `assets`（已有工具则跳过），用 `hmi_skill_read` 读文档，例如 `{"files":[{"uri":"hmi-skill://references/pages/control-choices.md"}]}`。同样可读 `assets/examples/` 下的 README、.tui 和 .lua。纯选型无需读当前工程。不要把技能路径传给 `hmi_source`，也不要请求 PNG、脚本目录或 `assets/ui-style/` 索引。按说明中的短名用 `hmi_picture_query` 确认图库。
+**内置 DSH 查选型和示例**。仅需查选型、图库或文档时用 `hmi_tool_scope` 选 `assets`（已有工具则跳过），用 `hmi_skill_read` 读文档，例如 `{"files":[{"uri":"hmi-skill://references/pages/control-choices.md"}]}`。同样可读 `assets/examples/` 下的 README、.tui 和 .lua。纯选型无需读当前工程。不要把技能路径传给 `hmi_source`，也不要请求 PNG、脚本目录或 `assets/ui-style/` 索引。按说明中的短名用 `hmi_picture_query` 确认图库。
 
 **开关与反馈分开选**。切换式开关直接用内置 `switch-gauge`，不搜图片。实体按钮、机械选择器与拨码优先查[多状态 SVG 选型](references/pages/control-choices.md)。先分控制与只读反馈，再按结构、平面或实体、档位或独立位数选。指示灯、信号塔、限位和急停反馈默认只读，不绑定控制动作。见[分档工程](assets/examples/svg-selector/README.md)。
 

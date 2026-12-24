@@ -29,6 +29,9 @@ def read_json(path):
 
 
 def command(script, *args):
+    if (script == "catalog.py" and args[:2] == ("controls","show-many")
+            and 2 < len(args) <= 22 and all(not name.startswith("-") for name in args[2:])):
+        return control_batch(*args[2:])
     if script == "catalog.py":
         # Consume the complete child result. Budget only the public stdout.
         args = (*args, "--max-bytes", "0")
@@ -40,6 +43,22 @@ def command(script, *args):
     except ValueError:
         result = {"error": run.stderr or run.stdout}
     return {"exitCode": run.returncode, "data": result,
+            "elapsedMs": round((time.perf_counter() - started) * 1000, 3)}
+
+
+def control_batch(*names):
+    """Return the same compact control batch without a second Python process."""
+    import catalog
+    from types import SimpleNamespace
+    started = time.perf_counter()
+    rows = []
+    try:
+        code = catalog.controls(SimpleNamespace(action="show-many", types=names, full=False, output=None),
+                                rows.append)
+        result = rows[0]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        code, result = 1, {"success": False, "error": type(error).__name__ + ": " + str(error)}
+    return {"exitCode": code, "data": result,
             "elapsedMs": round((time.perf_counter() - started) * 1000, 3)}
 
 

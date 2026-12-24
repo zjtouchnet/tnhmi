@@ -1,11 +1,21 @@
 # 原生图表与页面配色
 
+## 采样和跨页验证
+
+- 图表窗口、采样周期、刷新周期分开。使用环形缓冲时分开维护下一写入位置、有效数量和采样时刻。按最旧到最新的顺序读取已写入样本。时间桶跳过时不能直接用经过的桶数当有效样本数。
+- 现场点只显示实际采样和时间戳，缺数或坏质量不能默认为零。授权的本地演示若跨越多个采样时刻，按时间顺序推进并在每个边界记录当时的状态。不要用最后一个值填满中间的空洞，也不要把开机前的预置数据当作历史。
+- 实测无样本、首样本、跨页停留超过两次采样、切回、缓冲回绕、计数类型上限前后和长短窗口切换。不要将取模后的槽号当作累计样本数，按运行时长选择计数位宽。核对最新样本与对应时刻的测量值，确认图例和系列一一对应。多条独立曲线同时突然归零时先查空槽和数据类型。
+
+## 选型与样式
+
 先按[数据含义与复用边界](visual-selection.md)选图，选定浅色或深色后同时复用页面、面板、图表、按钮和图例。已有工程沿用用户指定的主题。示例中的截图用于对照，工程使用可编辑的原生控件。
 
 | 用途 | 推荐控件与页 | 深色 | 浅色 |
 |---|---|---|---|
 | 密集双曲线、时间窗口 | BCG `line-chart`，`pages/detail.tui` | [工艺曲线](../../assets/examples/process-trends-dark/README.md) | [工艺曲线](../../assets/examples/process-trends-light/README.md) |
 | 少量展示数据 | 系统图库 SVG，`pages/summary.tui` | [展示页](../../assets/examples/process-trends-dark/summary.png) | [展示页](../../assets/examples/process-trends-light/summary.png) |
+
+直接运行 `python scripts/example_brief.py process-trends-dark detail --type line-chart --pattern` 获取曲线控件 ID 和数据字段。用该 ID 在本地读取单个控件，重新绑定业务数据。
 
 两个曲线示例目录分别为 `assets/examples/process-trends-dark/`、`assets/examples/process-trends-light/`，同名 .lua 提供数据。内置 DSH 查说明和页面源码，跳过 PNG 预览。
 

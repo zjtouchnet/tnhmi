@@ -188,9 +188,34 @@ def shortlist(row):
     return result
 
 
+def candidates(lookup, terms, limit=2):
+    """One invocation for multiple equipment names. Never assume a hit fits the process."""
+    queries = list(dict.fromkeys(t.strip() for t in terms))
+    if not 1 <= len(queries) <= 30 or not all(queries) or not 1 <= limit <= 5:
+        raise ValueError("Supply 1..30 nonempty terms and --limit 1..5")
+    requests = batch_requests([dict(query=t, kind="picture", limit=limit) for t in queries])
+    rows = lookup._canonical_native(requests, split_large=True)
+    result = []
+    for term, row in zip(queries, rows, strict=True):
+        hits = []
+        for image in row.get("items", []):
+            hit = {k: image[k] for k in ("shortFileName", "title", "recommendedWidgetType") if k in image}
+            if image.get("isMultiState") or len(image.get("stateGroup", {}).get("states", [])) > 1:
+                hit["useFullPreset"] = True
+            hits.append(hit)
+        entry = dict(query=term, status=row.get("status", "unknown"), items=hits)
+        if row.get("broaderQuery"):
+            entry["broaderQuery"] = row["broaderQuery"]
+        result.append(entry)
+    return dict(success=True, shortlistOnly=True, results=result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    find = commands.add_parser("candidates", help="Batch equipment keywords, compact names only. Use show for presets.")
+    find.add_argument("terms", nargs="+")
+    find.add_argument("--limit", type=int, default=2)
     search = commands.add_parser("search")
     search.add_argument("query")
     search.add_argument("--kind", default="any", choices=("any", "icon", "picture"))
@@ -211,6 +236,9 @@ def main():
     for query in commands.choices.values():
         add_budget_args(query)
     args = parser.parse_args()
+    if args.command == "candidates":
+        print(render(candidates(Lookup(), args.terms, args.limit), args.max_bytes, args.cursor))
+        return
     writes = args.output or getattr(args, "preview_dir", None)
     if writes and args.cursor is not None:
         raise ValueError("Use the saved output file for continuation, not a second export")

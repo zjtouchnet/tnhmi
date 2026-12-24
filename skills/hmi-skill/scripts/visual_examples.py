@@ -59,7 +59,7 @@ ROUTES = (
     ("event_view", "control-pages/alarms/alarmsList", "报警列表 报警记录 事件列表 报警确认 历史报警 报警历史 报警中心",
      "^(报警|告警|异常事件)$|确认报警|高限报警|报警解除|告警记录",
      "需要确认和解除时配工程事件规则、源点和历史存储，确认不等于条件解除。不能用时间线代替。"),
-    ("pipe", "control-pages/pumpwatch/pw_tee", "循环泵管道 循环泵管路 供回水管路 换热站管网 补水支路",
+    ("pipe", "control-pages/pumpwatch/pw_tee", "循环泵管道 循环泵管路 循环泵压差 泵压差模拟 停泵压差 停泵差压 供回水管路 换热站管网 补水支路",
      "循环水?泵.{0,6}(管路|水箱|容器|管道|回路)|换热站.{0,6}(流程|管道|回路)",
      "循环泵右吸上排，补水支路接吸入口。直管、弯头和三通均用 pipe，核对法兰及互反端点。"),
     ("picture", "control-pages/pumpwatch/pw_pump", "循环泵 循环水泵 板换循环泵", "循环水机组",
@@ -115,15 +115,18 @@ def find(query):
 def hint(row):
     _, location, _, _, note = row
     example, page, widget = location.split("/")
+    note = "新页独立布局，用 --pattern 取单控件，勿套整页。" + note
     if page == "alarms":
         return (f"{note} 列表查 assets/examples/{example}/pages/{page}.tui 的 {widget}。"
                 "需要现场报警横幅、消音或设备高亮时查 fieldalarm 的 banner。")
+    if page in ("fieldalarm", "pumpwatch", "water") and widget != "tank":
+        note += " 设备名放图外留白，避开底座。单泵 LOCAL 压差随反馈渐升，停泵或跳闸衰减，恢复不升压，见 fieldalarm.lua 的 updateDemoDP。实测只读。"
     if page == "fieldalarm":
-        return (f"{note} 查 assets/examples/{example}/pages/{page}.tui 的 {widget}、pw_pump、fa_pressure、pw_tank，"
+        return (f"{note} 只查 assets/examples/{example}/pages/{page}.tui 的 {widget}，设备和管网自行布局。"
                 "同名 Lua 和上级 fieldalarm.events.json。按项目重绑，禁止移植故障演练和模拟反馈写入。")
     if page == "pumpwatch":
-        return (f"{note} 查 assets/examples/{example}/pages/{page}.tui 的 pw_pump、"
-                "pw_intake、pw_tee、pw_tank、pw_sight 和同名 Lua。按实际点表重绑。")
+        return (f"{note} 查 assets/examples/{example}/pages/{page}.tui 的 {widget}。"
+                "按实际法兰位置独立走管，按点表重绑。")
     return f"{note} 只取 assets/examples/{example}/pages/{page}.tui 的 {widget}，按需读同名 Lua。"
 
 

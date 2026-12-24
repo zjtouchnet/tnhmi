@@ -1,5 +1,22 @@
 # 页面生成的批量查询路径
 
+## 从零制作多页本地 HMI 的最短路径
+
+只针对新建文件工程。先用下列契约写生成器和工程骨架。按任务独立规划页面、视觉和操作流程，无需先读整个目录、完整示例或源码。保存一次后仅补缺项，遇到具体未知字段再查询。
+
+- 从技能 assets/starter 读取 project.tnp、simulation.json、device/local_hmi.json，自行建立空 pages。修改 projectId、name、displayName、paths.buildOutput、homePageId。复制 starter 单点并同步改 pointId、name、displayName、fields.var_name、address、dataType。LW 有符号值按量程选 INT16 或 INT32，32 位占两个字，状态明确约定 0/1。避免量程溢出。
+- 每页一对 pages/<ui_code>.tui 与同名 .lua。仅更新本次生成的文件，禁止清空页面目录。页面和控件根字段看 assets/starter/pages/home.tui。控件顶层 widgetId、widgetType、displayName、x/y/z/width/height、visible、enabled、locked、readOnly、props。批量复用时每个 props 独立深复制。选型用 python scripts/catalog.py controls show-many label button lcd picture line-chart --brief。生成器直接读取技能根下的 defaultsFile，取 widgetType 和完整 defaultProperties。不要用管道或重定向接命令。
+- rect 实际画刷读取 props.fill，纯色面板写 fill.mode="color" 和 fill.color；只改 backgroundColor 会留下原始浅色。文字与色块需实测对比度，动态指示优先采用原生灯。页面只放操作员需要的信息，省略验收路径和开发说明。
+- label 用 text、textAlign、textStyle，LCD 读数用 readDevice 如 {"enabled":true,"deviceId":"0","segment":"LW","address":"0","type":"UINT16","length":1,"bitStart":-1}；动态文字用 ui:set("控件ID",文本)。自定义按钮填 text、themeType="none"。跳页按钮在 props 写扁平键 "target.type":"page","target.ref":"真实ui_code","target.openMode":"replace"；动作按钮清空 target.ref，同名 Lua 定义全局 function onClick按钮ID()，大小写匹配。
+- 系统设备图片用 python scripts/picture_lookup.py candidates 词1 词2 词3 一次查，核对用途，picture 的 props.imageSource 写短文件名、fitMode="contain"。不带绝对路径。动态 SVG 另查值绑定。
+- 页面根 lifecycle 放 enable_init_script、enable_user_timer、user_timer_interval_ms、enable_end_script 和对应 initScriptBase64、userTimerScriptBase64、closeScriptBase64。用生成器对入口调用文本做 UTF-8 Base64，函数写在同名 Lua。Lua 5.1 标量读 tonumber(ui:read("0","LW","0","UINT16",1))，写 ui:write("0","LW","0",tostring(v),"UINT16",1)，类型地址须匹配。不要把字符串 "0" 当成布尔假。同一地址的点表、绑定、计算和按钮读改写须同型，带符号的设定值也不能走 UINT16 默认读取函数。用负数执行一次加、减，验证恰好变化一个步长、能回原值且切页不变。
+- 换页可能销毁页面变量。共享状态、累计和时间锚点保存在共用点，首次初始化有独立标记。按 os.time() 差值推进，无论在哪页刷新都要防重复，停机不补算，确认报警和故障解除分开。验证动作前后测量值变化方向，区分需求和真实输出，故障与停机不能继续显示运行。
+- 仿真每步按上一时段实际输出推进测量值，再按新测量值和联锁重算需求、输出与报警，同一帧显示同一时刻的结果。按钮操作后也要立即重算，不能额外推进时间或采样。用越过回差上下限、单机故障、全部停机和恢复四组快照核对数值与状态。
+- 趋势按[采样和跨页验证](chart-styles.md#采样和跨页验证)执行，图例应与系列同名同色。原生 BCG 曲线可在生成器内按 ID 读取 assets/examples/process-trends-dark/pages/detail.tui 的 temperature 单控件属性，重新设置轴、系列、单位和数值。配套 detail.lua 只参考 CLuaChartUtil:setWnd、setOption 和 redraw 的用法。
+- 交付前运行 python scripts/hmi.py check <工程> --new-design 和 python scripts/hmi.py audit <工程>。核对起始页、各页进入与返回、操作后切页读回、报警恢复和曲线变化。静态检查不能代替运行。
+
+## 按需查控件
+
 先从需求列出本页真正需要的控件和图片。联网设计器里，设备和点位保存后切换至 `ui` 范围，用 `hmi_ui_context` 一次查询实际页面及所需字段。例如采样页：
 
 ```json
@@ -10,7 +27,9 @@ UI 上下文完整后，使用 `hmi_change_apply` 当前发布的 `widget.add` �
 
 查询 `textStyle` 时，按每种控件返回的 `textAlignmentPaths` 设置对齐。对齐路径从 `widget.add.properties` 开始。标签使用 `properties.textAlign` 和 `properties.verticalAlign`，LCD 使用 `properties.textStyle.textAlign` 和 `properties.textStyle.verticalAlign`。返回空对象时保留控件的默认对齐。
 
-离线工作时，一次查询所需控件：
+离线选型用 `python scripts/catalog.py controls show-many label button lcd switch-gauge pipe picture --brief`。按返回的 defaultsFile 相对技能根目录直接加载原生 JSON。原生文件的 widgetType、defaultProperties 和 defaultSize 位于顶层。不要把摘要保存为控件。
+
+生成器需要完整目录时直接使用 --output。标准输出可能是含 parts 的分页片段，不能当作完整 results。完整结果里 catalogEntry.defaults 是路径，真正的对象在同级 defaults。
 
 ```text
 python scripts/catalog.py controls show-many label button lcd switch-gauge pipe picture

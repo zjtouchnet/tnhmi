@@ -244,6 +244,22 @@ def project_path(root, relative):
     return target
 
 
+def readable_background(root, source):
+    """Only page backgrounds may refer to a project asset instead of the gallery."""
+    relative = source.replace("\\", "/")
+    if not relative.startswith("assets/") or ".." in relative.split("/"):
+        return False
+    try:
+        target = project_path(root, relative)
+        if (not target.is_relative_to(root / "assets") or (root / relative).is_symlink()
+                or not target.is_file() or not 0 < target.stat().st_size <= 16 * 1024 * 1024):
+            return False
+        with target.open("rb") as stream:
+            return bool(stream.read(1))
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def resolve_manifest_argument(path):
     resolved = path.resolve(strict=True)
     if resolved.is_dir():
@@ -1137,7 +1153,7 @@ def page_order_targets(order, pages_dir, paths):
     return selected
 
 
-def check(manifest_path, deep=True, staged=None):
+def check(manifest_path, deep=True, staged=None, *, new_design=None):
     import sequence_cache
 
     reuse = sequence_cache.active()
@@ -1449,7 +1465,7 @@ def check(manifest_path, deep=True, staged=None):
         if not isinstance(page, dict):
             continue
         background = page.get("backgroundImage")
-        if isinstance(background, str) and background.strip():
+        if isinstance(background, str) and background.strip() and not readable_background(root, background.strip()):
             images.append((f"{file.name}: backgroundImage", background.strip()))
         if not isinstance(page.get("widgets"), list):
             continue
@@ -1710,6 +1726,27 @@ def check(manifest_path, deep=True, staged=None):
                             errors.append(f"{filename}/{'.'.join(map(str,location))}: event.invoke refers to removed event {event}")
     if str(manifest.get("homePageId", "")).casefold() not in page_ids:
         errors.append("homePageId does not resolve to a page")
+    if new_design is not None and not errors:
+        from example_layout import join_review, port_review, review
+        if new_design:
+            from example_layout import rect_fill_review
+            rects = rect_fill_review(page_items)
+            if rects:
+                picture_summary["rectFillReview"] = rects
+                warnings.append("rect 保留了默认浅色填充，backgroundColor 不会改变矩形画刷。核对 rectFillReview，纯色面板请显式设置 props.fill.color 并检查文字对比度。")
+            joins = join_review(page_items)
+            if joins:
+                picture_summary["joinReview"] = joins
+                errors.append("直管互连端点相距超过 4 px。按实际接口重排，隔着阀门、过滤器或其他设备的管段应各自接到设备，不要跨设备直连。")
+            gaps = port_review(page_items)
+            if gaps:
+                picture_summary["portReview"] = gaps
+                warnings.append("请核对 portReview 中的图库管口与直管或弯头端点，修复悬空和错位。三通直连、自定义变换或预留口需结合运行截图确认。")
+        matches = review(page_items)
+        if matches:
+            picture_summary["layoutReview"] = matches
+            if new_design:
+                errors.append("新建画面与技能范例布局高度相似。保留工艺约束，重新分区、布置设备和布管，勿仅改色、改名或缩放。")
     return {**picture_summary, "success": not errors, "level": "offline-deep" if deep else "offline-basic",
             "pages": len(page_ids), "widgets": widget_count, "devices": len(devices),
             "errors": errors, "warnings": warnings, "nativeValidationExecuted": False,
@@ -2114,6 +2151,8 @@ def main():
                           default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
     offline = commands.add_parser("check", help="Deep portable checks for one project")
     offline.add_argument("project", type=Path, help=project_help)
+    offline.add_argument("--new-design", action="store_true",
+                         help="Flag near-copies of example layouts for independently designed new projects")
     offline.add_argument("--basic", action="store_true", help="Skip catalog compatibility checks")
     verify = commands.add_parser("verify", help="Use the designer's native quality command")
     verify.add_argument("project", type=Path, help=project_help)
@@ -2233,7 +2272,8 @@ def main():
         if result["success"]:
             result["preview"] = preview_edits(args, result)
     elif args.command == "check":
-        result = check(resolve_manifest_argument(args.project), deep=not args.basic)
+        result = check(resolve_manifest_argument(args.project), deep=not args.basic,
+                       new_design=args.new_design if args.new_design or not args.basic else None)
     elif args.command == "preview":
         result = export_page(args.page, args.designer, args.output, args.timeout)
     else:

@@ -101,6 +101,7 @@ def _compile_groups(snapshot, catalog, operations, waves):
     if ("device", "") in groups and len(groups) != 1:
         raise io.TaskError("mixed_device_round", "Save devices first and refresh the project before binding")
     tasks = []
+    counts = {} if sum(op.get("op") == "bindRead" for op in operations) > 1 else None
     for (kind, _), group in groups.items():
         row = group[0]
         dependencies = list(dict.fromkeys(owners[d] for item in group for d in item.get("dependsOn", [])
@@ -111,7 +112,7 @@ def _compile_groups(snapshot, catalog, operations, waves):
             elif kind == "structure":
                 result = compile_group(snapshot, catalog, group)
             elif row.get("op") == "bindRead":
-                result = compile_binding(snapshot, catalog, row)
+                result = compile_binding(snapshot, catalog, row, counts=counts)
             else:
                 tasks.append(_compile_task(snapshot, catalog, dict(row, dependsOn=dependencies)))
                 continue

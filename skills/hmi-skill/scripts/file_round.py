@@ -37,7 +37,7 @@ def _identity(document, paths):
     return io.sha(json.dumps(anchors, sort_keys=True).encode())
 
 
-def _value_start(text, path, *, member=False):
+def _value_start(text, path, *, member=False, start_only=False):
     """Locate a validated JSON scalar without reformatting the rest of the document."""
     decoder = json.JSONDecoder()
     def skip(i):
@@ -61,6 +61,8 @@ def _value_start(text, path, *, member=False):
             _, end = decoder.raw_decode(text, pos)
             pos = skip(skip(end) + 1)
             index += 1
+    if start_only:
+        return pos
     end = decoder.raw_decode(text, pos)[1]
     if member:
         if index:

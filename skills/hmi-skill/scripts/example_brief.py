@@ -52,7 +52,7 @@ def describe(widget):
     return result
 
 
-def select(example, page, kinds=(), ids=(), offset=0):
+def select(example, page, kinds=(), ids=(), offset=0, pattern=False):
     directory = EXAMPLES / example
     if example == "input-selection-workbench":
         directory = directory / "project"
@@ -70,8 +70,35 @@ def select(example, page, kinds=(), ids=(), offset=0):
     result = dict(source=path.relative_to(EXAMPLES).as_posix(), total=len(matched),
                   sourceKeys={"id": "widgetId", "type": "widgetType", "properties": "props"},
                   size=[doc["pageWidth"], doc["pageHeight"]], widgets=[])
+    if pattern and (not (ids or kinds) or not matched):
+        # Names only: never transfer a full layout to discover a chart ID.
+        choices = {}
+        for widget in doc["widgets"]:
+            key = widget["props"].get("bcg.commandKey") or widget["widgetType"]
+            choices.setdefault(key, widget["widgetId"])
+        result.update(total=0, selectors={}, next="Use --type KEY or --id VALUE with --pattern")
+        for key, value in sorted(choices.items()):
+            if len(result["selectors"]) >= 24:
+                break
+            result["selectors"][key] = value
+            if len(json.dumps(result, ensure_ascii=False).encode("utf8")) > 2048:
+                del result["selectors"][key]
+                break
+        return result
     for widget in matched[offset:offset+12]:
         item = describe(widget)
+        if pattern:
+            item["sampleSize"] = item.pop("rect")[2:]
+            if item.get("imageSource"):
+                from example_layout import port_pattern
+                ports = port_pattern(item["imageSource"])
+                if ports:
+                    item["localGeometry"] = ports
+            for key in ("pipe.connections", "target.ref", "alarmLinkCodes"):
+                item.pop(key, None)
+            for key in ("readDevice", "writeDevice"):
+                if key in item:
+                    item[key] = {"type": item[key].get("type")}
         if len(json.dumps(item, ensure_ascii=False).encode("utf8")) > 1024:
             item = dict(id=widget["widgetId"], type=widget["widgetType"], abbreviated=True)
         result["widgets"].append(item)
@@ -92,6 +119,8 @@ if __name__ == "__main__":
     parser.add_argument("page")
     parser.add_argument("--type", nargs="+", dest="kinds", default=[])
     parser.add_argument("--id", nargs="+", dest="ids", default=[])
+    parser.add_argument("--pattern", action="store_true",
+                        help="New design: list selectors or get selected controls without layout or addresses")
     parser.add_argument("--offset", type=int, default=0)
     try:
         print(json.dumps(select(**vars(parser.parse_args())), ensure_ascii=False, separators=(",", ":")))

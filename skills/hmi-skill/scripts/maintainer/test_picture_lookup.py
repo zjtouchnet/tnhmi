@@ -19,6 +19,20 @@ class PictureLookupTests(unittest.TestCase):
     def setUpClass(cls):
         cls.lookup = MODULE.Lookup()
 
+    def test_compact_terms_batch_preserves_misses_and_state_warning(self):
+        rows = [dict(status="matched", items=[dict(shortFileName="a.svg", title="A", isMultiState=True,
+                                                 preset={"heavy": "hidden"})]),
+                dict(status="not-found", items=[], broaderQuery="B")]
+        with patch.object(self.lookup, "_canonical_native", return_value=rows) as native:
+            result = MODULE.candidates(self.lookup, [" A", "A", "Missing"])
+            native.assert_called_once()
+            self.assertEqual([x["query"] for x in native.call_args.args[0]], ["A","Missing"])
+            self.assertEqual(result["results"][0]["items"], [
+                dict(shortFileName="a.svg", title="A", useFullPreset=True)])
+            self.assertEqual(result["results"][1], dict(query="Missing",status="not-found",items=[],broaderQuery="B"))
+            with self.assertRaises(ValueError):
+                MODULE.candidates(self.lookup, [" "])
+
     def test_native_batch_filters_and_directory_requests_survive(self):
         requests = [{"usageCategories": True}, {"directoryQuery": "设备"},
                     {"browse": True, "directoryId": "12", "sampleLimit": 2},

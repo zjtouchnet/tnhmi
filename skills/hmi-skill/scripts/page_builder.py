@@ -142,10 +142,14 @@ def inspect_page(target, ids, properties=()):
 
 
 def merge(original, changes):
-    result = copy.deepcopy(original)
+    return merge_owned(copy.deepcopy(original), changes)
+
+
+def merge_owned(result, changes):
+    """Merge into a private copy only. Never mutate defaults, input deltas or an inspected page."""
     for key, value in changes.items():
         if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = merge(result[key], value)
+            merge_owned(result[key], value)
         else:
             result[key] = copy.deepcopy(value)
     return result
@@ -160,6 +164,7 @@ class Builder:
         self.entries = {item["requestedType"]: item for item in read(SKILL / "catalogs/controls/authoritative-index.json")["controls"]}
         self.forbidden = read(SKILL / "catalogs/controls/generation-policy.json")["forbiddenWidgetTypes"]
         self.pictures = None
+        self.defaults = {}
 
     def widget(self, item):
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
@@ -173,7 +178,9 @@ class Builder:
             raise ValueError("Forbidden legacy control " + name + "; use pipe")
         if name not in self.entries:
             raise ValueError("Unknown exact control type: " + str(name))
-        defaults = read(SKILL / "catalogs/controls" / self.entries[name]["defaults"])
+        if name not in self.defaults:
+            self.defaults[name] = read(SKILL / "catalogs/controls" / self.entries[name]["defaults"])
+        defaults = self.defaults[name]
         size = defaults.get("defaultSize", {})
         state = {"widgetId": item["id"], "widgetType": defaults["widgetType"],
                  "displayName": item.get("displayName", item["id"]),
@@ -192,12 +199,12 @@ class Builder:
                 raise ValueError("picture preset requires picture or container widget")
             if name == "container" and picture["group"] != "component.container":
                 raise ValueError("A liquid container requires its registered component.container preset")
-            state["props"] = merge(state["props"], picture["preset"])
-        state = merge(state, {key: item[key] for key in ("visible", "enabled", "locked", "readOnly") if key in item})
+            merge_owned(state["props"], picture["preset"])
+        merge_owned(state, {key: item[key] for key in ("visible", "enabled", "locked", "readOnly") if key in item})
         props = item.get("props", {})
         if not isinstance(props, dict):
             raise ValueError("props delta must be an object")
-        state["props"] = merge(state["props"], props)
+        merge_owned(state["props"], props)
         check_delta(state["widgetType"], props, state["props"])
         return state
 
@@ -237,21 +244,23 @@ class Builder:
             page["widgets"] = []
         if not isinstance(page.get("widgets"), list):
             raise ValueError("Native page widgets must be an array")
-        for change in spec.get("changes", []):
+        # Existing controls have stable exact IDs. Build one local index for batch edits.
+        changes = spec.get("changes", [])
+        index = {widget["widgetId"]:widget for widget in page["widgets"]} if changes else {}
+        for change in changes:
             if original is None:
                 raise ValueError("changes is only supported for update")
             if not isinstance(change, dict) or "id" not in change:
                 raise ValueError("Each change needs a stable id")
-            widget = next((widget for widget in page["widgets"] if widget["widgetId"] == change["id"]), None)
+            widget = index.get(change["id"])
             if widget is None:
                 raise ValueError("No inspected widget with ID " + str(change["id"]))
             allowed = {"id", "props", "x", "y", "z", "width", "height", "group_id", "visible", "enabled", "locked", "readOnly", "displayName"}
             if set(change) - allowed:
                 raise ValueError("Unsupported update keys; changing IDs/types requires explicit native editing")
-            updated = merge(widget, {key: value for key, value in change.items() if key != "id"})
+            merge_owned(widget, {key: value for key, value in change.items() if key != "id"})
             if "props" in change:
-                check_delta(widget.get("widgetType"), change["props"], updated["props"])
-            widget.update(updated)
+                check_delta(widget.get("widgetType"), change["props"], widget["props"])
         for item in spec.get("widgets", []):
             if original is not None and isinstance(item, dict) and isinstance(item.get("id"), str):
                 existing = next((widget for widget in page["widgets"]
@@ -294,6 +303,7 @@ def main():
     parser.add_argument("mode", choices=("create", "update", "inspect", "list"))
     parser.add_argument("--spec", help="small JSON delta file, or - for UTF-8 stdin")
     parser.add_argument("--page", type=Path, required=True)
+    parser.add_argument("--compose", action="store_true", help="New page only: expand metrics and routes from saved project points")
     parser.add_argument("--expected-sha256")
     parser.add_argument("--ids", nargs="+", help="exact widget IDs for inspect")
     parser.add_argument("--properties", nargs="*", default=[], help="literal props keys for inspect; no defaults/catalogs loaded")
@@ -307,6 +317,8 @@ def main():
         raise ValueError("Only inspect/list can be continued; never replay a page write")
     started = time.perf_counter()
     target = page_target(args.page)
+    if args.compose and args.mode != "create":
+        raise ValueError("--compose is for fresh pages only")
     if args.mode in ("inspect", "list"):
         if args.spec or args.expected_sha256:
             raise ValueError("Inspect does not accept a write spec or expected hash")
@@ -345,6 +357,17 @@ def main():
         changed_ids = [item.get("id") for item in spec["changes"] if isinstance(item, dict)]
         if len(changed_ids) != len(set(changed_ids)):
             raise ValueError("Merge multiple changes to the same widget into one change object")
+    snapshot = None
+    design = spec.get("design") if args.compose else None
+    if args.compose:
+        from page_compose import expand
+        spec, snapshot = expand(spec, target.parent.parent)
+        if snapshot and target.parent != snapshot.inventory[2]:
+            raise ValueError("Create in the project pages directory")
+    review = {}
+    if design:
+        from auto_design import script_contract
+        review = script_contract(design)
     page = Builder().apply(spec, previous)
     if target.stem != page["ui_code"]:
         raise ValueError("Page file basename must match ui_code")
@@ -360,6 +383,8 @@ def main():
             stream.flush()
             os.fsync(stream.fileno())
         if args.mode == "create":
+            if snapshot:
+                snapshot.verify(snapshot.hashes)
             # Exclusive create closes the race with another author of this page.
             with target.open("x", encoding="utf-8") as stream:
                 stream.write(text)
@@ -382,6 +407,7 @@ def main():
                       "pairedLua": str(paired_lua), "pairedLuaCreated": paired_lua_created,
                       "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
                       "changesApplied": len(spec.get("changes", [])),
+                      **({"scriptContract": review} if review else {}),
                       "elapsedMs": round((time.perf_counter() - started) * 1000, 3),
                       "next": "Run hmi.py check for the full project, export this page and read its PNG. Builder success is not semantic, visual or runtime verification."}, ensure_ascii=False))
 

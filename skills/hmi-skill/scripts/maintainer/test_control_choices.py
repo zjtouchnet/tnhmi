@@ -12,6 +12,18 @@ import example_brief as brief
 
 
 class ChoiceTest(unittest.TestCase):
+    def test_pattern_discovery_without_page_layout(self):
+        for ids in ([], ["no_such_id"]):
+            index = brief.select("process-trends-dark", "detail", ids=ids, pattern=True)
+            self.assertEqual(index["widgets"], [])
+            self.assertLessEqual(len(json.dumps(index, ensure_ascii=False).encode()), 2048)
+            selected = index["selectors"]["line-chart"]
+            chart = brief.select("process-trends-dark", "detail", ids=[selected], pattern=True)
+            self.assertEqual(chart["widgets"][0]["bcg.commandKey"], "line-chart")
+            self.assertNotIn("rect", chart["widgets"][0])
+        with self.assertRaises(ValueError):
+            brief.select("../starter", "home", pattern=True)
+
     def test_example_selection_is_bounded(self):
         knob = brief.select("svg-selector", "physical_4", ids=["selector"])["widgets"][0]
         self.assertEqual(knob["frames"], 4)

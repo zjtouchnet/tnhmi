@@ -10,7 +10,7 @@ import sys
 import io
 from contextlib import redirect_stdout
 
-if hasattr(sys.stdout, "reconfigure"):
+if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 SKILL = Path(__file__).resolve().parents[1]
@@ -331,22 +331,37 @@ def devices(args):
     return 0 if selection_valid else 1
 
 
-def controls(args):
+def controls(args, emit=emit, shared=None):
+    # Share immutable lookups only for this call. Defaults remain per control.
+    if shared is None:
+        shared = {}
+
+    def common(path):
+        if path not in shared:
+            shared[path] = load(path)
+        return shared[path]
+
     if args.action == "show-many":
+        brief = getattr(args, "brief", False)
+        if brief and (args.full or args.output):
+            raise ValueError("Use --brief for selection or --output for full defaults, not both")
         names = list(dict.fromkeys(args.types))
         if not 1 <= len(names) <= 20:
             raise ValueError("show-many requires 1..20 exact control types")
         results = []
         for name in names:
-            output = io.StringIO()
-            with redirect_stdout(output):
-                code = controls(argparse.Namespace(
-                    action="show",
-                    control_type=name,
-                    property=None,
-                    compact=not (args.full or args.output),
-                ))
-            results.append({"requestedType": name, "exitCode": code, **json.loads(output.getvalue())})
+            output = []
+            code = controls(argparse.Namespace(
+                action="show", control_type=name, property=None,
+                compact=not (args.full or args.output)), output.append, shared)
+            item = output[0]
+            if brief and item["success"]:
+                defaults = item["defaults"]
+                item = {"success": True, "widgetType": defaults["widgetType"],
+                        "defaultSize": defaults["defaultSize"],
+                        "defaultsFile": "catalogs/controls/" + item["catalogEntry"]["defaults"],
+                        "reference": (item.get("semanticCoverage") or {}).get("semanticReference")}
+            results.append({"requestedType": name, "exitCode": code, **item})
         success = all(item["success"] for item in results)
         if args.output:
             if not success:
@@ -361,7 +376,7 @@ def controls(args):
         else:
             emit({"success": success, "results": results})
         return 0 if success else 1
-    policy = load(CONTROL_POLICY)
+    policy = common(CONTROL_POLICY)
     forbidden = policy.get("forbiddenWidgetTypes", {})
     requested = (args.query if args.action == "search" else args.control_type).casefold()
     if requested in forbidden:
@@ -373,7 +388,7 @@ def controls(args):
               "replacementProperties": rule.get("replacementProperties", {}),
               "reason": rule.get("reason", "")})
         return 1
-    index = load(CATALOGS / "controls/authoritative-index.json")["controls"]
+    index = common(CATALOGS / "controls/authoritative-index.json")["controls"]
     if args.action == "search":
         terms = query_terms("controls", args.query)
         native = any(e["requestedType"].casefold() == args.query.casefold() for e in index)
@@ -454,7 +469,7 @@ def controls(args):
         return 1
     base = CATALOGS / "controls"
     coverage_file = base / "semantic-coverage.json"
-    coverage = load(coverage_file).get("controls", []) if coverage_file.is_file() else []
+    coverage = common(coverage_file).get("controls", []) if coverage_file.is_file() else []
     semantic = next((e for e in coverage if e["widgetType"].casefold() == entry["widgetType"].casefold()), None)
     defaults = load(base / entry["defaults"])
     # Native type hints are maintenance evidence; fields already expose their
@@ -665,6 +680,8 @@ def main():
             many = actions.add_parser("show-many", help="Return typed defaults and semantic routes for multiple exact types")
             many.add_argument("types", nargs="+")
             many.add_argument("--full", action="store_true", help="Include the complete field lists")
+            many.add_argument("--brief", action="store_true",
+                              help="List native type, size and defaults file only. No default values.")
             many.add_argument("--output", type=Path,
                               help="Write the full UTF-8 result to a new JSON file outside the skill directory")
             add_budget_args(many)

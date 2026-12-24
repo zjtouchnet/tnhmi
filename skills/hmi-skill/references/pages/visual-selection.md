@@ -10,7 +10,7 @@
 | 一天负荷怎样变化 | 面积图从零开始，按时间排序 | 看多条曲线精细差异用 [BCG 趋势](chart-styles.md) | power / usage |
 | 本班各状态占了几成 | 各项共享一个总量，用环形或饼图 | 不要把不同机台的独立达成率相加。总量为零不算比例 | power / share |
 | 补水时阀门是否开、哪里在流 | 泵和阀分别读反馈，原生管道在具备流动条件时启用；液位用支持 value 的 SVG | 运行命令不能证明有流量。缺测量时明确为示意。真实流量优先取流量计 | water / lineA |
-| 循环泵如何接管、容器和末端 | 图库设备本体之间以原生 pipe 的直管、弯头、三通连接，液位窗单独绑 pro_v | 对齐进出口和图中法兰。先查反馈再动主管，停泵保留管道，支路独立判断 | [pumpwatch](../../assets/examples/control-pages/pages/pumpwatch.tui) / pw_tee |
+| 循环泵如何接管、容器和末端 | 图库设备本体之间以原生 pipe 的直管、弯头、三通连接，液位窗单独绑 pro_v | 设备名置于图外留白，避开底座和管道。对齐法兰，主管随运行反馈，支路独立。独立单泵演示压差随启停渐变，见 [fieldalarm.lua](../../assets/examples/control-pages/pages/fieldalarm.lua)。实测点只读 | [pumpwatch](../../assets/examples/control-pages/pages/pumpwatch.tui) / pw_tee |
 | 电机负载怎样，输送是否在动 | 仪表读负载，风机转角独立于使能，皮带状态 1–4 是运行帧 | 不把帧序号当四个工作模式，故障和复位分别处理 | drive / belt |
 | 现在开着吗，什么时候停过 | 当前用只读灯；时间段用状态泳道，起止有序、同机不重叠 | 各状态累计时长无法反推真实起止，不要捏造区间 | states / lanes |
 | 先发生了什么，何时恢复 | 事件时间轴按发生时刻和内容展示 | 需确认、解除和存档时用事件控件及规则 | states / records |

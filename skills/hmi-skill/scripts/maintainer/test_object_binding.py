@@ -140,6 +140,33 @@ class ObjectBindingTests(unittest.TestCase):
         put(self.path, doc)
         self.assert_rejected("binding_conflict")
 
+    def test_batch_preserves_bytes_order_and_rechecks_numeric_aliases(self):
+        raw = b"\xef\xbb\xbf" + self.path.read_bytes().replace(b"\n", b"\r\n")
+        self.path.write_bytes(raw)
+        snapshot, catalog = self.capture()
+        original = deepcopy(snapshot.documents[self.path])
+        jobs = [compile_binding(snapshot, catalog, operation(key))["files"][0]
+                for key in ("description_label", "title_label")]
+        changes = [job["changes"][0] for job in jobs]
+        name = jobs[0]["path"]
+        combined = render_bindings(snapshot, catalog, name, changes, raw)
+        self.assertEqual(combined, render_bindings(snapshot, catalog, name, changes[::-1], raw))
+        self.assertTrue(combined.startswith(b"\xef\xbb\xbf"))
+        # The replaced readDevice object may have spanned several lines.
+        self.assertIn(b"\r\n", combined)
+        self.assertNotIn(b"\n", combined.replace(b"\r\n", b""))
+        self.path.write_bytes(render_bindings(snapshot, catalog, name, changes[:1], raw))
+        sequential = render_bindings(*self.capture(), name, changes[1:], self.path.read_bytes())
+        self.assertEqual(combined, sequential)
+        self.path.write_bytes(raw)
+        self.assertEqual(original,snapshot.documents[self.path])
+        device = io.read_json(self.device)
+        device["points"][0]["address"] = "02"
+        put(self.device,device)
+        with self.assertRaises(io.TaskError) as err:
+            render_bindings(*self.capture(),name,changes,raw)
+        self.assertEqual(err.exception.code,"ambiguous_binding_point")
+
     def test_refuses_non_read_points_and_unproven_layouts(self):
         initial = io.read_json(self.device)
         for point_fields, code in [

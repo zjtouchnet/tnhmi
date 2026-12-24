@@ -1,6 +1,7 @@
 """Compile one saved point into a native scalar display binding."""
 
 from copy import deepcopy
+from io import BytesIO
 import json
 import re
 
@@ -92,7 +93,24 @@ def _validate_modbus(device, segment, address, dtype, bit_start):
         _fail("invalid_binding_address", "The scalar Modbus TCP read crosses the address range")
 
 
-def _point_binding(snapshot, catalog, ref):
+def _coordinate_count(device, segment, coordinate, counts):
+    """Normalize padding and bit indices once per segment in this read-only batch."""
+    def coordinates():
+        for row in device["points"]:
+            if (isinstance(row, dict) and _key(row.get("segment")) == segment
+                    and isinstance(row.get("address"), str)):
+                yield _coordinate(segment, row["address"].strip())
+
+    if counts is None:
+        return sum(value == coordinate for value in coordinates())
+    key = id(device), segment
+    if key not in counts:
+        from collections import Counter
+        counts[key] = Counter(coordinates())
+    return counts[key][coordinate]
+
+
+def _point_binding(snapshot, catalog, ref, *, counts=None):
     match = catalog.resolve(ref)
     path = snapshot.root / match["path"]
     device = snapshot.documents[path]
@@ -129,10 +147,8 @@ def _point_binding(snapshot, catalog, ref):
 
     reference = dict(deviceId=owner, segment=segment, address=address)
     coordinate = _coordinate(segment.casefold(), address)
-    if sum(isinstance(row, dict) and _key(row.get("segment")) == segment.casefold()
-           and isinstance(row.get("address"), str)
-           and _coordinate(segment.casefold(), row["address"].strip()) == coordinate
-           for row in device["points"]) != 1 or len(catalog.graph.lookup.get(("address", *_address(reference)), ())) != 1:
+    if (_coordinate_count(device, segment.casefold(), coordinate, counts) != 1
+            or len(catalog.graph.lookup.get(("address", *_address(reference)), ())) != 1):
         _fail("ambiguous_binding_point", "More than one point identifies this device address")
     return dict(enabled=True, deviceId=owner, segment=segment, address=address,
                 type=dtype, length=length, bitStart=bit_start)
@@ -198,7 +214,7 @@ def _binding_fields(props, property_name, new, point_ref, catalog):
     return after
 
 
-def binding_updates(snapshot, catalog, change):
+def binding_updates(snapshot, catalog, change, *, counts=None):
     """Resolve the fixed native paths and readback assertions for one bindRead edit."""
     if (not workflow_checks._keys(change, ("op", "target", "point")) or change["op"] != "bindRead"
             or not all(workflow_checks._ref(change[role]) and change[role]["kind"] == kind
@@ -222,14 +238,20 @@ def binding_updates(snapshot, catalog, change):
     if any(edge["relation"] == "write" and _identity(edge["source"]) == identity and not edge.get("review")
            for edge in edges):
         _fail("unsafe_binding_target", "The widget has a configured write link")
-    new = _point_binding(snapshot, catalog, point_ref)
+    new = _point_binding(snapshot, catalog, point_ref, counts=counts)
     dtype, bit_start = new["type"], new["bitStart"]
     if ((kind == "bit_lamp" and dtype != "BOOL" and bit_start < 0)
             or (kind == "word_lamp" and dtype not in RUNTIME_INTEGER_TYPE_BITS and dtype != "BOOL")
             or (kind in ("lcd", "pro_h", "pro_v") and dtype not in _NUMERIC_TYPES)):
         _fail("incompatible_binding_point", "The point type does not match this scalar display")
 
-    props = deepcopy(_map(widget, "props"))
+    # Only these two members can escape through a plan or its readback assertions.
+    # Leave unrelated styling and action trees in the immutable snapshot.
+    original = _map(widget, "props")
+    props = dict(original)
+    for key in ("readDevice", "dataBindingConfig"):
+        if key in original:
+            props[key] = deepcopy(original[key])
     fields = _binding_fields(props, "value", new, point_ref, catalog)
     checks = []
     updates = []
@@ -245,18 +267,35 @@ def binding_updates(snapshot, catalog, change):
     return relative, updates, checks
 
 
-def compile_binding(snapshot, catalog, operation):
+def compile_binding(snapshot, catalog, operation, *, counts=None):
     """Return the closed file-round operation and independent readback assertions."""
     if not workflow_checks._keys(operation, ("id", "op", "target", "point"), ("dependsOn",)):
         _fail("invalid_operation", "Expected id, op, target and point with optional dependsOn")
     change = {key: deepcopy(operation[key]) for key in ("op", "target", "point")}
-    relative, _, checks = binding_updates(snapshot, catalog, change)
+    relative, _, checks = binding_updates(snapshot, catalog, change, counts=counts)
     try:
         workflow_checks.validate([dict(id=operation["id"], checks=checks)])
     except ValueError:
         _fail("invalid_operation", "The read binding acceptance checks are invalid")
     return dict(files=[dict(path=relative, expectedSha256=snapshot.hashes[snapshot.root / relative],
                             changes=[change])], checks=checks)
+
+
+def _widget_ranges(source, requested):
+    """Index only requested widget slices. Never reserialize unrelated JSON members."""
+    from file_round import _value_start
+
+    pos = _value_start(source, ("widgets",), start_only=True) + 1
+    decoder = json.JSONDecoder()
+    ranges = {}
+    for index in range(max(requested) + 1):
+        while source[pos] in " \r\n\t,":
+            pos += 1
+        end = decoder.raw_decode(source, pos)[1]
+        if index in requested:
+            ranges[index] = (pos, end)
+        pos = end
+    return ranges
 
 
 def render_bindings(snapshot, catalog, name, changes, raw):
@@ -268,29 +307,55 @@ def render_bindings(snapshot, catalog, name, changes, raw):
         _fail("stale_binding_source", "The native page changed since the read binding was resolved")
     if not isinstance(changes, list) or not 1 <= len(changes) <= 256:
         _fail("invalid_operation", "Expected 1..256 read bindings")
-    document = deepcopy(snapshot.documents[path])
+    original = snapshot.documents[path]
+    document = dict(original, widgets=list(original["widgets"]))
+    bom = b"\xef\xbb\xbf"
     source = raw.decode("utf-8-sig")
-    spans, seen = [], set()
+    pending, seen = [], set()
+    counts = {} if len(changes) > 1 else None
     for change in changes:
-        relative, updates, _ = binding_updates(snapshot, catalog, change)
+        relative, updates, _ = binding_updates(snapshot, catalog, change, counts=counts)
         binding_key = _identity(change["target"])
         if relative != name or binding_key in seen:
             _fail("binding_conflict", "Each read binding must target a distinct widget on this page")
         seen.add(binding_key)
-        for update in updates:
-            parts, value = update["pathComponents"], update["newValue"]
-            parent = workflow_checks._lookup(document, parts[:-1])
-            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
-            if parts[-1] in parent:
-                start, end = _value_start(source, tuple(parts))
-            else:
-                start = end = _value_start(source, tuple(parts[:-1]))[0] + 1
-                encoded = json.dumps(parts[-1]) + ": " + encoded + ("," if parent else "")
-            spans.append((start, end, encoded))
-            parent[parts[-1]] = value
-    for start, end, encoded in sorted(spans, reverse=True):
-        source = source[:start] + encoded + source[end:]
-    rendered = source.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
+        pending.extend(updates)
+    del counts, seen
+    ranges = _widget_ranges(source, {update["pathComponents"][1] for update in pending})
+    spans = []
+    for update in pending:
+        parts, value = update["pathComponents"], update["newValue"]
+        if len(parts) != 4 or parts[0] != "widgets" or parts[2] != "props":
+            _fail("binding_conflict", "Expected a direct widget property")
+        index = parts[1]
+        before = original["widgets"][index]
+        if document["widgets"][index] is before:
+            document["widgets"][index] = dict(before, props=dict(before["props"]))
+        parent = document["widgets"][index]["props"]
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        offset, limit = ranges[parts[1]]
+        widget = source[offset:limit]
+        if parts[-1] in parent:
+            start, end = _value_start(widget, tuple(parts[2:]))
+        else:
+            start = end = _value_start(widget, tuple(parts[2:-1]))[0] + 1
+            encoded = json.dumps(parts[-1]) + ": " + encoded + ("," if parent else "")
+        spans.append((offset + start, offset + end, encoded))
+        parent[parts[-1]] = value
+    del pending, ranges
+    output = BytesIO()
+    if raw.startswith(bom):
+        output.write(bom)
+    cursor = 0
+    for start, end, encoded in sorted(spans):
+        if start < cursor:
+            _fail("binding_conflict", "Overlapping binding updates")
+        output.write(source[cursor:start].encode("utf-8"))
+        output.write(encoded.encode("utf-8"))
+        cursor = end
+    output.write(source[cursor:].encode("utf-8"))
+    rendered = output.getvalue()
+    del output, source, spans
     if not _typed_equal(document, io.strict_json(rendered)):
         _fail("binding_conflict", "The rendered page does not match the expected native read fields")
     return rendered

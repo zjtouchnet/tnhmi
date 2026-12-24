@@ -1,5 +1,9 @@
 # 独立管道与管网
 
+新建工艺图先决定实际流向、检修空间和设备位置。通过 `python scripts/example_brief.py control-pages pumpwatch --type picture --pattern` 取单件几何。localGeometry.size 为参考宽高 (w,h)，ports 每项为 [朝外方向,u,v]，sightRect 为液位窗相对矩形。它们均以单件图片左上角为原点，与范例排布无关。等比居中 contain 放入 (X,Y,W,H) 时，s=min(W/w,H/h)，管口在 (X+(W-w*s)/2+u*s, Y+(H-h*s)/2+v*s)。液位窗用同样变换，宽高乘 s。用管口反推直段和弯头，法兰略微盖住管端，设备在管道上层。没有锚点时根据图库原图核对接口，不照抄整屏坐标。
+
+`check 工程目录 --new-design` 的 portReview 提示已标定图库元件附近未找到朝向匹配的直管或弯头端点，expected 是建议检查的页面坐标。提示仅供定位。旋转、三通直连、预留管口及未标定图片需单独核实。运行时核对所有接口、流动方向、文字遮挡和报警状态。joinReview 会拦截互相声明连接、端点却相距超过 4 px 的常规横竖直管。中间有阀、过滤器等图片时，两段管道在各自法兰处结束，只记录真实相接的 pipe 端点。
+
 在设计器中制作三通管网，先用 `hmi_context_prepare` 查询当前页以及 `pipe` 的尺寸和属性，再用 `hmi_change_prepare` 批量创建管段。取得真实 CID 后，同批配置互反的 `pipe.connections`。布局和端点可从[四段三通示例](../../assets/examples/pipe-network-static/pages/home.tui)只读查阅。最后用设计器的管道几何结果核对接缝。
 
 水平直管的 `pipe.flow_direction: 1` 从 `start` 向 `end`（左向右），`-1` 反向。竖直直管设 `pipe.rotation.orientation: 1` 时，`start` 在上、`end` 在下，所以向上流设 `-1`。三通向右、向上分流时使用 `pipe.endpoint_flow_directions: {"west":1,"east":-1,"north_branch":-1}`。启动动画需要 `pipe.enable_flow: true` 和正流速。例如测试时设 `pipe.flow_speed: 35`，初始单独关闭 `pipe.enable_flow`。

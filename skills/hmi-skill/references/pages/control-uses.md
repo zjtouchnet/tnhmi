@@ -1,6 +1,6 @@
 # 按控件查用法
 
-只取当前工程需要的控件。文件方式先运行 `python scripts/catalog.py controls search "交接备注" --limit 1`，有 exampleRef 时按目录、页名和 ID 调用 `python scripts/example_brief.py control-pages handover --id notes`。摘要中的 id、type 对应原文件的 widgetId、widgetType，原生属性在 props。内置读取工具可按 `assets/examples/目录/pages/页名.tui` 和同名 Lua 定位。input-selection-workbench 的页面在其 project 子目录。
+新建工程先独立设计，再查单个控件用法。保留真实工艺连接，重新计算设备位置和管线，不能照搬整屏。文件方式先运行 `python scripts/catalog.py controls search "交接备注" --limit 1`，有 exampleRef 时按目录、页名和 ID 调用 `python scripts/example_brief.py control-pages handover --id notes --pattern`。摘要中的 id、type 对应原文件的 widgetId、widgetType，原生属性在 props。内置读取工具可按 `assets/examples/目录/pages/页名.tui` 和同名 Lua 定位。input-selection-workbench 的页面在其 project 子目录。
 
 表中“字段”仅提供配置用法。可按类型运行 `python scripts/catalog.py controls show recipe_view --compact` 取原生结构。不要据此声称已经配好数据源、资源、事件或现场设备。用户明确了图种时优先其要求。复用只读反馈时删除示例写入、跳转和测试值，按当前点表核对每个控件的设备、段、地址、类型和量程。
 

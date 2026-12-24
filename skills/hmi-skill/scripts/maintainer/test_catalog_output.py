@@ -62,6 +62,24 @@ def run_settings_search(query: str) -> subprocess.CompletedProcess[str]:
 
 
 class CatalogOutputTests(unittest.TestCase):
+    def test_compact_control_batch_preserves_native_sources(self):
+        types = ["label", "button", "lcd", "line-chart", "picture", "bit_lamp", "switch-gauge"]
+        result = run_query("controls", "show-many", *types, "--brief")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(len(result.stdout), 2600)
+        rows = json.loads(result.stdout)["results"]
+        self.assertEqual([x["requestedType"] for x in rows], types)
+        for row in rows:
+            native = json.loads((SKILL / row["defaultsFile"]).read_bytes())
+            self.assertEqual(row["widgetType"], native["widgetType"])
+            self.assertEqual(row["defaultSize"], native["defaultSize"])
+            self.assertNotIn("defaults", row)
+        invalid = run_query("controls", "show-many", "label", "not-a-type", "--brief")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertFalse(json.loads(invalid.stdout)["results"][1]["success"])
+        self.assertNotEqual(run_query("controls", "show-many", "lcd", "--brief", "--full").returncode, 0)
+
+
     def test_graphics_by_business_question(self):
         for query, kind, page in (
             ("机台产量对比", "column-chart", "output"),
@@ -120,6 +138,87 @@ class CatalogOutputTests(unittest.TestCase):
             for widget in json.loads(page.read_bytes())["widgets"]:
                 props = widget["props"]
                 self.assertFalse(props.get("target.type") == "page" and props.get("target.ref"), page)
+
+    def test_pattern_and_independent_layout_review(self):
+        sys.path.insert(0, str(SKILL / "scripts"))
+        try:
+            import example_brief
+            import example_layout
+        finally:
+            sys.path.pop(0)
+        brief = example_brief.select("control-pages", "pumpwatch", ids=["pw_tee"], pattern=True)
+        tee, = brief["widgets"]
+        self.assertIn("pipe.type", tee)
+        self.assertNotIn("rect", tee)
+        self.assertNotIn("pipe.connections", tee)
+        doc = json.loads((SKILL / "assets/examples/control-pages/pages/fieldalarm.tui").read_bytes())
+        # Renaming, translating and scaling all widgets leaves the underlying drawing intact.
+        path = Path("new-page.tui")
+        for i, widget in enumerate(doc["widgets"]):
+            widget.update(widgetId=str(i), x=widget["x"]*2+50, y=widget["y"]*2+20,
+                          width=widget["width"]*2, height=widget["height"]*2)
+        self.assertEqual(example_layout.review([(path, doc)])[0]["ratio"], 1.0)
+        doc["widgets"] = [w for w in doc["widgets"] if w["widgetType"] in ("pipe", "picture")]
+        self.assertEqual(example_layout.review([(path, doc)])[0]["scope"], "process")
+        for i, widget in enumerate(doc["widgets"]):
+            widget.update(x=(i%5)*150, y=(i//5)*120, width=100, height=80)
+        self.assertFalse(example_layout.review([(path, doc)]))
+        self.assertFalse(example_layout.review([(path, {"widgets": doc["widgets"][:2]})]))
+        minimal = [(path, {"widgets": [{"widgetType": "label"}] * 10})]
+        self.assertFalse(example_layout.review(minimal))
+        self.assertFalse(example_layout.join_review(minimal))
+        self.assertFalse(example_layout.port_review(minimal))
+
+    def test_pipe_connections_cannot_bridge_a_valve(self):
+        sys.path.insert(0, str(SKILL / "scripts"))
+        try:
+            import example_layout
+        finally:
+            sys.path.pop(0)
+        path = SKILL / "assets/examples/control-pages/pages/fieldalarm.tui"
+        doc = json.loads(path.read_bytes())
+        items = {w["widgetId"]: w for w in doc["widgets"]}
+        a, b = items["pw_supply_a"], items["pw_supply_b"]
+        self.assertFalse(example_layout.join_review([(path, doc)]))
+        for part, ep, peer, target in ((a, "end", b, "start"), (b, "start", a, "end")):
+            part["props"]["pipe.connections"][ep] = dict(peer_id=peer["widgetId"], peer_endpoint=target)
+        self.assertEqual(example_layout.join_review([(path, doc)])[0]["gapPx"], 75)
+        b["x"] = a["x"] + a["width"]
+        self.assertFalse(example_layout.join_review([(path, doc)]))
+
+    def test_port_review_uses_local_geometry_not_page_positions(self):
+        sys.path.insert(0, str(SKILL / "scripts"))
+        try:
+            import example_brief
+            import example_layout
+            brief = example_brief.select("control-pages", "pumpwatch", ids=["pw_pump"], pattern=True)
+        finally:
+            sys.path.pop(0)
+        pump, = brief["widgets"]
+        self.assertEqual(pump["localGeometry"]["size"], [401, 205])
+        self.assertNotIn("rect", pump)
+        for name in ("pumpwatch.tui", "fieldalarm.tui"):
+            path = SKILL / "assets/examples/control-pages/pages" / name
+            doc = json.loads(path.read_bytes())
+            self.assertFalse(example_layout.port_review([(path, doc)]))
+            part = next(w for w in doc["widgets"] if w["widgetId"] == "pw_pump")
+            part["x"] += 95
+            gaps = example_layout.port_review([(path, doc)])
+            self.assertEqual({(g["widget"], g["side"]) for g in gaps},
+                             {("pw_pump", "top"), ("pw_pump", "right")})
+
+    def test_pump_name_keeps_clear_of_equipment_and_piping(self):
+        for stem in ("fieldalarm", "pumpwatch"):
+            path = SKILL / "assets/examples/control-pages/pages" / (stem + ".tui")
+            widgets = json.loads(path.read_bytes())["widgets"]
+            label = next(w for w in widgets if w["widgetId"] == "pw_motor_name")
+            for item in widgets:
+                if item["widgetType"] not in ("picture", "pipe"):
+                    continue
+                gap = max(b[axis] - a[axis] - a[size]
+                          for a, b in ((label, item), (item, label))
+                          for axis, size in (("x", "width"), ("y", "height")))
+                self.assertGreaterEqual(gap, 8, (stem, item["widgetId"]))
 
     def test_field_alarm_links_are_resolvable(self):
         root = SKILL / "assets/examples/control-pages"
