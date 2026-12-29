@@ -35,11 +35,15 @@ python -B "<技能目录>/scripts/shared_lua_plan.py" 工程 --spec spec.json --
 
 任务明确要求从已有 spec.json、logic.lua 修复后生成到新目录时，只读两份草稿、指定需求和验收差异。目录中已有可编辑工程且用户要原地修改时，改走下方“其他任务”，避免丢失手改。局部业务反馈问题直接修正涉及的函数，不查底层控件、脚本生成器、测试和图库。只有缺少输入格式时再看[本地联动](references/pages/local-cycle.md)。已有明确要求的参数、字段、独立动作必须保留。用指定的全新子目录运行一次 `python "技能目录/scripts/project_builder.py" ./新目录 --spec spec.json --shared-lua logic.lua --receipt`，补上原有校验参数。回执完整就报告结果与待验项，不复读已有数据。
 
+## 三维设备建模
+
+专用工业设备、机械总成、复杂配管或曲面要求自主精建时，先读[工业 Blender 建模](references/project/blender-industrial.md)，用 kit 做参数化零件与多角度复核。图库已有合适整机时优先复用。场景编排、照片与设备清单见[三维场景生成](references/project/scene-generation.md)。
+
 ## 新目录 · 本地多页工程
 
 有文件写入权限、从空目录创建本地演示或培训工程，先选一条路径。
 
-- **按测量阈值切换工序、分段处理物料、控制工艺参数**。即使带联锁和故障演练也优先本条。要求工艺设备图时只执行一次 `python -B "技能目录/scripts/local_draft.py" guide --process --equipment "设备种类"`，按设备重复 --equipment，传入短名称和可用通称。结果已含完整说明和图库候选。无需设备图或命令不可用时只读[分段工艺](references/pages/local-process.md)。
+- **按测量阈值切换工序、分段处理物料、控制工艺参数**。即使带联锁和故障演练也优先本条。要求工艺设备图时只执行一次 `python -B "技能目录/scripts/local_draft.py" guide --process --equipment "设备种类"`，按设备重复 --equipment，传入短名称和可用通称。先理解操作目的。流程、操作和处置页优先用 design.canvas 自主构图，按现场关系就近排设备、反馈和动作，构成分析可单独用 share。用同系列图库图，避免每页铺相同卡片。结果已含完整说明和图库候选。无需设备图或命令不可用时只读[分段工艺](references/pages/local-process.md)。
 - **共用异常停机**。2–3 台分别启停、同一异常全部停机、恢复且确认后手动复位，无论计时计件、饼图、并行或互斥，优先本条。独立报警或其他复位条件走通用路径。
   - 逐台配图库图只用这一条命令获取完整说明与图库候选，**跳过文档读取**。运行 `python -B "技能目录/scripts/local_draft.py" guide --interlock --equipment "设备种类"`。不同种类重复 --equipment。只传名称（汉字或字母开头，限中英文、数字、空格、下划线、连字符），不拼用户原话。按结果末尾命令生成。
   - 不配图或命令不可用时只读[共用报警闭锁](references/pages/local-interlock.md)。

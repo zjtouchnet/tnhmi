@@ -297,6 +297,46 @@ def metric_contract(pages, requirements):
     return expected
 
 
+def _layout_review(pages, fields):
+    """Short advice for large local drafts, never alter the author's process."""
+    notes, seen = [], {}
+    for item in pages:
+        layout = item.get("design", {})
+        metrics = layout.get("metrics", [])
+        if "canvas" in layout:
+            rows = [r for r in layout["canvas"] if not r[0].startswith("@")]
+            code = item["page"]["ui_code"]
+            if sum(r[3]*r[4] for r in rows) < 2800:
+                notes.append(code + ": low content coverage. Use space for task evidence and nearby actions.")
+            signals = set(layout.get("stageSignals",{}).values())
+            if any(row[-1] in signals for row in metrics):
+                notes.append(code + ": duplicated stage and metric signal. Check for redundant lamps.")
+            shape = tuple(sorted(tuple(r[1:5]) for r in rows))
+            if shape in seen:
+                notes.append(code + ": same geometry as " + seen[shape] + ". Check that the tasks match.")
+            seen[shape] = code
+            if len(notes) >= 5:
+                break
+            continue
+        if not metrics or set(layout) & {"units", "pairs", "rows", "scene", "timeline", "share", "stages"}:
+            continue
+        code = item["page"]["ui_code"]
+        lamps = sum(fields.get(row[-1]) == "BOOL" for row in metrics)
+        readings = len(metrics)-lamps
+        if layout.get("actions") and not lamps and "monitor" not in layout:
+            notes.append(code + ": check visible feedback for selection, interlocks or operating state")
+        elif len(metrics) < 3 and "station" not in layout:
+            notes.append(code + ": sparse page, compare target with actual, show relevant progress or merge")
+        shape = (readings, lamps, bool(layout.get("actions")), bool(layout.get("station")),
+                 bool(layout.get("scales")))
+        if shape in seen and len(notes) < 6:
+            notes.append(code + ": similar structure to " + seen[shape] + ", check distinct operator tasks")
+        seen[shape] = code
+        if len(notes) >= 6:
+            break
+    return notes
+
+
 def _receipt(page_items, pages, home):
     """Summarize validated on-disk pages. No second project scan or script execution."""
     samples = []
@@ -462,6 +502,10 @@ def _group_lamps(page, design, fields):
                (("active","#FF453A"),("locked","#FFAE19"),("ack","#36A4FF"))}
     targets = {key: accents[point[1]] for key, _, point in design.get("metrics", [])
                if point[1] in accents}
+    _tint_lamps(page, targets)
+
+
+def _tint_lamps(page, targets):
     for widget in page["widgets"]:
         key = widget["widgetId"]
         if key not in targets or widget["widgetType"] != "bit_lamp":
@@ -801,6 +845,10 @@ def compose(spec, root, *, required_actions=(), required_independent=(), require
             if nav:
                 delta["widgets"].extend(navigation(tabs, code, width, height, strip, light))
             native = builder.apply(delta)
+            if "canvas" in item.get("design", {}):
+                shades = {"danger":"#FF453A", "warning":"#FFAE19", "primary":"#36A4FF"}
+                _tint_lamps(native, {row[0]:shades[row[5]] for row in item["design"]["canvas"]
+                                     if len(row)==6 and row[5] in shades})
             if "interlock" in spec.get("cycle", {}):
                 _group_lamps(native, item.get("design", {}), spec["cycle"]["fields"])
             if code in metrics:
@@ -834,6 +882,12 @@ def compose(spec, root, *, required_actions=(), required_independent=(), require
         if receipt and not report["staticReceipt"]["omitted"] and not report.get("warnings"):
             report["next"] = ("Static review complete. Do not rescan generated files for the same checks. "
                               "Report the project path and pending runtime verification.")
+    if receipt and check_local and "localPoints" in original_spec.get("cycle", {}) and width >= 1000:
+        fields = {name: kind for name, _, kind in original_spec["cycle"]["localPoints"]}
+        review = _layout_review(original_spec["pages"], fields)
+        if review:
+            report["layoutReview"] = review
+            report["next"] = "Review the named pages against the task. No blind retries or dummy readings."
     if batch_review:
         report["batchReview"] = batch_review
     if internal:

@@ -2090,6 +2090,8 @@ def main():
     # Avoid loading workbook and mesh parsers for ordinary 2D operations.
     scene_command = None
     for name, description in (
+        ("scene-kit", "Assemble industrial parts and a modeling draft for Blender review"),
+        ("scene-kit-review", "Inspect native Blender jobs and compare four reimported views"),
         ("scene-sources", "Reconcile visual observations and asset lists"),
         ("scene-create", "Build a new editable scene from a spreadsheet, layout and site photographs"),
         ("scene-iteration", "Render, compare and refine photo assemblies with resumable visual decisions"),

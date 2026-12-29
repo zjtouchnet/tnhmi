@@ -1,6 +1,6 @@
 """Compose a fresh offline project. Never edit a source project or infer device addresses."""
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import scene_native
 import json
@@ -127,20 +127,22 @@ def validate_glb(data):
     return doc
 
 
-def copy_blender_template(project, digest, instance, destination):
+def copy_blender_template(project, digest, instance, destination, *, job=False):
     require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest), "Invalid Blender source digest")
-    path = project / "blender" / (digest + ".blend")
+    path = project / "output.blend" if job else project / "blender" / (digest + ".blend")
     require(path.is_file() and path.resolve(strict=True) == path
             and 0 < path.stat().st_size <= 256 * 1024 * 1024, "Missing or invalid Blender source")
-    output = destination / "blender" / path.name
-    if not output.exists():
+    output = destination / "blender" / (digest + ".blend")
+    if job or not output.exists():
         output.parent.mkdir(exist_ok=True)
         checksum = hashlib.sha256()
-        with path.open("rb") as src, output.open("xb") as dst:
+        target = nullcontext() if output.exists() else output.open("xb")
+        with path.open("rb") as src, target as dst:
             while block := src.read(1024 * 1024):
-                require(dst.tell() + len(block) <= 256 * 1024 * 1024, "Blender source too large")
                 checksum.update(block)
-                dst.write(block)
+                if dst is not None:
+                    require(dst.tell() + len(block) <= 256 * 1024 * 1024, "Blender source too large")
+                    dst.write(block)
         require(checksum.hexdigest() == digest, "Blender source checksum mismatch")
     # Only carry the physical connections. Never copy routes or live bindings.
     process = instance.get("appearance", {}).get("process", {})
@@ -165,6 +167,29 @@ def template(root, spec, metrics=None, designer=None, *, destination=None, place
     # are instance-specific and cannot be inherited from a source project.
     if isinstance(spec, str):
         return load_model(root, spec, metrics, designer), None
+    if isinstance(spec, dict) and "blender" in spec:
+        name = spec["blender"]
+        require(set(spec) <= {"blender","review"} and isinstance(name, str) and name and not Path(name).anchor,
+                "Use a relative Blender job directory")
+        folder = (root / name).resolve(strict=True)
+        require(folder.is_relative_to(root) and folder.is_dir(), "Blender job outside mapping directory")
+        source = {}
+        data = load_model(folder, "output.glb", metrics, designer, source=source)
+        from scene_kit import job_ports
+        ports = job_ports(folder, validate_glb(data))
+        if "review" in spec:
+            report = spec["review"]
+            require(isinstance(report, str) and report and not Path(report).anchor, "Expected a relative review path")
+            receipt = (root / report).resolve(strict=True)
+            require(receipt.is_relative_to(root) and receipt.stat().st_size <= 4194304, "Invalid review path or size")
+            review = json.loads(receipt.read_bytes())
+            require(review["selected"] == hashlib.sha256(data).hexdigest(), "Use the reviewed winning Blender job")
+            if review["selected"] == review["digest"]:
+                require(not review["errors"], "Resolve Blender review errors before composition")
+        process = dict(blenderPorts=True, ports=ports) if ports else {}
+        placement.update(copy_blender_template(folder, source.get("digest"),
+                         dict(appearance=dict(process=process)), destination, job=True))
+        return data, None
     if isinstance(spec, dict) and "photo" in spec:
         require(set(spec) <= {"photo", "linked"} and type(spec.get("linked", False)) is bool
                 and isinstance(spec["photo"], str) and not Path(spec["photo"]).anchor, "Invalid photo mapping")
@@ -360,6 +385,12 @@ def run(args):
             title = f"{area}   /   {n+1} · {len(ids)}" if len(ids) > 1 else area
             doc = page(ids[n], title, instances, ("上一分区", ids[n-1] if n else None),
                        ("下一分区", ids[n+1] if n+1 < len(ids) else None))
+            spec = json.loads(group[0][1]) if len(group) == 1 else None
+            if isinstance(spec, dict) and "blender" in spec:
+                # Single-machine review: leave the mechanism clear of redundant text.
+                doc["widgets"][0]["props"]["scene3d"]["camera"]["zoom"] = 1.24
+                if instances[0]["label"] == area:
+                    instances[0]["labelVisible"] = False
             if models:
                 doc["widgets"][0]["props"]["scene3d"]["automation"] = {"models": models}
             write_json(root / "pages" / (ids[n]+".tui"), doc)

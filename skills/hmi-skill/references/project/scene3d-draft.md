@@ -70,7 +70,7 @@
 * 管件 enable_flow 控制流动，flow_speed 为 0–100，0 停止，flow_direction 为 1 或 -1。flow_style 可选 arrow、luminous、continuous、pulse、bubbles、solids。三通的 branch_enable_flow 与 branch_run_flow_direction 可单独绑定。阀门 opening 为 0–100。同一 network 的阀门关到 0 会停止该管线的流标。管径、折点和连接由 pipeRoute 控制。
 * 绑定用 inspect 返回的 projectPoints。已有确定点时只改目标属性，如 patch.objects.tank.properties.value.pointRef 填入实际 deviceId、pointId。不要编造点位。无真实点时使用设计默认值并说明是预览。用 inspect 检查保存的 source、端口和管线警告。静态截图无法证明连续流动，验收时还应比较运行端不同时刻、停流和反向状态。
 
-照片、清单和可编辑几何见[三维场景生成](scene-generation.md)。先 inspect 确认当前版本支持的操作。单件精修时用当前 revision 和 owner，保留原部件名。每次修改一个 owner，重开对应的 Blender 源文件。独立对象分次提交，每次使用最新 revision。
+照片、清单和可编辑几何见[三维场景生成](scene-generation.md)。专用设备的回转体、异形壳体、弯管、法兰、运动轴和多视图复核见[工业 Blender 建模](blender-industrial.md)。先 inspect 确认当前版本支持的操作。单件精修时用当前 revision 和 owner，保留原部件名。每次修改一个 owner，重开对应的 Blender 源文件。独立对象分次提交，每次使用最新 revision。
 
 1. 先定位。用 hmi_context 的 scene3dDraft 或选中的 scene3d 控件。否则用 hmi_workspace_inspect 查当前页的 scene3d 控件，只有一个就直接使用。没有场景控件才切到 ui 用 widget.add 新增一个，读回真实 ID 后切回 scene3d。多个目标无法判断时才问一句。页面常规编辑切回 files，建页用 ui，用户明确要求运行时再切 runtime。
 2. 先用 hmi_scene3d mode=inspect 传 pageId、controlId，读当前草稿 revision。已有设备再带 owner=实例 id 读取 object、parts、clips、actions、inputs 和 rules。若 `pendingInspectorEdits=true`，属性框里还有未提交的手工输入，当前返回值没有包含这些文字。先保留输入，暂缓编辑、撤销和重做。待用户提交或修正输入后，重新 inspect 获取当前 revision。不确定时用 mode=schema 核对字段，后续 edit 和 simulate 都带同一个 pageId、controlId。只分析时不改动。

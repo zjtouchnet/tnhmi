@@ -182,6 +182,106 @@ def _metric_bands(items, cols, width, height, resolve):
     return groups
 
 
+def _instrument_panel(design, resolve, box, add, rect, label, palette):
+    """Arrange direct readbacks by function without inventing nominal ranges."""
+    x, y, w, h, gap = box
+    panel, ink, sub, accent, line = palette
+    scales = design.get("scales", {})
+    station = design.get("station")
+    require(isinstance(scales, dict), "Map numeric metric IDs to [minimum, maximum]")
+    readings, lamps = [], []
+    for key, title, ref in design["metrics"]:
+        identifier(key)
+        read = resolve(ref, feedback=True)
+        require(read["bitStart"] == -1, "Use a direct scalar for metric cards")
+        (lamps if read["type"] == "BOOL" else readings).append((key, title, read))
+    require(set(scales) <= {m[0] for m in readings}, "Scales require numeric metric IDs")
+    if station is not None:
+        # Some drafts use the stages convention for a single station.
+        if isinstance(station, list) and len(station) == 1 and isinstance(station[0], list):
+            station = station[0]
+        require(isinstance(station, list) and len(station) == 3 and stage_picture_filename(station[1]),
+                "Use station [id, verified equipment filename, caption]")
+        key, source, name = station
+        pw = min(w*2//5, h)
+        bar = min(68, h//7)
+        rect(identifier(key)+"_surface", x, y, pw, h, panel)
+        label(key+"_title", name, x+10, y+h-bar, pw-20, bar, min(22, bar//3), ink, "center")
+        add("picture", key, x+gap, y+gap, pw-2*gap, h-bar-gap,
+            {"imageSource": source, "fitMode": "contain"}, 1)
+        x, w = x+pw+gap, w-pw-gap
+
+    # A stack for measurements, a bank of compact signals, or a focused
+    # comparison between the first value and the other numeric readings.
+    groups = []
+    if (scales and not station and lamps and readings and w//len(lamps) >= 310
+            and h >= len(readings)*108+130):
+        # Instrument rack: reserve the long axis for comparison, not for bulbs.
+        band = min(134, h//5)
+        groups.append((readings, x, y, w, h-band-gap))
+        for i, lamp in enumerate(lamps):
+            cell = (w+gap)//len(lamps)
+            groups.append(([lamp], x+i*cell, y+h-band, cell-gap, band))
+    elif station is not None and lamps and readings:
+        split = h*len(readings)//(len(readings)+len(lamps))
+        groups = [(readings, x, y, w, split-gap//2), (lamps, x, y+split+gap//2, w, h-split-gap//2)]
+    elif lamps and readings:
+        split = w*3//5 if len(readings) >= len(lamps) else w*2//5
+        groups = [(readings, x, y, split, h), (lamps, x+split+gap, y, w-split-gap, h)]
+    elif len(readings) >= 3 and not scales and not station:
+        split = w*9//20
+        groups = [(readings[:1], x, y, split, h), (readings[1:], x+split+gap, y, w-split-gap, h)]
+    else:
+        groups = [(readings or lamps, x, y, w, h)]
+    for rows, left, top, width, height in groups:
+        step = height//len(rows)
+        require(step >= 76, "Reduce the number of instruments or enlarge the panel")
+        for i, (key, title, read) in enumerate(rows):
+            a = top+i*step
+            rh = step-6
+            pad = min(34, width//16)
+            rect(key+"_panel", left, a, width, rh, panel)
+            if read["type"] == "BOOL":
+                d = min(76, rh*2//3)
+                add("bit_lamp", key, left+pad, a+(rh-d)//2, d, d,
+                    {"readDevice":read, "backgroundColor":panel, "borderColor":panel})
+                label(key+"_caption", title, left+2*pad+d, a, width-3*pad-d, rh, min(24,rh//4))
+                continue
+            bar = min(22, rh//7) if key in scales else 0
+            body = rh-2*bar
+            if scales and width >= 960:
+                label(key+"_caption", title, left+pad, a, width*3//10-pad, rh, min(24,rh//4), sub)
+                dx, dy, dw, dh = left+width*3//10, a, width//4, rh
+            elif body > 220 and width < 950:
+                label(key+"_caption", title, left+pad, a, width-2*pad, body//3, 26, sub, "center")
+                dx, dy, dw, dh = left+pad, a+body//3, width-2*pad, body*2//3
+            else:
+                label(key+"_caption", title, left+pad, a, width//2-pad, body, min(24,body//3), sub)
+                dx, dy, dw, dh = left+width//2, a, width//2-pad, body
+            add("lcd", key, dx, dy, dw, dh, {
+                "readDevice": read, "displayStyle":"text", "value":"0",
+                "backgroundColor":panel, "borderColor":panel,
+                "textStyle":{"size":min(72,dh//2,dw//9), "color":accent, "backgroundColor":panel}})
+            if bar:
+                bounds = scales[key]
+                require(isinstance(bounds, list) and len(bounds)==2 and all(type(n) is int for n in bounds)
+                        and -2147483648 <= bounds[0] < bounds[1] <= 2147483647,
+                        "Supply an increasing pair of integer scale limits for " + key)
+                bx, by, bw = left+pad, a+body, width-2*pad
+                if width >= 960:
+                    bx, by = dx+dw+pad, a+(rh-bar)//2
+                    bw = left+width-pad-bx
+                    tick = min(26, (rh-bar)//2)
+                    for suffix, limit, offset, align in (("_min",bounds[0],0,"left"),
+                                                         ("_max",bounds[1],bw//2,"right")):
+                        label(key+suffix, str(limit), bx+offset, by+bar, bw//2, tick,
+                              min(15,tick//2), sub, align)
+                add("pro_h", key+"_scale", bx, by, bw, bar, {
+                    "minimum":bounds[0], "maximum":bounds[1], "value":bounds[0], "readDevice":read,
+                    "vertical":False, "barHeight":bar, "showPercent":False, "borderColor":line,
+                    "emptyFillColor":line, "fillColor":accent, "backgroundColor":panel})
+
+
 def stage_picture_filename(source):
     return isinstance(source, str) and re.fullmatch(r"[\w.-]+\.(svg|png|jpg)", source) is not None
 
@@ -191,7 +291,7 @@ def build(spec, resolve, *, bottom=0, scene=None):
     design = spec["design"]
     require(isinstance(design, dict) and set(design) <= {
         "rows", "stages", "stageSignals", "metrics", "levels", "monitor", "actions", "theme", "section", "gauge", "dock",
-        "share", "shareTotal", "units", "unitLayout", "timeline"},
+        "share", "shareTotal", "units", "unitLayout", "timeline", "station", "scales", "canvas"},
         "Unknown design option")
     page = dict(spec["page"])
     w, h = page["pageWidth"], page["pageHeight"]
@@ -218,6 +318,15 @@ def build(spec, resolve, *, bottom=0, scene=None):
     if "timeline" in design:
         require("metrics" in design and not set(design) - {"timeline","metrics","actions","section","theme"},
                 "Use timeline with metrics, actions, theme and section only")
+    instruments = "station" in design or "scales" in design
+    custom = "canvas" in design
+    if custom:
+        require(not set(design) - {"canvas","stages","stageSignals","metrics","scales","actions","section","theme"},
+                "Use canvas with metrics, stages, stageSignals, scales, actions, theme or section only")
+    elif instruments:
+        require(items and not set(design) - {"station","scales","metrics","actions","section","theme","monitor"}
+                and ("station" not in design or design["station"] is not None),
+                "Use station or scales on a dedicated metrics page")
     summary = "shareTotal" in design
     if summary:
         require(share and isinstance(items, list) and len(items)==1 and
@@ -227,7 +336,7 @@ def build(spec, resolve, *, bottom=0, scene=None):
                 and not {"stages", "rows", "gauge", "levels", "dock"} & design.keys(),
                 "Use share with 2..5 [category, point] pairs, optionally metrics, monitor and actions")
     require(isinstance(stages, list) and ("stages" not in design or
-            (2 <= len(stages) <= 5 and "rows" not in design and "levels" not in design)),
+            ((1 if custom else 2) <= len(stages) <= 5 and "rows" not in design and "levels" not in design)),
             "Use 2..5 discrete stages, without rows or levels")
     require(isinstance(rows, list) and isinstance(items, list) and (rows or items or stages or share or scene),
             "Supply rows, stages, share or metrics")
@@ -282,7 +391,18 @@ def build(spec, resolve, *, bottom=0, scene=None):
     top = head+margin
     bw, bh = w-2*margin, h-top-margin-footer
     dock = design.get("dock", "side" if w/h >= 1.7 or "gauge" in design or scene else "top")
+    if ("dock" not in design and len(stages) >= 3 and "gauge" not in design
+            and 1 <= len(items) <= min(8, (bw+METRIC_GAP)//(METRIC_WIDTH+METRIC_GAP))
+            and bh >= 400 and bw//len(stages) < bh):
+        dock = "top"
     require(dock in ("side", "top"), "Choose side or top")
+    if custom:
+        from business_canvas import compose_canvas
+        compose_canvas(design, resolve, (margin,top,bw,bh+footer), add, rect, label,
+                       (page["backgroundColor"],ink,sub,accent,line))
+        keys = [item["id"].casefold() for item in widgets]
+        require(len(set(keys)) == len(keys), "Duplicate device or reserved widget name")
+        return dict(page=page, widgets=widgets, metrics=[], routes=[], levels={})
     if "units" in design:
         from unit_panels import panels
         panels(design, resolve, (margin, top, bw, bh, margin), add, rect, label,
@@ -353,6 +473,13 @@ def build(spec, resolve, *, bottom=0, scene=None):
                 {"text":"", "textAlign":"center", "backgroundColor":"transparent", "borderColor":"transparent",
                  "textStyle":{"color":"#FFFFFF" if theme=="light" and index==0 else "#061322",
                               "size":14, "bold":True, "unit":"px"}}, 3)
+    elif instruments or (bottom and not rows and not stages and not scene
+                         and set(design) <= {"metrics","actions","theme","section","monitor"}
+                         and bw >= 970 and 2 <= len(items) <= 6 and bh >= 90*len(items)
+                         and all(isinstance(title, str) and title.isprintable() and len(title) <= 15
+                                 for _, title, _ in items)):
+        _instrument_panel(design, resolve, (margin, top, bw, bh, margin), add, rect, label,
+                          (panel, ink, sub, accent, line))
     elif not rows and not stages and not scene:
         require("gauge" not in design, "Use a gauge beside an equipment row")
         cols = min(len(items), max(1, round((len(items)*bw/(2*bh))**.5)))
@@ -404,8 +531,11 @@ def build(spec, resolve, *, bottom=0, scene=None):
         require(bw >= 380 and bh >= 190, "Increase the scene area")
         add("scene3d", "scene3d1", margin, top, bw, bh, {"scene3d":scene, "backgroundColor":canvas}, 1)
     if stages:
+        from picture_lookup import equipment_family
+        families = {equipment_family(s[1]) for s in stages
+                    if isinstance(s, list) and len(s)==4 and stage_picture_filename(s[1])}
         # One continuous lane, in process order. Arrows denote sequence, never live flow.
-        gap = max(36, min(64, bw//24))
+        gap = max(32, min(48, bw//32))
         available = bw-gap*(len(stages)-1)
         require(available//len(stages) >= 150 and bh >= 190,
                 "Show fewer principal stages or use a separate detail page")
@@ -425,6 +555,9 @@ def build(spec, resolve, *, bottom=0, scene=None):
             badge = min(60, sw//4)
             label(key+"_step", f"{i+1:02}", left+6, top, badge, bar, min(20, bar//3), accent, "center")
             label(key+"_title", title, left+badge+12, top, sw-badge-22, bar, min(18, bar//3))
+            if len(families) > 1:
+                rect(key+"_mount", left+6, top+bar+3, sw-12, bh-2*bar-6,
+                     "#D9E6EF" if theme == "dark" else "#EAF1F6")
             add("picture", key, left+10, top+bar+8, sw-20, bh-2*bar-16,
                 {"imageSource": source, "fitMode": "contain"}, 1)
             inset = 0
@@ -493,7 +626,7 @@ def build(spec, resolve, *, bottom=0, scene=None):
         y = h-footer
         rect("footer", 0, y, w, footer, panel)
         x = w-margin
-        spread = bottom and monitor is None and len(actions) >= 3
+        spread = bottom and monitor is None and len(actions) >= 2
         if spread:
             button_width = min(188, (w-2*margin+12)//len(actions)-12)
             x = (w+(button_width+12)*len(actions)-12)//2

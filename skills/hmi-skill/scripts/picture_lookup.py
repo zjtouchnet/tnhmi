@@ -197,9 +197,40 @@ def _static_equipment(image):
             and re.fullmatch(r"[\w-][\w.-]*\.(?:svg|png|jpg)", image.get("shortFileName") or ""))
 
 
+def equipment_family(filename):
+    """Conservative style hints for the installed gallery, not equipment identity."""
+    if filename.endswith("_tnv1.svg"):
+        return "tnv1"
+    if filename.endswith(".svg"):
+        return "vector"
+    if re.fullmatch(r"[a-z]+(?:_[a-z0-9]+){2,}[a-d]\.png", filename):
+        return "catalog-png"
+    return filename.rsplit(".", 1)[-1]
+
+
+def coordinated_choices(groups):
+    """Prefer common artwork only within the caller's eligible candidates."""
+    ranks = {}
+    for group in groups.values():
+        seen = set()
+        for pos, name in enumerate(group):
+            family = equipment_family(name)
+            if family not in seen:
+                seen.add(family)
+                count, cost = ranks.get(family, (0, 0))
+                ranks[family] = count+1, cost-pos
+    if not ranks:
+        return groups
+    best = max(ranks, key=ranks.get)
+    if ranks[best][0] < 2:
+        return groups
+    return {key: sorted(names, key=lambda name: equipment_family(name) != best)
+            for key, names in groups.items()}
+
+
 def resolve_subjects(lookup, terms):
     """Opt-in static images only. A fuzzy match never authorizes substitution."""
-    requests = batch_requests([dict(query=t, kind="picture", limit=3) for t in dict.fromkeys(terms)])
+    requests = batch_requests([dict(query=t, kind="picture", limit=5) for t in dict.fromkeys(terms)])
     try:
         rows = lookup._canonical_native(requests, split_large=True)
     except subprocess.TimeoutExpired as error:
@@ -214,16 +245,16 @@ def resolve_subjects(lookup, terms):
             subjects = [v.strip() for v in re.split(r"\s+/\s+|[\r\n]+", image.get("aiSubject") or "") if v.strip()]
             if (row.get("status") == "matched" and term.casefold() in {v.casefold() for v in subjects}
                     and _static_equipment(image)):
-                selected[term] = image["shortFileName"]
-                break
+                selected.setdefault(term, []).append(image["shortFileName"])
+                continue
             if subjects and subjects[0] not in names and _static_equipment(image):
                 names.append(subjects[0])
-        else:
+        if term not in selected:
             pending.append(term + (" → " + ", ".join(names[:2]) if names else ""))
     if pending:
         raise ValueError("No verified static image. Review subject or supply exact shortFileName: "
                          + "; ".join(pending))
-    return selected
+    return {key: group[0] for key, group in coordinated_choices(selected).items()}
 
 
 def candidates(lookup, terms, limit=2):

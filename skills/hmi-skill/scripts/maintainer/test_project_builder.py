@@ -981,6 +981,107 @@ assert(p==2 and n==1 and i==2)
             self.assertFalse(self.dest.exists())
         self.assertEqual(create("home.t=1001", "detail.t=1001")["verifiedMetricCount"], 2)
 
+    def test_instrument_groups_preserve_values_and_reject_invalid_ranges(self):
+        design = self.spec["pages"][0]["design"]
+        design["metrics"] += [["run","Running",["0","3001"]],["n","Count",["0","2001"]]]
+        for bad in ({"run":[0,1]}, {"t":[10,10]}, {"t":[False,10]}, {"unknown":[0,10]}):
+            design["scales"] = bad
+            self.reject("Scales|scale limits")
+        design["scales"] = {"t":[0,100]}
+        pb.create(self.spec, self.dest)
+        ws = {w["widgetId"]:w for w in pb.read(self.dest/"pages/home.tui")["widgets"]}
+        self.assertEqual(ws["t_scale"]["props"]["readDevice"], ws["t"]["props"]["readDevice"])
+        self.assertEqual(ws["t_scale"]["widgetType"], "pro_h")
+        self.assertEqual(ws["run"]["widgetType"], "bit_lamp")
+        self.assertNotIn("n_scale", ws)
+        self.assertGreater(ws["run_panel"]["y"], ws["n_panel"]["y"])
+        self.assertEqual(ws["t_max"]["props"]["text"], "100")
+        self.assertGreaterEqual(ws["t_scale"]["x"], ws["t"]["x"]+ws["t"]["width"])
+        self.assertGreater(ws["n_panel"]["y"], ws["t_panel"]["y"])
+
+    def test_sparse_draft_advice_skips_equipment_sequence(self):
+        item = dict(page=dict(ui_code="cmd"), design=dict(metrics=[["v","Rate","speed"]],
+                                                          actions=[["on","Run"]]))
+        other = dict(item, page=dict(ui_code="monitor"))
+        fields = dict(speed="UINT16", ready="BOOL")
+        notes = pb._layout_review([item,other], fields)
+        self.assertTrue(any("visible feedback" in n for n in notes))
+        self.assertTrue(any("similar structure" in n for n in notes))
+        item["design"]["stages"] = [["a","a.png","One","First"],["b","b.png","Two","Last"]]
+        self.assertFalse(pb._layout_review([item],fields))
+
+    def test_business_canvas_has_native_bindings_and_independent_positions(self):
+        d = self.spec["pages"][0]["design"]
+        d.update(metrics=[["t","Temperature",["0","1001"]],["lamp","Fault",["0","3001"]]],
+                 scales={"t":[0,100]}, canvas=[["t",0,0,45,65], ["@Drive",50,0,50,15],
+                                                 ["lamp",55,25,39,30,"danger"],["@-",0,86,95,1]])
+        pb.create(self.spec,self.dest)
+        ws = {w["widgetId"]:w for w in pb.read(self.dest/"pages/home.tui")["widgets"]}
+        self.assertNotIn("t_panel",ws)
+        self.assertLess(ws["t"]["x"],ws["lamp"]["x"])
+        self.assertEqual(ws["t"]["props"]["readDevice"],ws["t_scale"]["props"]["readDevice"])
+        self.assertEqual(ws["lamp"]["widgetType"],"bit_lamp")
+        self.assertIn("#FF453A",json.dumps(ws["lamp"]))
+
+    def test_canvas_fits_partial_draft_without_changing_adjacency(self):
+        from business_canvas import regions
+        rows = [["first",5,10,15,10],["next",20,10,20,10],["end",5,20,35,18]]
+        slots = dict((k,r) for k,_,r in regions(rows,{"first","next","end"},(0,0,1000,600)))
+        self.assertEqual(slots["first"][0]+slots["first"][2],slots["next"][0])
+        self.assertEqual(slots["first"][1]+slots["first"][3],slots["end"][1])
+        self.assertGreater(slots["end"][2],800)
+        self.assertGreater(slots["end"][1]+slots["end"][3],530)
+        boxes = {k:r for k,_,r in regions([["@Overview",1,0,98,8]]+rows,
+                                          {"first","next","end"},(0,0,1000,600))}
+        self.assertEqual(boxes["@Overview"][2],980)
+        self.assertEqual(boxes["end"][2],slots["end"][2])
+        self.assertLessEqual(boxes["@Overview"][3],boxes["first"][1])
+
+    def test_canvas_rejects_unsafe_layout(self):
+        d = self.spec["pages"][0]["design"]
+        for bad, why in (([["t",0,0,101,10]],"inside"),([["@One",0,0,30,30]],"Missing"),
+                         ([["t",0,0,55,55],["@Title",10,10,30,30]],"overlap"),
+                         ([["t",0,0,55,55],["t",60,0,30,30]],"repeated")):
+            d.update(canvas=bad)
+            self.reject(why)
+
+    def test_canvas_stage_caption_and_button_follow_author(self):
+        from auto_design import build
+        page = dict(pageWidth=1600, pageHeight=900, displayName="Infeed")
+        design = dict(stages=[["unit","unit.png","Stage","Run"]], stageSignals={"unit":"running"},
+                      actions=[["push","Run"]],canvas=[["unit",30,0,70,90],["push",0,0,28,10,"primary"]])
+        controls = {v["id"]:v for v in build(dict(page=page,design=design),
+                    lambda ref,feedback:dict(type="BOOL"),bottom=60)["widgets"]}
+        self.assertLess(controls["push"]["x"],controls["unit"]["x"])
+        self.assertEqual(controls["unit_lamp"]["type"],"bit_lamp")
+        self.assertNotIn("footer",controls)
+        design["canvas"][1][4]=3
+        with self.assertRaisesRegex(ValueError,"enlarge"):
+            build(dict(page=page,design=design),lambda ref,feedback:dict(type="BOOL"))
+
+    def test_station_and_stage_artwork(self):
+        from auto_design import build
+        from picture_lookup import coordinated_choices
+        choices = {"A":["a_tnv1.svg","machine_motor_a.png"],"B":["machine_fan_b.png"],"C":[]}
+        self.assertEqual(coordinated_choices(choices)["A"][0],"machine_motor_a.png")
+        self.assertEqual(coordinated_choices(choices)["C"],[])
+        page = dict(pageWidth=1280, pageHeight=800, displayName="Line")
+        def layout(**design):
+            resolve = lambda ref, feedback: dict(type=ref, bitStart=-1)
+            return {v["id"]:v for v in build(dict(page=page, design=design),resolve,bottom=60)["widgets"]}
+        data = [["v","Speed","INT16"],["s","Ready","BOOL"]]
+        a = layout(metrics=data)
+        b = layout(metrics=data, station=["drive","machine_motor_a.png","Drive"])
+        self.assertEqual(b, layout(metrics=data, station=[["drive","machine_motor_a.png","Drive"]]))
+        self.assertEqual(a["v"]["props"]["readDevice"], b["v"]["props"]["readDevice"])
+        self.assertLess(a["v_panel"]["x"], b["v_panel"]["x"])
+        self.assertLessEqual(b["drive"]["x"]+b["drive"]["width"], b["s_panel"]["x"])
+        with self.assertRaisesRegex(ValueError,"station"):
+            layout(metrics=data, station=["drive","../other.png","Drive"])
+        c = layout(stages=[["m","a_tnv1.svg","A","Motor"],["f","machine_fan_b.png","B","Fan"]])
+        self.assertEqual(c["m"]["props"]["imageSource"],"a_tnv1.svg")
+        self.assertEqual(c["m_mount"]["props"], c["f_mount"]["props"])
+
     def test_process_feedback_uses_only_declared_stage_and_boolean(self):
         from auto_design import build
         design = dict(stages=[["feed","feed.png","Feed","Filling"],["out","out.png","Outlet","Idle"]],
@@ -1027,6 +1128,21 @@ assert(p==2 and n==1 and i==2)
             with self.assertRaisesRegex(ValueError, message):
                 replay(spec, path)
         self.assertFalse(self.dest.exists())
+
+    def test_long_stage_line_takes_full_width_unless_docked(self):
+        from auto_design import build
+        page = dict(pageWidth=1600, pageHeight=900, displayName="Line")
+        design = dict(stages=[["unit"+str(i),"unit.png","Stage","State"] for i in range(5)],
+                      metrics=[["rate","Actual","rate"]])
+        def layout():
+            return build(dict(page=page, design=design), None, bottom=60)
+        full = layout()
+        design["dock"] = "side"
+        side = layout()
+        def picture_width(delta):
+            return next(w["width"] for w in delta["widgets"] if w["id"]=="unit0")
+        self.assertGreater(picture_width(full), picture_width(side))
+        self.assertLess(full["metrics"][0]["box"][3], side["metrics"][0]["box"][3])
 
     def test_stage_metrics_wrap_only_when_needed(self):
         from auto_design import build
