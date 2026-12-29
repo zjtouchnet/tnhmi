@@ -75,26 +75,44 @@ def matched_count(shapes, layout, size):
     return count
 
 
+def _closest_example(shapes, references):
+    best = None
+    total = shapes.total()
+    for ref, layout, other in references:
+        size = max(total, other)
+        if min(total, other) < 0.8 * size:
+            continue
+        count = matched_count(shapes, layout, size)
+        if count >= 0.8 * size and (best is None or count / size > best["ratio"]):
+            best = dict(example=ref.relative_to(EXAMPLES).as_posix(),
+                        matched=count, compared=size, ratio=count / size)
+    return best
+
+
 def review(page_items):
-    refs = {}
+    refs = None
+    last = {}
     matches = []
     for path, page in page_items:
         if path.resolve().is_relative_to(EXAMPLES):
             continue
         best = None
         for scope, shapes in signatures(page):
-            if not refs:
+            if refs is None:
+                refs = {}
                 for ref in sorted(EXAMPLES.rglob("*.tui")):
                     for key, layout in signatures(json.loads(ref.read_bytes())):
-                        refs.setdefault(key, []).append((ref, layout))
-            for ref, layout in refs.get(scope, []):
-                size = max(shapes.total(), layout.total())
-                if min(shapes.total(), layout.total()) < 0.8 * size:
-                    continue
-                count = matched_count(shapes, layout, size)
-                if count >= 0.8 * size and (best is None or count / size > best["ratio"]):
-                    best = dict(page=path.name, example=ref.relative_to(EXAMPLES).as_posix(),
-                                scope=scope, matched=count, compared=size, ratio=count / size)
+                        refs.setdefault(key, []).append((ref, layout, layout.total()))
+            # One prior signature per scope for adjacent instances. The greedy
+            # near-match pass depends on iteration order, unlike Counter equality.
+            ordered = tuple(shapes.items())
+            if scope not in last or last[scope][0] != ordered:
+                last[scope] = ordered, _closest_example(shapes, refs.get(scope, ()))
+            candidate = last[scope][1]
+            if candidate and (best is None or candidate["ratio"] > best["ratio"]):
+                best = dict(page=path.name, example=candidate["example"], scope=scope,
+                            matched=candidate["matched"], compared=candidate["compared"],
+                            ratio=candidate["ratio"])
         if best:
             matches.append(best)
             if len(matches) == 5:

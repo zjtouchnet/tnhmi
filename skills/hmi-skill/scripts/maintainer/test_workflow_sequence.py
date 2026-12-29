@@ -149,6 +149,25 @@ class WorkflowSequenceTests(unittest.TestCase):
         self.assertEqual([row["files"] for row in summaries], [7, 0])
         self.assertTrue(all(row["checks"] > 0 for row in summaries))
 
+    def test_only_private_worker_records_are_disposable(self):
+        scratch = self.work / ".sequence-private"
+        scratch.mkdir()
+        with patch("os.fsync", side_effect=OSError("disk sync failed")) as sync:
+            token = io._sequence_scratch.set(scratch)
+            try:
+                io.write_new(scratch / "preview", b"complete")
+                self.assertEqual((scratch / "preview").read_bytes(), b"complete")
+                sync.assert_not_called()
+                with self.assertRaises(OSError):
+                    io.write_new(self.work / "receipt", b"outside")
+            finally:
+                io._sequence_scratch.reset(token)
+            with self.assertRaises(OSError):
+                io.write_new(scratch / "receipt", b"parent")
+            self.assertEqual(sync.call_count, 2)
+            self.assertFalse((self.work / "receipt").exists())
+            self.assertFalse((scratch / "receipt").exists())
+
     def test_hardlinked_source_is_rejected(self):
         linked = self.folder / "hardlink.tui"
         os.link(self.page, linked)

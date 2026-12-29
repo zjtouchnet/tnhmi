@@ -37,5 +37,55 @@ class NativePipeJoinEvidenceTest(unittest.TestCase):
                 self.assertNotEqual(hmi.native_pipe_join_check(self.report(complete=complete), True)['passed'], True)
 
 
+class VerificationSummaryTest(unittest.TestCase):
+    def receipt(self, build=True):
+        def gate(required=True, **data):
+            return dict(required=required, passed=True, satisfied=True, evidence=data)
+
+        return dict(success=True, report="report.json", pipeGeometry=dict(passed=True),
+                    details=dict(details=dict(checks=dict(
+                        sourceValidation=gate(pageCount=6, diagnostics=[]),
+                        releaseBuild=gate(build, artifactPath="test.xdp"),
+                        headlessRuntime=gate(False),
+                        renderAllPages=gate(pages=[dict(passed=True, error="", imagePath=f"{i}.png")
+                                                   for i in range(6)]),
+                        layoutBounds=gate(pages=[dict(invalidWidgets=[], preservedSourceClippedHitAreas=[])
+                                                 for _ in range(6)]),
+                        pipeConnectionGeometry=gate(False, pages=[dict(analysis=dict(
+                            diagnostics=[], warningCount=0, blockingCount=0)) for _ in range(6)])))))
+
+    def test_limits_image_paths_and_preserves_original(self):
+        result = self.receipt()
+        brief = hmi.brief_verification(result)
+        self.assertEqual(brief["images"], ["0.png", "1.png", "2.png"])
+        self.assertEqual(brief["imagesOmitted"], 3)
+        self.assertEqual(brief["build"]["artifactPath"], "test.xdp")
+        self.assertNotIn("headlessRuntime", brief["requiredPassed"])
+        self.assertNotIn("build", hmi.brief_verification(self.receipt(False)))
+        self.assertEqual(result, self.receipt())
+
+    def test_diagnostics_and_incomplete_reports_never_summarized(self):
+        for change in (
+            lambda r: r.update(success=False),
+            lambda r: r["pipeGeometry"].update(passed=None),
+            lambda r: r["details"]["details"]["checks"].pop("renderAllPages"),
+            lambda r: r["details"]["details"]["checks"]["sourceValidation"]["evidence"].update(diagnostics=["warn"]),
+            lambda r: r["details"]["details"]["checks"]["layoutBounds"]["evidence"]["pages"].pop(),
+            lambda r: r["details"]["details"]["checks"]["pipeConnectionGeometry"]["evidence"]["pages"][-1]["analysis"].update(warningCount=1),
+        ):
+            result = self.receipt()
+            change(result)
+            self.assertIs(hmi.brief_verification(result), result)
+
+    def test_stream_digest(self):
+        import hashlib
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "binary"
+            for data in (b"", bytes(range(256)) * 2050):
+                source.write_bytes(data)
+                self.assertEqual(hmi.file_sha256(source), hashlib.sha256(data).hexdigest())
+
+
 if __name__ == '__main__':
     unittest.main()

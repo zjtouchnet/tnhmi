@@ -1,8 +1,10 @@
 # TouchNet HMI 工程技能
 
-**当前版本 v623**。从零设计多页工程，请先看[多页生成与跨页联动](skills/hmi-skill/references/pages/creation-fast-path.md)。按工艺关系和设备端口[组织新页面](skills/hmi-skill/references/pages/page-compose.md)，按需读取控件和示例。生成后运行 `python scripts/hmi.py check <工程目录> --new-design`，再核对联锁状态、数值和[历史趋势](skills/hmi-skill/references/pages/chart-styles.md)。
+**主分支 v626**。完整技能位于 [skills/hmi-skill](skills/hmi-skill)。从[任务指南](skills/hmi-skill/references/task-guide.md)选择入口，可用[多页生成器](skills/hmi-skill/references/pages/project-builder.md)创建本地工程，按[采集说明](skills/hmi-skill/references/project/acquisition.md)导入多工作表 Excel 或 CSV 点表。工程已保存但设计器验收失败时，可[单独补验](skills/hmi-skill/references/project/workflow.md#保存后单独验收)，避免重复写入。
 
-[下载 v623 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v623/hmi-skill-v623-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v623/hmi-skill-v623-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v623)
+**v623**。从零设计多页工程，请先看[多页生成与跨页联动](skills/hmi-skill/references/pages/creation-fast-path.md)。按工艺关系和设备端口[组织新页面](skills/hmi-skill/references/pages/page-compose.md)，按需读取控件和示例。生成后运行 `python scripts/hmi.py check <工程目录> --new-design`，再核对联锁状态、数值和[历史趋势](skills/hmi-skill/references/pages/chart-styles.md)。
+
+[下载已发布的 v623 全量技能包](https://github.com/zjtouchnet/tnhmi/releases/download/v623/hmi-skill-v623-full.zip) · [SHA-256 校验文件](https://github.com/zjtouchnet/tnhmi/releases/download/v623/hmi-skill-v623-full.zip.sha256) · [版本说明](https://github.com/zjtouchnet/tnhmi/releases/tag/v623)
 
 **v617**。新增 [17 个独立控件参考页](skills/hmi-skill/assets/examples/control-pages)，可按[用途](skills/hmi-skill/references/pages/control-uses.md)选择趋势图、生产统计、循环泵管路和现场报警等示例。在技能目录运行 `python scripts/catalog.py controls search "现场报警"`，再用 `python scripts/example_brief.py control-pages fieldalarm --id banner` 查看报警条配置。现场报警联动需使用支持该功能的 TN HMI 设计器和运行端。
 

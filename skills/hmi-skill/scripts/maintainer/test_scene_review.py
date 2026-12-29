@@ -57,6 +57,73 @@ class SceneReviewTest(unittest.TestCase):
     def query(self, *options):
         return review.run(self.parser.parse_args([str(self.new / "plant.tnp"), *map(str, options)]))
 
+    def link(self, root, old, new):
+        raw = json.dumps({"from": {"model": old}, "to": {"model": new}}).encode()
+        path = root / "assets/blender-versions" / (review.sha(raw) + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return path
+
+    def test_history_checks_inactive_branches_and_lost_links(self):
+        content = b"historical editable source"
+        digest = review.sha(content)
+        model = asset(self.new, scenes=[dict(extras=dict(tn_source=digest))])
+        fork = asset(self.new, extras=dict(branch=True))
+        self.link(self.new, model, fork)
+        self.link(self.new, model, self.ref)
+        self.assertTrue(self.query()["success"])
+        result = self.query("--history", "--limit", 1)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["issues"][0]["code"], "missingBlenderSource")
+        self.assertEqual(result["totals"]["issues"], 1)
+        self.assertEqual(result["totals"]["blenderHistory"], 2)
+        self.assertEqual(result["nextOffset"], 1)
+        self.assertEqual(result["blenderVersions"][0]["objectCount"], 0)
+        source = self.new / "blender" / (digest + ".blend")
+        source.parent.mkdir()
+        source.write_bytes(content)
+        ok = self.query("--history", "--before", self.old, "--only-object", "A")
+        self.assertTrue(ok["success"])
+        self.assertEqual(ok["assetCount"], 3)
+        self.link(self.old, self.ref, asset(self.old, extras=dict(other=True)))
+        self.assertEqual(self.query("--history", "--before", self.old)["issues"][0]["code"],
+                         "missingBlenderLink")
+        (self.new / fork).unlink()
+        self.assertEqual(self.query("--history")["issues"][0]["code"], "missingAsset")
+
+    def test_history_rejects_invalid_records_without_following_paths(self):
+        self.link(self.new, self.ref, self.ref)
+        self.link(self.new, "../private-file", self.ref)
+        path = self.link(self.new, asset(self.new, extras=dict(other=True)), self.ref)
+        path.write_bytes(path.read_bytes() + b" ")
+        result = self.query("--history")
+        self.assertEqual([issue["code"] for issue in result["issues"]], ["invalidBlenderLink"] * 3)
+        self.assertNotIn("private-file", json.dumps(result))
+        self.assertEqual(result["assetCount"], 1)
+        path.write_bytes(b" " * 65537)
+        self.assertIn("historyLimitExceeded", [issue["code"] for issue in self.query("--history")["issues"]])
+
+    def test_referenced_blender_revision_is_checked_once_per_model(self):
+        content = b"editable fixture"
+        digest = review.sha(content)
+        model = asset(self.new, scenes=[dict(extras=dict(tn_source=digest))])
+        for item in self.scene["instances"]:
+            item["model"] = model
+        self.save(self.new, flat=True)
+        missing = self.query("--limit", 1)
+        self.assertFalse(missing["success"])
+        self.assertEqual(missing["issues"][0]["code"], "missingBlenderSource")
+        self.assertEqual(missing["totals"]["blenderVersions"], 1)
+        version, = missing["blenderVersions"]
+        self.assertEqual((version["objectCount"], version["firstObject"]["objectId"]), (2, "A"))
+        path = self.new / "blender" / (digest + ".blend")
+        path.parent.mkdir()
+        path.write_bytes(b"damaged")
+        self.assertEqual(self.query()["issues"][0]["code"], "blenderSourceMismatch")
+        path.write_bytes(content)
+        self.assertTrue(self.query()["success"])
+        self.assertEqual(path.read_bytes(), content)
+
     def test_flat_nested_equivalence_and_object_scope(self):
         original = self.path.read_bytes()
         result = self.query("--before", self.old, "--only-object", "A")

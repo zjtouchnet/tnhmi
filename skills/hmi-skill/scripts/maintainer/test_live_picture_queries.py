@@ -36,6 +36,21 @@ class LivePictureQueries(unittest.TestCase):
                 ai_description TEXT,ai_review_status TEXT,picture_display_name TEXT,picture_usages TEXT);
                 CREATE INDEX files_by_name ON bs_file(file_name COLLATE NOCASE);''')
 
+    def test_path_rechecks_symlinks_and_windows_reparse_points(self):
+        import stat
+        from types import SimpleNamespace
+        original = Path.lstat
+        for mode, attributes in ((stat.S_IFLNK, 0), (stat.S_IFDIR, 0x400)):
+            def fake(path):
+                if path == self.db.parent:
+                    return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+                return original(path)
+            with patch.object(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, create=True), \
+                    patch.object(Path, "lstat", fake):
+                with self.assertRaisesRegex(ValueError,"reparse point"):
+                    picture_db.database_path(self.db)
+            self.assertEqual(picture_db.database_path(self.db), self.db.resolve())
+
     def insert(self, name="new_live_valve.svg"):
         with self.connection() as db:
             db.execute('INSERT INTO bs_file VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',

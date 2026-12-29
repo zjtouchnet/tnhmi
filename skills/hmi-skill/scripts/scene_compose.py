@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import contextmanager
 import hashlib
+import scene_native
 import json
 import math
 import os
@@ -58,6 +59,7 @@ def add_arguments(parser):
     parser.add_argument("inventory", type=Path, help="Complete scene-sources --out JSON")
     parser.add_argument("models", type=Path, help="Map objectId, model or kind to GLB or editable page template")
     parser.add_argument("directory", type=Path, help="New project folder (parent must exist)")
+    parser.add_argument("--designer", type=Path, help="Trusted designer for protected project models")
     parser.add_argument("--page-size", type=int, default=300)
     parser.add_argument("--triangle-budget", type=int, help="Maximum instanced triangles per page")
     parser.add_argument("--asset-mib", type=float, help="Maximum unique GLB MiB per page")
@@ -65,14 +67,25 @@ def add_arguments(parser):
     parser.add_argument("--title", default="三维场景")
 
 
-def load_model(root, name, metrics=None):
+def load_model(root, name, metrics=None, designer=None, *, source=None):
     require(isinstance(name, str) and name and not Path(name).anchor, "Expected a relative model path")
     path = (root / name).resolve(strict=True)
     require(path.is_relative_to(root) and path.suffix.lower() == ".glb" and path.is_file(),
             "Model must be a GLB under the mapping directory")
-    require(24 <= path.stat().st_size <= 128 * 1024 * 1024, "Invalid GLB size")
+    require(24 <= path.stat().st_size <= 128 * 1024 * 1024 + scene_native.OVERHEAD, "Invalid GLB size")
     data = path.read_bytes()
+    if data.startswith(scene_native.PROTECTED):
+        info = scene_native.protected_info(path, data, designer)
+        if source is not None:
+            source["digest"] = info.get("blenderSourceSha256")
+        if metrics is not None:
+            metrics.update(triangles=info["triangles"])
+        return data
     doc = validate_glb(data)
+    if source is not None and doc.get("scenes"):
+        extras = doc["scenes"][0].get("extras")
+        if isinstance(extras, dict):
+            source["digest"] = extras.get("tn_source")
     if metrics is not None:
         costs = []
         for mesh in doc["meshes"]:
@@ -114,17 +127,50 @@ def validate_glb(data):
     return doc
 
 
-def template(root, spec, metrics=None):
+def copy_blender_template(project, digest, instance, destination):
+    require(isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest), "Invalid Blender source digest")
+    path = project / "blender" / (digest + ".blend")
+    require(path.is_file() and path.resolve(strict=True) == path
+            and 0 < path.stat().st_size <= 256 * 1024 * 1024, "Missing or invalid Blender source")
+    output = destination / "blender" / path.name
+    if not output.exists():
+        output.parent.mkdir(exist_ok=True)
+        checksum = hashlib.sha256()
+        with path.open("rb") as src, output.open("xb") as dst:
+            while block := src.read(1024 * 1024):
+                require(dst.tell() + len(block) <= 256 * 1024 * 1024, "Blender source too large")
+                checksum.update(block)
+                dst.write(block)
+        require(checksum.hexdigest() == digest, "Blender source checksum mismatch")
+    # Only carry the physical connections. Never copy routes or live bindings.
+    process = instance.get("appearance", {}).get("process", {})
+    if process.get("blenderPorts") is not True:
+        return {}
+    ports = process.get("ports")
+    require(isinstance(ports, list) and 0 < len(ports) <= 32, "Invalid Blender ports")
+    clean, names = [], set()
+    for port in ports:
+        name, dn = port["name"], port["dn"]
+        normal = vector(port["n"], 3)
+        require(isinstance(name, str) and name.strip() and name not in names
+                and type(dn) is int and 1 <= dn <= 10000 and abs(math.hypot(*normal)-1) < .01,
+                "Invalid Blender port")
+        names.add(name)
+        clean.append(dict(name=name, dn=dn, p=vector(port["p"], 3), n=normal))
+    return dict(appearance=dict(process=dict(blenderPorts=True, ports=clean)))
+
+
+def template(root, spec, metrics=None, designer=None, *, destination=None, placement=None):
     # Reuse editable geometry only. Signals, actions, permissions and scripts
     # are instance-specific and cannot be inherited from a source project.
     if isinstance(spec, str):
-        return load_model(root, spec, metrics), None
+        return load_model(root, spec, metrics, designer), None
     if isinstance(spec, dict) and "photo" in spec:
         require(set(spec) <= {"photo", "linked"} and type(spec.get("linked", False)) is bool
                 and isinstance(spec["photo"], str) and not Path(spec["photo"]).anchor, "Invalid photo mapping")
         folder = (root / spec["photo"]).resolve(strict=True)
         require(folder.is_relative_to(root), "Photo asset must be within the mapping directory")
-        data = load_model(folder, "model.glb", metrics)
+        data = load_model(folder, "model.glb", metrics, designer)
         def local(name):
             path = (folder / name).resolve(strict=True)
             require(path.parent == folder and path.stat().st_size <= MAX_BYTES, "Invalid photo asset file")
@@ -157,10 +203,16 @@ def template(root, spec, metrics=None):
     require(len(matches) == 1, "Missing or ambiguous template object")
     reference = matches[0]["model"]
     require(re.fullmatch(r"assets/3d/[0-9a-f]{64}\.glb", reference), "Invalid template GLB reference")
-    data = load_model(project, reference, metrics)
-    digest = hashlib.sha256(data).hexdigest()
+    source = {}
+    data = load_model(project, reference, metrics, designer, source=source)
+    digest = scene_native.model_digest(data)
     require(Path(reference).stem == digest, "Template GLB checksum mismatch")
-    parts = scene["automation"]["models"][owner]["parts"]
+    if source.get("digest") is not None:
+        require(destination is not None and placement is not None, "Use scene-compose for a Blender template")
+        require(not spec.get("linked"), "Blender templates share source revisions, not linked part histories")
+        placement.update(copy_blender_template(project, source["digest"], matches[0], destination))
+        return data, None
+    parts = scene.get("automation", {}).get("models", {}).get(owner, {}).get("parts")
     require(isinstance(parts, dict) and parts and all(isinstance(v, dict) for v in parts.values()),
             "Expected editable parts")
     model = dict(source="generated", parts=parts)
@@ -222,6 +274,12 @@ def run(args):
         oid = item["objectId"]
         require(re.fullmatch(r"src_[a-f0-9]{20}", oid), "Invalid scene object ID")
         require("unseen" not in item.get("review", []), "Resolve unseen objects before composing a new project")
+        if any("block" in ev for ev in item.get("evidence", [])):
+            require(not {"duplicateIdentity", "multipleAreas"}.intersection(item.get("review", [])),
+                    "Resolve ambiguous CAD ID before placement: " + oid)
+            for field in ("position", "yaw"):
+                require(field not in item.get("conflicts", {}) or field in item.get("manualFields", []),
+                        "Resolve conflicting CAD " + field + " before placement: " + oid)
         key = next((v for v in (oid, item.get("model"), item.get("kind")) if v and v in mapping), None)
         if key is None:
             missing.append(oid)
@@ -233,7 +291,7 @@ def run(args):
     cap = args.asset_mib
     require((budget is None or budget > 0) and (cap is None or 0 < cap <= 1048576), "Invalid page budget")
     partitions, costs = [], []
-    refs, definitions, metrics = {}, {}, {}
+    refs, definitions, metrics, placements = {}, {}, {}, {}
     inferred = 0
     # A failed import must not expose a partially written .tnp to a project watcher.
     with staging(target.parent, ".scene-") as tmp:
@@ -250,9 +308,11 @@ def run(args):
             for item, spec in group:
                 model = json.dumps(spec, sort_keys=True)
                 if model not in refs:
-                    cost = {}
-                    data, definitions[model] = template(args.models.resolve().parent, spec, cost if budget else None)
-                    path = assets / (hashlib.sha256(data).hexdigest()+".glb")
+                    cost, placements[model] = {}, {}
+                    data, definitions[model] = template(args.models.resolve().parent, spec, cost if budget else None,
+                                                       getattr(args, "designer", None), destination=root,
+                                                       placement=placements[model])
+                    path = assets / (scene_native.model_digest(data)+".glb")
                     if not path.exists():
                         path.write_bytes(data)
                     refs[model] = path.relative_to(root).as_posix()
@@ -294,7 +354,9 @@ def run(args):
                 if item.get("quantity", 1) > 1:
                     label += " " + str(item["ordinal"])
                 instances.append(dict(id=item["objectId"], label=label, model=refs[model],
-                                      position=pos, labelVisible=len(group) <= 32))
+                                      position=pos, labelVisible=len(group) <= 32, **placements[model]))
+                if "yaw" in item:
+                    instances[-1]["yaw"] = vector([item["yaw"]], 1)[0]
             title = f"{area}   /   {n+1} · {len(ids)}" if len(ids) > 1 else area
             doc = page(ids[n], title, instances, ("上一分区", ids[n-1] if n else None),
                        ("下一分区", ids[n+1] if n+1 < len(ids) else None))
@@ -311,4 +373,5 @@ def run(args):
     return dict(success=True, project=str(target / "project.tnp"), objects=len(items), pages=len(ids),
                 peakAssetBytes=max(s for s, _ in costs), peakTriangles=max(t for _, t in costs) if budget else None,
                 resources=len(set(refs.values())), inferredPositions=inferred,
+                blenderSources=sum(1 for _ in (target / "blender").glob("*.blend")),
                 reviewCount=sum(bool(i.get("review")) for i in items), nativeVerified=False)

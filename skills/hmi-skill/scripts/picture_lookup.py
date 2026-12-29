@@ -188,6 +188,44 @@ def shortlist(row):
     return result
 
 
+def _static_equipment(image):
+    return (image.get("complete") is True and image.get("sourceLibrary") == "system"
+            and image.get("reviewRequired") is False and image.get("presetReadRequired") is False
+            and image.get("isMultiState") is False and image.get("fileCount") == 1
+            and len(image.get("stateGroup", {}).get("states", [])) <= 1
+            and image.get("recommendedWidgetType") == "picture"
+            and re.fullmatch(r"[\w-][\w.-]*\.(?:svg|png|jpg)", image.get("shortFileName") or ""))
+
+
+def resolve_subjects(lookup, terms):
+    """Opt-in static images only. A fuzzy match never authorizes substitution."""
+    requests = batch_requests([dict(query=t, kind="picture", limit=3) for t in dict.fromkeys(terms)])
+    try:
+        rows = lookup._canonical_native(requests, split_large=True)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("System gallery query timed out") from error
+    selected, pending = {}, []
+    for request, row in zip(requests, rows, strict=True):
+        term = request["query"]
+        if row.get("id") != request["id"] or row.get("query") != term:
+            raise ValueError("System gallery result does not match request")
+        names = []
+        for image in row.get("items", []):
+            subjects = [v.strip() for v in re.split(r"\s+/\s+|[\r\n]+", image.get("aiSubject") or "") if v.strip()]
+            if (row.get("status") == "matched" and term.casefold() in {v.casefold() for v in subjects}
+                    and _static_equipment(image)):
+                selected[term] = image["shortFileName"]
+                break
+            if subjects and subjects[0] not in names and _static_equipment(image):
+                names.append(subjects[0])
+        else:
+            pending.append(term + (" → " + ", ".join(names[:2]) if names else ""))
+    if pending:
+        raise ValueError("No verified static image. Review subject or supply exact shortFileName: "
+                         + "; ".join(pending))
+    return selected
+
+
 def candidates(lookup, terms, limit=2):
     """One invocation for multiple equipment names. Never assume a hit fits the process."""
     queries = list(dict.fromkeys(t.strip() for t in terms))

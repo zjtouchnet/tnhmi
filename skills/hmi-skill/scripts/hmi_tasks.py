@@ -2,6 +2,7 @@
 """Thin file/JSON/hash host; task semantics run in packaged Lua 5.1."""
 from __future__ import annotations
 import argparse
+from contextvars import ContextVar
 import hashlib
 import json
 import math
@@ -172,18 +173,31 @@ def output_path(path, root=None):
     if path.exists(): raise TaskError("output_exists", "Preserve existing output: " + str(path))
     return path
 
+# Only the isolated sequence worker owns disposable copies. Its result is
+# read back and checked by the parent before a separate durable transaction.
+_sequence_scratch = ContextVar("sequence_scratch", default=None)
+
+def _sync_record(stream, path):
+    stream.flush()
+    scratch = _sequence_scratch.get()
+    if scratch is None or not path.resolve().is_relative_to(scratch):
+        os.fsync(stream.fileno())
+
 def write_new(path, data):
     _publish_record(output_path(path), data)
 
 def _publish_record(path, data):
+    _publish_chunks(path, (data,))
+
+def _publish_chunks(path, chunks):
     """Only expose complete task records, without replacing another writer's file."""
     fd, name = tempfile.mkstemp(prefix=".hmi-record-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            if stream.write(data) != len(data):
-                raise OSError("Short write while saving task record")
-            stream.flush()
-            os.fsync(stream.fileno())
+            for data in chunks:
+                if stream.write(data) != len(data):
+                    raise OSError("Short write while saving task record")
+            _sync_record(stream, path)
         if os.name == "nt":
             # On Windows rename fails if the destination already exists.
             os.rename(name, path)

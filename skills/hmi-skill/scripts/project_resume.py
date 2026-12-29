@@ -20,6 +20,43 @@ def _report(state, next_action, **details):
     return result, 0 if success else 3
 
 
+def brief(report):
+    """Render known facts only. Never pass work items, file names or raw errors to a narrator."""
+    outcomes = {
+        "applied": "Save verified against the current project. No repeat save.",
+        "undone": "Rollback verified. Do not reapply.",
+        "ready": "Plan awaiting review. No save confirmed.",
+        "waiting": "Work is pending. No save confirmed.",
+        "stale": "Save status is UNKNOWN. Evidence no longer matches. Check intervening changes. "
+                 "A previous save may have succeeded. Do not repeat it.",
+        "write_pending": "Save status is UNKNOWN. Writer or journal pending. Review recovery first.",
+        "blocked": "Save status is UNKNOWN. Insufficient checkpoint evidence. Verify inputs first.",
+    }
+    state = report["state"] if report.get("state") in outcomes else "blocked"
+    # The saved field refers to the previous operation. A failed checkpoint
+    # does not prove that operation failed, even when no receipt can be read.
+    verdict = {"applied": "verified_saved", "undone": "verified_undone",
+               "ready": "plan_only", "waiting": "work_pending"}.get(state, "unknown")
+    result = dict(state=state, saveVerdict=verdict, success=state in ("applied", "undone", "ready", "waiting"),
+                  saved=report.get("saved") if type(report.get("saved")) is bool and
+                  state not in ("blocked", "write_pending") else None,
+                  written=False, automaticReplay=False, finding=outcomes[state],
+                  notAssessed=["business rules and boundary cases", "native runtime actions and feedback"])
+    if state == "stale" and report.get("code") in ("project_revision_changed", "project_changed"):
+        result["finding"] = ("The project revision changed. It is UNKNOWN whether the earlier save "
+                             "still matches. A previous save may have succeeded. Do not repeat it.")
+    for key, allowed in (("kind", ("workflow", "sequence", "sharedLua")),
+                         ("journalAction", ("save", "undo")),
+                         ("journalState", ("committed", "pendingRollback")),
+                         ("code", ("project_revision_changed", "project_changed", "inputs_changed",
+                                   "checkpoint_changed_during_read", "work_hash_mismatch",
+                                   "checkpoint_project_mismatch", "ambiguous_checkpoint",
+                                   "checkpoint_missing", "same_failed_input"))):
+        if report.get(key) in allowed:
+            result[key] = report[key]
+    return result
+
+
 def _blocked(code, **details):
     return _report("blocked", "inspect_checkpoint", code=code, **details)
 
@@ -29,14 +66,17 @@ def _busy(pending, **details):
                    writerState=pending["state"], **details)
 
 
-def _checkpoint(folder):
+def _checkpoint(folder, *, shared_lua=False):
     rounds = {}
-    for kind in ("workflow", "sequence"):
-        receipt = folder / (kind + ".receipt.json")
+    names = ["workflow", "sequence"]
+    if shared_lua:
+        names.append("sharedLua")
+    for kind in names:
+        receipt = folder / ("receipt.json" if kind == "sharedLua" else kind + ".receipt.json")
         undone = receipt.with_name(receipt.name + ".undone.json")
         journals = [p for p in (receipt, undone)
                     if os.path.lexists(p.with_name(p.name + ".recovery.json"))]
-        if journals or any(os.path.lexists(p) for p in (receipt, undone)) or (
+        if kind == "sharedLua" or journals or any(os.path.lexists(p) for p in (receipt, undone)) or (
                 kind == "workflow" and os.path.lexists(folder / "workflow.json")):
             rounds[kind] = receipt, undone, journals
     return rounds
@@ -146,17 +186,63 @@ def _sequence(snap, steps_file, pin, details):
     return _report("ready", "review_sequence_plan", saved=False, steps=len(steps), **details)
 
 
-def run(project, work_dir, *, steps_file=None, work_hash=None):
+def _foreign_journal(folder):
+    # The short form only owns receipt.json. A custom round needs its original
+    # explicit receipt path. Inspect names only, never follow other files.
+    own = {"receipt.json.undone.json", "receipt.json.recovery.json",
+           "receipt.json.undone.json.recovery.json"}
+    with os.scandir(folder) as entries:
+        return any(i >= 256 or (e.name.endswith((".undone.json", ".recovery.json")) and e.name not in own)
+                   for i, e in enumerate(entries))
+
+
+def _shared_status(project, folder, receipt, pin):
+    import shared_lua_plan as lua
+    try:
+        check = lua.prepare(project, folder/"spec.json", folder/"before.lua", folder/"after.lua",
+                            folder/"plan.json", status_receipt=receipt, check_local=None)
+    except lua.RevisionMismatch:
+        return _report("stale", "review_project_changes", code="project_revision_changed",
+                       kind="sharedLua", checkpointVerified=False)
+    if check["planHash"] != pin or len(_checkpoint(folder, shared_lua=True)) != 1 or _foreign_journal(folder):
+        return _blocked("checkpoint_changed_during_read", kind="sharedLua")
+    state, action = {"applied": ("applied", "verify_business_and_runtime"),
+                     "undone": ("undone", "review_rollback"),
+                     "planned": ("ready", "review_original_plan")}[check["state"]]
+    return _report(state, action, kind="sharedLua", workHash=pin, revision=check["revision"],
+                   files=check["files"], saved=check["saved"], checkpointVerified=True,
+                   businessVerified=False, runtimeVerified=False, acceptance=lua._acceptance_scope(check["state"]))
+
+
+def run(project, work_dir, *, steps_file=None, work_hash=None, shared_lua=False):
     """Read-only resume summary. A status result never authorizes the next write."""
     details = {}
     try:
         if work_hash is not None and not _hash(work_hash):
             return _blocked("invalid_work_hash")
-        root, manifest, _, _ = io.source_root(project)
         folder = io.regular(work_dir, exists=False)
-        if not folder.is_dir() or folder.is_relative_to(root) or folder.is_relative_to(io.SKILL):
+        if not folder.is_dir() or folder.is_relative_to(io.SKILL):
             return _blocked("invalid_work_dir")
-        rounds = _checkpoint(folder)
+        if shared_lua:
+            import shared_lua_plan as lua
+            if steps_file is not None:
+                return _blocked("ambiguous_checkpoint")
+            details["kind"] = "sharedLua"
+            if _foreign_journal(folder):
+                return _blocked("ambiguous_checkpoint", **details)
+            plan = io.regular(folder/"plan.json")
+            data = io._json_bytes(plan)
+            pin = io.sha(data)
+            project_key = io.strict_json(data)["projectKey"]
+            if work_hash is not None and work_hash != pin:
+                return _blocked("work_hash_mismatch", **details)
+            project = lua._status_project(project, plan, folder/"receipt.json")
+        root, manifest, _, _ = io.source_root(project)
+        if shared_lua and io.project_key(manifest) != project_key:
+            return _blocked("checkpoint_project_mismatch", **details)
+        if folder.is_relative_to(root):
+            return _blocked("invalid_work_dir")
+        rounds = _checkpoint(folder, shared_lua=shared_lua)
         if len(rounds) > 1 or ("workflow" in rounds and steps_file is not None):
             return _blocked("ambiguous_checkpoint")
         args = SimpleNamespace(command="resume", action="status", project=project, plan_hash=None)
@@ -175,6 +261,8 @@ def run(project, work_dir, *, steps_file=None, work_hash=None):
                                journalAction="undo" if journals[0] == undone else "save", **details)
         if pending:
             return _busy(pending, **details)
+        if shared_lua:
+            return _shared_status(project, folder, receipt, pin)
         if not rounds and steps_file is None:
             return _report("blocked", "locate_original_checkpoint", code="checkpoint_missing")
         kind = details.setdefault("kind", "sequence")

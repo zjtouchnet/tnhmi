@@ -2,6 +2,8 @@
 
 ## 从零制作多页本地 HMI 的最短路径
 
+新目录优先用[工程批量生成](project-builder.md)一次装配点表、页面、导航和配对脚本。下面是直接编辑原生文件时的底层契约。
+
 只针对新建文件工程。先用下列契约写生成器和工程骨架。按任务独立规划页面、视觉和操作流程，无需先读整个目录、完整示例或源码。保存一次后仅补缺项，遇到具体未知字段再查询。
 
 - 从技能 assets/starter 读取 project.tnp、simulation.json、device/local_hmi.json，自行建立空 pages。修改 projectId、name、displayName、paths.buildOutput、homePageId。复制 starter 单点并同步改 pointId、name、displayName、fields.var_name、address、dataType。LW 有符号值按量程选 INT16 或 INT32，32 位占两个字，状态明确约定 0/1。避免量程溢出。

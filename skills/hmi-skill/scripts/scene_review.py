@@ -1,9 +1,11 @@
 """Review saved Scene3D sources and compare two offline project directories."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
 import struct
+import scene_native
 import sys
 
 from hmi_tasks import regular, sha, source_root, strict_json
@@ -13,6 +15,8 @@ from project_impact import _inventory
 def add_arguments(parser):
     parser.add_argument("project", type=Path)
     parser.add_argument("--before", type=Path, help="Earlier project directory or .tnp")
+    parser.add_argument("--history", action="store_true",
+                        help="Also check saved Blender revisions and report missing baseline links")
     parser.add_argument("--only-object", help="Restrict changes to objectId or pageId/controlId/objectId")
     parser.add_argument("--offset", type=int, default=0, help="Offset into each report section")
     parser.add_argument("--limit", type=int, default=20, help="Rows and object samples per section (1..100)")
@@ -27,16 +31,48 @@ def digest(value):
     return sha(json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode())
 
 
-def check_asset(root, ref, extension):
+def check_blend(root, ref, source, versions):
+    if source is None:
+        return None
+    if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{64}", source):
+        return "invalidBlenderSource"
+    relative = f"blender/{source}.blend"
+    if versions is not None:
+        versions[ref] = dict(model=ref, source=relative, objectCount=0)
+    path = root / relative
+    regular(path, exists=False)
+    if not path.is_file():
+        return "missingBlenderSource"
+    if not 0 < path.stat().st_size <= 256 * 1024 * 1024:
+        return "invalidBlenderSize"
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            checksum.update(chunk)
+    if checksum.hexdigest() != source:
+        return "blenderSourceMismatch"
+
+
+def check_asset(root, ref, extension, versions=None):
     if not isinstance(ref, str) or not re.fullmatch(r"assets/3d/[0-9a-f]{64}\." + extension, ref):
         return "invalidReference"
     path = root / ref
     regular(path, exists=False)
     if not path.is_file():
         return "missingAsset"
-    if not 0 < path.stat().st_size <= 128 * 1024 * 1024:
+    if not 0 < path.stat().st_size <= 128 * 1024 * 1024 + scene_native.OVERHEAD:
         return "invalidSize"
     data = path.read_bytes()
+    if data.startswith(scene_native.PROTECTED):
+        try:
+            info = scene_native.protected_info(path, data)
+        except (OSError, ValueError):
+            return "protectedAssetUnavailable"
+        if info["sha256"] != path.stem:
+            return "checksumMismatch"
+        return check_blend(root, ref, info.get("blenderSourceSha256"), versions)
+    if len(data) > 128 * 1024 * 1024:
+        return "invalidSize"
     if sha(data) != path.stem:
         return "checksumMismatch"
     if extension == "png":
@@ -55,14 +91,20 @@ def check_asset(root, ref, extension):
                 uri = entry.get("uri", "")
                 if uri and not uri.startswith("data:"):
                     return "externalResource"
-    except (ValueError, TypeError, AttributeError):
+        scenes = gltf.get("scenes")
+        if scenes:
+            extras = scenes[0].get("extras")
+            if isinstance(extras, dict):
+                return check_blend(root, ref, extras.get("tn_source"), versions)
+    except (ValueError, TypeError, AttributeError, KeyError):
         return "invalidGlb"
 
 
 class Snapshot:
-    def __init__(self, project):
+    def __init__(self, project, history=False):
+        self.history = {}
         self.root, manifest, pages, devices = source_root(project)
-        self.records, self.assets = {}, {}
+        self.records, self.assets, self.versions = {}, {}, {}
         self.scenes, self.issues = [], []
         self.objects, self.locked, self.protected = set(), set(), set()
         self.order = {}
@@ -80,6 +122,53 @@ class Snapshot:
                 self.records["", "", "", "source", name] = sha(data)
         if not self.scenes:
             self.issues.append(dict(code="noScene"))
+
+        if history:
+            self.read_history()
+
+    def read_history(self):
+        folder = regular(self.root / "assets/blender-versions", exists=False)
+        if not folder.exists():
+            return
+        # Keep the editor's limits, including revisions on inactive branches.
+        files = []
+        budget = 16 * 1024 * 1024
+        for path in folder.iterdir():
+            if path.suffix != ".json":
+                continue
+            if len(files) >= 4096:
+                self.issues.append(dict(code="historyLimitExceeded"))
+                return
+            files.append(path)
+        for path in sorted(files):
+            size = regular(path).stat().st_size
+            budget -= size
+            if size > 65536 or budget < 0:
+                self.issues.append(dict(code="historyLimitExceeded"))
+                return
+            raw = path.read_bytes()
+            link = path.relative_to(self.root).as_posix()
+            try:
+                if path.stem != sha(raw):
+                    raise ValueError()
+                data = strict_json(raw)
+                old, new = (data[key]["model"] for key in ("from", "to"))
+                if old == new or not all(isinstance(ref, str) and
+                                         re.fullmatch(r"assets/3d/[0-9a-f]{64}\.glb", ref)
+                                         for ref in (old, new)):
+                    raise ValueError()
+            except (KeyError, TypeError, ValueError, RecursionError):
+                self.issues.append(dict(code="invalidBlenderLink", link=link))
+                continue
+            self.history[link] = dict(link=link, fromModel=old, toModel=new)
+            for ref in (old, new):
+                key = (ref, "glb")
+                if key in self.assets:
+                    continue
+                error = check_asset(self.root, ref, "glb", self.versions)
+                self.assets[key] = error
+                if error:
+                    self.issues.append(dict(code=error, link=link, model=ref, role="history"))
 
     def read_page(self, page):
         pid = page["ui_code"]
@@ -116,7 +205,11 @@ class Snapshot:
         def asset(owner, role, ref, extension="glb"):
             key = (ref, extension)
             if key not in self.assets:
-                self.assets[key] = check_asset(self.root, ref, extension)
+                self.assets[key] = check_asset(self.root, ref, extension, self.versions)
+            if role == "model" and ref in self.versions:
+                version = self.versions[ref]
+                version["objectCount"] += 1
+                version.setdefault("firstObject", dict(**location, objectId=owner))
             if self.assets[key]:
                 self.issues.append(dict(**location, objectId=owner, role=role, code=self.assets[key]))
 
@@ -214,8 +307,9 @@ def run(args):
     offset, limit = getattr(args, "offset", 0), getattr(args, "limit", 20)
     require(offset >= 0 and 1 <= limit <= 100, "Expected offset >= 0, limit 1..100")
     try:
-        after = Snapshot(args.project)
-        before = Snapshot(args.before) if args.before else None
+        history = getattr(args, "history", False)
+        after = Snapshot(args.project, history)
+        before = Snapshot(args.before, history) if args.before else None
     except (ValueError, OSError, KeyError, AttributeError, TypeError, RecursionError) as exc:
         raise ValueError("Cannot read native sources. Check paths, links, JSON types and unique IDs.") from exc
     changes, issues = [], after.issues
@@ -247,7 +341,13 @@ def run(args):
     # Validate the whole scene before slicing. An issue on a later page must
     # still fail the first page of a scoped comparison.
     sections = dict(scenes=after.scenes, changes=changes, issues=issues,
+                    blenderVersions=list(after.versions.values()),
                     baselineIssues=before.issues if before else [])
+    if history:
+        sections["blenderHistory"] = list(after.history.values())
+        if before:
+            for link in sorted(before.history.keys() - after.history.keys()):
+                issues.append(dict(code="missingBlenderLink", link=link))
     end = offset + limit
     totals = {name: len(rows) for name, rows in sections.items()}
     report = {name: rows[offset:end] for name, rows in sections.items()}

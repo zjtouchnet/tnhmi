@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import hmi_tasks as io
 import project_workflow as flow
-from hmi import pending_file_edit, verify_project
+from hmi import file_sha256, pending_file_edit, verify_project
 from project_changes import Snapshot
 from workflow_dispatch import batches, repair_tasks
 
@@ -80,14 +80,41 @@ def _artifacts(native, report, folder):
     return package, dict(status="ready", total=len(render["evidence"]["pages"]), pages=pages)
 
 
-def _finish(args, folder, manifest, result):
-    outcome = _verify_result(args, folder, manifest, result)
+def verify_saved(args, snap, result, receipt, receipt_hash, undo_hash, pinned):
+    """Check existing evidence before and after native QA. Never stage or commit."""
+    if args.designer is None:
+        return flow._problem("designer_required")
+    undone = receipt.with_name(receipt.name + ".undone.json")
+    evidence = dict(pinned)
+    evidence[receipt] = receipt_hash
+    if undo_hash is not None:
+        evidence[receipt.with_name(receipt.name + ".undo.json")] = undo_hash
+    evidence[undone] = None
+    for path in (receipt, undone):
+        evidence[path.with_name(path.name + ".recovery.json")] = None
+
+    def checkpoint():
+        for path, expected in evidence.items():
+            file = io.regular(path, exists=False)
+            if (file_sha256(io.regular(file)) if file.exists() else None) != expected:
+                raise io.TaskError("checkpoint_changed", "Review the saved workflow before verification")
+
+    checkpoint()
+    return _finish(args, receipt.parent, snap.manifest, result, snapshot=snap, checkpoint=checkpoint)
+
+
+def _finish(args, folder, manifest, result, *, snapshot=None, checkpoint=None):
+    outcome = _verify_result(args, folder, manifest, result, snapshot, checkpoint)
+    if outcome.get("state") == "verification_failed" and outcome.get("saved"):
+        if getattr(args, "work_hash", None):
+            outcome["workHash"] = args.work_hash
+        outcome.update(nextAction="review_then_verify_saved", automaticReplay=False)
     if outcome.get("success") and outcome.get("templateRound", {}).get("pending"):
         outcome.update(state="partial", allRequestedResolved=False)
     return outcome
 
 
-def _verify_result(args, folder, manifest, result):
+def _verify_result(args, folder, manifest, result, snapshot=None, checkpoint=None):
     if not result.get("success") or result.get("state") != "applied":
         return result
     # The project is already saved. Never retry the write because a renderer failed.
@@ -98,7 +125,7 @@ def _verify_result(args, folder, manifest, result):
                   preview=dict(status="incomplete"))
     try:
         revision = result["integrity"]["afterRevision"] if result["written"] else result["revision"]
-        snap = Snapshot(manifest)
+        snap = snapshot if snapshot is not None else Snapshot(manifest)
         if snap.revision != revision or pending_file_edit(args):
             return dict(result, code="project_changed_after_save")
         native = verify_project(SimpleNamespace(project=manifest, designer=args.designer, output=folder,
@@ -106,9 +133,17 @@ def _verify_result(args, folder, manifest, result):
         report = io.regular(native["report"])
         result["report"] = report.relative_to(folder).as_posix()
         if not native["success"]:
+            # Keep the stable outer error. Don't relay native paths, free-form diagnostics
+            # or infer a lock owner from a combined create/lock/copy error.
+            code = native.get("details", {}).get("errorCode")
+            if code in ("agent_quality_source_busy", "agent_quality_clean_room_failed",
+                        "agent_quality_source_invalid", "agent_quality_workspace_failed"):
+                result["nativeCode"] = code
             return dict(result, code="designer_rejected")
         build, preview = _artifacts(native, report, folder)
         snap.verify(snap.hashes)
+        if checkpoint is not None:
+            checkpoint()
         if pending_file_edit(args):
             return dict(result, code="project_busy")
         return dict(result, state="verified", success=True, build=build, preview=preview,

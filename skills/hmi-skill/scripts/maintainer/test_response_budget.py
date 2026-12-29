@@ -13,6 +13,21 @@ from response_budget import brief_receipt, render
 
 
 class BudgetTests(unittest.TestCase):
+    def test_long_lua_receipt_keeps_failures_and_unfamiliar_evidence(self):
+        files = [dict(path=f"pages/p{i}.lua", before="a", after="b", identity=None,
+                      changes=1, luaSyntax="passed", pairedPageSha256="c") for i in range(96)]
+        for kind in ("hmi-file-apply", "hmi-file-undo"):
+            receipt = dict(kind=kind, success=True, files=files, warnings=["review"])
+            brief = brief_receipt(receipt)
+            self.assertEqual(brief["filesOmitted"], 92)
+            self.assertEqual(brief["warnings"], ["review"])
+            self.assertEqual(brief["files"], files[:2]+files[-2:])
+            self.assertEqual(len(receipt["files"]), 96)
+            self.assertEqual(len(brief_receipt(dict(receipt, success=False))["files"]), 96)
+            for extra in [dict(luaSyntax="unavailable"),dict(warning=True),dict(path="pages/p.tui")]:
+                altered = [dict(files[0], **extra)] + files[1:]
+                self.assertEqual(brief_receipt(dict(receipt, files=altered))["files"], altered)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -120,6 +120,74 @@ class CycleTests(unittest.TestCase):
         self.cli("undo")
         self.assertEqual(self.state(),self.old)
 
+    def test_verify_saved_never_commits_missing_undone_or_stale_inputs(self):
+        self.prepare()
+        self.fragment("a",0,"accepted")
+        digest = self.cli("plan")["planHash"]
+        pin = ("--work-hash",self.key,"--plan-hash",digest,"--designer",self.temp/"absent")
+        self.assertEqual(self.cli("verify-saved",*pin,ok=False)["code"],"not_saved")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.state(),self.old)
+        saved = self.advance()
+        self.assertEqual(saved["planHash"],digest)
+        after = self.state()
+        self.assertEqual(self.cli("verify-saved",ok=False)["code"],"pin_saved_work_and_plan")
+        self.assertEqual(self.cli("verify-saved",*pin[:-2],ok=False)["code"],"designer_required")
+        self.assertEqual(self.cli("verify-saved","--work-hash","0"*64,*pin[2:],ok=False)["code"],"work_changed")
+        self.assertEqual(self.cli("verify-saved",*pin[:3],"f"*64,*pin[4:],ok=False)["code"],"receipt_mismatch")
+        failed = self.cli("verify-saved",*pin,ok=False)
+        self.assertTrue(failed["saved"])
+        self.assertFalse(failed["written"])
+        self.assertEqual(failed["nextAction"],"review_then_verify_saved")
+        self.assertEqual(failed["workHash"],self.key)
+        self.assertEqual(self.state(),after)
+        self.cli("undo")
+        self.assertEqual(self.cli("verify-saved",*pin,ok=False)["state"],"undone")
+        self.assertEqual(self.state(),self.old)
+
+    def test_inflight_input_change_cannot_certify_old_receipt(self):
+        self.prepare()
+        self.fragment("a",0,"accepted")
+        saved = self.advance()
+        after = self.state()
+        args = self.args("verify-saved")
+        args.work_hash = self.key
+        args.plan_hash = saved["planHash"]
+        args.designer = self.temp/"designer"
+        def change(_):
+            path = self.work/"a.task.json"
+            path.write_bytes(path.read_bytes()+b" ")
+            return dict(success=True,report=str(self.receipt),designerSha256="a"*64)
+        with patch.object(workflow_cycle,"verify_project",side_effect=change), \
+                patch.object(workflow_cycle,"_artifacts",return_value=("project.xdp",{})):
+            outcome = workflow_cycle.flow.run(args)
+        self.assertEqual(outcome["state"],"verification_failed")
+        self.assertTrue(outcome["saved"])
+        self.assertFalse(outcome["written"])
+        self.assertEqual(workflow_cycle.flow.run(args)["code"],"already_saved_inputs_changed")
+        self.assertEqual(after,self.state())
+
+    def test_preserve_native_failure_code_without_exposing_diagnostics(self):
+        self.prepare()
+        self.fragment("a",0,"accepted")
+        args = self.args("advance")
+        args.work_hash = self.key
+        args.designer = self.temp/"designer"
+        failure = dict(success=False, report=str(self.receipt),
+                       details=dict(errorCode="agent_quality_clean_room_failed",message="private-info"))
+        with patch.object(workflow_cycle,"verify_project",return_value=failure):
+            out = workflow_cycle.flow.run(args)
+        self.assertEqual(out["code"],"designer_rejected")
+        self.assertEqual(out["nativeCode"],"agent_quality_clean_room_failed")
+        self.assertNotIn("private-info",str(out))
+        self.assertEqual(out["workHash"],self.key)
+        self.assertTrue(out["saved"])
+        self.assertTrue(out["written"])
+        self.ui.write_bytes(self.ui.read_bytes()+b" ")
+        args.action = "verify-saved"
+        args.plan_hash = out["planHash"]
+        self.assertEqual(workflow_cycle.flow.run(args)["code"],"already_saved_project_changed")
+
     def test_native_render_is_verified_against_the_report(self):
         folder = self.work/"run"
         (folder/"pages").mkdir(parents=True)

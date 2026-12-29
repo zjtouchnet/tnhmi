@@ -88,6 +88,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.cli("apply",ok=False)["state"],"undone")
         self.assertEqual(self.state(),self.old)
 
+    def test_plan_without_temporary_writes_and_apply_preserves_digest(self):
+        self.prepare(("a",))
+        self.fragment("a",0,"read-only preview")
+        with patch("tempfile.mkdtemp",side_effect=PermissionError), patch.object(io,"write_new",side_effect=PermissionError):
+            plan = flow.run(self.args("plan"))
+        self.assertTrue(plan["success"])
+        self.assertFalse(plan["written"])
+        self.assertEqual(self.state(),self.old)
+        self.assertEqual(self.cli("apply","--plan-hash",plan["planHash"])["planHash"],plan["planHash"])
+
     def test_merged_plan_requires_acceptance(self):
         self.prepare(("a",))
         self.fragment("a",0,"verified")

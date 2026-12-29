@@ -12,7 +12,7 @@ import scene_compose as compose
 import scene_multiview as multi
 import scene_photo as photo
 import scene_sources as sources
-from scene_native import invoke
+from scene_native import invoke, PROTECTED, model_digest
 from scene_sources import require
 
 
@@ -255,10 +255,19 @@ def iteration_inputs(items,photos,inspect=None):
     return prepared
 
 
-def mesh(designer, parts):
-    data=base64.b64decode(invoke(designer,mode="mesh",parts=parts)["glb"],validate=True)
+def model_bytes(result):
+    if "protectedGlb" in result:
+        data=base64.b64decode(result["protectedGlb"],validate=True)
+        require(data.startswith(PROTECTED),"Invalid protected model")
+        return data
+    # Earlier designers use the original raw protocol.
+    data=base64.b64decode(result["glb"],validate=True)
     compose.validate_glb(data)
     return data
+
+
+def mesh(designer, parts, protect=False):
+    return model_bytes(invoke(designer,mode="mesh",parts=parts,protect=protect))
 
 
 def make_model(args,path,selection,photos,prior=None):
@@ -306,17 +315,16 @@ def make_model(args,path,selection,photos,prior=None):
             return {"photo":path.name},result["review"],result["views"],dict(reconstruction=result["reconstruction"])
         return {"photo":path.name},result["review"]
     if origin=="gallery":
-        result=invoke(args.designer,mode="gallery",code=code)
-        if "glb" in result:
-            glb=base64.b64decode(result["glb"],validate=True)
-            compose.validate_glb(glb)
+        result=invoke(args.designer,mode="gallery",code=code,protect=True)
+        if "protectedGlb" in result or "glb" in result:
+            glb=model_bytes(result)
             path=path.with_suffix(".glb")
             path.write_bytes(glb)
             return path.name,[]
         parts=result["parts"]
     else:
         parts={"Pending":dict(shape="box",size=[1,.65,1],position=[0,.325,0],color="#F2A138")}
-    photo.write_asset(path,parts,mesh(args.designer,parts))
+    photo.write_asset(path,parts,mesh(args.designer,parts,protect=True))
     return {"photo":path.name},(["missingModel"] if origin=="placeholder" else [])
 
 
@@ -373,9 +381,9 @@ def add_ground(project,designer,objects):
                         size=[dx,.003,.014] if axis else [.014,.003,dz])
         key=(dx,dz,industrial,edge)
         if key not in floors:
-            floors[key]=mesh(designer,parts)
+            floors[key]=mesh(designer,parts,protect=True)
         glb=floors[key]
-        ref="assets/3d/"+hashlib.sha256(glb).hexdigest()+".glb"
+        ref="assets/3d/"+model_digest(glb)+".glb"
         (project/ref).write_bytes(glb)
         items.append(dict(id="site_base",label="地坪",model=ref,labelVisible=False,
                           position=[(min(xs)+max(xs))/2,min(0,min(i["position"][1] for i in items))-.11,
@@ -602,7 +610,7 @@ def run(args, *, staging_parent=None):
         inventory.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding="utf-8")
         compose.write_json(root/"map.json",mapping)
         project=root/"project"
-        result=compose.run(SimpleNamespace(directory=project,inventory=inventory,models=root/"map.json",
+        result=compose.run(SimpleNamespace(directory=project,inventory=inventory,models=root/"map.json",designer=args.designer,
                            title=args.title,spacing=pitch,page_size=args.page_size,triangle_budget=2000000,asset_mib=120))
         require(result["success"],"Incomplete scene mapping")
         add_ground(project,args.designer,items)

@@ -1,9 +1,7 @@
 """One project revision, parallel task contributions, one guarded file round."""
 from collections import Counter
 import json
-from pathlib import Path
 from types import SimpleNamespace
-from tempfile import TemporaryDirectory
 
 import file_round
 import hmi_tasks as io
@@ -254,13 +252,13 @@ def _checks(snapshot, tasks, staged=None):
     return len(rows)
 
 
-def _execute(args,snap,inputs,receipt,plan_path,digest,*,step=None):
+def _execute(args,snap,inputs,receipt,plan_path,digest,*,step=None,preview_bytes=None):
     preview = args.action=="plan"
     result = dict(planHash=digest,revision=snap.revision,waves=inputs.waves,fixes=inputs.fixes)
 
     def verify():
         inputs.verify()
-        if _digest(plan_path)!=digest:
+        if not preview and _digest(plan_path)!=digest:
             raise io.TaskError("plan_changed","Merged plan changed")
 
     def validate(manifest,*,staged):
@@ -296,7 +294,7 @@ def _execute(args,snap,inputs,receipt,plan_path,digest,*,step=None):
                            designer=args.designer)
     if inputs.template_round:
         from template_round import execute
-        plan = io.read_json(plan_path)
+        plan = io.strict_json(preview_bytes) if preview else io.read_json(plan_path)
         verify()
         result["templateRound"] = plan["templateRound"]
         saved = execute(snap,inputs.template_targets,plan,digest,receipt,validate,verify,readback,preview)
@@ -306,7 +304,8 @@ def _execute(args,snap,inputs,receipt,plan_path,digest,*,step=None):
             return dict(result, success=True, state="unchanged", written=False, files=0, readback=True,
                         automaticReplay=False)
     else:
-        saved = file_round.edit_round(edit,validate,preview_only=preview,verify_external=verify,verify_saved=readback)
+        saved = file_round.edit_round(edit,validate,preview_only=preview,preview_bytes=preview_bytes,
+                                      verify_external=verify,verify_saved=readback)
     if not saved["success"]:
         return _problem("edit_conflict",paths=[c["path"] for c in saved["conflicts"]])
     result.update(success=True,state="planned" if preview else "applied",written=not preview,
@@ -321,7 +320,8 @@ def _execute(args,snap,inputs,receipt,plan_path,digest,*,step=None):
 
 
 def _existing(args, snap, receipt):
-    record = io.read_json(receipt)
+    receipt_bytes = io._json_bytes(receipt)
+    record = io.strict_json(receipt_bytes)
     if not isinstance(record,dict) or record.get("kind")!="hmi-file-apply" or record.get("success") is not True:
         return _problem("inspect_recovery_receipt")
     digest = record["planHash"]
@@ -365,11 +365,20 @@ def _existing(args, snap, receipt):
     if args.action!="status":
         if changed:
             return _problem("already_saved_project_changed",**info)
-        if Inputs(receipt.parent,snap_from_plan(snap,plan)).stamp!=plan["workflow"]["inputs"]:
+        inputs = Inputs(receipt.parent,snap_from_plan(snap,plan))
+        if inputs.stamp!=plan["workflow"]["inputs"]:
             return _problem("already_saved_inputs_changed",**info)
     count = _checks(snap,plan["workflow"]["tasks"])
     snap.verify(snap.hashes)
-    return dict(info,automaticReplay=False,success=True,state="applied",projectChanged=changed,checks=count,readback=True)
+    result = dict(info,automaticReplay=False,success=True,state="applied",projectChanged=changed,checks=count,readback=True)
+    if args.action=="verify-saved":
+        from workflow_cycle import verify_saved
+        if inputs.work_hash != args.work_hash:
+            return _problem("work_changed")
+        result["workHash"] = inputs.work_hash
+        return verify_saved(args, snap, result, receipt, io.sha(receipt_bytes), record.get("undoSha256"),
+                            {**inputs.hashes, plan_path: digest})
+    return result
 
 
 def snap_from_plan(snap,plan):
@@ -384,8 +393,13 @@ def run(args):
         raise ValueError("Choose a dedicated existing work directory outside the project and skill")
     if getattr(args,"repair",False) and args.action!="recover":
         raise ValueError("Only workflow recover accepts --repair")
-    if getattr(args,"work_hash",None) is not None and args.action!="advance":
-        raise ValueError("Only workflow advance accepts --work-hash")
+    if args.action=="verify-saved":
+        if not args.work_hash or not args.plan_hash:
+            return _problem("pin_saved_work_and_plan")
+        if args.designer is None:
+            return _problem("designer_required")
+    elif getattr(args,"work_hash",None) is not None and args.action!="advance":
+        raise ValueError("Only workflow advance and verify-saved accept --work-hash")
     step = getattr(args,"_step_snapshots",None)
     if step is not None and (not isinstance(step,_StepSnapshots) or step.before.manifest != manifest
                              or args.action not in ("prepare","apply")):
@@ -413,7 +427,7 @@ def run(args):
                 return _problem("stale_workspace")
         if io.regular(receipt,exists=False).exists():
             return _existing(args,snap,receipt)
-        if args.action=="undo":
+        if args.action in ("undo","verify-saved"):
             return _problem("not_saved")
         inputs = Inputs(folder,snap)
         if getattr(args,"pinned_work",inputs.work_hash)!=inputs.work_hash:
@@ -431,10 +445,9 @@ def run(args):
         if args.plan_hash is not None and digest!=args.plan_hash:
             return _problem("plan_changed")
         if args.action=="plan":
-            with TemporaryDirectory(dir=folder,prefix=".preview-") as work:
-                path = Path(work)/"merged.json"
-                io.write_new(path,raw)
-                return _execute(args,snap,inputs,receipt,path,digest)
+            # Use the exact bytes already hashed above. A read-only preview must
+            # not depend on creating or removing directories in the workspace.
+            return _execute(args,snap,inputs,receipt,None,digest,preview_bytes=raw)
         path = folder/(digest+".plan.json")
         if not path.exists():
             io.write_new(path,raw)

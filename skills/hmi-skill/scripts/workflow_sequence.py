@@ -428,7 +428,13 @@ def _worker_main():
                 or not isinstance(steps, list) or not 1 <= len(steps) <= _MAX_STEPS
                 or any(row.keys() != {"id", "operations"} or not _valid_id(row["id"]) for row in steps)):
             raise ValueError("Expected bounded sequence steps")
-        result = _run_steps(manifest, folder, request["revision"], steps)
+        # This process only stages a private clone. A crash discards the
+        # whole preview; the coordinator always syncs the real project.
+        token = io._sequence_scratch.set(folder)
+        try:
+            result = _run_steps(manifest, folder, request["revision"], steps)
+        finally:
+            io._sequence_scratch.reset(token)
     except io.TaskError as error:
         result = dict(success=False, code=error.code, **error.details)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):

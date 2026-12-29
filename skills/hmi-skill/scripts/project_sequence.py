@@ -47,15 +47,20 @@ def _saved(args, snap, receipt, undone):
                     planHash=row["planHash"], integrity=saved["integrity"], files=len(saved["files"]))
     changed = snap.revision != row["integrity"]["afterRevision"]
     if args.action != "status":
-        if args.action != "advance":
+        if args.action not in ("advance", "verify-saved"):
             return _problem("sequence_already_saved")
         if changed:
             return _problem("already_saved_project_changed")
         if io.sha(io._json_bytes(args.steps_file)) != row["workHash"]:
             return _problem("already_saved_inputs_changed")
     snap.verify(snap.hashes)
-    return dict(_summary(row), success=True, state="applied", written=False, revision=snap.revision,
-                automaticReplay=False, projectChanged=changed, readback=not changed)
+    result = dict(_summary(row), success=True, state="applied", written=False, revision=snap.revision,
+                  automaticReplay=False, projectChanged=changed, readback=not changed)
+    if args.action == "verify-saved":
+        from workflow_cycle import verify_saved
+        return verify_saved(args, snap, result, receipt, io.sha(receipt_raw), row["undoSha256"],
+                            {args.steps_file: row["workHash"]})
+    return result
 
 
 def _execute(args, snap, folder, receipt):
@@ -114,7 +119,9 @@ def _run(args):
         folder = io.regular(args.work_dir, exists=False)
         if (not folder.is_dir() or folder.is_relative_to(root) or folder.is_relative_to(io.SKILL)):
             return _problem("invalid_work_dir")
-        if (args.action in ("plan", "advance")) != (args.steps_file is not None):
+        if args.action == "verify-saved" and not args.plan_hash:
+            return _problem("pin_saved_plan")
+        if (args.action in ("plan", "advance", "verify-saved")) != (args.steps_file is not None):
             return _problem("invalid_sequence_input")
         if args.repair and args.action != "recover":
             return _problem("invalid_repair")
@@ -131,13 +138,13 @@ def _run(args):
             result = _saved(args, snap, receipt, undone)
         elif undone.exists():
             return _problem("invalid_undo_receipt")
-        elif args.action in ("status", "undo"):
+        elif args.action in ("status", "undo", "verify-saved"):
             return _problem("not_saved")
         else:
             result = _execute(args, snap, folder, receipt)
         if args.action == "advance":
-            from workflow_cycle import _verify_result
-            return _verify_result(args, folder, manifest, result)
+            from workflow_cycle import _finish
+            return _finish(args, folder, manifest, result)
         return result
     except io.TaskError as exc:
         return _problem(exc.code, **{k:v for k,v in exc.details.items()

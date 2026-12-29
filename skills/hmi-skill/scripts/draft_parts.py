@@ -26,7 +26,7 @@ def part_names(names):
     return names
 
 
-def checkpoint(args):
+def checkpoint(args, *, collect=None):
     folder = io.regular(args.folder, exists=False)
     if folder.is_relative_to(io.SKILL) or any(
             p.is_dir() and io.manifest_candidates(p) for p in (folder, *folder.parents)):
@@ -62,9 +62,17 @@ def checkpoint(args):
             if record:
                 if io.read_json(proof) != expected:
                     raise ValueError(f"Changed checkpoint at {name}. Preserve the edit and review dependents.")
-            else:
-                if not args.sha256 or args.sha256 != expected["sha256"]:
+                if collect is not None:
+                    collect(name, raw)
+            if name == args.seal:
+                if args.sha256 != expected["sha256"]:
                     raise ValueError("Review the current draft and pass its --sha256 from status")
+                if getattr(args, "check_lua", False):
+                    from file_round import _check_lua
+                    if _check_lua(name, raw) != "passed":
+                        raise ValueError("Provide TN_HMI_LUA_PATH to verify a complete Lua module")
+                result["sealed"] = name
+            if not record:
                 text = raw.decode("utf-8-sig")
                 if name.endswith(".json"):
                     io.strict_json(raw)
@@ -74,10 +82,6 @@ def checkpoint(args):
                         or sources != [io.sha(io.regular(p).read_bytes()) for p in args.source]):
                     raise ValueError("Draft changed during review. Inspect again.")
                 io.write_new(proof, json.dumps(expected).encode())
-            if name == args.seal:
-                if args.sha256 != expected["sha256"]:
-                    raise ValueError("Different version already sealed")
-                result["sealed"] = name
             continue
         if args.seal and "sealed" not in result:
             raise ValueError(f"Finish {name} first")
@@ -96,9 +100,12 @@ def main():
     mode.add_argument("--seal", help="Acknowledge a reviewed file, in order, without executing it")
     parser.add_argument("--source", type=Path, action="append", default=[], help="Pin input bytes on each call")
     parser.add_argument("--sha256", help="Expected module digest when sealing")
+    parser.add_argument("--check-lua", action="store_true", help="Compile a complete Lua module before sealing")
     args = parser.parse_args()
     if bool(args.seal) != bool(args.sha256):
         parser.error("Supply --seal and --sha256 together")
+    if args.check_lua and not (args.seal and args.seal.endswith(".lua")):
+        parser.error("Use --check-lua with --seal module.lua")
     print(json.dumps(checkpoint(args), separators=(",", ":")))
 
 

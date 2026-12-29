@@ -101,6 +101,14 @@ def brief_receipt(result):
     """Project only repetitive diagnostics. Never alter the durable execution receipt."""
     if not result.get("success"):
         return result
+    files = result.get("files")
+    fields = {"path", "before", "after", "identity", "changes", "luaSyntax", "pairedPageSha256"}
+    if (result.get("kind") in ("hmi-file-apply", "hmi-file-undo")
+            and isinstance(files, list) and len(files) > 8
+            and all(isinstance(row, dict) and set(row) == fields and row["identity"] is None
+                    and row["path"].endswith(".lua") and row["luaSyntax"] == "passed" for row in files)):
+        result = dict(result, summaryOnly=True, fileCount=len(files), filesOmitted=len(files)-4,
+                      files=files[:2]+files[-2:], luaSyntax="passed")
     if result.get("state") == "prepared" and isinstance(result.get("tasks"), list):
         tasks = []
         for task in result["tasks"]:

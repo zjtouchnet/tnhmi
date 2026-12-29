@@ -25,12 +25,56 @@ def database_path(explicit=None):
         if not path.is_file():
             continue
         for ancestor in (path, *path.parents):
-            if ancestor.is_symlink() or (getattr(ancestor.lstat(), "st_file_attributes", 0)
-                                        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            # Check both properties on the same non-following metadata read.
+            info = ancestor.lstat()
+            if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0)
+                                             & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
                 raise ValueError("Picture database path contains a reparse point")
         return path.resolve()
     return None
 
+
+
+def subject_choices(request):
+    """Bounded subject vocabulary only. Never infer a file, binding or equipment type."""
+    import re
+    if len(request) > 8192:
+        return {}
+    # Look for ambiguous equipment families (multiple more specific names).
+    # Read the small covering index only, never fall back to scanning image blobs.
+    choices = {}
+    text = request.casefold()
+    try:
+        path = database_path()
+        if not path:
+            return {}
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            rows = db.execute("SELECT DISTINCT ai_subject FROM bs_file INDEXED BY "
+                              "idx_bs_file_ai_subject_color WHERE length(ai_subject) BETWEEN 4 AND 160 LIMIT 12000")
+            for (label,) in rows:
+                if not isinstance(label, str):
+                    continue
+                for name in label.split(" / "):
+                    if not re.fullmatch(r"[\w -]{4,48}", name) or name.casefold() in text:
+                        continue
+                    if '\u4e00' <= name[-1] <= '\u9fff':
+                        keys = (name[-n:] for n in range(min(12, len(name)-1), 2, -1))
+                    else:
+                        words = name.split()
+                        keys = (" ".join(words[i:]) for i in range(1, len(words)-1))
+                    key = next((k for k in keys if k.casefold() in text), None)
+                    if key:
+                        choices.setdefault(key, set()).add(name)
+    except (OSError, sqlite3.Error, ValueError):
+        return {}
+    hints = {}
+    for key, names in choices.items():
+        if 2 <= len(names) <= 4 and len(key) <= 32:
+            hints[key] = sorted(names)
+            if len(hints) == 3:
+                break
+    return hints
 
 
 def query(path, requests):

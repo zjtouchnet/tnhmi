@@ -5,7 +5,7 @@ import json
 import re
 
 from example_layout import port_pattern, port_positions
-from page_compose import identifier, require, VECTORS
+from page_compose import caption_units, identifier, require, VECTORS, METRIC_WIDTH, METRIC_HEIGHT, METRIC_GAP
 
 # Names in measured gallery port order. Geometry lives only in example_layout.
 PORT_NAMES = {
@@ -166,24 +166,73 @@ def place(equipment, routes, box):
     return shapes
 
 
-def build(spec, resolve):
+def _metric_bands(items, cols, width, height, resolve):
+    """Keep two contiguous groups of readings and lamps together when both fit."""
+    if height < 180 or not cols < len(items) <= 10:
+        return ()
+    lamps = [resolve(ref, feedback=True)["type"] == "BOOL" for _, _, ref in items]
+    splits = [i for i in range(1, len(items)) if lamps[i] != lamps[i-1]]
+    if len(splits) != 1 or min(splits[0], len(items)-splits[0]) < 2:
+        return ()
+    groups = (items[:splits[0]], items[splits[0]:])
+    for group in groups:
+        card = (width+12)//len(group)-12
+        if card < 180 or any(len(title)*14 > card-16 for _, title, _ in group):
+            return ()
+    return groups
+
+
+def stage_picture_filename(source):
+    return isinstance(source, str) and re.fullmatch(r"[\w.-]+\.(svg|png|jpg)", source) is not None
+
+
+def build(spec, resolve, *, bottom=0, scene=None):
     require(set(spec) <= {"page", "design"}, "Use either design or explicit composition")
     design = spec["design"]
     require(isinstance(design, dict) and set(design) <= {
-        "rows", "stages", "metrics", "levels", "monitor", "actions", "theme", "section", "gauge", "dock"},
+        "rows", "stages", "stageSignals", "metrics", "levels", "monitor", "actions", "theme", "section", "gauge", "dock",
+        "share", "shareTotal", "units", "unitLayout", "timeline"},
         "Unknown design option")
     page = dict(spec["page"])
     w, h = page["pageWidth"], page["pageHeight"]
     require(type(w) is int and type(h) is int and w >= 800 and h >= 480, "Use a canvas of at least 800 x 480")
+    require(type(bottom) is int and 0 <= bottom <= 68, "Invalid navigation reserve")
+    h -= bottom
     rows, items = design.get("rows", []), design.get("metrics", [])
     stages = design.get("stages", [])
+    signals = design.get("stageSignals", {})
+    if "stageSignals" in design:
+        require(isinstance(signals, dict) and signals and isinstance(stages, list) and
+                set(signals) <= {identifier(row[0]) for row in stages if isinstance(row, list) and row},
+                "Map stageSignals from existing stage IDs to BOOL feedback points")
+    if scene is not None:
+        require(not set(design) - {"metrics","actions","theme","section","dock"},
+                "Use scene with metrics, actions, theme, section or dock")
+    share = design.get("share", [])
+    if "unitLayout" in design:
+        require("units" in design and design["unitLayout"] in ("cards", "rows"),
+                "Use unitLayout cards or rows with units")
+    if "units" in design:
+        require("metrics" in design and not set(design) - {"units","unitLayout","metrics","actions","section","theme"},
+                "Use units with metrics, actions, theme, unitLayout and section only")
+    if "timeline" in design:
+        require("metrics" in design and not set(design) - {"timeline","metrics","actions","section","theme"},
+                "Use timeline with metrics, actions, theme and section only")
+    summary = "shareTotal" in design
+    if summary:
+        require(share and isinstance(items, list) and len(items)==1 and
+                identifier(design["shareTotal"]) == items[0][0], "shareTotal must name the single total metric")
+    if "share" in design:
+        require(isinstance(share, list) and 2 <= len(share) <= 5
+                and not {"stages", "rows", "gauge", "levels", "dock"} & design.keys(),
+                "Use share with 2..5 [category, point] pairs, optionally metrics, monitor and actions")
     require(isinstance(stages, list) and ("stages" not in design or
             (2 <= len(stages) <= 5 and "rows" not in design and "levels" not in design)),
             "Use 2..5 discrete stages, without rows or levels")
-    require(isinstance(rows, list) and isinstance(items, list) and (rows or items or stages),
-            "Supply rows, stages or metrics")
+    require(isinstance(rows, list) and isinstance(items, list) and (rows or items or stages or share or scene),
+            "Supply rows, stages, share or metrics")
     actions, monitor = design.get("actions", []), design.get("monitor")
-    require(isinstance(actions, list) and len(actions) <= 4, "Use up to four primary actions")
+    require(isinstance(actions, list) and len(actions) <= 6, "Use up to six primary actions")
     theme = design.get("theme", "dark")
     require(theme in ("light", "dark"), "Choose light or dark")
     if theme == "dark":
@@ -202,7 +251,7 @@ def build(spec, resolve):
                                                "borderColor": color}, 0)
 
     def label(key, title, x, y, width, height, size, color=ink, align="left"):
-        units = sum(1.6 if ord(c) > 127 else .94 for c in text(title))
+        units = caption_units(title)
         size = min(size, int((width-6)/units))
         require(size >= 9, "Shorten caption or enlarge region: " + key)
         add("label", key, x, y, width, height, {"text": title, "textAlign": align,
@@ -210,23 +259,122 @@ def build(spec, resolve):
 
     margin = min(30, w//64)
     head = min(86, max(58, h//11))
-    footer = min(110, max(76, h//8)) if monitor is not None or actions else 0
+    footer = min(110, max(76, h//8)) if "units" not in design and (monitor is not None or actions) else 0
     rect("header", 0, 0, w, head, panel)
     rect("marker", margin, head//4, 5, head//2, accent)
-    label("page_heading", page["displayName"], margin+20, 0, w//2, head, head//3)
+    heading_x, heading_width = margin+20, w//2
+    header_end = w-margin
     if "section" in design:
-        label("section", design["section"], w//2+margin*2, 0, w//2-margin*3, head, head//5, sub, "right")
+        # Reserve both labels before sharing unused header space with status lights.
+        section_x = w//2+margin*2
+        if design.get("unitLayout") == "rows":
+            text_width = int(caption_units(design["section"])*(head//5))+7
+            section_x = max(section_x, header_end-text_width)
+        if design.get("unitLayout") == "rows" and section_x < heading_x+heading_width:
+            if (section_x-heading_x-6) >= 9*caption_units(page["displayName"]):
+                heading_width = section_x-heading_x
+            elif header_end-heading_x-heading_width-6 >= 9*caption_units(design["section"]):
+                section_x = heading_x+heading_width
+        header_end = section_x-8
+    label("page_heading", page["displayName"], heading_x, 0, heading_width, head, head//3)
+    if "section" in design:
+        label("section", design["section"], section_x, 0, w-margin-section_x, head, head//5, sub, "right")
     top = head+margin
     bw, bh = w-2*margin, h-top-margin-footer
-    dock = design.get("dock", "side" if w/h >= 1.7 or "gauge" in design else "top")
+    dock = design.get("dock", "side" if w/h >= 1.7 or "gauge" in design or scene else "top")
     require(dock in ("side", "top"), "Choose side or top")
-    if not rows and not stages:
+    if "units" in design:
+        from unit_panels import panels
+        panels(design, resolve, (margin, top, bw, bh, margin), add, rect, label,
+               (panel, ink, sub, accent, line), (heading_x+heading_width+8, header_end, head))
+    elif "timeline" in design:
+        from timeline_panel import timeline
+        rest = timeline(design, resolve, (margin, top, bw, bh, margin), add, rect, label,
+                        (panel, ink, sub, accent, line))
+        if rest:
+            grids.append(dict(box=rest[0], columns=len(rest[1]), theme=theme, items=rest[1]))
+    elif share:
+        if items and not summary:
+            mh = min(130, max(76, h//7))
+            grids.append(dict(box=[margin, top, bw, mh], columns=len(items), theme=theme, items=items))
+            top, bh = top+mh+margin, bh-mh-margin
+        split = int(bw*.54)
+        x, side = margin*2+split, bw-split-margin
+        header = max(100, min(bh//3, 190)) if summary else bh//(len(share)+1)
+        row_h = (bh-header)//len(share)
+        require(row_h >= 44 and bh >= 210, "Enlarge share chart or reduce the number of categories")
+        names, sources = set(), set()
+        for index, (caption, ref) in enumerate(share):
+            read = resolve(ref)
+            point = (read["deviceId"], read["segment"], read["address"])
+            require(text(caption) not in names and point not in sources, "Duplicate share category or point")
+            names.add(caption)
+            sources.add(point)
+            y = top+header+row_h*index
+            rect("share_row"+str(index), x, y+2, side, row_h-4, panel)
+            block = min(94,row_h) if summary else row_h
+            ty = y+(row_h-block)//2
+            text_h = block-18 if summary else block
+            label("share_name"+str(index), caption, x+12, ty, side*2//5-14, text_h, min(18,row_h//5))
+            label("share_data"+str(index), "—", x+side*2//5, ty, side*3//5-12, text_h,
+                  min(18,side//29,row_h//5), accent, "right")
+            if summary:
+                # The TN BCG pie uses series order, including the last three sectors.
+                colors = ("#5B9BD5","#ED7D31","#70AD47","#A5A5A5","#FFC000") if theme=="dark" else (
+                    "#0072C6","#FF8057","#3CB371","#A300C0","#A5A5A5")
+                color = colors[index]
+                add("pro_h", "share_bar"+str(index), x+4, ty+text_h, side-8, 14, {
+                    "minimum":0,"maximum":1000,"value":0,"showPercent":False,"vertical":False,
+                    "emptyFillColor":line,"borderColor":line,"fillColor":color})
+        if summary:
+            key, caption, ref = items[0]
+            bound = resolve(ref)
+            require((bound["deviceId"],bound["segment"],bound["address"]) not in sources,
+                    "Bind shareTotal to an independent sum point")
+            rect("share_summary", x, top, side, header-2, panel)
+            ch = header//3
+            label(key+"_caption", caption, x+12, top, side//2-12, ch, min(17,ch//2), sub)
+            label("share_total", "—", x+side//2, top, side//2-12, ch, min(14,side//22), sub, "right")
+            add("lcd", identifier(key), x+10, top+ch, side-20, header-ch-6, {
+                "value":"0", "displayStyle":"text", "readDevice":bound, "backgroundColor":panel,
+                "borderColor":panel,"textStyle":{"size":min(44,header//3,side//10),"color":ink,"backgroundColor":panel}})
+        else:
+            label("share_total", "—", x+10, top, side-20, header, min(26,side//20,header//4))
+        add("pie-chart", "share_chart", margin, top, split, bh, {
+            "themeStyle":22 if theme == "dark" else 25, "alwaysDrawPlotArea":True,
+            "backgroundColor":"transparent", "fill":{"mode":"none"}, "antialiasing":True,
+            "legend":{"enabled":False}, "fillGradientType":"none", "label.visible":False,
+            "border":{"enabled":False, "width":1, "color":canvas},
+            "textStyle":{"color":ink}, "value":[]})
+        # Place readable editable captions on sufficiently wide sectors. Small slices
+        # always keep the exact name/value in the adjacent breakdown.
+        for index in range(len(share)):
+            add("label", "share_slice"+str(index), margin+(split-104)//2, top+bh//2-20, 104, 40,
+                {"text":"", "textAlign":"center", "backgroundColor":"transparent", "borderColor":"transparent",
+                 "textStyle":{"color":"#FFFFFF" if theme=="light" and index==0 else "#061322",
+                              "size":14, "bold":True, "unit":"px"}}, 3)
+    elif not rows and not stages and not scene:
         require("gauge" not in design, "Use a gauge beside an equipment row")
         cols = min(len(items), max(1, round((len(items)*bw/(2*bh))**.5)))
-        grids.append(dict(box=[margin, top, bw, bh], columns=cols, theme=theme, items=items))
+        if bottom and len(items) == 3 and bw >= 3*200+24:
+            cols = 3
+        bands = _metric_bands(items, cols, bw, bh, resolve) if bottom else ()
+        if bands:
+            first = (bh-12)//2
+            for group, y, height in zip(bands, (top, top+first+12), (first, bh-first-12)):
+                grids.append(dict(box=[margin, y, bw, height], columns=len(group), theme=theme, items=group))
+        else:
+            grids.append(dict(box=[margin, top, bw, bh], columns=cols, theme=theme, items=items))
     elif dock == "side" and (items or "gauge" in design):
         cols = 2 if len(items) >= 2 and bh < 130+84*len(items) and "gauge" in design else 1
+        # Navigation and actions reduce usable height. Keep all requested
+        # readings when a single column no longer fits alongside the subject.
+        if (stages or scene) and "gauge" not in design and items:
+            capacity = max(1, (bh+METRIC_GAP)//(METRIC_HEIGHT+METRIC_GAP))
+            cols = (len(items)+capacity-1)//capacity
         mw = max(294 if cols == 2 else 194, w//5)
+        if cols > 2:
+            mw = max(mw, cols*(METRIC_WIDTH+METRIC_GAP)-METRIC_GAP)
         mx, my, mh = w-margin-mw, top, bh
         bw -= mw+margin
         if "gauge" in design:
@@ -244,8 +392,17 @@ def build(spec, resolve):
     elif items or "gauge" in design:
         require("gauge" not in design, "Use side dock for a gauge")
         mh = min(150, max(78, h//7))
-        grids.append(dict(box=[margin, top, bw, mh], columns=len(items), theme=theme, items=items))
+        cols = len(items)
+        capacity = max(1, (bw+METRIC_GAP)//(METRIC_WIDTH+METRIC_GAP))
+        if (stages or scene) and cols > capacity:
+            bands = (cols+capacity-1)//capacity
+            cols = (len(items)+bands-1)//bands
+            mh = max(mh, bands*(METRIC_HEIGHT+METRIC_GAP)-METRIC_GAP)
+        grids.append(dict(box=[margin, top, bw, mh], columns=cols, theme=theme, items=items))
         top, bh = top+mh+margin, bh-mh-margin
+    if scene:
+        require(bw >= 380 and bh >= 190, "Increase the scene area")
+        add("scene3d", "scene3d1", margin, top, bw, bh, {"scene3d":scene, "backgroundColor":canvas}, 1)
     if stages:
         # One continuous lane, in process order. Arrows denote sequence, never live flow.
         gap = max(36, min(64, bw//24))
@@ -258,8 +415,9 @@ def build(spec, resolve):
                     "Use [id, single gallery filename, stage title, caption] per step")
             key, source, title, note = stage
             identifier(key)
-            require(isinstance(source, str) and re.fullmatch(r"[\w.-]+\.(svg|png|jpg)", source),
-                    "Use an exact single picture filename for a stage")
+            require(stage_picture_filename(source),
+                    'For each stage use a verified single picture filename or {"subject":"exact equipment name"} '
+                    'in project_builder. Do not use null.')
             left = margin+available*i//len(stages)+gap*i
             sw = available*(i+1)//len(stages)-available*i//len(stages)
             rect(key+"_surface", left, top, sw, bh, panel)
@@ -269,7 +427,16 @@ def build(spec, resolve):
             label(key+"_title", title, left+badge+12, top, sw-badge-22, bar, min(18, bar//3))
             add("picture", key, left+10, top+bar+8, sw-20, bh-2*bar-16,
                 {"imageSource": source, "fitMode": "contain"}, 1)
-            label(key+"_note", note, left+8, top+bh-bar, sw-16, bar, min(15, bar//3), sub, "center")
+            inset = 0
+            if key in signals:
+                read = resolve(signals[key], feedback=True)
+                require(read["type"] == "BOOL", key + ": stageSignals needs BOOL feedback")
+                size = min(40, bar-12, sw//5)
+                add("bit_lamp", key+"_lamp", left+8, top+bh-bar+(bar-size)//2, size, size,
+                    {"readDevice":read, "backgroundColor":panel, "borderColor":panel})
+                inset = size+6
+            label(key+"_note", note, left+8+inset, top+bh-bar, sw-16-inset, bar, min(15, bar//3),
+                  ink if inset else sub, "left" if inset else "center")
             if i:
                 label(key+"_direction", "→", left-gap, top+(bh-bar)//2, gap, bar,
                       min(24, gap//2), accent, "center")
@@ -326,26 +493,57 @@ def build(spec, resolve):
         y = h-footer
         rect("footer", 0, y, w, footer, panel)
         x = w-margin
+        spread = bottom and monitor is None and len(actions) >= 3
+        if spread:
+            button_width = min(188, (w-2*margin+12)//len(actions)-12)
+            x = (w+(button_width+12)*len(actions)-12)//2
         for index, (key, title) in reversed(list(enumerate(actions))):
-            width = min(188, max(88, w//9 if w < 1000 else w//8))
+            width = button_width if spread else min(188, max(88, w//9 if w < 1000 else w//8))
+            units = sum(1.6 if ord(c) > 127 else 1.0 for c in text(title))
+            if len(actions) > 4:
+                reserve = 260 if monitor else 0
+                width = min(width, (w-2*margin-reserve)//len(actions)-12)
+                require(width >= max(76, units*10+12),
+                        "Shorten action labels or move secondary actions to a separate page")
             x -= width
             bg = "#006AB1" if not index else ("#1C3D56" if theme == "dark" else "#DFEEF8")
-            require(len(text(title)) <= 6, "Shorten the action title")
+            size = min(16, width//max(8, len(title)*2))
+            if len(title) > 6 or len(actions) > 4:
+                size = min(16, int((width-12)/units))
+                require(size >= 10, "Shorten the action title")
             add("button", identifier(key), x, y+footer//5, width, footer*3//5,
                 {"text": title, "backgroundColor": bg, "borderColor": bg, "borderRadius": 5,
-                 "textStyle": {"size": min(16, width//max(8, len(title)*2)), "bold": True,
+                 "textStyle": {"size": size, "bold": True,
                                "color": "#FFFFFF" if not index else ink}})
             x -= 12
         if monitor is not None:
-            require(isinstance(monitor, dict) and set(monitor) == {"feedback", "alarm", "on", "off", "fault", "unknown"},
-                    "Supply feedback, alarm, on, off, fault, unknown")
+            required = {"feedback", "alarm", "on", "off", "fault", "unknown"}
+            require(isinstance(monitor, dict) and set(monitor) in (required, required | {"ack", "acknowledged"}),
+                    "Supply feedback, alarm, on, off, fault, unknown and optionally both ack and acknowledged")
             states = [text(monitor[k]) for k in ("on", "off", "fault", "unknown")]
+            if "ack" in monitor:
+                states.append(text(monitor["acknowledged"]))
             label("state_mark", "●", margin, y, 34, footer, 15, accent, "center")
             label("state_label", max(states, key=len), margin+44, y, x-margin-50, footer, min(18, footer//5))
             widgets[-1]["props"]["text"] = monitor["unknown"]
     ids = [item["id"].casefold() for item in widgets]
     require(len(set(ids)) == len(ids), "Duplicate device or reserved widget name")
     return dict(page=page, widgets=widgets, metrics=grids, routes=routes, levels=design.get("levels", {}))
+
+
+def batch_action_colors(widgets, rules, light):
+    """Style verified stop assignments in generated local training panels only."""
+    for widget in widgets:
+        rule = rules.get(widget["id"])
+        if widget["type"] != "button" or not isinstance(rule, dict) or rule.get("active") is not False:
+            continue
+        if rule.get("locked") is True:
+            bg, edge, ink = ("#B42334", "#90192A", "#FFFFFF") if light else ("#AD2637", "#FF7882", "#FFFFFF")
+        else:
+            bg, edge, ink = ("#FFF1D4", "#AD690E", "#703C00") if light else ("#48341F", "#DE9A43", "#FFCF83")
+        props = widget["props"]
+        props.update(backgroundColor=bg, borderColor=edge)
+        props["textStyle"]["color"] = ink
 
 
 def script_contract(design):
@@ -357,9 +555,157 @@ def script_contract(design):
         monitor = design["monitor"]
         review["stateInputs"] = {"feedback": monitor["feedback"], "alarm": monitor["alarm"],
                                  "rule": "0=off, 1=on. Alarm 1 takes priority. Unknown is not standby."}
+        if "ack" in monitor:
+            review["stateInputs"]["ack"] = monitor["ack"]
     if design.get("metrics"):
         review["counterCheck"] = "For cumulative values check range and address span. Never wrap related totals separately."
     return review
+
+
+_SAMPLE_LUA = """local function rawRead(...) return ui:read(...) end
+  local function sample(...)
+    local ok, value = pcall(rawRead, ...)
+    if ok then return value end
+    return nil
+  end"""
+
+
+def share_script(items, resolve, chart, total_ref=None, *, cycle_lcds=(), local_timer=False):
+    """Keep chart and labels on the same read sample. Missing data never becomes a zero slice."""
+    from hmi_tasks import lua_literal
+    reads, prefixes, captions = [], [], []
+    refresh, sampled = [], {}
+    def sample_key(point):
+        return tuple(point[k] for k in ("deviceId","segment","address","type"))
+
+    for caption, ref in items:
+        point = resolve(ref)
+        args = ",".join(lua_literal(point[k]) for k in ("deviceId","segment","address","type"))
+        reads.append("tonumber(sample(" + args + ",1))")
+        sampled[sample_key(point)] = f"values[{len(reads)}]"
+        prefixes.append(lua_literal('{"x":'+json.dumps(caption,ensure_ascii=False)+',"y":'))
+        captions.append(lua_literal(caption if len(caption) <= 6 else ""))
+    cx, cy = chart["x"] + chart["width"]//2, chart["y"] + chart["height"]//2
+    radius = min(chart["width"], chart["height"]) * .45
+    # Reuse one existing sector caption while there is no drawable series.
+    # Restore its original palette on recovery, including small first slices.
+    palette = chart.get("props", {})
+    normal = "#FFFFFF" if palette.get("themeStyle") == 25 else "#061322"
+    empty = palette.get("textStyle", {}).get("color", "#DCEBFA")
+    check, bars = "", ""
+    status = 'total == 0 and "暂无样本" or ok and "合计   "..tostring(total) or "图表更新失败"'
+    if total_ref is not None:
+        bound = resolve(total_ref)
+        sampled[sample_key(bound)] = "measured"
+        args = ",".join(lua_literal(bound[k]) for k in ("deviceId","segment","address","type"))
+        tolerance = "0"
+        if any(resolve(ref)["type"].startswith("REAL") for ref in [total_ref, *(r for _, r in items)]):
+            tolerance = "math.abs(total)*0.000001"
+        check = "local measured = tonumber(sample(" + args + """,1))
+  local available = measured and measured>=0 and measured<math.huge
+  local matched = available and math.abs(total-measured)<=""" + tolerance + """
+  local note = not available and "总量不可用" or not matched and "分项与总量不符"
+               or total==0 and "暂无样本" or "分项占比"
+  """
+        status = '(ok or total==0) and note or "图表更新失败"'
+        bars = """local bar = "share_bar"..(i-1)
+      if valid and total>0 then
+        -- QProgressBar accepts integers only. Keep the displayed tenth of a percent.
+        local tenths = math.floor(tonumber(string.format("%.1f",values[i]/total*100))*10+0.5)
+        ui:set(bar,tenths)
+        ui:show(bar)
+      else ui:hide(bar) end
+      """
+    # A custom local timer may update derived readings on different addresses
+    # before the ordinary LCD poll. Sample each once, only when the chart changes.
+    for key, binding in cycle_lcds:
+        if binding.get("bitStart", -1) != -1 or binding.get("length", 1) != 1:
+            continue
+        point = sample_key(binding)
+        if point[0] != "0" or point[3] not in ("INT16","UINT16","INT32","UINT32","REAL32","REAL64"):
+            continue
+        value = sampled.get(point)
+        if not local_timer and (not value or point[3].startswith("REAL")):
+            continue
+        if not value:
+            value = "reading" + str(len(sampled))
+            args = ",".join(map(lua_literal, point))
+            refresh.append(f"local {value} = tonumber(sample({args},1))")
+            sampled[point] = value
+        ident = lua_literal(key)
+        source = json.dumps(binding, sort_keys=True, separators=(",",":"))
+        refresh.append(f"if {value} and math.abs({value}) < math.huge and "
+                       f"ui:getProp({ident},'readDevice')=={lua_literal(source)} then "
+                       f"ui:set({ident},tostring({value})) end")
+    sync = "if valid then\n      " + "\n      ".join(refresh) + "\n    end\n    " if refresh else ""
+    return """do
+  """ + _SAMPLE_LUA + """
+  local values = {""" + ", ".join(reads) + """}
+  local prefixes = {""" + ", ".join(prefixes) + """}
+  local captions = {""" + ", ".join(captions) + """}
+  local cx,cy,r = """ + f"{cx},{cy},{radius:.1f}" + """
+  local total, rows, valid = 0, {}, true
+  for i=1,#prefixes do
+    local v = values[i]
+    if not v or v < 0 or v ~= v or v >= math.huge then valid = false; break end
+    total = total + v
+    if total >= math.huge then valid = false; break end
+    rows[i] = prefixes[i] .. tostring(v) .. "}"
+  end
+  local data = valid and "[" .. table.concat(rows,",") .. "]" or ""
+  """ + check + """local changed = data ~= _design_share
+  if changed then
+    """ + sync + """local ok = false
+    if valid and total > 0 then
+      local chart = CLuaChartUtil()
+      ok = chart:setWnd("", "share_chart") and chart:setOption("value",data)
+      if ok then ui:show("share_chart"); chart:redraw() end
+    end
+    if not ok then
+      ui:hide("share_chart")
+    elseif _design_empty then
+      ui:setProp("share_slice0","width,height","104,40",true)
+      ui:setProp("share_slice0","f_size","14",true)
+      ui:setProp("share_slice0","textColor",""" + lua_literal(normal) + """)
+      _design_empty = nil
+    end
+    ui:set("share_total", not valid and "数据不可用" or """ + status + """)
+    local before = 0
+    for i=1,#prefixes do
+      local value = valid and tostring(values[i]) or "—"
+      if valid and total > 0 then value = value .. string.format("    %.1f%%",values[i]/total*100) end
+      ui:set("share_data"..(i-1),value)
+      """ + bars + """local id = "share_slice"..(i-1)
+      local part = ok and values[i]/total or 0
+      if i == 1 and not ok then
+        local hint = not valid and "分项读数无效" or total == 0 and "分项合计为零" or "图表更新失败"
+        if hint ~= _design_empty or _design_share == nil then
+          ui:setProp(id,"width,height","200,84",true)
+          ui:setProp(id,"x,y",(cx-100)..","..(cy-42),true)
+          ui:setProp(id,"f_size","22",true)
+          ui:setProp(id,"textColor",""" + lua_literal(empty) + """)
+          ui:set(id,hint.."\\n"..(not valid and "等待数据恢复" or total == 0 and "暂无占比" or "正在重试"))
+          ui:show(id)
+          _design_empty = hint
+        end
+      elseif r >= 100 and part >= 0.105 and 0.59*r*math.sin(math.pi*math.min(0.5,part)) >= 38 then
+        local a = 2*math.pi*(before+part/2)
+        local x = math.floor(cx+0.59*r*math.sin(a)-52+0.5)
+        local y = math.floor(cy-0.59*r*math.cos(a)-20+0.5)
+        ui:setProp(id,"x,y",x..","..y,true)
+        local title = captions[i] ~= "" and captions[i].."\\n" or ""
+        ui:set(id,title..string.format("%.1f%%",100*part))
+        ui:show(id)
+      else
+        ui:hide(id)
+      end
+      before = before+part
+    end
+    if ok or not valid or total == 0 then _design_share = data else _design_share = nil end
+  end
+""" + ("""  if valid and not changed and note~=_design_note then ui:set("share_total",note) end
+  _design_note = note
+""" if total_ref is not None else "") + """end"""
 
 
 def status_script(monitor, resolve, theme):
@@ -368,9 +714,14 @@ def status_script(monitor, resolve, theme):
         point = resolve(monitor[key], feedback=True)
         require(point["bitStart"] == -1, "Monitor requires scalar binary feedback")
         args = ",".join(json.dumps(point[k], ensure_ascii=False) for k in ("deviceId", "segment", "address", "type"))
-        return f"binary(ui:read({args},1))"
+        return f"binary(sample({args},1))"
     names = {k: json.dumps(monitor[k], ensure_ascii=False) for k in ("on", "off", "fault", "unknown")}
+    acknowledged = ""
+    if "ack" in monitor:
+        caption = json.dumps(monitor["acknowledged"], ensure_ascii=False)
+        acknowledged = f'\n    if {read("ack")} == 1 then message = {caption} end'
     return f"""do
+  {_SAMPLE_LUA}
   local function binary(v)
     if v == true or v == "true" then return 1 end
     if v == false or v == "false" then return 0 end
@@ -378,13 +729,13 @@ def status_script(monitor, resolve, theme):
   end
   local run, alarm = {read("feedback")}, {read("alarm")}
   local message, color = {names['unknown']}, "#DA9026"
-  if alarm == 1 then message, color = {names['fault']}, "#F96846"
+  if alarm == 1 then message, color = {names['fault']}, "#F96846"{acknowledged}
   elseif alarm == 0 and run == 1 then message, color = {names['on']}, "#15BCEE"
   elseif alarm == 0 and run == 0 then message, color = {names['off']}, "#8196AB" end
-  if _design_state ~= color then
+  if _design_state ~= color or _design_caption ~= message then
     ui:set("state_label",message)
     local mark = ui:setProp("state_mark","textColor",color)
     local caption = ui:setProp("state_label","textColor",alarm == 1 and "{fault_color}" or "{ink}")
-    if mark == 1 and caption == 1 then _design_state = color end
+    if mark == 1 and caption == 1 then _design_state, _design_caption = color, message end
   end
 end"""

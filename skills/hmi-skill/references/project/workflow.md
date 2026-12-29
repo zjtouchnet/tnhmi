@@ -35,9 +35,21 @@ prepare 可拆分明确独立的编号列表、换行和分号，“先…，再
 | partial | [模板同步](shared-page-templates.md)有未解决实例。按 written、saved 和 templateRound 分开报告已处理与待补充范围，补齐后重查 revision 并用原清单新开一轮。 |
 | unchanged | 对比后无需写文件，不生成保存回执或撤销包。 |
 | verified | 指定 --designer 或 TN_HMI_DESIGNER_PATH 后原生构建和渲染通过。preview 展示最多 8 张，详细结果见 report，build 指向 XDP。 |
-| verification_failed | saved 为真表示已保存。核对报告、修正验证环境后可再次 advance 验证，不重复写入。需要修正工程时另起一轮，或先核对并撤销。 |
+| verification_failed | saved 为真表示已保存。核对报告并解决验证环境问题后，在获授权的设计器宿主执行下方 verify-saved。需要修正工程时另起一轮，或先核对并撤销。 |
 
 构建和渲染仅证明设计器检查结果。需要验证交互、报警和历史时，在授权的隔离环境继续运行测试，核对实际行为。未运行时明确说明。涉及设备写入、发布、删除和权限的操作仍按原授权边界处理。
+
+## 保存后单独验收
+
+有 saved=true、verification_failed 时，保留原工程路径和同一工作目录。交接失败回执的 workHash、planHash、nativeCode 和 report。不要重放 advance、改工程、删除锁或提权。agent_quality_clean_room_failed 表示隔离复制失败，无法单凭此码认定源文件有错或锁被占用。遇到正在保存或恢复中的工程，先等待原持有方处理。若当前工具没有权限完成验收，交给有正常访问权限的正式设计器宿主处理。
+
+```text
+python -B scripts/hmi.py workflow <原工程> verify-saved --work-dir <原工作目录> --work-hash <原workHash> --plan-hash <原planHash> --designer <已确认的设计器可执行文件> --brief
+```
+
+对 sequence 多步骤变更，换用 `python -B scripts/hmi.py sequence <原工程> verify-saved --work-dir <原工作目录> --steps-file <原步骤文件> --plan-hash <原planHash> --designer <已确认的设计器可执行文件> --brief`。步骤文件内容须与回执绑定的 workHash 一致。
+
+只在用户已授权本机原生验收时执行。旧回执缺少标识时可用 `hmi.py resume <原工程> --work-dir <原工作目录>` 读回两个哈希，核对原任务和版本。verify-saved 只在工作目录生成新的验收报告、页面 PNG 和 XDP，不补写工程。原回执丢失、工程已变、已撤销、任务或计划不一致时停止。不要把历史成功当作当前验收。只有本次 verified、written=false 及产物一致才能报告原生验收通过。业务动作和设备通信仍需独立验证。
 
 ## 准备和分工
 
@@ -121,5 +133,17 @@ python scripts/hmi.py resume <工程.tnp> --work-dir <原目录> --steps-file <�
 | write_pending | 确认写入者是否仍在运行。`journalState` 为 `pendingRollback` 表示回执尚未发布，为 `committed` 表示回执已发布、清理待完成。按 `kind` 使用原目录运行 `workflow recover` 或 `sequence recover` 检查详情，核实后才使用 `--repair`。 |
 | stale | 核对当前 `revision`、`checkpointRevision` 与本轮输入。工程有人工改动时先保留现状，再按当前版本重新准备。 |
 | blocked | 按 `code` 与 `nextAction` 检查。`same_failed_input` 可从 `correction` 定位失败回执，先纠正受影响的片段。缺少 `checkpoint_missing` 对应证据时先找回原工作目录或步骤文件。 |
+
+生成器共享 Lua 更新的私有目录单独使用如下入口。只在原文件名为 spec.json、before.lua、after.lua、plan.json、receipt.json 时使用，最后一项可尚未生成。已有 planHash 时传给 --work-hash。自定义路径按[共享 Lua 增量更新](bounded-io.md#共享-lua-分片与增量更新)查原回执。不要改名、复制或补造回执。
+
+```sh
+python -B scripts/hmi.py resume <工程.tnp> --work-dir <原目录> --shared-lua
+```
+
+applied 和 undone 均校验工程版本和脚本替换。ready 是原计划待核对，不能自动执行。write_pending 看 journalAction、journalState，保存和撤销日志分开处理。stale 要核对现有工程改动，blocked 要核对输入证据。只读任务直接报告结果，不能自行修复或重放。静态查证不覆盖业务与运行效果。
+
+只问保存状态时可加 `--brief`，适用于共享脚本、工作流和多步操作。原始返回和退出码由宿主保留。宿主直接按 saveVerdict 呈现结论，finding 说明原因，notAssessed 列出未验证事项。verified_saved 为已保存且与工程一致，verified_undone 为已撤销，plan_only 为原计划待核对，work_pending 为有任务待完成，unknown 为无法确认。不得将 unknown 解释成未保存或失败。written=false 仅表示本次查询没有写文件。stale 即使附带旧的 saved 也不能代表当前工程一致，write_pending 即使 journalState 为 committed 也要等恢复流程核实。
+
+需要模型解释时，先由宿主指定原工作目录、工程和已知计划摘要，运行上述只读命令。独立回答会话只接收 saveVerdict、finding 和 notAssessed 三个字段，按用户语言解释保存状态和未验项。不要把 saved、written 或进程退出码作为模型判断依据。不要转发原私有目录、工程正文、错误全文或原始执行指令。回答不能发起新动作，不得用模型叙述覆盖查证结果。需要工程调整或仿真时使用正常授权工作流。
 
 `resume` 只读取工程与检查点。`saved: null` 表示当前保存结果尚未确认。`write_pending`、`stale` 和 `blocked` 的退出码是 3，供调用端暂停后续写入。

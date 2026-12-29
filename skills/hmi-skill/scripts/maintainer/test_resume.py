@@ -76,6 +76,85 @@ class ResumeTests(unittest.TestCase):
         self.assertNotIn("new-text", json.dumps(result))
         return result
 
+    def test_brief_resume_excludes_untrusted_text_and_ids(self):
+        from project_resume import brief
+        data = dict(kind="workflow", state="waiting", saved=False, code="private-name",
+                    pending=dict(ready=["private-name"*5000]), workHash="private-name",
+                    revision="private-name", nextAction="private-name", journalState="private-name")
+        result = brief(data)
+        self.assertNotIn("private-name", json.dumps(result))
+        self.assertLess(len(json.dumps(result)), 512)
+        self.assertFalse(result["saved"])
+        self.assertFalse(result["automaticReplay"])
+        self.assertEqual(brief(dict(state="private-name", saved=True))["state"], "blocked")
+        for state in ("blocked", "stale", "write_pending"):
+            for value in (True, False, None):
+                facts = brief(dict(state=state, saved=value, code="project_revision_changed"))
+                self.assertEqual(facts["saveVerdict"], "unknown")
+                self.assertIn("UNKNOWN", facts["finding"])
+        self.assertIsNone(brief(dict(state="write_pending", saved=True))["saved"])
+        self.assertEqual(brief(dict(state="stale", saved=True))["saved"], True)
+
+    def test_shared_lua_resume_checks_receipts_and_interrupted_writers(self):
+        import project_builder as pb
+        import shared_lua_plan
+        self.project = self.folder / "Line"
+        plan, receipt, spec, old, new = (self.folder / f for f in (
+            "plan.json", "receipt.json", "spec.json", "before.lua", "after.lua"))
+        put(spec, dict(name="Line", displayName="Line", size=[1280, 800],
+                       points=[[1001, "T", "INT16", 0]], pages=[
+                           dict(page=dict(ui_code=k, displayName=k),
+                                design=dict(metrics=[["t", "Temperature", ["0", "1001"]]]))
+                           for k in ("home", "detail")]))
+        old.write_bytes(b"local rate=3\n")
+        new.write_bytes(b"local rate=4\n")
+        pb.create(pb.input_spec(spec, old), self.project)
+        proposal = shared_lua_plan.prepare(self.project, spec, old, new, plan)
+        args = ("--shared-lua", "--work-hash", proposal["planHash"])
+        self.assertEqual(self.resume(*args)["state"], "ready")
+        self.assertEqual(self.resume("--shared-lua", "--work-hash", "0"*64, code=3)["code"],
+                         "work_hash_mismatch")
+        self.assertEqual(self.resume(*args, "--steps-file", self.steps, code=3)["code"], "ambiguous_checkpoint")
+        for name in ("r.json.undone.json", "other.recovery.json", "workflow.json"):
+            other = self.folder / name
+            other.write_bytes(b"{}")
+            self.assertEqual(self.resume(*args, code=3)["code"], "ambiguous_checkpoint")
+            other.unlink()
+        initial = {p:p.read_bytes() for p in self.project.rglob("*") if p.is_file()}
+        for action, final in (("apply", "applied"), ("undo", "undone")):
+            out = receipt if action == "apply" else self.folder / "receipt.json.undone.json"
+            for boundary, expected in (("before", "pendingRollback"), ("after", "committed")):
+                proc = self.execute("-c", STOP_WRITER, SCRIPTS, out, boundary, action, self.project,
+                                    "--changes-file", plan, "--receipt", receipt)
+                self.assertEqual(proc.returncode, 71, (proc.stdout[:200], proc.stderr[:200]))
+                result = self.resume(*args, code=3)
+                self.assertEqual((result["state"], result["journalState"], result["saved"]),
+                                 ("write_pending", expected, None))
+                self.assertEqual(result["journalAction"], "undo" if action == "undo" else "save")
+                self.cli("recover", self.project, "--receipt", out, "--repair")
+            check = self.resume(*args)
+            self.assertEqual(check["state"], final)
+            self.assertTrue(check["checkpointVerified"])
+            self.assertFalse(check["businessVerified"])
+            self.assertIs(check["saved"], action == "apply")
+            self.assertEqual(check, self.cli("resume", self.folder, "--work-dir", self.folder, *args))
+            short = self.resume(*args, "--brief")
+            self.assertEqual(short["state"], final)
+            self.assertEqual(short["saveVerdict"], "verified_saved" if action == "apply" else "verified_undone")
+            self.assertEqual(short["saved"], check["saved"])
+            self.assertNotIn(proposal["planHash"], json.dumps(short))
+            self.assertNotIn(check["revision"], json.dumps(short))
+            page = self.project/"pages/home.tui"
+            prior = page.read_bytes()
+            page.write_bytes(prior+b"\n")
+            self.assertEqual(self.resume(*args, code=3)["state"], "stale")
+            short = self.resume(*args, "--brief", code=3)
+            self.assertEqual(short["code"], "project_revision_changed")
+            self.assertEqual(short["saveVerdict"], "unknown")
+            self.assertIsNone(short["saved"])
+            page.write_bytes(prior)
+        self.assertEqual(initial, {p:p.read_bytes() for p in self.project.rglob("*") if p.is_file()})
+
     def crash(self, kind, action, boundary, *args):
         receipt = self.folder / (kind + ".receipt.json" + (".undone.json" if action == "undo" else ""))
         proc = self.execute("-c", STOP_WRITER, SCRIPTS, receipt, boundary, kind, self.project, action,

@@ -11,6 +11,20 @@ import tempfile
 import uuid
 
 
+def _journal_chunks(journal, io, digest):
+    # Same v1 byte stream. Do not materialize a second copy of the full journal.
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+    size = 0
+    parts = encoder.iterencode(journal) if len(journal["files"]) > 32 else (encoder.encode(journal),)
+    for part in parts:
+        chunk = part.encode("utf-8")
+        size += len(chunk)
+        if size > 4 * io.MAX_BYTES:
+            raise io.TaskError("input_too_large", "Recovery journal exceeds 32 MiB")
+        digest.update(chunk)
+        yield chunk
+
+
 @lru_cache(maxsize=1)
 def _windows_profile():
     # QDir::homePath() may still use the OS profile after a tool redirects
@@ -169,28 +183,28 @@ class Guard:
         if source[0] != self.root or (project_key and project_key != io.project_key(manifest)):
             raise io.TaskError("wrong_project", "Unexpected source manifest")
         rows = []
+        originals = {}
         for (path, old, new, entry), stage in zip(targets, stages):
             if _native(io, source, entry["path"]) != path:
                 raise ValueError("Unexpected recovery target")
+            if old is not None and old not in originals:
+                originals[old] = base64.b64encode(old).decode("ascii")
             rows.append(dict(path=entry["path"], stage=stage.name,
                              mode=stat.S_IMODE(stage.stat().st_mode) & 0o777,
-                             original=base64.b64encode(old).decode("ascii") if old is not None else None,
+                             original=originals.get(old),
                              before=io.sha(old) if old is not None else None,
                              after=io.sha(new) if new is not None else None))
         journal = dict(kind="hmi-file-journal-v1", nonce=uuid.uuid4().hex, project=io.project_key(manifest),
                        manifestSha256=_digest(io, manifest), receipt=str(self.receipt),
                        receiptSha256=io.sha(receipt_data), undoSha256=io.sha(undo_data) if undo_data is not None else None,
                        files=rows)
-        raw = json.dumps(journal, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(raw) > 4 * io.MAX_BYTES:
-            raise io.TaskError("input_too_large", "Recovery journal exceeds 32 MiB")
+        digest = hashlib.sha256()
         self.verify()
-        io._publish_record(io.output_path(self.record, self.root), raw)
-        self.checksum = io.sha(raw)
+        io._publish_chunks(io.output_path(self.record, self.root), _journal_chunks(journal, io, digest))
+        self.checksum = digest.hexdigest()
         self.marker = ("hmi-file-v1 " + self.checksum).encode("ascii")
         self.stream.write(self.marker)
-        self.stream.flush()
-        os.fsync(self.stream.fileno())
+        io._sync_record(self.stream, self.lock)
         self.verify()
 
     def load(self, manifest):

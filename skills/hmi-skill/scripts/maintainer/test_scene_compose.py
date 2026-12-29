@@ -12,7 +12,7 @@ from zipfile import ZipFile
 HMI = Path(__file__).resolve().parents[1] / "hmi.py"
 
 
-def triangle(width=1):
+def triangle(width=1, source=None):
     """One non-indexed triangle with embedded float positions, no external dependencies."""
     binary = struct.pack("<9f", 0, 0, 0, width, 0, 0, 0, 1, 0)
     doc = dict(asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
@@ -21,6 +21,8 @@ def triangle(width=1):
                                min=[0, 0, 0], max=[width, 1, 0])],
                bufferViews=[dict(buffer=0, byteLength=len(binary), target=34962)],
                buffers=[dict(byteLength=len(binary))])
+    if source:
+        doc["scenes"][0]["extras"] = {"tn_source": source}
     header = json.dumps(doc).encode()
     header += b" " * (-len(header) % 4)
     return (struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(binary), len(header), b"JSON")
@@ -166,6 +168,139 @@ class SceneComposeTest(unittest.TestCase):
         items, _ = self.page()
         updated, = [i for i in items if i["id"] == edited["objectId"]]
         self.assertEqual((updated["position"], updated["label"]), ([7, 0, -8], "新名"))
+
+    def test_blender_template_integrity_and_isolation(self):
+        self.source("编号,类型,数量\nA,架,2\n")
+        project = self.root / "template"
+        for sub in ("pages", "blender", "assets/3d"):
+            (project / sub).mkdir(parents=True)
+        digest = hashlib.sha256(b"fixture").hexdigest()
+        data = triangle(source=digest)
+        ref = "assets/3d/" + hashlib.sha256(data).hexdigest() + ".glb"
+        (project / ref).write_bytes(data)
+        src = project / "blender" / (digest + ".blend")
+        port = dict(name="feed", n=[0,1,0], p=[0,.25,0], dn=50)
+        process = dict(blenderPorts=True, ports=[dict(port, point="private")], route="private")
+        obj = dict(id="unit", model=ref, deviceId="private", appearance=dict(process=process))
+        widget = dict(widgetId="view", widgetType="scene3d", props=dict(scene3d=dict(instances=[obj])))
+        (project / "pages/p.tui").write_text(json.dumps(dict(widgets=[widget])))
+        spec = dict(page="template/pages/p.tui", control="view", owner="unit")
+        self.models.write_text(json.dumps({"架": spec}))
+        self.compose(success=False)
+        src.write_bytes(b"changed")
+        self.compose(success=False)
+        self.assertFalse(self.project.exists())
+        src.write_bytes(b"fixture")
+        before = snapshot(project)
+        self.assertEqual(self.compose()["blenderSources"], 1)
+        self.assertEqual(snapshot(project), before)
+        self.assertEqual((self.project / "blender" / src.name).read_bytes(), b"fixture")
+        for item in self.page()[0]:
+            self.assertNotIn("private", json.dumps(item))
+            self.assertEqual(item["appearance"]["process"]["ports"], [port])
+
+    def nested_plan(self, root=None, mid=None, extra="", flags=0):
+        plan = self.root / "assembly.dxf"
+        block = ("0\nBLOCK\n2\nRack\n70\n%d\n10\n100\n20\n50\n30\n10\n" % flags
+                 + "0\nINSERT\n2\nPump\n5\nB\n8\n0\n10\n600\n20\n250\n30\n60\n50\n30\n66\n1\n"
+                   "0\nATTRIB\n2\nTAG\n1\nP1\n0\nSEQEND\n0\nENDBLK\n")
+        if mid is None:
+            mid = "0\nINSERT\n2\nrack\n5\nA\n10\n200\n20\n300\n30\n100\n50\n90\n"
+        if root is None:
+            root = "0\nINSERT\n2\nLine\n5\n1\n8\nWater\n10\n11000\n20\n22000\n30\n500\n50\n90\n"
+        plan.write_text("0\nSECTION\n2\nBLOCKS\n"
+                        "0\nBLOCK\n2\nLine\n10\n100\n20\n100\n30\n0\n"
+                        + mid + "0\nENDBLK\n" + block + extra +
+                        "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n" + root + "0\nENDSEC\n0\nEOF\n")
+        return plan
+
+    def test_nested_dxf_rotation_bases_layers_and_height(self):
+        table = self.root / "equipment.csv"
+        table.write_text("id,kind\nP1,架\n", encoding="utf-8")
+        plan = self.nested_plan(extra="0\nBLOCK\n2\nUnused\n10\n0\n20\n0\n0\nINSERT\n2\nRack\n0\nENDBLK\n")
+        result = self.command("scene-sources", plan, table, "--dxf-unit", "mm", "--out", self.inventory)
+        self.assertEqual((result["total"], result["reviewCount"]), (1, 0))
+        entry, = read(self.inventory)["objects"]
+        cad = next(row for row in entry["evidence"] if "block" in row)
+        self.assertEqual((cad["handle"], cad["layer"]), ("B", "Water"))
+        self.assertEqual([p["handle"] for p in cad["parents"]], ["1", "A"])
+        self.assertEqual(self.compose()["inferredPositions"], 0)
+        pump, = self.page()[0]
+        self.assertEqual((pump["position"], pump["yaw"]), ([10.3, .65, -21.9], 210))
+
+    def test_nested_dxf_repeated_assembly_reviews_duplicate_ids(self):
+        plan = self.nested_plan(root="".join("0\nINSERT\n2\nLine\n10\n%d\n20\n0\n" % x for x in [0,1000]))
+        result = self.command("scene-sources", plan, "--dxf-unit", "mm", "--out", self.inventory)
+        self.assertEqual((result["total"], result["reviewCount"]), (2, 2))
+        for entry in read(self.inventory)["objects"]:
+            self.assertIn("duplicateIdentity", entry["review"])
+        self.assertNotEqual(*[r["baseline"]["position"] for r in read(self.inventory)["objects"]])
+        self.compose(success=False)
+
+    def test_nested_dxf_oblique_uniform_scale_and_leaf_scale(self):
+        root = "0\nINSERT\n2\nRack\n10\n10\n20\n20\n30\n40\n41\n2\n42\n2\n43\n3\n50\n-45\n"
+        # A direct reference to Rack must not include the unused Line definition.
+        plan = self.nested_plan(root=root)
+        self.command("scene-sources", plan, "--dxf-unit", "cm", "--out", self.inventory)
+        item, = read(self.inventory)["objects"]
+        x, y, z = item["position"]
+        self.assertAlmostEqual(x, .1 + 7 * 2 ** .5)
+        self.assertAlmostEqual(y, 1.9)
+        self.assertAlmostEqual(z, 3 * 2 ** .5 - .2)
+        self.assertEqual(item["yaw"], 345)
+        self.assertIn("cadOnly", item["review"])
+        plan.write_text(plan.read_text().replace("2\nPump\n", "2\nPump\n41\n2\n"))
+        self.command("scene-sources", plan, "--dxf-unit", "cm", success=False)
+
+    def test_nested_dxf_unterminated_definition_cannot_supply_devices(self):
+        plan = self.nested_plan()
+        plan.write_text(plan.read_text().replace("0\nENDBLK\n0\nENDSEC", "0\nENDSEC"))
+        failed = self.command("scene-sources", plan, "--dxf-unit", "mm", "--out", self.inventory,
+                              success=False)
+        self.assertIn("ENDBLK", failed["error"])
+        self.assertFalse(self.inventory.exists())
+
+    def test_nested_dxf_invalid_parent_or_reference(self):
+        for changes in (dict(mid="0\nINSERT\n2\nLINE\n10\n0\n20\n0\n"),
+                        dict(root="0\nINSERT\n2\nLine\n10\n0\n20\n0\n70\n2\n"),
+                        dict(root="0\nINSERT\n2\nLine\n10\n0\n20\n0\n41\n-1\n"),
+                        dict(root="0\nINSERT\n2\nLine\n10\n0\n20\n0\n67\n1\n"),
+                        dict(flags=4)):
+            self.command("scene-sources", self.nested_plan(**changes), "--dxf-unit", "mm",
+                         "--out", self.inventory, success=False)
+            self.assertFalse(self.inventory.exists())
+
+    def test_tagged_dxf_and_image_merge(self):
+        plan = self.root / "site.dxf"
+        table = self.root / "list.csv"
+        vision = self.root / "evidence.json"
+        table.write_text("id,kind\nP1,架\n", encoding="utf-8")
+        vision.write_text(json.dumps(dict(images=[dict(image="a.jpg", objects=[
+            dict(id="P1", box=[0,0,1,1], name="Pump")])])))
+        header = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+        block = ("0\nINSERT\n2\npump\n66\n1\n10\n1250\n20\n2000\n30\n500\n50\n90\n"
+                 "0\nATTRIB\n2\nTAG\n1\nP1\n0\nSEQEND\n")
+        tail = "0\nENDSEC\n0\nEOF\n"
+        plan.write_text(header + block + tail)
+        self.command("scene-sources", table, plan, vision, "--out", self.inventory)
+        row, = read(self.inventory)["objects"]
+        self.assertEqual(len(row["evidence"]), 3)
+        self.assertEqual(self.compose()["inferredPositions"], 0)
+        item, = self.page()[0]
+        self.assertEqual((item["label"], item["position"], item["yaw"]), ("Pump", [1.25,.5,-2], 90))
+
+    def test_unresolved_dxf_units_duplicates_and_conflicts(self):
+        plan = self.root / "site.dxf"
+        table = self.root / "list.csv"
+        table.write_text("id,kind,x,z\nP1,架,10,20\n", encoding="utf-8")
+        block = "0\nINSERT\n2\npump\n66\n1\n10\n0\n20\n0\n0\nATTRIB\n2\nTAG\n1\nP1\n0\nSEQEND\n"
+        for count in (1,2):
+            plan.write_text("0\nSECTION\n2\nENTITIES\n" + block * count + "0\nENDSEC\n0\nEOF\n")
+            self.command("scene-sources", plan, success=False)
+            self.inventory = self.root / f"{count}.json"
+            self.command("scene-sources", plan, table, "--dxf-unit", "m", "--out", self.inventory)
+            self.compose(success=False)
+            self.assertFalse(self.project.exists())
 
     def test_editable_template_preserves_geometry_without_source_behaviour(self):
         self.source("编号,类型,数量\nA,架,2\n")

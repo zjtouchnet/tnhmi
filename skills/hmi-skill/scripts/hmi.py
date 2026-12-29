@@ -25,7 +25,15 @@ SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL / "scripts"))
 
 
-def strict_json_loads(text):
+class _PageStrings(dict):
+    """Share only short immutable strings for the lifetime of one page scan."""
+    def __missing__(self, text):
+        if len(self) < 512 and len(text) <= 64:
+            self[text] = text
+        return text
+
+
+def strict_json_loads(text, *, strings=None):
     def reject_constant(value):
         raise ValueError("Non-JSON numeric constant: " + value)
     def unique_keys(pairs):
@@ -33,6 +41,10 @@ def strict_json_loads(text):
         for key, value in pairs:
             if key in result:
                 raise ValueError("Duplicate JSON key: " + key)
+            if strings is not None:
+                key = strings[key]
+                if type(value) is str and len(value) <= 64:
+                    value = strings[value]
             result[key] = value
         return result
     return json.loads(text, parse_constant=reject_constant, object_pairs_hook=unique_keys)
@@ -548,16 +560,22 @@ def value_at_path(value, components):
     return True, current
 
 
+# Reuse predicates across fields. Always test the current value, including
+# staged changes and numeric camera exceptions, without caching widget data.
+_CATALOG_TYPES = {
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "integer": lambda v: type(v) is int,
+    "number": finite_number,
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
 def matches_catalog_type(value, expected):
-    return {
-        "string": lambda: isinstance(value, str),
-        "boolean": lambda: isinstance(value, bool),
-        "integer": lambda: type(value) is int,
-        "number": lambda: finite_number(value),
-        "array": lambda: isinstance(value, list),
-        "object": lambda: isinstance(value, dict),
-        "null": lambda: value is None
-    }.get(expected, lambda: True)()
+    predicate = _CATALOG_TYPES.get(expected)
+    return predicate is None or predicate(value)
 
 
 def catalog_type_differences(widget, fields):
@@ -565,6 +583,11 @@ def catalog_type_differences(widget, fields):
         components = field.get("pathComponents", [])
         exists, actual = value_at_path(widget, components)
         expected = field.get("type")
+        # Scene3DData::readCamera reads floats even for whole-number defaults.
+        if (expected == "integer" and widget.get("widgetType") == "scene3d"
+                and len(components) == 4 and components[:3] == ["props", "scene3d", "camera"]
+                and components[3] in ("yaw", "pitch", "zoom", "minZoom", "maxZoom")):
+            expected = "number"
         if exists and not matches_catalog_type(actual, expected):
             yield ".".join(components), expected
 
@@ -1153,7 +1176,7 @@ def page_order_targets(order, pages_dir, paths):
     return selected
 
 
-def check(manifest_path, deep=True, staged=None, *, new_design=None):
+def check(manifest_path, deep=True, staged=None, *, new_design=None, summarize_pages=None):
     import sequence_cache
 
     reuse = sequence_cache.active()
@@ -1163,13 +1186,15 @@ def check(manifest_path, deep=True, staged=None, *, new_design=None):
         document, source_keys[path] = sequence_cache.decode_json(content, strict_json_loads)
         return document
 
-    def read_source(path):
+    def read_source(path, strings=None):
         if staged is not None and path in staged:
             if reuse:
                 return decode_source(path, staged[path])
             return strict_json_loads(staged[path].decode("utf-8-sig"))
         if reuse:
             return decode_source(path, path.read_bytes())
+        if strings is not None:
+            return strict_json_loads(path.read_text(encoding="utf-8-sig"), strings=strings)
         return read_json(path)
 
     errors = []
@@ -1451,7 +1476,8 @@ def check(manifest_path, deep=True, staged=None, *, new_design=None):
     hosted_pages = {}
     widget_count = 0
     page_paths = staged_page_paths(pages_dir, staged)
-    page_items = [(file, read_source(file)) for file in sorted(page_paths)]
+    strings = _PageStrings() if len(page_paths) > 1 and not reuse and staged is None else None
+    page_items = [(file, read_source(file, strings)) for file in sorted(page_paths)]
     settings = manifest.get("settings")
     if isinstance(settings, dict) and "pageOrder" in settings:
         try:
@@ -1747,6 +1773,8 @@ def check(manifest_path, deep=True, staged=None, *, new_design=None):
             picture_summary["layoutReview"] = matches
             if new_design:
                 errors.append("新建画面与技能范例布局高度相似。保留工艺约束，重新分区、布置设备和布管，勿仅改色、改名或缩放。")
+    if summarize_pages is not None and not errors:
+        picture_summary["staticReceipt"] = summarize_pages(page_items, manifest.get("homePageId"))
     return {**picture_summary, "success": not errors, "level": "offline-deep" if deep else "offline-basic",
             "pages": len(page_ids), "widgets": widget_count, "devices": len(devices),
             "errors": errors, "warnings": warnings, "nativeValidationExecuted": False,
@@ -1855,12 +1883,58 @@ def initialize_project(source, target, into_workspace=False):
             shutil.copyfileobj(original, output)
 
 
+def file_sha256(path):
+    """Read large native executables and preview files without copying them into RAM."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def brief_verification(result):
+    """Summarize only unambiguous passes. Keep the complete verification.json on disk."""
+    if not result.get("success"):
+        return result
+    try:
+        native = result["details"]
+        details = native["details"]
+        checks = details["checks"]
+        if (details.get("errors") or native.get("errorCode") or result["pipeGeometry"]["passed"] is not True
+                or any(c["passed"] is not True or c["satisfied"] is not True for c in checks.values())):
+            return result
+        evidence = {name: check["evidence"] for name, check in checks.items()}
+        source = evidence["sourceValidation"]
+        pages = evidence["renderAllPages"]["pages"]
+        layouts = evidence["layoutBounds"]["pages"]
+        pipes = evidence["pipeConnectionGeometry"]["pages"]
+        if (source["diagnostics"] or not pages or len(pages) != source["pageCount"]
+                or len(layouts) != len(pages) or len(pipes) != len(pages)
+                or any(p["passed"] is not True or p["error"] or not p["imagePath"] for p in pages)
+                or any(p["invalidWidgets"] or p["preservedSourceClippedHitAreas"] for p in layouts)
+                or any(p["analysis"]["diagnostics"] or p["analysis"]["warningCount"]
+                       or p["analysis"]["blockingCount"] for p in pipes)):
+            return result
+        summary = dict(result)
+        del summary["details"]
+        summary.update(summaryOnly=True, source=source,
+                       requiredPassed=[k for k, c in checks.items() if c["required"] is True],
+                       renderedPages=len(pages), images=[p["imagePath"] for p in pages[:3]],
+                       imagesOmitted=max(0, len(pages) - 3))
+        if checks["releaseBuild"]["required"] is True:
+            summary["build"] = evidence["releaseBuild"]
+        return summary
+    except (KeyError, TypeError, AttributeError):
+        # Older or partial reports need their original diagnostics.
+        return result
+
+
 def export_page(source, executable, destination, timeout=90, expected=None):
     page = source.resolve(strict=True)
     if page.suffix.casefold() != ".tui" or executable is None:
         raise ValueError("preview requires a .tui and --designer or TN_HMI_DESIGNER_PATH")
     designer = executable.resolve(strict=True)
-    digest = hashlib.sha256(page.read_bytes()).hexdigest()
+    digest = file_sha256(page)
     if expected is not None and digest != expected:
         raise ValueError("Page changed after commit. Preview skipped")
     output = destination.resolve() / ("preview-" + uuid.uuid4().hex[:12])
@@ -1879,13 +1953,13 @@ def export_page(source, executable, destination, timeout=90, expected=None):
         except ValueError:
             pass
     image = Path(native.get("imagePath", "")) if native.get("imagePath") else None
-    unchanged = hashlib.sha256(page.read_bytes()).hexdigest() == digest
+    unchanged = file_sha256(page) == digest
     present = bool(unchanged and image and image.is_file() and image.resolve().is_relative_to(output))
     result = {"success": process.returncode == 0 and native.get("success") is True and present,
               "pageSha256": digest, "sourceUnchanged": unchanged,
               "exitCode": process.returncode, "level": "designer-static-preview", "output": str(output),
               "native": native, "imagePath": str(image) if present else None,
-              "imageSha256": hashlib.sha256(image.read_bytes()).hexdigest() if present else None,
+              "imageSha256": file_sha256(image) if present else None,
               "instruction": "Read imagePath with the image-capable read tool once. This is static rendering, not runtime/PLC verification."}
     (output / "preview-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return result
@@ -1916,7 +1990,7 @@ def verify_project(args):
     result = {"success": process.returncode == 0 and native.get("success") is True
                         and (not args.require_pipe_joins or pipe_geometry["passed"] is True),
               "exitCode": process.returncode, "report": str(report),
-              "designerSha256": hashlib.sha256(designer.read_bytes()).hexdigest(),
+              "designerSha256": file_sha256(designer),
               "level": "designer-native", "details": native, "pipeGeometry": pipe_geometry}
     (output / "verification.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1943,12 +2017,12 @@ def preview_edits(args, receipt):
     def check_context(root, path, item):
         if path in homes:
             manifest = resolve_manifest_argument(args.project)
-            if hashlib.sha256(manifest.read_bytes()).hexdigest() != homes[path]["after"]:
+            if file_sha256(manifest) != homes[path]["after"]:
                 raise ValueError("Project changed after the startup page was saved. Preview skipped")
         if item:
             from hmi_tasks import regular
             script = regular(root/item["path"], exists=False)
-            digest = hashlib.sha256(script.read_bytes()).hexdigest() if script.exists() else None
+            digest = file_sha256(script) if script.exists() else None
             if digest != item["after"]:
                 raise ValueError("Lua changed after commit. Preview skipped")
 
@@ -2072,15 +2146,15 @@ def main():
     objects.add_argument("--offset", type=int, default=0)
     sequence = commands.add_parser("sequence", help="Stage dependent object workflows, save or undo as one edit")
     sequence.add_argument("project", type=Path, help=project_help)
-    sequence.add_argument("action", choices=("plan","advance","status","undo","recover"))
+    sequence.add_argument("action", choices=("plan","advance","status","undo","recover","verify-saved"))
     sequence.add_argument("--work-dir", type=Path, required=True, help="Dedicated private folder outside the project")
-    sequence.add_argument("--steps-file", type=Path, help="JSON with revision and operations or steps for plan/advance")
+    sequence.add_argument("--steps-file", type=Path, help="JSON with revision and operations or steps for plan/advance/verify-saved")
     sequence.add_argument("--plan-hash", help="Require the exact reviewed sequence")
     sequence.add_argument("--repair", action="store_true", help="Only with recover after reviewing the journal")
     sequence.add_argument("--designer", type=Path, default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
     workflow = commands.add_parser("workflow", help="Plan, validate and commit independent task results as one round")
     workflow.add_argument("project", type=Path, help=project_help)
-    workflow.add_argument("action", choices=("prepare","plan","apply","status","undo","recover","advance"))
+    workflow.add_argument("action", choices=("prepare","plan","apply","status","undo","recover","advance","verify-saved"))
     workflow.add_argument("--repair",action="store_true",help="Explicitly restore or finalize a verified interrupted workflow")
     workflow.add_argument("--work-dir", type=Path, required=True, help="Private request folder outside project and skill")
     requests = workflow.add_mutually_exclusive_group()
@@ -2088,7 +2162,7 @@ def main():
     requests.add_argument("--goal", help="One objective, optionally with independent numbered steps")
     requests.add_argument("--request", action="append", help="One short subtask per flag")
     requests.add_argument("--requests-file", type=Path, help="Private JSON array of named requests with dependsOn")
-    workflow.add_argument("--work-hash", help="Pin the coordinator's workflow.json for advance")
+    workflow.add_argument("--work-hash", help="Pin the coordinator's workflow.json for advance or verify-saved")
     workflow.add_argument("--plan-hash", help="Require this exact merged plan digest")
     workflow.add_argument("--designer",type=Path,default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
     focus = commands.add_parser("focus", help="Find project entities and cross-page dependencies, without editing sources")
@@ -2141,6 +2215,8 @@ def main():
     handoff.add_argument("--request-dir",type=Path,required=True)
     for command in ("apply", "undo"):
         edit = commands.add_parser(command, help="Apply or undo a guarded round of native file edits")
+        edit.add_argument("--brief", action="store_true",
+                          help="Summarize successful changes on stdout only. Keep the full saved receipt.")
         edit.add_argument("project", type=Path)
         edit.add_argument("--changes-file", type=Path, required=command == "apply",
                           help="Original plan for apply/undo. Omit for template undo.")
@@ -2160,6 +2236,8 @@ def main():
                         default=Path(os.environ["TN_HMI_DESIGNER_PATH"]) if os.environ.get("TN_HMI_DESIGNER_PATH") else None)
     verify.add_argument("--output", type=Path, required=True)
     verify.add_argument("--build", action="store_true")
+    verify.add_argument("--brief", action="store_true",
+                        help="Summarize clean native passes on stdout. Keep full verification.json and diagnostics")
     verify.add_argument("--require-pipe-joins", action="store_true",
                         help="Require native resolved alignment of declared joins; old designers without evidence fail explicitly")
     verify.add_argument("--timeout", type=int, default=180)
@@ -2172,9 +2250,13 @@ def main():
     for operation in (workflow, sequence):
         operation.add_argument("--brief", action="store_true",
                                help="Omit repetitive object/reference samples and transient ID lists from stdout only")
-    resume = commands.add_parser("resume", help="Inspect a workflow/sequence checkpoint without replaying writes")
+    resume = commands.add_parser("resume", help="Inspect a workflow, sequence or shared Lua checkpoint without replaying writes")
     resume.add_argument("project", type=Path, help=project_help)
     resume.add_argument("--work-dir", type=Path, required=True)
+    resume.add_argument("--brief", action="store_true",
+                        help="Only return bounded checkpoint facts for a read-only answer, without private identifiers")
+    resume.add_argument("--shared-lua", action="store_true",
+                        help="Verify the private spec.json, before.lua, after.lua, plan.json and optional receipt.json")
     resume.add_argument("--steps-file", type=Path, help="Original steps for a sequence interrupted before save")
     resume.add_argument("--work-hash", help="Expected hash of the original plan or prepared work")
     for query in (inspect, refs, trace_cmd, impact, audit, objects, focus, history, offline,
@@ -2188,7 +2270,9 @@ def main():
     if args.command == "resume":
         import project_resume
         report, code = project_resume.run(args.project, args.work_dir, steps_file=args.steps_file,
-                                          work_hash=args.work_hash)
+                                          work_hash=args.work_hash, shared_lua=args.shared_lua)
+        if args.brief:
+            report = project_resume.brief(report)
         print(compact(report))
         return code
     pending = pending_file_edit(args)
@@ -2281,7 +2365,7 @@ def main():
     if args.command in ("objects", "inspect", "impact", "focus", "audit", "check", "refs", "trace", "history", "verify"):
         result = pending_file_edit(args) or result
     if getattr(args, "brief", False):
-        result = brief_receipt(result)
+        result = brief_verification(result) if args.command == "verify" else brief_receipt(result)
     # Only repeatable reads accept a cursor. Never replay a mutation to read its receipt.
     print(render(result, args.max_bytes, args.cursor) if hasattr(args, "max_bytes") else compact(result))
     return 0 if result["success"] else 1

@@ -220,28 +220,52 @@ def _lua_patch(raw, edits, undo, previous):
     return result, None
 
 
-def _check_lua(file, data):
+def check_lua(sources):
+    """Compile distinct chunks separately in one Lua 5.1 host. Never execute them."""
+    if not sources:
+        return "empty"
     try:
-        executable = io.lua_executable(None)
+        exe = io.lua_executable(None)
     except io.TaskError as error:
         if error.code == "lua_host_missing":
             return "unavailable"
         raise
-    # Pass the page as data only. Never call the function returned by loadstring.
-    script = ("local f,e=loadstring(io.read('*a'),'@page.lua');"
-              "if not f then io.write(e:match('page.lua:(%d+):') or '?');os.exit(1) end")
-    text = data.decode("utf-8-sig")
-    if text.startswith("\x1b"):
-        raise ValueError("Expected page Lua text")
-    # The bundled host rejects a zero-byte input buffer. A blank line is a
-    # valid empty chunk, and the source file itself stays zero bytes.
-    run = subprocess.run([str(executable), "-e", script], input=text.encode("utf-8") or b"\n",
+    # NUL separates text chunks. Reject bytecode and Windows text-mode EOF.
+    payload, labels = bytearray(), []
+    for source, label in sources.items():
+        raw = source if isinstance(source, bytes) else source.encode("utf8")
+        raw = raw.removeprefix(b"\xef\xbb\xbf")
+        if raw.startswith(b"\x1b") or b"\0" in raw or b"\x1a" in raw:
+            raise ValueError("Expected Lua source text in " + label)
+        # Bound additional buffers when pages have unrelated large modules.
+        if labels and len(payload)+len(raw)+1 > 256*1024:
+            _compile_chunks(exe, payload, labels)
+            payload, labels = bytearray(), []
+        # The packaged host rejects zero-byte loadstring inputs. Leave the file untouched.
+        payload.extend(raw or b"\n")
+        payload.append(0)
+        labels.append(label)
+    _compile_chunks(exe, payload, labels)
+    return "passed"
+
+
+def _compile_chunks(exe, payload, labels):
+    script = ("local n=0;for src in io.read('*a'):gmatch('([^%z]*)%z') do "
+              "n=n+1;local f,e=loadstring(src,'@page.lua');"
+              "if not f then io.write(n,':',e:match('page.lua:(%d+):') or '?');os.exit(1) end "
+              "end;io.write(n)")
+    run = subprocess.run([str(exe), "-e", script], input=payload,
                          capture_output=True, timeout=20,
                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    if run.returncode:
-        line = run.stdout.decode("ascii", "replace")[:12]
-        raise ValueError(f"Lua syntax check failed at {file}:{line or '?'}")
-    return "passed"
+    count, _, line = run.stdout.decode("ascii", "replace").partition(":")
+    if run.returncode and line and count.isdigit() and 1 <= int(count) <= len(labels):
+        raise ValueError(f"Lua syntax check failed at {labels[int(count)-1]}:{line[:12]}")
+    if run.returncode or run.stdout != str(len(labels)).encode():
+        raise ValueError("Incomplete Lua syntax check")
+
+
+def _check_lua(file, data):
+    return check_lua({data.decode("utf-8"): file})
 
 
 def _append_lua(raw, change, names):
@@ -363,15 +387,52 @@ def _move_page(entry, root, manifest, pages, devices, read, undo, original, snap
     return targets, evidence, files
 
 
-def edit_round(args, validate, *, batch=None, preview_only=False, verify_external=None, verify_saved=None):
+def _shared_script_files(plan, pages):
+    """Expand one pinned replacement in memory, never arbitrary per-file edits."""
+    scoped = "sharedLuaFunction" in plan
+    key = "sharedLuaFunction" if scoped else "sharedLuaPrefix"
+    edit, files = plan[key], plan["files"]
+    if scoped:
+        if not isinstance(edit, dict) or set(edit) != {"name", "change"}:
+            raise ValueError("Invalid shared function plan")
+        edit = edit["change"]
+    if (set(plan) != {"projectKey", "projectId", "revision", "files", key}
+            or not isinstance(plan["revision"], str) or not re.fullmatch(r"[0-9a-f]{64}", plan["revision"])
+            or not isinstance(edit, dict) or set(edit) != {"op", "oldText", "newText"}
+            or edit["op"] != "replaceText" or edit["oldText"] == edit["newText"]
+            or any(not isinstance(text, str) or not text.strip() or (not scoped and not text.endswith("\n"))
+                   or "\r" in text or "{{cid:" in text for text in (edit["oldText"], edit["newText"]))
+            or (not scoped and len(files) <= 32)):
+        raise ValueError("Invalid shared Lua plan")
+    if scoped:
+        from lua_function import validate
+        validate(plan[key]["name"], edit["oldText"], edit["newText"])
+    result = []
+    for item in files:
+        if (not isinstance(item, dict) or set(item) != {"path", "expectedSha256"}
+                or not isinstance(item["path"], str) or Path(item["path"]).parent != Path(pages)
+                or not item["path"].endswith(".lua") or not isinstance(item["expectedSha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", item["expectedSha256"])):
+            raise ValueError("Expected pinned page scripts only in a shared Lua plan")
+        result.append(dict(item, changes=[edit]))
+    return result
+
+
+def edit_round(args, validate, *, batch=None, preview_only=False, preview_bytes=None,
+               verify_external=None, verify_saved=None):
     root, manifest, pages, devices = io.source_root(args.project)
     manifest_bytes = manifest.read_bytes()
     project = io.strict_json(manifest_bytes)
-    plan_path = io.regular(args.changes_file)
+    if preview_bytes is not None:
+        if not preview_only or batch is not None or type(preview_bytes) is not bytes or args.changes_file is not None:
+            raise ValueError("An in-memory plan is only valid for an isolated preview")
+        plan_path, plan_bytes = None, preview_bytes
+    else:
+        plan_path = io.regular(args.changes_file)
+        plan_bytes = plan_path.read_bytes()
     receipt = io.regular(args.receipt, exists=False)
-    if any(path.is_relative_to(root) for path in (plan_path, receipt)):
+    if receipt.is_relative_to(root) or (plan_path is not None and plan_path.is_relative_to(root)):
         raise ValueError("Keep the change plan and receipt outside the source project")
-    plan_bytes = plan_path.read_bytes()
     if len(plan_bytes) > io.MAX_BYTES:
         raise ValueError("Change plan exceeds 8 MiB")
     plan = io.strict_json(plan_bytes)
@@ -380,9 +441,14 @@ def edit_round(args, validate, *, batch=None, preview_only=False, verify_externa
             or project.get("schemaVersion") != 1):
         raise ValueError("Wrong project or unsupported schema")
     relink = "pointRelink" in plan
-    maximum = 256 if relink else 32
+    shared = "sharedLuaPrefix" in plan or "sharedLuaFunction" in plan
+    maximum = 256 if relink or shared else 32
     if not isinstance(files, list) or not 1 <= len(files) <= maximum:
         raise ValueError(f"Use 1..{maximum} files per round")
+    if shared:
+        if batch is not None:
+            raise ValueError("Apply shared Lua plans as a standalone round")
+        files = _shared_script_files(plan, pages)
     if relink and any(change.get("op") not in ("replace", "replaceText")
                       for item in files for change in item["changes"]):
         raise ValueError("Point relinking accepts only generated scalar or Lua replacements")
@@ -478,6 +544,8 @@ def edit_round(args, validate, *, batch=None, preview_only=False, verify_externa
         if name[:-4]+".lua" not in selected and dependency(script) is not None:
             raise ValueError("Separate Lua module present. Keep it and choose a free page ID")
     # Resolve page-local names before rendering Lua, regardless of plan order.
+    scripts, checked_handlers = {}, set()
+    shared_sources = {}
     order = reversed(files) if undo else sorted(files,key=lambda e:e["path"].lower().endswith(".lua"))
     for entry in order:
         name = entry["path"]
@@ -574,7 +642,20 @@ def edit_round(args, validate, *, batch=None, preview_only=False, verify_externa
                 names = widgets.get(path.with_suffix(".tui"),{}).get("tempRefMap",{})
                 new = _script_edit(old or b"",changes,names)
             elif is_lua:
+                if shared:
+                    # Retain one copy per byte-identical module within this round only.
+                    old = shared_sources.setdefault(old, old)
+                    prefix = changes[0]["newText" if undo else "oldText"]
+                    text = old.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+                    if "sharedLuaFunction" in plan:
+                        from lua_function import locate
+                        if locate(text, plan["sharedLuaFunction"]["name"])[0] != prefix:
+                            raise ValueError("Shared Lua function changed")
+                    elif not text.startswith(prefix):
+                        raise ValueError("Shared Lua prefix changed")
                 new, identity = _lua_patch(old,changes,undo,previous)
+                if shared:
+                    new = shared_sources.setdefault(new, new)
             else:
                 new, identity = _json_patch(old,changes,undo,previous,manifest=path == manifest, relink=relink)
             if path == manifest and any(e["pathComponents"] == ["homePageId"] for e in changes):
@@ -583,8 +664,9 @@ def edit_round(args, validate, *, batch=None, preview_only=False, verify_externa
                 page_order = io.strict_json(new)["settings"].get("pageOrder")
             if controls:
                 widgets[path] = details
-            if is_lua and not undo:
-                _check_handlers(old or b"",new)
+            if is_lua and not undo and (old, new) not in checked_handlers:
+                _check_handlers(old or b"", new)
+                checked_handlers.add((old, new))
         except (ValueError, KeyError, TypeError) as error:
             conflicts.append(dict(path=name, reason=str(error)))
             continue
@@ -599,11 +681,17 @@ def edit_round(args, validate, *, batch=None, preview_only=False, verify_externa
         item = dict(path=name, before=before, after=io.sha(new) if new is not None else None, identity=identity,
                     changes=len(changes), **details)
         if is_lua and new is not None:
-            item["luaSyntax"] = _check_lua(name, new)
+            scripts.setdefault(new, name)
         evidence.append(item)
     if conflicts:
         return dict(success=False, written=False, conflicts=conflicts)
 
+    if scripts:
+        # Compile once per distinct module, without sharing Lua globals across pages.
+        status = check_lua(scripts)
+        for item in evidence:
+            if item["path"].lower().endswith(".lua") and item["after"] is not None:
+                item["luaSyntax"] = status
     staged = {p:new for p,_,new,_ in targets}
     pinned = None if undo else plan.get("revision")
     if relink:
@@ -675,7 +763,8 @@ def edit_round(args, validate, *, batch=None, preview_only=False, verify_externa
             verify_external()
         if getattr(args,"journal",None):
             args.journal.verify()
-        if io.regular(manifest).read_bytes() != manifest_bytes or io.regular(plan_path).read_bytes() != plan_bytes:
+        if io.regular(manifest).read_bytes() != manifest_bytes or (
+                plan_path is not None and io.regular(plan_path).read_bytes() != plan_bytes):
             raise ValueError("Manifest or plan changed during preparation")
         if page_set is not None and _page_set(manifest, targets) != page_set:
             raise ValueError("Page set changed during preparation")

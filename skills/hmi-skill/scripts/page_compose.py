@@ -5,10 +5,18 @@ import re
 
 from example_layout import port_pattern, port_positions
 
+METRIC_WIDTH, METRIC_HEIGHT, METRIC_GAP = 135, 72, 12
+
 
 def require(test, message):
     if not test:
         raise ValueError(message)
+
+
+def caption_units(title):
+    """Estimated text width shared by automatic label fitting and panel headers."""
+    require(isinstance(title, str) and title.strip() and title.isprintable(), "Use a visible one-line caption")
+    return sum(1.6 if ord(c) > 127 else .94 for c in title)
 
 
 def identifier(value):
@@ -17,29 +25,41 @@ def identifier(value):
     return value
 
 
-def metrics(grid, resolve):
+def metrics(grid, resolve, *, indicators=False):
     require(not set(grid) - {"box", "columns", "items", "theme"}, "Unknown metrics option")
     x, y, w, h = grid["box"]
     cols, items = grid["columns"], grid["items"]
     require(all(type(n) is int for n in (x,y,w,h,cols)) and isinstance(items,list)
             and 1 <= cols <= len(items) <= 512, "Invalid metric grid")
     rows = (len(items)+cols-1)//cols
-    width, height = (w+12)//cols-12, (h+12)//rows-12
-    require(width >= 135 and height >= 72, "Enlarge the metric grid or reduce the number of items")
+    width = (w+METRIC_GAP)//cols-METRIC_GAP
+    height = (h+METRIC_GAP)//rows-METRIC_GAP
+    require(width >= METRIC_WIDTH and height >= METRIC_HEIGHT,
+            "Enlarge the metric grid or reduce the number of items")
     palette = {"dark": ("#112B41","#BCD4E4","#5ADEFF"), "light": ("#E6F1FA","#314D63","#015985")}
     bg, muted, accent = palette[grid.get("theme","dark")]
     for i, entry in enumerate(items):
         key, title, ref = entry
         identifier(key)
         require(isinstance(title,str) and title.strip() and "\n" not in title, "Expected a one-line metric title")
-        read = resolve(ref)
-        left, top = x+i%cols*(width+12), y+i//cols*(height+12)
+        read = resolve(ref, feedback=True) if indicators else resolve(ref)
+        if indicators:
+            require(read["bitStart"] == -1, "Use a direct scalar for metric cards")
+        row_cols = min(cols, len(items)-i//cols*cols) if indicators else cols
+        width = (w+METRIC_GAP)//row_cols-METRIC_GAP
+        left, top = x+i%cols*(width+METRIC_GAP), y+i//cols*(height+METRIC_GAP)
         label_size = min(15, height//6, int((width-16)/sum(1.45 if ord(c)>127 else .85 for c in title)))
         require(label_size >= 9, "Shorten metric title or widen card: "+key)
         yield dict(id=key+"_panel",type="rect",x=left,y=top,width=width,height=height,z=1,
                    props={"fill":{"color":bg},"border":{"enabled":False},"borderColor":bg})
         yield dict(id=key+"_caption",type="label",x=left+6,y=top+4,width=width-12,height=height//3,z=2,
                    props={"text":title,"textAlign":"center","textStyle":{"color":muted,"size":label_size}})
+        if indicators and read["type"] == "BOOL":
+            size = min(width-12, height*2//3-10, 96)
+            yield dict(id=key, type="bit_lamp", x=left+(width-size)//2,
+                       y=top+(height+height//3-size)//2, width=size, height=size, z=2,
+                       props={"readDevice":read, "backgroundColor":bg, "borderColor":bg})
+            continue
         yield dict(id=key,type="lcd",x=left+6,y=top+height//3+4,width=width-12,height=height*2//3-10,z=2,
                    props={"value":"0","displayStyle":"text","readDevice":read,"backgroundColor":bg,"borderColor":bg,
                           "textStyle":{"color":accent,"backgroundColor":bg,"size":min(32,height//4,width//9)}})
@@ -173,36 +193,44 @@ def feedback_script(groups, reset=False):
     return "\n".join(lines)
 
 
-def expand(spec,root):
-    from project_objects import Snapshot,Catalog
-    from object_binding import _NUMERIC_TYPES, _point_binding
-    from hmi_tasks import TaskError
-    page=spec["page"]
-    require(isinstance(page,dict) and isinstance(spec.get("widgets",[]),list)
-            and all(isinstance(w,dict) for w in spec.get("widgets",[])), "Expected page and widget objects")
-    width,height=page["pageWidth"],page["pageHeight"]
-    cache={}
-    counts={}
-    snapshot=catalog=None
-    def resolve(ref, *, feedback=False):
-        nonlocal snapshot,catalog
+class PageBindings:
+    """One immutable device snapshot per composition batch, never across saves."""
+    def __init__(self, root):
+        self.root = root
+        self.snapshot = self.catalog = None
+        self.cache = {}
+        self.counts = {}
+
+    def __call__(self, ref, *, feedback=False):
+        from project_objects import Snapshot, Catalog
+        from object_binding import _NUMERIC_TYPES, _point_binding
+        from hmi_tasks import TaskError
         require(isinstance(ref,list) and len(ref)==2,"Use [deviceId,pointId]")
         device,point=ref
         require(all(isinstance(v,str) and v for v in (device,point)), "Use saved [deviceId,pointId] strings")
         key=(device,point)
-        if key not in cache:
+        if key not in self.cache:
             try:
-                if snapshot is None:
-                    snapshot=Snapshot(root)
-                    catalog=Catalog(snapshot)
-                cache[key]=_point_binding(snapshot,catalog,dict(kind="point",deviceId=device,id=point),counts=counts)
+                if self.snapshot is None:
+                    self.snapshot = Snapshot(self.root)
+                    self.catalog = Catalog(self.snapshot)
+                self.cache[key] = _point_binding(self.snapshot, self.catalog,
+                    dict(kind="point", deviceId=device, id=point), counts=self.counts)
             except TaskError as error:
                 raise ValueError(str(error)) from error
-        read=cache[key]
+        read=self.cache[key]
         require(feedback or (read["type"] in _NUMERIC_TYPES and read["bitStart"] == -1),
                 "Use numeric points for readings and levels; use indicators for states")
         return read
 
+
+def expand(spec, root, *, bindings=None, indicators=False, bottom=0, scene=None, local_cycle=False, local_timer=False):
+    page=spec["page"]
+    require(isinstance(page,dict) and isinstance(spec.get("widgets",[]),list)
+            and all(isinstance(w,dict) for w in spec.get("widgets",[])), "Expected page and widget objects")
+    width,height=page["pageWidth"],page["pageHeight"]
+    resolve = bindings if bindings is not None else PageBindings(root)
+    require(resolve.root == root, "Bindings belong to another project")
     monitor = None
     hooks = {}
     automated = "design" in spec
@@ -212,7 +240,7 @@ def expand(spec,root):
         hooks = original.pop("lifecycleScripts", {})
         require(isinstance(hooks, dict) and set(hooks) <= {"init", "userTimer", "close"}
                 and all(isinstance(script, str) for script in hooks.values()), "Invalid design lifecycle scripts")
-        spec = build(original, resolve)
+        spec = build(original, resolve, bottom=bottom, scene=scene)
         page = spec["page"]
         monitor = original["design"].get("monitor")
     require(isinstance(spec.get("levels",{}),dict),"Use levels:{pictureId:[deviceId,pointId]}")
@@ -249,7 +277,7 @@ def expand(spec,root):
             a,b=item.get("x",0),item.get("y",0)
             if a<x+w and a+item.get("width",0)>x and b<y+h and b+item.get("height",0)>y:
                 raise ValueError(f"{item['id']} overlaps metrics box {grid['box']}; move the group or resize the box")
-        widgets.extend(metrics(grid,resolve))
+        widgets.extend(metrics(grid,resolve,indicators=indicators))
     for key,ref in result.pop("levels",{}).items():
         item=pictures[identifier(key)]
         props=item["props"]
@@ -306,11 +334,22 @@ def expand(spec,root):
     for w in widgets[len(spec.get("widgets",[])):]:
         require(0<=w["x"]<=width-w["width"] and 0<=w["y"]<=height-w["height"],
                 "Generated widget outside page: "+w["id"])
-    if groups or monitor:
+    share = original["design"].get("share") if automated else None
+    if groups or monitor or share:
         require("lifecycle" not in page and "lifecycleScripts" not in spec,"Keep custom lifecycle scripts separate")
         script=feedback_script(groups)
         result["page"]=dict(page,lifecycle=dict(enable_init_script=True,enable_user_timer=True,user_timer_interval_ms=500))
         result["lifecycleScripts"]=dict(init=feedback_script(groups,True),userTimer=script)
+        if share:
+            from auto_design import share_script
+            chart = next(w for w in widgets if w["id"] == "share_chart")
+            design = original["design"]
+            total_ref = design["metrics"][0][2] if "shareTotal" in design else None
+            lcds = [(w["id"], w["props"]["readDevice"]) for w in widgets
+                    if (local_cycle or local_timer) and w["type"] == "lcd"]
+            update = share_script(share, resolve, chart, total_ref, cycle_lcds=lcds, local_timer=local_timer)
+            result["lifecycleScripts"]["init"] += "\n_design_share = nil\n" + update
+            result["lifecycleScripts"]["userTimer"] += "\n" + update
         if monitor:
             status = status_script(monitor, resolve, original["design"].get("theme", "dark"))
             result["lifecycleScripts"]["init"] += "\n_design_state = nil\n" + status
@@ -327,4 +366,4 @@ def expand(spec,root):
         if "close" in hooks:
             lifecycle["enable_end_script"] = True
         result["page"] = dict(result["page"], lifecycle=lifecycle)
-    return result,snapshot
+    return result,resolve.snapshot

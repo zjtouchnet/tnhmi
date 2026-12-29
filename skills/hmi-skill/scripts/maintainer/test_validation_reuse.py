@@ -156,5 +156,69 @@ class ValidationReuseTest(unittest.TestCase):
             self.assert_error(self.check(), "picture file name case does not match")
 
 
+class RepeatedPageTest(unittest.TestCase):
+    def test_page_strings_are_bounded_and_keep_strict_values(self):
+        pool = hmi._PageStrings()
+        sample = '{"WidgetTitle":["x",false,null,3],"other":"WidgetTitle","a":"1","b":1}'
+        a = hmi.strict_json_loads(sample, strings=pool)
+        b = hmi.strict_json_loads(sample, strings=pool)
+        self.assertEqual(a, hmi.strict_json_loads(sample))
+        self.assertIs(next(iter(a)), next(iter(b)))
+        self.assertIs(a["other"], b["other"])
+        a["WidgetTitle"][0] = "changed"
+        self.assertEqual(b["WidgetTitle"][0], "x")
+        for text in ('{"x":true,"x":false}', '{"x":NaN}', '{"x":-Infinity}'):
+            with self.assertRaises(ValueError):
+                hmi.strict_json_loads(text, strings=pool)
+        src = {str(i):"q"*100 for i in range(1024)}
+        self.assertEqual(hmi.strict_json_loads(json.dumps(src), strings=pool), src)
+        self.assertLessEqual(len(pool), 512)
+        self.assertNotIn("q"*100, pool)
+
+    def test_type_checks_always_use_current_values_and_camera_scope(self):
+        for expected, good, bad in (
+                ("boolean", False, 0), ("integer", 1, True), ("integer", 2, 2.0),
+                ("number", 0.1, True), ("number", 5, float("inf")),
+                ("string", "", None), ("array", [], {}), ("object", {}, []),
+                ("null", None, 0)):
+            self.assertTrue(hmi.matches_catalog_type(good, expected))
+            self.assertFalse(hmi.matches_catalog_type(bad, expected))
+        self.assertTrue(hmi.matches_catalog_type([], "unpublished"))
+        fields = [dict(pathComponents=["props","scene3d","camera","yaw"], type="integer")]
+        item = dict(widgetType="scene3d", props=dict(scene3d=dict(camera=dict(yaw=1.5))))
+        self.assertFalse(list(hmi.catalog_type_differences(item, fields)))
+        item["props"]["scene3d"]["camera"]["yaw"] = "1"
+        self.assertEqual(list(hmi.catalog_type_differences(item, fields)),
+                         [("props.scene3d.camera.yaw", "number")])
+
+    def test_repeated_layout_preserves_order_names_and_reference_refresh(self):
+        import example_layout as layout
+
+        def make(kind, count=10):
+            return dict(widgets=[dict(widgetType=kind, x=i*60, y=i*10) for i in range(count)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            examples = root/"samples"
+            examples.mkdir()
+            ref = examples/"base.tui"
+            ref.write_bytes(encode(make("lcd")))
+            original = make("lcd")
+            reverse = dict(widgets=original["widgets"][::-1])
+            pages = [make("label"), make("label"), original, original, reverse, make("lcd", 8), original]
+            inputs = [(root/f"{i}.tui", page) for i,page in enumerate(pages)]
+            with patch.object(layout, "EXAMPLES", examples):
+                expected = [match for record in inputs for match in layout.review([record])][:5]
+                with patch.object(layout, "matched_count", wraps=layout.matched_count) as compare:
+                    actual = layout.review(inputs)
+                    self.assertEqual(compare.call_count, 5)
+                self.assertEqual(actual, expected)
+                self.assertEqual([m["page"] for m in actual], ["2.tui","3.tui","4.tui","6.tui"])
+                rewrite_with_same_metadata(ref, encode(make("alt")))
+                self.assertEqual(layout.review(inputs), [])
+                ref.write_bytes(encode(make("lcd")))
+                self.assertEqual(len(layout.review([(root/f"{i}.tui",original) for i in range(10)])), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

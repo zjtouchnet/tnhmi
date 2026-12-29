@@ -11,11 +11,10 @@ python scripts/hmi.py preview <绝对page.tui> --output <工程绝对路径>/.tn
 生成和编辑不依赖此步骤。需要原生验证时，在有完整设计器安装的机器上运行：
 
 ```text
-python scripts/hmi.py verify <project.tnp> --designer <hmi_designer.exe> --output <reports-directory>
-python scripts/hmi.py verify <project.tnp> --designer <hmi_designer.exe> --output <reports-directory> --build
+python scripts/hmi.py verify <project.tnp> --designer <hmi_designer.exe> --output <reports-directory> --brief --build
 ```
 
-第一条做源码校验、隔离重载、布局边界和页面渲染；第二条额外编译 `.xdp`。每次生成独立报告目录，记录设计器 SHA-256、退出码、stdout/stderr、JSON 报告与页面 PNG。进程退出成功且本次 `success=true` 才算通过，不读取旧报告顶替。
+需要运行文件时只执行一次上面的命令，同时做源码校验、隔离重载、布局边界、页面渲染和编译 `.xdp`。只做静态检查时去掉 `--build`。成功且无异常时 `--brief` 只返回摘要，含最多三张图的路径。按 `report` 读取剩余页或诊断，完整回执在同目录 `verification.json`，不要为取详情重复构建。逐页检查效果，涉及文字溢出或三维场景时仍用上面的单页预览复核。编译通过不代表已运行。每次生成独立报告目录，记录设计器 SHA-256、退出码、stdout/stderr、JSON 报告与页面 PNG。进程退出成功且本次 `success=true` 才算通过，不读取旧报告顶替。
 
 注意哈希对象：原生质量报告 `details.checks.renderAllPages.evidence.pages[].sha256` 是 `QImage::constBits()` 的原始像素字节哈希，不是 PNG 文件哈希；压缩后的 PNG 经 `Get-FileHash` / `sha256sum` 得到不同值是正常现象，不能据此判定串图或文件被改。需要确认磁盘文件身份时，单独计算并记录 `pngFileSha256`；将原报告值标为 `pixelSha256`，不混用。`hmi.py preview` 返回的 `imageSha256` 则是实际 PNG 文件字节哈希。
 

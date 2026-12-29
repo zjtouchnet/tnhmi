@@ -42,6 +42,28 @@ class ProjectSequence(unittest.TestCase):
         request = ("--steps-file", self.spec) if action in ("plan", "advance") else ()
         return self.run_cli("sequence",action,"--work-dir",self.work,*request,*args,ok=ok)
 
+    def test_verify_saved_requires_the_original_sequence_and_receipt(self):
+        put(self.spec,dict(revision=self.revision,operations=[title("A")]))
+        digest = self.seq("plan")["planHash"]
+        pins = ("--steps-file",self.spec,"--plan-hash",digest,"--designer",self.root/"missing")
+        self.assertEqual(self.seq("verify-saved",*pins,ok=False)["code"],"not_saved")
+        self.assertEqual(self.snapshot(),self.before)
+        self.seq("advance","--plan-hash",digest)
+        after = self.snapshot()
+        failed = self.seq("verify-saved",*pins,ok=False)
+        self.assertTrue(failed["saved"])
+        self.assertFalse(failed["written"])
+        self.assertEqual(failed["nextAction"],"review_then_verify_saved")
+        self.assertEqual(self.seq("verify-saved","--steps-file",self.spec,ok=False)["code"],"pin_saved_plan")
+        raw = self.spec.read_bytes()
+        self.spec.write_bytes(raw+b" ")
+        self.assertEqual(self.seq("verify-saved",*pins,ok=False)["code"],"already_saved_inputs_changed")
+        self.spec.write_bytes(raw)
+        self.assertEqual(self.snapshot(),after)
+        self.seq("undo")
+        self.assertEqual(self.seq("verify-saved",*pins,ok=False)["state"],"undone")
+        self.assertEqual(self.snapshot(),self.before)
+
     def test_generated_cid_and_new_point_one_undo(self):
         steps = [dict(id="wire",dependsOn=["screen","device"],operations=[binding()]),
                  dict(id="device",operations=[point_step()]),

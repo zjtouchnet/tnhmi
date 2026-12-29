@@ -1,4 +1,5 @@
 """Local bounded stdin/stdout adapter. No project or application startup."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,4 +32,21 @@ def invoke(designer, **request):
     result = json.loads(proc.stdout)
     if proc.returncode or not result.get("success"):
         raise ValueError(result.get("error") or "Native offline operation failed")
+    return result
+
+
+PROTECTED = b"TNRES2\r\n"
+OVERHEAD = 144
+
+
+def model_digest(data):
+    # Only use this after load_model has authenticated the entire envelope.
+    return data[-32:].hex() if data.startswith(PROTECTED) else hashlib.sha256(data).hexdigest()
+
+
+def protected_info(path, data, designer=None):
+    result = invoke(designer, mode="assetInfo", path=str(path.absolute()),
+                    digest=hashlib.sha256(data).hexdigest())
+    if result.get("sha256") != data[-32:].hex():
+        raise ValueError("Protected model digest mismatch")
     return result
